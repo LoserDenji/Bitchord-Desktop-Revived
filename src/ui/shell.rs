@@ -604,46 +604,72 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
     // Its focus flag is left alone here: the page still has to see it before the box
     // is drawn, or it would keep overwriting what's being typed with the page's query.
     app.search_rect = None;
+    // With the app's own title bar the account button sits in the window buttons' notch,
+    // before the row works out its room. While now playing is up, or on its way, the notch
+    // is now playing's: the button doesn't come back to the row meanwhile.
+    let in_notch = super::titlebar::notch_shown(ui.ctx());
+    if in_notch
+        && !app.np_open
+        && let Some(mut n) = super::titlebar::notch_ui(ui, super::titlebar::Side::End, super::titlebar::NOTCH_BUTTON.x)
+    {
+        let (r, resp) = n.allocate_exact_size(super::titlebar::NOTCH_BUTTON, Sense::click());
+        let h = theme::anim_bool(n.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+        super::titlebar::notch_highlight(&n, r, h, resp.is_pointer_button_down_on());
+        account_button(app, &mut n, Rect::from_center_size(r.center(), Vec2::splat(22.0)), resp, 11.0);
+    }
     // Painted over the panel's top-right rather than laid out: the page's heading can
     // then start on the title bar's line instead of under a row kept for the avatar.
     let panel = ui.max_rect();
     let row = Rect::from_min_size(panel.min, vec2(panel.width(), 44.0));
     let right = panel.right() - super::titlebar::right_gap(ui.ctx(), row, 20.0);
     let at = pos2(right - 36.0, panel.top());
-    // Its own layer, above the pages: a page's header art scrolls up into this corner
-    // and would otherwise cover the picture and take its clicks.
-    egui::Area::new(ui.scope_id().with("account")).order(egui::Order::Middle).fixed_pos(at).show(ui.ctx(), |ui| {
-        let (r, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
-        let resp = named(resp, "Account").on_hover_cursor(egui::CursorIcon::PointingHand);
-        let initial = app.account_name.as_deref().and_then(|n| n.chars().next()).unwrap_or('?');
-        if app.logged_in {
-            ui.painter().circle_filled(r.center(), 18.0, theme::lerp_color(app.accent_color(), Color32::BLACK, 0.35));
-            if let Some(avatar) = &app.account_avatar {
-                widgets::paint_remote(ui, avatar, r, 18.0, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-            } else {
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, initial, theme::bold(16.0), Color32::WHITE);
-            }
-        } else {
-            ui.painter().circle_filled(r.center(), 18.0, theme::glass(0.12));
-            icon_at(ui, r.center(), icon::USER, 18.0, theme::text_dim());
-        }
-        if resp.clicked() {
-            app.actions.push(Action::Go(Page::Settings));
-        }
-        if app.loading {
-            let spin = Rect::from_min_size(r.min + vec2(-34.0, 8.0), Vec2::splat(20.0));
-            let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(spin));
-            cui.spinner();
-        }
-    });
+    if !in_notch {
+        // Its own layer, above the pages: a page's header art scrolls up into this corner
+        // and would otherwise cover the picture and take its clicks.
+        egui::Area::new(ui.scope_id().with("account")).order(egui::Order::Middle).fixed_pos(at).show(ui.ctx(), |ui| {
+            let (r, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+            account_button(app, ui, r, resp, 18.0);
+        });
+    }
     // The refresh button, beside the account circle (this fork has no back/forward row
-    // in the top bar: they live on the sidebar's logo line).
+    // in the top bar: they live on the sidebar's logo line): at the corner when the
+    // account button has moved into the notch.
+    let refresh_x = if in_notch { right - 44.0 } else { at.x - 68.0 };
+    if app.loading {
+        let spin_x = if in_notch { refresh_x - 26.0 } else { at.x - 34.0 };
+        egui::Area::new(ui.scope_id().with("loading")).order(egui::Order::Middle)
+            .fixed_pos(pos2(spin_x, panel.top() + 8.0)).interactable(false).show(ui.ctx(), |ui| {
+                ui.add(egui::Spinner::new().size(20.0));
+            });
+    }
     {
-        let r = Rect::from_min_size(pos2(at.x - 68.0, panel.top()), Vec2::splat(44.0));
+        let r = Rect::from_min_size(pos2(refresh_x, panel.top()), Vec2::splat(44.0));
         let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
         if refresh_button(&mut rui).clicked() {
             app.refresh();
         }
+    }
+}
+
+/// The account button: the picture, or the name's first letter, or a person when signed
+/// out, `radius` round in `r`; to Settings when clicked.
+fn account_button(app: &mut App, ui: &mut Ui, r: Rect, resp: egui::Response, radius: f32) {
+    let resp = named(resp, "Account").on_hover_cursor(egui::CursorIcon::PointingHand);
+    let initial = app.account_name.as_deref().and_then(|n| n.chars().next()).unwrap_or('?');
+    let scale = radius / 18.0;
+    if app.logged_in {
+        ui.painter().circle_filled(r.center(), radius, theme::lerp_color(app.accent_color(), Color32::BLACK, 0.35));
+        if let Some(avatar) = &app.account_avatar {
+            widgets::paint_remote(ui, avatar, r, radius, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        } else {
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, initial, theme::bold(16.0 * scale), Color32::WHITE);
+        }
+    } else {
+        ui.painter().circle_filled(r.center(), radius, theme::glass(0.12));
+        icon_at(ui, r.center(), icon::USER, 18.0 * scale.max(0.75), theme::text_dim());
+    }
+    if resp.clicked() {
+        app.actions.push(Action::Go(Page::Settings));
     }
 }
 
@@ -866,6 +892,9 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
                     }
                     if let Some((t, _)) = app.forgetting.take_if(|(_, at)| now - *at >= 0.18) {
                         app.suggestions.1.retain(|s| s.forget.as_deref() != Some(t.as_str()));
+                        // The rows below moved up: a pick made while it folded away would
+                        // now be another one, maybe a song where it was a search.
+                        app.suggest_sel = None;
                     }
                 });
         });

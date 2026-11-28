@@ -391,6 +391,10 @@ impl Queue {
     /// Radio songs for `seed` join the end, without the seed or songs already queued.
     /// Returns whether the song playing was the last one.
     pub fn add_radio(&mut self, seed: &str, tracks: Vec<Track>) -> bool {
+        // A reply for the song that was playing can arrive after switching to episodes.
+        if !self.tracks.is_empty() && self.tracks.iter().all(|t| t.episode) {
+            return false;
+        }
         let have: std::collections::HashSet<String> = self.tracks.iter().map(|t| t.id.clone()).collect();
         let was_at_end = self.at_end();
         let added: Vec<Track> = tracks.into_iter().filter(|t| t.id != seed && !have.contains(&t.id) && !(self.hide_explicit && t.explicit)).collect();
@@ -636,6 +640,22 @@ mod tests {
         assert!(q.add_radio("seed", vec![track("seed"), track("a"), track("b"), track("c")]));
         assert_eq!(ids(&q), ["seed", "a", "b", "c"]);
         assert!(!q.add_radio("seed", vec![track("d")]));
+    }
+
+    #[test]
+    fn late_radio_does_not_extend_an_episode_only_queue() {
+        let mut q = queue(&["episode"], 0, Repeat::Off);
+        q.tracks[0].episode = true;
+        assert!(!q.add_radio("previous song", vec![track("recommendation")]));
+        assert_eq!(ids(&q), ["episode"]);
+
+        q.enqueue(Track { episode: true, ..track("next episode") });
+        assert!(!q.add_radio("previous song", vec![track("recommendation")]));
+        assert_eq!(ids(&q), ["episode", "next episode"]);
+
+        q.enqueue(track("song"));
+        q.add_radio("song", vec![track("recommendation")]);
+        assert_eq!(ids(&q), ["episode", "next episode", "song", "recommendation"]);
     }
 
     #[test]

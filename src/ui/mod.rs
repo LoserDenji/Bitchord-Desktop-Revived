@@ -60,7 +60,7 @@ use crate::media::Media;
 use crate::model::{Card, Chip, Shelf, Target, Track};
 use crate::shader::Background;
 use crate::theme;
-use lists::{LIKED_MUSIC, Lists};
+use lists::{LIBRARY_SONGS, LIKED_MUSIC, Lists};
 use queue::Queue;
 use dev::{dev_script, dev_screenshot, dev_var};
 use dialogs::text_field;
@@ -91,6 +91,9 @@ pub enum Page {
 #[derive(Clone, Copy, PartialEq, Hash, Debug)]
 pub enum LibTab {
     Playlists,
+    /// Every song saved to the library (`LIBRARY_SONGS`), as the website's Songs.
+    Saved,
+    /// Liked songs: the Liked Music playlist.
     Songs,
     Albums,
     /// Subscribed artists.
@@ -1541,6 +1544,7 @@ impl App {
             Ok("new") | Ok("explore") => app.go(Page::New),
             Ok("library") => app.go(Page::Library(LibTab::Playlists)),
             Ok("uploads") => app.go(Page::Library(LibTab::Uploads)),
+            Ok("songs") => app.go(Page::Library(LibTab::Saved)),
             Ok("liked") => app.go(Page::Library(LibTab::Songs)),
             Ok("history") => app.go(Page::Library(LibTab::History)),
             Ok("settings") => app.go(Page::Settings),
@@ -1733,6 +1737,12 @@ impl App {
                 self.all_downloaded.clear();
                 None
             }
+            Page::Library(LibTab::Saved) => {
+                if self.logged_in {
+                    self.visit_list(LIBRARY_SONGS, false);
+                }
+                None
+            }
             Page::Library(LibTab::Songs) => {
                 if self.logged_in {
                     self.visit_list(LIKED_MUSIC, false);
@@ -1754,6 +1764,7 @@ impl App {
             Page::Library(LibTab::Uploads) => self.uploads.is_some() || !self.logged_in,
             Page::Downloads => true,
             Page::Library(LibTab::Songs) => self.opened(LIKED_MUSIC).is_some(),
+            Page::Library(LibTab::Saved) => self.opened(LIBRARY_SONGS).is_some(),
             Page::Library(_) => self.library.is_some(),
             _ => false,
         };
@@ -1772,6 +1783,7 @@ impl App {
         match &self.page {
             Page::Album(id) | Page::Playlist(id) => Some(id),
             Page::Library(LibTab::Songs) => Some(LIKED_MUSIC),
+            Page::Library(LibTab::Saved) => Some(LIBRARY_SONGS),
             _ => None,
         }
     }
@@ -2438,10 +2450,12 @@ impl eframe::App for App {
                     .outer_margin(egui::Margin { left: 10, right: 4, top: 10 + below, bottom: 10 })
                     .inner_margin(egui::Margin::symmetric(12, 14)),
             };
+            // As wide as it's drawn: the rail's width once collapsed.
+            let side_w = shell::SIDEBAR_W - (shell::SIDEBAR_W - shell::RAIL_W) * shell::sidebar_collapse(self, &ctx);
             // The sidebar first, so it runs the window's full height: the player floats
             // over the main section only, and the page content scrolls under it.
             egui::Panel::left("nav").resizable(false)
-                .exact_size(shell::SIDEBAR_W - (shell::SIDEBAR_W - shell::RAIL_W) * shell::sidebar_collapse(self, &ctx))
+                .exact_size(side_w)
                 .frame(side_frame)
                 .show_separator_line(false)
                 .show(ui, |ui| shell::sidebar(self, ui));
@@ -2449,8 +2463,7 @@ impl eframe::App for App {
             let q = theme::anim_bool(&ctx, "queue-drawer", self.queue_open && !self.np_open, 0.25);
             if q > 0.01 {
                 // As wide as it was dragged, leaving the page room beside it.
-                let nav_w = shell::SIDEBAR_W - (shell::SIDEBAR_W - shell::RAIL_W) * shell::sidebar_collapse(self, &ctx);
-                let room = screen.width() - nav_w - shell::QUEUE_PAGE_MIN;
+                let room = screen.width() - side_w - shell::QUEUE_PAGE_MIN;
                 let w = shell::queue_w(self, room);
                 let panel = egui::Panel::right("queue").resizable(false)
                     .exact_size(w * q)
@@ -3034,13 +3047,16 @@ mod session_tests {
     fn sessions_saved_before_song_versions_still_load() {
         let old = r#"{"queue":[{"id":"a","title":"A","artists":[],"album":null,"duration":null,"thumbs":[],"track_nr":null,"plays":null}],"index":0,"position_ms":5000,"duration_ms":0}"#;
         let s: Session = serde_json::from_str(old).unwrap();
-        assert!(!s.queue[0].music_video && !s.queue[0].explicit && s.playing_as.is_none());
+        assert!(!s.queue[0].music_video && !s.queue[0].explicit && !s.queue[0].episode && s.playing_as.is_none());
         // A song (or a session without a song version) saves as before, so an older
         // version, or a jam guest on one, reads it too.
         let saved = serde_json::to_string(&s).unwrap();
-        assert!(!saved.contains("music_video") && !saved.contains("explicit") && !saved.contains("playing_as"), "{saved}");
+        assert!(!saved.contains("music_video") && !saved.contains("explicit") && !saved.contains("episode") && !saved.contains("playing_as"), "{saved}");
         let video = Track { music_video: true, explicit: true, ..s.queue[0].clone() };
         let back: Track = serde_json::from_str(&serde_json::to_string(&video).unwrap()).unwrap();
         assert!(back.music_video && back.explicit);
+        let episode = Track { episode: true, ..s.queue[0].clone() };
+        let back: Track = serde_json::from_str(&serde_json::to_string(&episode).unwrap()).unwrap();
+        assert!(back.episode);
     }
 }

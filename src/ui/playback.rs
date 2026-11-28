@@ -240,7 +240,7 @@ impl App {
             if self.playing() {
                 let w = self.watched.as_mut().unwrap();
                 // the event's timestamp is when the song began, not when it was queued
-                w.started.get_or_insert_with(crate::listening::unix_now);
+                w.started.get_or_insert_with(crate::unix_secs);
                 w.played += dt;
             }
             return;
@@ -256,7 +256,7 @@ impl App {
 
     pub(super) fn settle_listening(&mut self) {
         if let Some(w) = self.watched.take() {
-            self.listening.note_left(w.track, w.started.unwrap_or_else(crate::listening::unix_now), w.played);
+            self.listening.note_left(w.track, w.started.unwrap_or_else(crate::unix_secs), w.played);
         }
     }
 
@@ -319,7 +319,7 @@ impl App {
     /// started on the phone is here to carry on with.
     pub(super) fn sync_server_queue(&mut self, refocused: bool, now: f64) {
         if self.playing() {
-            self.listened_at = unix_now();
+            self.listened_at = crate::unix_secs();
         }
         // Back in the window: likes changed on another device show. Liked Music's entries
         // stand in for individual like reads, so it's asked for again, at most every ten
@@ -375,7 +375,7 @@ impl App {
             index,
             position_ms: self.audio.status.position().as_millis() as u64,
             duration_ms: self.audio.status.duration_ms.load(Ordering::Relaxed),
-            listened_at: if self.playing() { unix_now() } else { self.listened_at },
+            listened_at: if self.playing() { crate::unix_secs() } else { self.listened_at },
             playing_as: self.playing_as().cloned(),
         })
         .ok()
@@ -545,14 +545,16 @@ impl App {
         }
         if self.autoplay && !self.radio_pending && !self.jam.follows() && self.queue.fill.is_none() && self.queue.at_end() {
             let banned = &self.listening.banned;
+            let radio_seed = |t: &&Track| !t.episode && !crate::local::is_local(&t.id);
             let seed = self
                 .queue
                 .tracks
                 .iter()
                 .rev()
-                .find(|t| !crate::local::is_local(&t.id) && !self.used_radio_seeds.contains(&t.id) && !banned.contains(&t.id))
-                .cloned()
-                .or_else(|| self.current().cloned().filter(|t| !crate::local::is_local(&t.id)));
+                .filter(radio_seed)
+                .find(|t| !self.used_radio_seeds.contains(&t.id) && !banned.contains(&t.id))
+                .or_else(|| self.current().filter(radio_seed))
+                .cloned();
             if let Some(t) = seed {
                 self.radio_pending = true;
                 self.used_radio_seeds.push_back(t.id.clone());
@@ -775,10 +777,6 @@ impl App {
             None => {}
         }
     }
-}
-
-fn unix_now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// A position moved by `ms` milliseconds, which can be negative.

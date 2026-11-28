@@ -400,13 +400,9 @@ fn text_field(ui: &mut Ui, id: &str, value: &mut String, hint: &str, limit: usiz
     ui.painter().set(bg, egui::Shape::rect_filled(rect, 10.0, theme::glass(0.08 + 0.03 * focus)));
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64
-}
-
 /// Shown with nothing playing.
 fn example() -> Presence {
-    let now = now_ms();
+    let now = crate::unix_ms() as i64;
     Presence {
         video_id: String::new(),
         title: "Song title".into(),
@@ -715,7 +711,7 @@ fn paint_rotation(ui: &Ui, r: Rect, rotation: &discord_artwork::Rotation, radius
 
 /// Discord shows a progress bar for a ranged timestamp and a clock for a start alone.
 fn elapsed(ui: &Ui, at: egui::Pos2, width: f32, start: i64, end: Option<i64>) {
-    let now = now_ms();
+    let now = crate::unix_ms() as i64;
     let secs = ((now - start) / 1000).max(0) as u32;
     if let Some(end) = end.filter(|e| *e > start) {
         let ratio = ((now - start) as f32 / (end - start) as f32).clamp(0.0, 1.0);

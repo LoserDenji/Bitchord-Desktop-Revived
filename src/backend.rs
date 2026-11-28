@@ -1774,7 +1774,7 @@ impl Backend {
     async fn new_from_artists(&self, ids: &[String], me: bool) -> anyhow::Result<Option<Vec<Card>>> {
         let api = &*self.api;
         let pages = futures_util::future::join_all(ids.iter().map(|id| async move { ytm::artist(api, id, me).await.ok() })).await;
-        let last_year = crate::listening::unix_now() / 31_557_600 + 1970 - 1;
+        let last_year = crate::unix_secs() / 31_557_600 + 1970 - 1;
         let mut releases: Vec<Card> = pages
             .iter()
             .flatten()

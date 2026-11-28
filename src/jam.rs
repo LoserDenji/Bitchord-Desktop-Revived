@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use futures_util::{SinkExt, StreamExt};
@@ -444,10 +444,6 @@ fn now(offset: &AtomicI64) -> i64 {
     mono_ms() + offset.load(Ordering::Relaxed)
 }
 
-fn wall_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
-}
-
 fn num(v: &Value, k: &str) -> i64 {
     v.get(k).and_then(Value::as_i64).unwrap_or(0)
 }
@@ -732,7 +728,7 @@ impl Conn {
     fn apply(&mut self, v: &Value) {
         let you = v.get("you").cloned().unwrap_or(Value::Null);
         let party = v.get("party").cloned().unwrap_or(Value::Null);
-        let server_ms = v.get("serverMs").and_then(Value::as_i64).unwrap_or_else(wall_ms);
+        let server_ms = v.get("serverMs").and_then(Value::as_i64).unwrap_or_else(|| crate::unix_ms() as i64);
         let code = text(&party, "code");
         let members = members_of(&party);
         let max = num(&party, "maxMembers").max(MIN_MEMBERS as i64) as usize;
@@ -1005,6 +1001,7 @@ mod tests {
             // This fork's tracks carry the video/explicit marks too; the relay says neither.
             video: false,
             explicit: false,
+            ..Default::default()
         };
         let i = item_of(&t);
         let w = serde_json::to_value(&i).unwrap();

@@ -56,6 +56,9 @@ pub struct Track {
     /// Marked explicit (the "E" badge), which can be hidden.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub explicit: bool,
+    /// A podcast episode plays on its own instead of seeding a song radio.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub episode: bool,
 }
 
 impl Track {

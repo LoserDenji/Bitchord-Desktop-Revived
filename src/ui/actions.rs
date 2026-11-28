@@ -6,10 +6,34 @@ use std::time::{Duration, Instant};
 use crate::backend::Req;
 use crate::model::{Target, Track};
 
-use super::lists::{self, LIKED_MUSIC};
+use super::lists::{self, LIBRARY_SONGS, LIKED_MUSIC};
 use super::queue::QueueFill;
 use super::undo::Undo;
 use super::{Action, App, Dialog, LibTab, NpTab, Page, jam, keybinds, palette, transfer};
+
+/// Whether playback is the whole loaded part of a playlist, and if it was reordered.
+fn playlist_fill_order(opened: &[Track], played: &[Track]) -> Option<bool> {
+    if opened.len() != played.len() {
+        return None;
+    }
+    if opened.iter().zip(played).all(|(a, b)| a.id == b.id) {
+        return Some(false);
+    }
+
+    // A shuffle may change the order, but must keep every entry, including duplicates.
+    let mut counts = HashMap::new();
+    for t in opened {
+        *counts.entry(t.id.as_str()).or_insert(0usize) += 1;
+    }
+    for t in played {
+        let count = counts.get_mut(t.id.as_str())?;
+        if *count == 0 {
+            return None;
+        }
+        *count -= 1;
+    }
+    Some(true)
+}
 
 impl App {
     pub(super) fn apply(&mut self, a: Action) {
@@ -32,13 +56,15 @@ impl App {
                     Page::Album(id) => Some(Target::Album(id.clone())),
                     Page::Playlist(id) => Some(Target::Playlist(id.clone())),
                     Page::Library(LibTab::Songs) => Some(Target::Playlist(LIKED_MUSIC.into())),
+                    Page::Library(LibTab::Saved) => Some(Target::Playlist(LIBRARY_SONGS.into())),
                     Page::Artist(id) => Some(Target::Artist(id.clone())),
                     _ => None,
                 };
                 // All of a playlist that's still coming in, in order or shuffled: the rest follows.
                 let fill = self.page_list().filter(|id| self.receiving(id)).and_then(|id| {
-                    let o = self.opened(id).filter(|o| o.c.tracks.len() == tracks.len())?;
-                    Some(QueueFill { id: id.to_owned(), load: o.load, shuffled: o.c.tracks.iter().zip(&tracks).any(|(a, b)| a.id != b.id), ran_out: false })
+                    let o = self.opened(id)?;
+                    let shuffled = playlist_fill_order(&o.c.tracks, &tracks)?;
+                    Some(QueueFill { id: id.to_owned(), load: o.load, shuffled, ran_out: false })
                 });
                 self.play_list_filling(tracks, i, fill);
             }
@@ -55,6 +81,11 @@ impl App {
                 }
             }
             Action::Open(Target::Song(t)) | Action::Radio(t) if self.explicit_hidden(&t) => {}
+            // A suggestion is independent of the page behind it.
+            Action::Open(Target::Song(t)) if t.episode => {
+                self.queue_source = None;
+                self.play_list(vec![t], 0);
+            }
             Action::Open(Target::Song(t)) | Action::Radio(t) => {
                 self.queue_source = None;
                 self.play_list(vec![t.clone()], 0);
@@ -72,6 +103,8 @@ impl App {
                 self.toast(format!("\"{}\" won't be recommended", t.title));
             }
             Action::Open(Target::Album(id)) => self.go(Page::Album(id)),
+            // Library › Songs is a tab, not a playlist page.
+            Action::Open(Target::Playlist(id)) if id == LIBRARY_SONGS => self.go(Page::Library(LibTab::Saved)),
             Action::Open(Target::Playlist(id)) => self.go(Page::Playlist(id)),
             Action::Open(Target::Artist(id)) => self.go(Page::Artist(id)),
             Action::PlayNext(t) | Action::Enqueue(t) | Action::QueueInsert { track: t, .. } if self.explicit_hidden(&t) => {}
@@ -618,6 +651,24 @@ mod subscription_tests {
         s.start("UCa", false);
         s.finish("UCa", false, false);
         assert!(s.shown("UCa", false, before));
+    }
+}
+
+#[cfg(test)]
+mod playlist_fill_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_whole_loaded_playlist_can_fill_the_queue() {
+        let tracks = |ids: &[&str]| -> Vec<Track> {
+            ids.iter().map(|&id| Track { id: id.into(), ..Default::default() }).collect()
+        };
+        let opened = tracks(&["song", "other", "song"]);
+        assert_eq!(playlist_fill_order(&opened, &opened), Some(false));
+        assert_eq!(playlist_fill_order(&opened, &tracks(&["other", "song", "song"])), Some(true));
+        assert_eq!(playlist_fill_order(&opened, &tracks(&["other", "song"])), None);
+        assert_eq!(playlist_fill_order(&opened, &tracks(&["other", "song", "other"])), None);
+        assert_eq!(playlist_fill_order(&tracks(&["song"]), &tracks(&["episode"])), None);
     }
 }
 

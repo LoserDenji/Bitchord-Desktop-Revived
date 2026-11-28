@@ -51,23 +51,55 @@ const EXE: &str = "node";
 /// A fetch already going: one at a time, whatever asks.
 static FETCHING: AtomicBool = AtomicBool::new(false);
 
+/// Keep deferred cleanup from removing the backup while publication can still roll back.
+#[cfg(windows)]
+static PUBLICATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn bin(data_dir: &Path) -> PathBuf {
     data_dir.join("node").join(EXE)
+}
+
+/// The version fetched, written each time it's checked: how old it is says when to look
+/// again. (Not the binary's own time: that can't be changed while yt-dlp is running it.)
+fn version_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("node").join("version")
+}
+
+/// Where Windows has the Node a newer one replaced: it can't be overwritten while a song
+/// runs it, but it can be moved. Removed once it's let go.
+#[cfg(windows)]
+fn replaced(data_dir: &Path) -> PathBuf {
+    data_dir.join("node").join("node.old.exe")
 }
 
 /// The downloaded Node, if there is one. Past `MAX_AGE`, a newer LTS is looked for in
 /// the background; this one goes on being used meanwhile.
 pub fn installed(http: &reqwest::Client, data_dir: &Path) -> Option<PathBuf> {
     let bin = bin(data_dir);
-    let age = std::fs::metadata(&bin).and_then(|m| m.modified()).ok()?;
+    #[cfg(not(windows))]
+    if !bin.is_file() {
+        return None;
+    }
     #[cfg(target_os = "macos")]
     {
-        let version = std::fs::read_to_string(data_dir.join("node").join("version")).ok()?;
+        let version = std::fs::read_to_string(version_file(data_dir)).ok()?;
         if check_macos(macos_version(), version.trim()).is_err() {
             return None;
         }
     }
-    if SystemTime::now().duration_since(age).unwrap_or_default() > MAX_AGE {
+    #[cfg(windows)]
+    {
+        let _guard = PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
+        if !bin.is_file() {
+            return None;
+        }
+        let old = replaced(data_dir);
+        if old.exists() {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    let checked = std::fs::metadata(version_file(data_dir)).and_then(|m| m.modified()).ok();
+    if checked.is_none_or(|t| SystemTime::now().duration_since(t).unwrap_or_default() > MAX_AGE) {
         fetch_later(http, data_dir);
     }
     Some(bin)
@@ -98,9 +130,9 @@ async fn fetch(http: &reqwest::Client, data_dir: &Path) -> anyhow::Result<String
     let version = newest_lts(&index, build.key, macos_version())?;
     let dir = data_dir.join("node");
     let bin = bin(data_dir);
-    let have = std::fs::read_to_string(dir.join("version")).unwrap_or_default();
+    let have = std::fs::read_to_string(version_file(data_dir)).unwrap_or_default();
     if have.trim() == version && bin.is_file() {
-        std::fs::File::options().write(true).open(&bin)?.set_modified(SystemTime::now())?;
+        std::fs::write(version_file(data_dir), &version)?;
         return Ok(version);
     }
     let file = archive_name(&version, build);
@@ -109,7 +141,7 @@ async fn fetch(http: &reqwest::Client, data_dir: &Path) -> anyhow::Result<String
     log::info!("node: downloading {file}");
     // Slow connections included: it's 30-40 MB.
     let bytes = get(format!("{DIST}/{version}/{file}"), 900).await?.bytes().await?;
-    let got = hex(&Sha256::digest(&bytes));
+    let got = format!("{:x}", Sha256::digest(&bytes));
     anyhow::ensure!(got == want, "{file}'s SHA-256 is {got}, not {want}");
     let node = tokio::task::spawn_blocking({
         let (version, build_zip, platform) = (version.clone(), build.zip, build.platform);
@@ -124,9 +156,31 @@ async fn fetch(http: &reqwest::Client, data_dir: &Path) -> anyhow::Result<String
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
     }
+    #[cfg(windows)]
+    {
+        let _guard = PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
+        publish_windows(&tmp, &bin, &replaced(data_dir))?;
+    }
+    #[cfg(not(windows))]
     std::fs::rename(&tmp, &bin)?;
-    std::fs::write(dir.join("version"), &version)?;
+    std::fs::write(version_file(data_dir), &version)?;
     Ok(version)
+}
+
+#[cfg(any(windows, test))]
+fn publish_windows(tmp: &Path, bin: &Path, old: &Path) -> std::io::Result<()> {
+    let backed_up = bin.exists();
+    if backed_up {
+        let _ = std::fs::remove_file(old);
+        std::fs::rename(bin, old)?;
+    }
+    if let Err(publish_err) = std::fs::rename(tmp, bin) {
+        if backed_up && let Err(restore_err) = std::fs::rename(old, bin) {
+            log::warn!("node: couldn't restore {}: {restore_err}", old.display());
+        }
+        return Err(publish_err);
+    }
+    Ok(())
 }
 
 /// The newest release in nodejs.org's `index.json` that's an LTS and has `key`'s build.
@@ -197,10 +251,6 @@ fn sha256_of(sums: &str, file: &str) -> Option<String> {
     sums.lines().find_map(|l| l.split_once("  ").filter(|(_, f)| f.trim() == file).map(|(h, _)| h.trim().to_ascii_lowercase()))
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// The `node` binary out of a release archive whose top folder is `top`.
 fn extract(archive: &[u8], top: &str, zip: bool) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::new();
@@ -220,6 +270,25 @@ fn extract(archive: &[u8], top: &str, zip: bool) -> anyhow::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_windows_publication_restores_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("node.exe");
+        let old = dir.path().join("node.old.exe");
+        let tmp = dir.path().join("node.part");
+        std::fs::write(&bin, b"installed node").unwrap();
+
+        let err = publish_windows(&tmp, &bin, &old).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read(&bin).unwrap(), b"installed node");
+        assert!(!old.exists());
+
+        std::fs::write(&tmp, b"new node").unwrap();
+        publish_windows(&tmp, &bin, &old).unwrap();
+        assert_eq!(std::fs::read(&bin).unwrap(), b"new node");
+        assert_eq!(std::fs::read(&old).unwrap(), b"installed node");
+    }
 
     #[test]
     fn picks_the_newest_lts_with_this_build() {
@@ -259,6 +328,8 @@ mod tests {
         let sums = "aec2514ea1  node-v26.13.1-darwin-arm64.tar.gz\nAB12  node-v26.13.1-win-x64.zip\nf5109  win-x64/node.exe\n";
         assert_eq!(sha256_of(sums, "node-v26.13.1-win-x64.zip").as_deref(), Some("ab12"));
         assert_eq!(sha256_of(sums, "node-v26.13.1-darwin-arm64.tar.xz"), None);
+        // A digest prints as the lowercase hex these sums are in.
+        assert_eq!(format!("{:x}", Sha256::digest(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 
     #[test]
@@ -297,14 +368,28 @@ mod tests {
             let node = installed(&http, &dir).expect("installed after the fetch");
             let out = std::process::Command::new(&node).arg("--version").output().unwrap();
             assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), version);
+            // Both checks below happen while a song is running this Node, as yt-dlp does.
+            let running = || std::process::Command::new(&node).args(["-e", "setTimeout(() => {}, 120000)"]).spawn().unwrap();
             // A month on, nothing newer: no download, just marked fresh.
             let old = SystemTime::now() - MAX_AGE - Duration::from_secs(60);
-            std::fs::File::options().write(true).open(&node).unwrap().set_modified(old).unwrap();
+            std::fs::File::options().write(true).open(version_file(&dir)).unwrap().set_modified(old).unwrap();
+            let mut song = running();
             let t = std::time::Instant::now();
             assert_eq!(fetch(&http, &dir).await.unwrap(), version);
             println!("checked again in {:.1} s", t.elapsed().as_secs_f64());
-            let age = SystemTime::now().duration_since(std::fs::metadata(&node).unwrap().modified().unwrap()).unwrap();
+            let age = SystemTime::now().duration_since(std::fs::metadata(version_file(&dir)).unwrap().modified().unwrap()).unwrap();
             assert!(age < Duration::from_secs(60), "not marked fresh");
+            // A newer LTS out: it replaces the one running.
+            std::fs::write(version_file(&dir), "v0.0.0").unwrap();
+            assert_eq!(fetch(&http, &dir).await.unwrap(), version);
+            let out = std::process::Command::new(&node).arg("--version").output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), version);
+            let _ = song.kill();
+            let _ = song.wait();
+            // Once it's let go, the one replaced goes.
+            installed(&http, &dir).unwrap();
+            #[cfg(windows)]
+            assert!(!replaced(&dir).exists(), "the replaced Node stays");
         });
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -324,7 +409,7 @@ mod tests {
                 let file = archive_name(&version, &build);
                 let sums = http.get(format!("{DIST}/{version}/SHASUMS256.txt")).send().await.unwrap().text().await.unwrap();
                 let bytes = http.get(format!("{DIST}/{version}/{file}")).send().await.unwrap().bytes().await.unwrap();
-                assert_eq!(hex(&Sha256::digest(&bytes)), sha256_of(&sums, &file).unwrap(), "{file}");
+                assert_eq!(format!("{:x}", Sha256::digest(&bytes)), sha256_of(&sums, &file).unwrap(), "{file}");
                 let node = extract(&bytes, &format!("node-{version}-{}", build.platform), build.zip).unwrap();
                 println!("{file}: {:.1} MB download, node {:.1} MB", bytes.len() as f64 / 1e6, node.len() as f64 / 1e6);
                 if cfg!(windows) && build.zip {
