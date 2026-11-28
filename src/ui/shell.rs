@@ -629,18 +629,21 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
         egui::Area::new(ui.scope_id().with("account")).order(egui::Order::Middle).fixed_pos(at).show(ui.ctx(), |ui| {
             let (r, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
             account_button(app, ui, r, resp, 18.0);
-            if app.loading {
-                let spin = Rect::from_min_size(r.min + vec2(-34.0, 8.0), Vec2::splat(20.0));
-                let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(spin));
-                cui.spinner();
-            }
         });
     }
     // The refresh button, beside the account circle (this fork has no back/forward row
     // in the top bar: they live on the sidebar's logo line): at the corner when the
     // account button has moved into the notch.
+    let refresh_x = if in_notch { right - 44.0 } else { at.x - 68.0 };
+    if app.loading {
+        let spin_x = if in_notch { refresh_x - 26.0 } else { at.x - 34.0 };
+        egui::Area::new(ui.scope_id().with("loading")).order(egui::Order::Middle)
+            .fixed_pos(pos2(spin_x, panel.top() + 8.0)).interactable(false).show(ui.ctx(), |ui| {
+                ui.add(egui::Spinner::new().size(20.0));
+            });
+    }
     {
-        let r = Rect::from_min_size(pos2(if in_notch { right - 44.0 } else { at.x - 68.0 }, panel.top()), Vec2::splat(44.0));
+        let r = Rect::from_min_size(pos2(refresh_x, panel.top()), Vec2::splat(44.0));
         let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
         if refresh_button(&mut rui).clicked() {
             app.refresh();

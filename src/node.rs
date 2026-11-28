@@ -51,6 +51,10 @@ const EXE: &str = "node";
 /// A fetch already going: one at a time, whatever asks.
 static FETCHING: AtomicBool = AtomicBool::new(false);
 
+/// Keep deferred cleanup from removing the backup while publication can still roll back.
+#[cfg(windows)]
+static PUBLICATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn bin(data_dir: &Path) -> PathBuf {
     data_dir.join("node").join(EXE)
 }
@@ -72,6 +76,7 @@ fn replaced(data_dir: &Path) -> PathBuf {
 /// the background; this one goes on being used meanwhile.
 pub fn installed(http: &reqwest::Client, data_dir: &Path) -> Option<PathBuf> {
     let bin = bin(data_dir);
+    #[cfg(not(windows))]
     if !bin.is_file() {
         return None;
     }
@@ -84,6 +89,10 @@ pub fn installed(http: &reqwest::Client, data_dir: &Path) -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
+        let _guard = PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
+        if !bin.is_file() {
+            return None;
+        }
         let old = replaced(data_dir);
         if old.exists() {
             let _ = std::fs::remove_file(old);
@@ -148,14 +157,30 @@ async fn fetch(http: &reqwest::Client, data_dir: &Path) -> anyhow::Result<String
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
     }
     #[cfg(windows)]
-    if bin.exists() {
-        let old = replaced(data_dir);
-        let _ = std::fs::remove_file(&old);
-        std::fs::rename(&bin, &old)?;
+    {
+        let _guard = PUBLICATION.lock().unwrap_or_else(|e| e.into_inner());
+        publish_windows(&tmp, &bin, &replaced(data_dir))?;
     }
+    #[cfg(not(windows))]
     std::fs::rename(&tmp, &bin)?;
     std::fs::write(version_file(data_dir), &version)?;
     Ok(version)
+}
+
+#[cfg(any(windows, test))]
+fn publish_windows(tmp: &Path, bin: &Path, old: &Path) -> std::io::Result<()> {
+    let backed_up = bin.exists();
+    if backed_up {
+        let _ = std::fs::remove_file(old);
+        std::fs::rename(bin, old)?;
+    }
+    if let Err(publish_err) = std::fs::rename(tmp, bin) {
+        if backed_up && let Err(restore_err) = std::fs::rename(old, bin) {
+            log::warn!("node: couldn't restore {}: {restore_err}", old.display());
+        }
+        return Err(publish_err);
+    }
+    Ok(())
 }
 
 /// The newest release in nodejs.org's `index.json` that's an LTS and has `key`'s build.
@@ -245,6 +270,25 @@ fn extract(archive: &[u8], top: &str, zip: bool) -> anyhow::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_windows_publication_restores_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("node.exe");
+        let old = dir.path().join("node.old.exe");
+        let tmp = dir.path().join("node.part");
+        std::fs::write(&bin, b"installed node").unwrap();
+
+        let err = publish_windows(&tmp, &bin, &old).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read(&bin).unwrap(), b"installed node");
+        assert!(!old.exists());
+
+        std::fs::write(&tmp, b"new node").unwrap();
+        publish_windows(&tmp, &bin, &old).unwrap();
+        assert_eq!(std::fs::read(&bin).unwrap(), b"new node");
+        assert_eq!(std::fs::read(&old).unwrap(), b"installed node");
+    }
 
     #[test]
     fn picks_the_newest_lts_with_this_build() {

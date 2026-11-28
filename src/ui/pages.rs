@@ -1768,6 +1768,8 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 return;
             }
             let more = app.receiving(id);
+            // Play in arrival order until all the songs are here.
+            app.sorts.hold(id, more);
             let Some(o) = app.lists.get(id) else { return };
             let liked = &o.c.tracks;
             if liked.is_empty() && !more {

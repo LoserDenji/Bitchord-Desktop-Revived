@@ -1067,11 +1067,11 @@ pub fn song_actions(ui: &mut Ui, t: &Track, liked: bool, remove: Option<usize>, 
 /// [`song_actions`]' rows as a row of icons, each named on hover, for a menu that has
 /// to stay short: add to playlist, download or show it in its folder, and copy link.
 /// (No like or dislike: the star under the sleeve does the liking, and the fork has no
-/// dislikes. A local song keeps only where its file lives.)
+/// dislikes. Local songs can be shown in their folder or removed from Local music.)
 pub fn song_action_icons(ui: &mut Ui, t: &Track, acts: &mut Vec<Action>) {
     let local = crate::local::is_local(&t.id);
     let gap = 2.0;
-    let n = if local { 1 } else { 3 };
+    let n = if local { 2 } else { 3 };
     let w = ((ui.available_width() - (n - 1) as f32 * gap) / n as f32).floor();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
@@ -1094,11 +1094,13 @@ pub fn song_action_icons(ui: &mut Ui, t: &Track, acts: &mut Vec<Action>) {
             resp.clicked()
         };
         if local {
-            // A local song has no YouTube side: where its file lives is all there is to do.
             if icon(ui, icon::FOLDER_OPEN, "Show in folder")
                 && let Some(path) = crate::local::path(&t.id)
             {
                 crate::downloads::show_file(&path);
+            }
+            if icon(ui, icon::TRASH_2, "Remove from Local music") {
+                crate::local::remove(&t.id);
             }
             return;
         }

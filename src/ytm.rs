@@ -740,6 +740,7 @@ pub const LIBRARY_SONGS: &str = "FEmusic_liked_videos";
 pub async fn playlist_start(api: &Api, id: &str, auth: bool, limit: Option<usize>) -> anyhow::Result<(Collection, Option<String>, usize)> {
     if id == LIBRARY_SONGS {
         let v = api.call_signed_in("browse", json!({ "browseId": LIBRARY_SONGS })).await?;
+        anyhow::ensure!(!crate::ytmapi::logged_out(&v), "Your YouTube sign-in has expired");
         let (c, token) = parse_library_songs(&v);
         return Ok((c, token, limit.unwrap_or(usize::MAX)));
     }
