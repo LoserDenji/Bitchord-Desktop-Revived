@@ -2438,10 +2438,12 @@ impl eframe::App for App {
                     .outer_margin(egui::Margin { left: 10, right: 4, top: 10 + below, bottom: 10 })
                     .inner_margin(egui::Margin::symmetric(12, 14)),
             };
+            // As wide as it's drawn: the rail's width once collapsed.
+            let side_w = shell::SIDEBAR_W - (shell::SIDEBAR_W - shell::RAIL_W) * shell::sidebar_collapse(self, &ctx);
             // The sidebar first, so it runs the window's full height: the player floats
             // over the main section only, and the page content scrolls under it.
             egui::Panel::left("nav").resizable(false)
-                .exact_size(shell::SIDEBAR_W - (shell::SIDEBAR_W - shell::RAIL_W) * shell::sidebar_collapse(self, &ctx))
+                .exact_size(side_w)
                 .frame(side_frame)
                 .show_separator_line(false)
                 .show(ui, |ui| shell::sidebar(self, ui));
@@ -2449,8 +2451,7 @@ impl eframe::App for App {
             let q = theme::anim_bool(&ctx, "queue-drawer", self.queue_open && !self.np_open, 0.25);
             if q > 0.01 {
                 // As wide as it was dragged, leaving the page room beside it.
-                let nav_w = shell::SIDEBAR_W - (shell::SIDEBAR_W - shell::RAIL_W) * shell::sidebar_collapse(self, &ctx);
-                let room = screen.width() - nav_w - shell::QUEUE_PAGE_MIN;
+                let room = screen.width() - side_w - shell::QUEUE_PAGE_MIN;
                 let w = shell::queue_w(self, room);
                 let panel = egui::Panel::right("queue").resizable(false)
                     .exact_size(w * q)
