@@ -60,7 +60,7 @@ use crate::media::Media;
 use crate::model::{Card, Chip, Shelf, Target, Track};
 use crate::shader::Background;
 use crate::theme;
-use lists::{LIKED_MUSIC, Lists};
+use lists::{LIBRARY_SONGS, LIKED_MUSIC, Lists};
 use queue::Queue;
 use dev::{dev_script, dev_screenshot, dev_var};
 use dialogs::text_field;
@@ -91,6 +91,9 @@ pub enum Page {
 #[derive(Clone, Copy, PartialEq, Hash, Debug)]
 pub enum LibTab {
     Playlists,
+    /// Every song saved to the library (`LIBRARY_SONGS`), as the website's Songs.
+    Saved,
+    /// Liked songs: the Liked Music playlist.
     Songs,
     Albums,
     /// Subscribed artists.
@@ -1541,6 +1544,7 @@ impl App {
             Ok("new") | Ok("explore") => app.go(Page::New),
             Ok("library") => app.go(Page::Library(LibTab::Playlists)),
             Ok("uploads") => app.go(Page::Library(LibTab::Uploads)),
+            Ok("songs") => app.go(Page::Library(LibTab::Saved)),
             Ok("liked") => app.go(Page::Library(LibTab::Songs)),
             Ok("history") => app.go(Page::Library(LibTab::History)),
             Ok("settings") => app.go(Page::Settings),
@@ -1733,6 +1737,12 @@ impl App {
                 self.all_downloaded.clear();
                 None
             }
+            Page::Library(LibTab::Saved) => {
+                if self.logged_in {
+                    self.visit_list(LIBRARY_SONGS, false);
+                }
+                None
+            }
             Page::Library(LibTab::Songs) => {
                 if self.logged_in {
                     self.visit_list(LIKED_MUSIC, false);
@@ -1754,6 +1764,7 @@ impl App {
             Page::Library(LibTab::Uploads) => self.uploads.is_some() || !self.logged_in,
             Page::Downloads => true,
             Page::Library(LibTab::Songs) => self.opened(LIKED_MUSIC).is_some(),
+            Page::Library(LibTab::Saved) => self.opened(LIBRARY_SONGS).is_some(),
             Page::Library(_) => self.library.is_some(),
             _ => false,
         };
@@ -1772,6 +1783,7 @@ impl App {
         match &self.page {
             Page::Album(id) | Page::Playlist(id) => Some(id),
             Page::Library(LibTab::Songs) => Some(LIKED_MUSIC),
+            Page::Library(LibTab::Saved) => Some(LIBRARY_SONGS),
             _ => None,
         }
     }

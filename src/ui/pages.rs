@@ -459,6 +459,7 @@ fn selectable<'a>(app: &'a App, page: &Page) -> Option<(&'a [Track], bool)> {
             app.opened(id).map(|o| &o.c).map(|c| (c.tracks.as_slice(), app.logged_in && c.owned && !c.is_album))
         }
         Page::Library(LibTab::Songs) => app.opened(super::LIKED_MUSIC).map(|o| (o.c.tracks.as_slice(), false)),
+        Page::Library(LibTab::Saved) => app.opened(super::LIBRARY_SONGS).map(|o| (o.c.tracks.as_slice(), false)),
         Page::Library(LibTab::History) => app.history.as_deref().map(|h| (h, false)),
         Page::Library(LibTab::Uploads) => app.uploads.as_deref().map(|u| (u, false)),
         _ => None,
@@ -1719,7 +1720,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         let podcasts = app.show_podcasts;
-        for (t, label) in [(LibTab::Playlists, "Playlists"), (LibTab::Songs, "Liked songs"), (LibTab::Albums, "Albums"), (LibTab::Artists, "Artists"), (LibTab::Podcasts, "Podcasts"), (LibTab::History, "History"), (LibTab::Uploads, "Uploads")].into_iter().filter(|(t, _)| podcasts || *t != LibTab::Podcasts) {
+        for (t, label) in [(LibTab::Playlists, "Playlists"), (LibTab::Saved, "Songs"), (LibTab::Songs, "Liked songs"), (LibTab::Albums, "Albums"), (LibTab::Artists, "Artists"), (LibTab::Podcasts, "Podcasts"), (LibTab::History, "History"), (LibTab::Uploads, "Uploads")].into_iter().filter(|(t, _)| podcasts || *t != LibTab::Podcasts) {
             if chip(ui, label, tab == t).clicked() {
                 // Tabs swap in place (no history entry); the current one refreshes.
                 if tab == t {
@@ -1759,20 +1760,25 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             list(ui, &rows, &app.liked, h, order.as_deref(), true, plain, ListCtx { sel: &mut app.selection, page: &app.page, own: false }, &mut app.row_drag, egui::Id::unique("history"), &mut app.actions);
         }
         LibTab::Uploads => uploads_tab(app, ui, now, &rows),
-        // Liked Music, kept like any playlist.
-        LibTab::Songs => {
-            if app.opened(super::LIKED_MUSIC).is_none() {
+        // Liked Music, and the songs saved to the library: kept like any playlist.
+        LibTab::Songs | LibTab::Saved => {
+            let id = if tab == LibTab::Songs { super::LIKED_MUSIC } else { super::LIBRARY_SONGS };
+            if app.opened(id).is_none() {
                 placeholder(app, ui, now, 1, 48.0);
                 return;
             }
-            let more = app.receiving(super::LIKED_MUSIC);
-            let Some(o) = app.lists.get(super::LIKED_MUSIC) else { return };
+            let more = app.receiving(id);
+            let Some(o) = app.lists.get(id) else { return };
             let liked = &o.c.tracks;
+            if liked.is_empty() && !more {
+                ui.add_space(20.0);
+                ui.label(RichText::new("Nothing saved yet").color(theme::text_dim()));
+            }
             if !liked.is_empty() {
                 ui.horizontal(|ui| {
                     if pill(ui, "Play", Some(icon::PLAY), true).clicked() {
                         // All of it from the top, in the order it's sorted.
-                        let plays = match app.sorts.sorted(super::LIKED_MUSIC, liked) {
+                        let plays = match app.sorts.sorted(id, liked) {
                             Some(o) => o.iter().map(|&i| liked[i].clone()).collect(),
                             None => liked.clone(),
                         };
@@ -1788,7 +1794,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 });
                 ui.add_space(10.0);
             }
-            let order = app.sorts.order(super::LIKED_MUSIC, liked);
+            let order = app.sorts.order(id, liked);
             list(ui, &rows, &app.liked, liked, order.as_deref(), true, plain, ListCtx { sel: &mut app.selection, page: &app.page, own: false }, &mut app.row_drag, egui::Id::unique("liked"), &mut app.actions);
             if more {
                 widgets::skeleton_rows(ui, now, 3);
@@ -1819,7 +1825,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 LibTab::Albums => grid(ui, &lib.albums, &app.sorts.cards("albums", &lib.albums), None, &mut app.actions),
                 LibTab::Artists => grid(ui, &lib.artists, &app.sorts.cards("artists", &lib.artists), None, &mut app.actions),
                 LibTab::Podcasts => grid(ui, &lib.podcasts, &app.sorts.cards("podcasts", &lib.podcasts), None, &mut app.actions),
-                LibTab::Songs | LibTab::History | LibTab::Uploads => unreachable!(),
+                LibTab::Songs | LibTab::Saved | LibTab::History | LibTab::Uploads => unreachable!(),
             }
         }
     }
