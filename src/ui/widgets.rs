@@ -1064,6 +1064,65 @@ pub fn song_actions(ui: &mut Ui, t: &Track, liked: bool, remove: Option<usize>, 
     }
 }
 
+/// [`song_actions`]' rows as a row of icons, each named on hover, for a menu that has
+/// to stay short: add to playlist, download or show it in its folder, and copy link.
+/// (No like or dislike: the star under the sleeve does the liking, and the fork has no
+/// dislikes. A local song keeps only where its file lives.)
+pub fn song_action_icons(ui: &mut Ui, t: &Track, acts: &mut Vec<Action>) {
+    let local = crate::local::is_local(&t.id);
+    let gap = 2.0;
+    let n = if local { 1 } else { 3 };
+    let w = ((ui.available_width() - (n - 1) as f32 * gap) / n as f32).floor();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let cell = |ui: &mut Ui, label: &str| {
+            let (r, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
+            let resp = named(resp, label).on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.hovered() {
+                ui.painter().rect_filled(r, 7.0, theme::glass(0.12));
+            }
+            let color = if resp.hovered() { theme::text() } else { theme::text_dim() };
+            (r, resp, color)
+        };
+        // Each closes the menu, as its row does.
+        let icon = |ui: &mut Ui, glyph: char, label: &str| {
+            let (r, resp, color) = cell(ui, label);
+            icon_at(ui, r.center(), glyph, 16.0, color);
+            if resp.clicked() {
+                ui.close();
+            }
+            resp.clicked()
+        };
+        if local {
+            // A local song has no YouTube side: where its file lives is all there is to do.
+            if icon(ui, icon::FOLDER_OPEN, "Show in folder")
+                && let Some(path) = crate::local::path(&t.id)
+            {
+                crate::downloads::show_file(&path);
+            }
+            return;
+        }
+        if icon(ui, icon::LIST_PLUS, "Add to playlist") {
+            acts.push(Action::AddToPlaylist(vec![t.clone()]));
+        }
+        match crate::downloads::path(&t.id) {
+            Some(path) => {
+                if icon(ui, icon::FOLDER_OPEN, "Show in folder") {
+                    crate::downloads::show_file(&path);
+                }
+            }
+            None => {
+                if icon(ui, icon::DOWNLOAD, "Download") {
+                    acts.push(Action::Download(t.clone()));
+                }
+            }
+        }
+        if icon(ui, icon::LINK, "Copy link") {
+            acts.push(Action::Share(Target::Song(t.clone())));
+        }
+    });
+}
+
 /// Soft drop shadow under a rounded rect (e.g. artwork).
 pub fn soft_shadow(ui: &Ui, rect: Rect, radius: f32, blur: f32, alpha: f32) {
     let s = egui::epaint::Shadow { offset: [0, (blur * 0.35) as i8], blur: blur as u8, spread: 0, color: theme::shade(alpha) };

@@ -142,43 +142,55 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
     if !app.jam.active() && (track.has_video() || (!songs_only && (app.playing_as().is_some() || app.song_video().is_some()))) {
         song_video_switch(app, ui, header);
     }
-    let mut hui = ui.new_child(egui::UiBuilder::new().max_rect(header).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    // macOS: past the traffic lights, which stay over now playing.
-    let gap = super::titlebar::left_gap(hui.ctx(), hui.max_rect(), 0.0);
-    if gap > 0.0 {
-        hui.add_space(gap);
-    }
-    // The player's own close, top left; the window buttons keep the top right. The
-    // chevron is drawn with strokes rather than read from the icon font: a glyph the
-    // atlas hasn't got paints nothing at all, which used to leave this button
-    // clickable but without a visible icon.
-    let (close_rect, close_resp) = hui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
-    let close_resp = widgets::named(close_resp, "Close now playing").on_hover_text("Close now playing").on_hover_cursor(egui::CursorIcon::PointingHand);
-    let hover = theme::anim_bool(ui.ctx(), close_resp.id.with("h"), close_resp.hovered(), 0.15);
-    if hover > 0.0 {
-        ui.painter().circle_filled(close_rect.center(), 19.0, theme::glass(0.10 * hover));
-    }
-    let press = if close_resp.is_pointer_button_down_on() { 0.9 } else { 1.0 };
-    chevron_down(ui, close_rect.center(), 11.0 * press, theme::lerp_color(theme::text_dim(), theme::text(), hover));
-    if close_resp.clicked() {
-        app.np_open = false;
-        if app.fullscreen {
-            app.set_fullscreen(ui.ctx(), false);
+    // Its actions (like, download, share…) are for what's heard: a song version
+    // standing in for the music video. It lives beside the star under the cover; only
+    // when the cover column is hidden (a narrow window showing lyrics) does it stay up
+    // here. One clone a frame, shared with the cover column rather than taken again
+    // inside it.
+    let cover_hidden = (narrow || cs.layout == Layout::LyricsOnly) && app.np_tab != NpTab::Art && !no_lyrics;
+    let heard = heard_track(app, &track, hold.is_some());
+    let lyrics_menu = app.np_tab == NpTab::Lyrics && !no_lyrics;
+    // With the app's own title bar these go in the notches: the close arrow in its own
+    // at the top left, and the ⋯, when the cover column hides it, in the window
+    // buttons'. While now playing closes the notch is the page's again (the account
+    // button): they don't come back to the header meanwhile.
+    if super::titlebar::notch_shown(ui.ctx()) {
+        if app.np_open {
+            notch_header(app, ui, cover_hidden, &heard, lyrics_menu);
         }
-    }
-    hui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.add_space(super::titlebar::right_gap(ui.ctx(), ui.max_rect(), 0.0));
-        // Its actions (like, download, share…) are for what's heard: a song version
-        // standing in for the music video. It lives beside the star under the cover;
-        // only when the cover column is hidden (a narrow window showing lyrics) does
-        // it stay up here.
-        let cover_hidden = (narrow || cs.layout == Layout::LyricsOnly) && app.np_tab != NpTab::Art && !no_lyrics;
-        if cover_hidden {
-            let (r, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
-            let heard = heard_track(app, &track, hold.is_some());
-            options_menu(app, ui, r, &heard, app.np_tab == NpTab::Lyrics && !no_lyrics);
+    } else {
+        let mut hui = ui.new_child(egui::UiBuilder::new().max_rect(header).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        // macOS: past the traffic lights, which stay over now playing.
+        let gap = super::titlebar::left_gap(hui.ctx(), hui.max_rect(), 0.0);
+        if gap > 0.0 {
+            hui.add_space(gap);
         }
-    });
+        // The player's own close, top left; the window buttons keep the top right. The
+        // chevron is drawn with strokes rather than read from the icon font: a glyph the
+        // atlas hasn't got paints nothing at all, which used to leave this button
+        // clickable but without a visible icon.
+        let (close_rect, close_resp) = hui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+        let close_resp = widgets::named(close_resp, "Close now playing").on_hover_text("Close now playing").on_hover_cursor(egui::CursorIcon::PointingHand);
+        let hover = theme::anim_bool(ui.ctx(), close_resp.id.with("h"), close_resp.hovered(), 0.15);
+        if hover > 0.0 {
+            ui.painter().circle_filled(close_rect.center(), 19.0, theme::glass(0.10 * hover));
+        }
+        let press = if close_resp.is_pointer_button_down_on() { 0.9 } else { 1.0 };
+        chevron_down(ui, close_rect.center(), 11.0 * press, theme::lerp_color(theme::text_dim(), theme::text(), hover));
+        if close_resp.clicked() {
+            app.np_open = false;
+            if app.fullscreen {
+                app.set_fullscreen(ui.ctx(), false);
+            }
+        }
+        hui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(super::titlebar::right_gap(ui.ctx(), ui.max_rect(), 0.0));
+            if cover_hidden {
+                let (r, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                options_menu(app, ui, r, &heard, lyrics_menu, false);
+            }
+        });
+    }
 
     let content = Rect::from_min_max(pos2(area.left(), header.bottom() + 12.0), area.max);
     if let Some(video) = video.as_ref() {
@@ -189,9 +201,6 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
         app.video_frame = None;
         app.glow = None;
     }
-    // The sleeve's star and its menus go by what's heard: one clone a frame, shared
-    // with the cover column rather than taken again inside it.
-    let heard = heard_track(app, &track, hold.is_some());
     // What the margins came off: the whole player. The queue panel runs to its edge so
     // its scroll bar hugs the window's edge.
     let full = area.expand2(vec2(32.0, 20.0));
@@ -516,6 +525,30 @@ fn volume_dial(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
 /// the whole frame (the video stage has no use for it).
 fn heard_track(app: &App, track: &crate::model::Track, hold: bool) -> crate::model::Track {
     if hold { track.clone() } else { app.playing_track().cloned().unwrap_or_else(|| track.clone()) }
+}
+
+/// Now playing's buttons in the notches: the close arrow in its own at the top left,
+/// and the ⋯ — only when the cover column hides it beside the star — in the window
+/// buttons', compact.
+fn notch_header(app: &mut App, ui: &mut Ui, cover_hidden: bool, heard: &crate::model::Track, lyrics_menu: bool) {
+    use super::titlebar::{NOTCH_BUTTON, Side, notch_button, notch_ui};
+    // Now playing's first pass only measures it and draws nothing: the notch would show
+    // room for buttons that aren't there.
+    if ui.is_sizing_pass() {
+        return;
+    }
+    // The player's own close, top left; the window buttons keep the top right.
+    if let Some(mut n) = notch_ui(ui, Side::Start, NOTCH_BUTTON.x)
+        && notch_button(&mut n, icon::CHEVRON_DOWN, 16.0, "Close now playing", false).clicked()
+    {
+        app.np_open = false;
+    }
+    if cover_hidden {
+        let Some(mut n) = notch_ui(ui, Side::End, NOTCH_BUTTON.x) else { return };
+        // Options interacts on the rect itself, as the header's round button did.
+        let (r, _) = n.allocate_exact_size(NOTCH_BUTTON, Sense::hover());
+        options_menu(app, &mut n, r, heard, lyrics_menu, true);
+    }
 }
 
 /// Song or Video, in the middle of the header, as YouTube Music's own apps have it.
@@ -1050,7 +1083,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     }
     // The song's options, beside the star.
     let options = Rect::from_center_size(pos2(art.right() - 15.0, info_y + 14.0), Vec2::splat(34.0));
-    options_menu(app, ui, options, heard, app.np_tab == NpTab::Lyrics && !no_lyrics);
+    options_menu(app, ui, options, heard, app.np_tab == NpTab::Lyrics && !no_lyrics, false);
 
     // Seek: a 4 px line that grows under the pointer, its times below.
     let status = app.audio.status.clone();
@@ -1496,22 +1529,37 @@ fn sync_label(k: SyncKind) -> &'static str {
 
 /// The ⋯ menu: the song's actions, and with lyrics showing, the source picker,
 /// translation and romanization toggles, and this song's timing offset above them.
-fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Track, lyrics: bool) {
+fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Track, lyrics: bool, compact: bool) {
     let resp = ui.interact(rect, ui.scope_id().with("np-options"), Sense::click());
     let resp = named(resp, "Options").on_hover_cursor(egui::CursorIcon::PointingHand);
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.12);
-    ui.painter().circle_filled(rect.center(), 17.0, theme::glass(0.09 + 0.07 * h));
-    for dx in [-6.0, 0.0, 6.0] {
-        ui.painter().circle_filled(rect.center() + vec2(dx, 0.0), 1.9, theme::with_alpha(Color32::WHITE, 0.75 + 0.25 * h));
+    // A round button, or one that fits the window buttons' notch.
+    if compact {
+        super::titlebar::notch_highlight(ui, rect, h, resp.is_pointer_button_down_on() || open);
+        if resp.has_focus() {
+            ui.painter().rect_stroke(rect, 7.0, egui::Stroke::new(1.5, theme::text()), egui::StrokeKind::Inside);
+        }
+    } else {
+        ui.painter().circle_filled(rect.center(), 17.0, theme::glass(0.09 + 0.07 * h));
+    }
+    let (gap, dot) = if compact { (5.0, 1.5) } else { (6.0, 1.9) };
+    for dx in [-gap, 0.0, gap] {
+        ui.painter().circle_filled(rect.center() + vec2(dx, 0.0), dot, theme::with_alpha(Color32::WHITE, 0.75 + 0.25 * h));
     }
     egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-        ui.set_width(270.0);
+        // Kept short: the song's first rows as icons, the lyrics settings under a
+        // header, so it fits the window.
+        ui.set_width(256.0);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         ui.add_space(4.0);
-        // Lyrics first: the source, translation and timing are what the menu is for
-        // while the lyrics are up. Collapsed under a header by default, since these
-        // settings only matter while the lyrics are up and the menu is tight.
+        // No Like here: the star under the cover does the liking, and this menu keeps
+        // to what a playing song's ⋯ is for — its first rows as a row of icons.
+        widgets::song_action_icons(ui, track, &mut app.actions);
+        menu_divider(ui);
+        // The source, translation and timing are what the menu is for while the lyrics
+        // are up. Collapsed under a header by default, since these settings only matter
+        // while the lyrics are up and the menu is tight.
         if lyrics {
             let key = ui.id().with("np-lyrics-expanded");
             let mut expanded: bool = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
@@ -1528,10 +1576,6 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
             quality_rows(app, ui);
             menu_divider(ui);
         }
-        // No Like here: the star under the cover does the liking, and this menu
-        // keeps to what a playing song's ⋯ is for.
-        widgets::song_actions(ui, track, false, None, &mut app.actions, false);
-        menu_divider(ui);
         // No "Play next" / "Add to queue" here: the song is already playing, and the
         // loop button on the player bar is the right tool for what comes next. Each
         // panel hides the way comments does — back to the artwork, the same trip the
@@ -1609,19 +1653,42 @@ fn lyric_options(app: &mut App, ui: &mut Ui) {
     let Some(shown) = app.lyric_prefs.choose(&id, set) else { return };
     let n = available.len();
     let mut pick = None;
-    menu_caption(ui, if n > 1 { "LYRICS SOURCE" } else { "LYRICS SOURCE · ONLY ONE FOUND" });
-    for p in &available {
-        if source_row(ui, p.name(), p.sync(), *p == shown) {
-            pick = Some(*p);
-        }
+    // One row, the source shown on it; the others open beside the menu.
+    let label = if n > 1 { "Lyrics source" } else { "Only lyrics source" };
+    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), if n > 1 { Sense::click() } else { Sense::hover() });
+    let resp = named(resp, label);
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::containers::menu::SubMenu::id_from_widget_id(resp.id));
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), n > 1 && (resp.hovered() || open), 0.12);
+    if h > 0.0 {
+        ui.painter().rect_filled(row, 7.0, theme::glass(0.12 * h));
     }
-    menu_divider(ui);
+    ui.painter().text(pos2(row.left() + 12.0, row.center().y), egui::Align2::LEFT_CENTER, label, theme::regular(14.0), theme::text());
+    let arrow = if n > 1 { 22.0 } else { 0.0 };
+    let name_g = widgets::galley(ui, shown.name(), theme::regular(13.0), theme::text_dim(), row.width() * 0.5);
+    let name_x = row.right() - 12.0 - arrow - name_g.size().x;
+    ui.painter().circle_filled(pos2(name_x - 9.0, row.center().y), 3.0, sync_color(shown.sync()));
+    ui.painter().galley(pos2(name_x, row.center().y - name_g.size().y / 2.0), name_g, theme::text_dim());
+    if n > 1 {
+        widgets::icon_at(ui, pos2(row.right() - 18.0, row.center().y), icon::CHEVRON_RIGHT, 14.0, theme::text_dim());
+        egui::containers::menu::SubMenu::new().show(ui, &resp, |ui| {
+            ui.set_width(300.0);
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            ui.add_space(4.0);
+            for p in &available {
+                if source_row(ui, p.name(), p.sync(), *p == shown) {
+                    pick = Some(*p);
+                    ui.close();
+                }
+            }
+            ui.add_space(4.0);
+        });
+    }
     let tip = format!("Translation · {}", lang_name(&app.lyric_prefs.target));
     switch_row(ui, &tip, &mut app.show_trans);
     switch_row(ui, "Romanization", &mut app.show_roman);
     // This song's timing for the shown source: ‹ +0.0s ›
     let off = app.lyric_prefs.song_offset(&id, shown);
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
     ui.painter().text(pos2(row.left() + 12.0, row.center().y), egui::Align2::LEFT_CENTER, "Timing", theme::regular(14.0), theme::text());
     let mut sub = ui.new_child(egui::UiBuilder::new().max_rect(row.shrink2(vec2(8.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
     sub.spacing_mut().item_spacing.x = 2.0;
@@ -1963,42 +2030,48 @@ fn stats_line(s: &crate::stream::Stats) -> String {
     parts.join(" · ")
 }
 
-/// A lyrics source: its sync type's dot, name and sync type, with a check on the one shown.
+/// A lyrics source on one line: its sync type's dot, name and sync type, with a check
+/// on the one shown.
 fn source_row(ui: &mut Ui, name: &str, sync: SyncKind, current: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
     let resp = named(resp, &format!("Lyrics source {name}")).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
     if h > 0.0 || current {
-        ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * current as u8 as f32 + 0.08 * h));
+        ui.painter().rect_filled(rect, 7.0, theme::glass(0.05 * current as u8 as f32 + 0.08 * h));
     }
-    ui.painter().circle_filled(pos2(rect.left() + 19.0, rect.center().y), 3.5, sync_color(sync));
-    let x = rect.left() + 40.0;
-    text_at(ui, pos2(x, rect.top() + 6.0), name, theme::semibold(13.5), theme::text(), rect.right() - x - 34.0);
-    text_at(ui, pos2(x, rect.top() + 24.0), sync_label(sync), theme::regular(12.0), theme::text_dim(), rect.right() - x - 34.0);
+    ui.painter().circle_filled(pos2(rect.left() + 16.0, rect.center().y), 3.0, sync_color(sync));
+    let kind = widgets::galley(ui, sync_label(sync), theme::regular(12.0), theme::text_faint(), 90.0);
+    let kind_x = rect.right() - 34.0 - kind.size().x;
+    ui.painter().galley(pos2(kind_x, rect.center().y - kind.size().y / 2.0), kind, theme::text_faint());
+    let x = rect.left() + 30.0;
+    text_at(ui, pos2(x, rect.center().y - 9.0), name, theme::regular(13.5), theme::text(), kind_x - x - 8.0);
     if current {
-        widgets::icon_at(ui, pos2(rect.right() - 18.0, rect.center().y), icon::CHECK, 16.0, theme::text());
+        widgets::icon_at(ui, pos2(rect.right() - 16.0, rect.center().y), icon::CHECK, 14.0, theme::text());
     }
     resp.clicked()
 }
 
+/// The height of the menu's lyrics rows.
+const ROW: f32 = 32.0;
+
 /// A label with an on/off switch; the whole row toggles.
 fn switch_row(ui: &mut Ui, label: &str, on: &mut bool) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
     let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.clicked() {
         *on = !*on;
     }
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
     if h > 0.0 {
-        ui.painter().rect_filled(rect, 8.0, theme::glass(0.08 * h));
+        ui.painter().rect_filled(rect, 7.0, theme::glass(0.08 * h));
     }
     ui.painter().text(pos2(rect.left() + 12.0, rect.center().y), egui::Align2::LEFT_CENTER, label, theme::regular(14.0), theme::text());
     let t = theme::anim_bool(ui.ctx(), resp.id.with("t"), *on, 0.16);
-    let track = Rect::from_center_size(pos2(rect.right() - 30.0, rect.center().y), vec2(36.0, 20.0));
+    let track = Rect::from_center_size(pos2(rect.right() - 27.0, rect.center().y), vec2(32.0, 18.0));
     let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
-    ui.painter().rect_filled(track, 10.0, theme::lerp_color(theme::glass(0.16 + 0.06 * h), accent, t));
-    let knob = pos2(egui::lerp(track.left() + 10.0..=track.right() - 10.0, t), track.center().y);
-    ui.painter().circle_filled(knob, 8.0, Color32::WHITE);
+    ui.painter().rect_filled(track, 9.0, theme::lerp_color(theme::glass(0.16 + 0.06 * h), accent, t));
+    let knob = pos2(egui::lerp(track.left() + 9.0..=track.right() - 9.0, t), track.center().y);
+    ui.painter().circle_filled(knob, 7.0, Color32::WHITE);
 }
 
 /// A small icon button (24 × 24).
