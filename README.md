@@ -100,6 +100,8 @@ This installs bitchord for your user (no root) in `~/.local/lib/bitchord`, with 
 
 On Debian, Ubuntu and their derivatives you can instead download `bitchord_<version>_amd64.deb` and open it, or run `sudo apt install ./bitchord_<version>_amd64.deb`. It doesn't update itself: when a new version is out, the app says so and links to the new `.deb`, which installs over the old one. To uninstall it, run `sudo apt remove bitchord`.
 
+On Arch Linux and its derivatives you can instead download `bitchord-<version>-1-x86_64.pkg.tar.zst` and run `sudo pacman -U ./bitchord-<version>-1-x86_64.pkg.tar.zst`, which also installs the libraries it needs. It doesn't update itself either: when a new version is out, the app says so and links to the new package, which installs over the old one the same way. To uninstall it, run `sudo pacman -R bitchord`.
+
 Sign-ins are kept in your keyring (GNOME Keyring or KWallet). To uninstall, run `~/.local/lib/bitchord/install.sh --uninstall`.
 
 **Updating from 2.0.2 or earlier:** your settings, queue, downloads and sign-ins move to the app's own data folder automatically the first time the new version starts — nothing to do, and nothing is deleted. (Before 2.0.3 the app kept its data, and its Discord and Last.fm links, under the names of its origin project, ytm-rs; it no longer does. Last.fm asks you to link it once more, and Discord presence needs the project's own Discord application, which the maintainers register separately.) If BitChord had taken over `ytm-rs://` links on your machine, the update gives them back to ytm-rs.
