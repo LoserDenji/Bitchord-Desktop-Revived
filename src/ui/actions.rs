@@ -11,18 +11,32 @@ use super::queue::QueueFill;
 use super::undo::Undo;
 use super::{Action, App, Dialog, LibTab, NpTab, Page, jam, keybinds, palette, transfer};
 
-// Both ways of opening a suggestion use Open. Episodes take the search rows' standalone
-// play path; hidden episodes still go through Open's explicit-content check.
-fn open_playback_action(a: Action, hide_explicit: bool) -> Action {
-    match a {
-        Action::Open(Target::Song(t)) if t.episode && !(hide_explicit && t.explicit) => Action::Play(vec![t], 0),
-        a => a,
+/// Whether playback is the whole loaded part of a playlist, and if it was reordered.
+fn playlist_fill_order(opened: &[Track], played: &[Track]) -> Option<bool> {
+    if opened.len() != played.len() {
+        return None;
     }
+    if opened.iter().zip(played).all(|(a, b)| a.id == b.id) {
+        return Some(false);
+    }
+
+    // A shuffle may change the order, but must keep every entry, including duplicates.
+    let mut counts = HashMap::new();
+    for t in opened {
+        *counts.entry(t.id.as_str()).or_insert(0usize) += 1;
+    }
+    for t in played {
+        let count = counts.get_mut(t.id.as_str())?;
+        if *count == 0 {
+            return None;
+        }
+        *count -= 1;
+    }
+    Some(true)
 }
 
 impl App {
     pub(super) fn apply(&mut self, a: Action) {
-        let a = open_playback_action(a, self.hide_explicit);
         // In a party only the host drives, the relay turns these down for us: say so
         // instead of clicking into nothing. Playing the current song stays ours (a pause).
         if self.jam.locked() && jam::refused(self, &a) {
@@ -48,8 +62,9 @@ impl App {
                 };
                 // All of a playlist that's still coming in, in order or shuffled: the rest follows.
                 let fill = self.page_list().filter(|id| self.receiving(id)).and_then(|id| {
-                    let o = self.opened(id).filter(|o| o.c.tracks.len() == tracks.len())?;
-                    Some(QueueFill { id: id.to_owned(), load: o.load, shuffled: o.c.tracks.iter().zip(&tracks).any(|(a, b)| a.id != b.id), ran_out: false })
+                    let o = self.opened(id)?;
+                    let shuffled = playlist_fill_order(&o.c.tracks, &tracks)?;
+                    Some(QueueFill { id: id.to_owned(), load: o.load, shuffled, ran_out: false })
                 });
                 self.play_list_filling(tracks, i, fill);
             }
@@ -66,6 +81,11 @@ impl App {
                 }
             }
             Action::Open(Target::Song(t)) | Action::Radio(t) if self.explicit_hidden(&t) => {}
+            // A suggestion is independent of the page behind it.
+            Action::Open(Target::Song(t)) if t.episode => {
+                self.queue_source = None;
+                self.play_list(vec![t], 0);
+            }
             Action::Open(Target::Song(t)) | Action::Radio(t) => {
                 self.queue_source = None;
                 self.play_list(vec![t.clone()], 0);
@@ -635,20 +655,20 @@ mod subscription_tests {
 }
 
 #[cfg(test)]
-mod suggestion_playback_tests {
+mod playlist_fill_tests {
     use super::*;
 
     #[test]
-    fn opened_episodes_play_alone_and_songs_keep_their_radio_path() {
-        let episode = Track { id: "episode".into(), episode: true, ..Default::default() };
-        let song = Track { id: "song".into(), ..Default::default() };
-        let hidden = Track { explicit: true, ..episode.clone() };
-        assert!(matches!(open_playback_action(Action::Open(Target::Song(episode.clone())), false),
-            Action::Play(tracks, 0) if tracks == [episode]));
-        assert!(matches!(open_playback_action(Action::Open(Target::Song(song.clone())), false),
-            Action::Open(Target::Song(t)) if t == song));
-        assert!(matches!(open_playback_action(Action::Open(Target::Song(hidden.clone())), true),
-            Action::Open(Target::Song(t)) if t == hidden));
+    fn only_the_whole_loaded_playlist_can_fill_the_queue() {
+        let tracks = |ids: &[&str]| -> Vec<Track> {
+            ids.iter().map(|&id| Track { id: id.into(), ..Default::default() }).collect()
+        };
+        let opened = tracks(&["song", "other", "song"]);
+        assert_eq!(playlist_fill_order(&opened, &opened), Some(false));
+        assert_eq!(playlist_fill_order(&opened, &tracks(&["other", "song", "song"])), Some(true));
+        assert_eq!(playlist_fill_order(&opened, &tracks(&["other", "song"])), None);
+        assert_eq!(playlist_fill_order(&opened, &tracks(&["other", "song", "other"])), None);
+        assert_eq!(playlist_fill_order(&tracks(&["song"]), &tracks(&["episode"])), None);
     }
 }
 
