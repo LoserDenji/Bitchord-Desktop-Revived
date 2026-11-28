@@ -1001,6 +1001,7 @@ mod tests {
             // This fork's tracks carry the video/explicit marks too; the relay says neither.
             video: false,
             explicit: false,
+            ..Default::default()
         };
         let i = item_of(&t);
         let w = serde_json::to_value(&i).unwrap();

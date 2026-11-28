@@ -210,7 +210,7 @@ struct Picture {
 /// don't, its length in seconds (unknown when the header doesn't tell), and its cover
 /// picture — the one in its tags, else the folder's own.
 fn read_tags(path: &Path, ext: &str) -> (Track, Option<u32>, Option<Picture>) {
-    let mut track = Track { id: String::new(), title: String::new(), artists: Vec::new(), album: None, duration: None, thumbs: Vec::new(), track_nr: None, plays: None, music_video: false, video: false, explicit: false };
+    let mut track = Track::default();
     let mut duration = None;
     let mut embedded = None;
     // The tags and the length both sit in the container's header: one open reads both.

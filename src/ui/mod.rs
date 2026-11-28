@@ -3047,13 +3047,16 @@ mod session_tests {
     fn sessions_saved_before_song_versions_still_load() {
         let old = r#"{"queue":[{"id":"a","title":"A","artists":[],"album":null,"duration":null,"thumbs":[],"track_nr":null,"plays":null}],"index":0,"position_ms":5000,"duration_ms":0}"#;
         let s: Session = serde_json::from_str(old).unwrap();
-        assert!(!s.queue[0].music_video && !s.queue[0].explicit && s.playing_as.is_none());
+        assert!(!s.queue[0].music_video && !s.queue[0].explicit && !s.queue[0].episode && s.playing_as.is_none());
         // A song (or a session without a song version) saves as before, so an older
         // version, or a jam guest on one, reads it too.
         let saved = serde_json::to_string(&s).unwrap();
-        assert!(!saved.contains("music_video") && !saved.contains("explicit") && !saved.contains("playing_as"), "{saved}");
+        assert!(!saved.contains("music_video") && !saved.contains("explicit") && !saved.contains("episode") && !saved.contains("playing_as"), "{saved}");
         let video = Track { music_video: true, explicit: true, ..s.queue[0].clone() };
         let back: Track = serde_json::from_str(&serde_json::to_string(&video).unwrap()).unwrap();
         assert!(back.music_video && back.explicit);
+        let episode = Track { episode: true, ..s.queue[0].clone() };
+        let back: Track = serde_json::from_str(&serde_json::to_string(&episode).unwrap()).unwrap();
+        assert!(back.episode);
     }
 }

@@ -545,14 +545,16 @@ impl App {
         }
         if self.autoplay && !self.radio_pending && !self.jam.follows() && self.queue.fill.is_none() && self.queue.at_end() {
             let banned = &self.listening.banned;
+            let radio_seed = |t: &&Track| !t.episode && !crate::local::is_local(&t.id);
             let seed = self
                 .queue
                 .tracks
                 .iter()
                 .rev()
-                .find(|t| !crate::local::is_local(&t.id) && !self.used_radio_seeds.contains(&t.id) && !banned.contains(&t.id))
-                .cloned()
-                .or_else(|| self.current().cloned().filter(|t| !crate::local::is_local(&t.id)));
+                .filter(radio_seed)
+                .find(|t| !self.used_radio_seeds.contains(&t.id) && !banned.contains(&t.id))
+                .or_else(|| self.current().filter(radio_seed))
+                .cloned();
             if let Some(t) = seed {
                 self.radio_pending = true;
                 self.used_radio_seeds.push_back(t.id.clone());

@@ -2085,6 +2085,7 @@ fn episode_row(r: &Value) -> Option<Track> {
     let mut t = list_item(r)?;
     t.artists = show_links(&r["flexColumns"][1]["musicResponsiveListItemFlexColumnRenderer"]["text"]);
     t.album = None;
+    t.episode = true;
     Some(t)
 }
 
@@ -2205,7 +2206,7 @@ fn list_item(r: &Value) -> Option<Track> {
     let track_nr = text(&r["index"]).and_then(|n| n.parse().ok());
     let parts = [&r["overlay"], &r["flexColumns"][0]];
     let (music_video, video) = (music_video(&parts), has_video(&parts));
-    Some(Track { id, title, artists, album, duration, thumbs: thumbs(&r["thumbnail"]["musicThumbnailRenderer"]), track_nr, plays, music_video, video, explicit: explicit(&r["badges"]) })
+    Some(Track { id, title, artists, album, duration, thumbs: thumbs(&r["thumbnail"]["musicThumbnailRenderer"]), track_nr, plays, music_video, video, explicit: explicit(&r["badges"]), episode: false })
 }
 
 /// A song in a radio / up-next panel.
@@ -2234,6 +2235,7 @@ fn panel_item(r: &Value) -> Option<Track> {
         music_video: music_video(&[&r["navigationEndpoint"]]),
         video: has_video(&[&r["navigationEndpoint"]]),
         explicit: explicit(&r["badges"]),
+        episode: false,
     })
 }
 
@@ -2765,6 +2767,8 @@ mod tests {
         assert_eq!(on.len(), 2);
         let Target::Song(t) = &on[0].target else { panic!("an episode plays") };
         assert_eq!((t.id.as_str(), t.artist_line().as_str()), ("xjZ31IKfu4Q", "Radiolab"));
+        assert!(t.episode);
+        assert!(matches!(&on[1].target, Target::Song(t) if !t.episode));
         // Recent searches, with nothing typed, have no second section.
         assert!(parse_suggested_hits(&json!({"contents": [{"searchSuggestionsSectionRenderer": {"contents": []}}]})).is_empty());
     }

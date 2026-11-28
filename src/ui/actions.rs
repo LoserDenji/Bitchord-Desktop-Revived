@@ -11,8 +11,18 @@ use super::queue::QueueFill;
 use super::undo::Undo;
 use super::{Action, App, Dialog, LibTab, NpTab, Page, jam, keybinds, palette, transfer};
 
+// Both ways of opening a suggestion use Open. Episodes take the search rows' standalone
+// play path; hidden episodes still go through Open's explicit-content check.
+fn open_playback_action(a: Action, hide_explicit: bool) -> Action {
+    match a {
+        Action::Open(Target::Song(t)) if t.episode && !(hide_explicit && t.explicit) => Action::Play(vec![t], 0),
+        a => a,
+    }
+}
+
 impl App {
     pub(super) fn apply(&mut self, a: Action) {
+        let a = open_playback_action(a, self.hide_explicit);
         // In a party only the host drives, the relay turns these down for us: say so
         // instead of clicking into nothing. Playing the current song stays ours (a pause).
         if self.jam.locked() && jam::refused(self, &a) {
@@ -621,6 +631,24 @@ mod subscription_tests {
         s.start("UCa", false);
         s.finish("UCa", false, false);
         assert!(s.shown("UCa", false, before));
+    }
+}
+
+#[cfg(test)]
+mod suggestion_playback_tests {
+    use super::*;
+
+    #[test]
+    fn opened_episodes_play_alone_and_songs_keep_their_radio_path() {
+        let episode = Track { id: "episode".into(), episode: true, ..Default::default() };
+        let song = Track { id: "song".into(), ..Default::default() };
+        let hidden = Track { explicit: true, ..episode.clone() };
+        assert!(matches!(open_playback_action(Action::Open(Target::Song(episode.clone())), false),
+            Action::Play(tracks, 0) if tracks == [episode]));
+        assert!(matches!(open_playback_action(Action::Open(Target::Song(song.clone())), false),
+            Action::Open(Target::Song(t)) if t == song));
+        assert!(matches!(open_playback_action(Action::Open(Target::Song(hidden.clone())), true),
+            Action::Open(Target::Song(t)) if t == hidden));
     }
 }
 
