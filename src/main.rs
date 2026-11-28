@@ -348,6 +348,16 @@ fn data_dir() -> std::path::PathBuf {
     directories::ProjectDirs::from("", "", "bitchord").expect("no home directory").data_dir().to_path_buf()
 }
 
+/// Milliseconds since 1970, by the system clock (0 should it be set before then).
+pub fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Seconds since 1970, by the system clock.
+pub fn unix_secs() -> u64 {
+    unix_ms() / 1000
+}
+
 /// eframe reads an unparsable `app.ron` as no settings at all, and its next save
 /// overwrites what's left — a kill mid-write (the updater's installer asking the app
 /// to close, a power cut) shows up at the next launch as every setting wiped. So the

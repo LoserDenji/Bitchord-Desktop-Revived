@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::listening::{Listening, unix_now};
+use crate::listening::Listening;
 use crate::model::{Link, Track};
 
 /// Which of Home's rows a row is, set when it's asked for and read when it's drawn.
@@ -127,7 +127,7 @@ impl TasteLite {
     /// needs neither. The heard set matches `Taste::build`'s: played in the last
     /// three months, plus the likes.
     pub fn of(l: &Listening, hide_explicit: bool) -> Self {
-        let since = unix_now().saturating_sub(90 * 86_400);
+        let since = crate::unix_secs().saturating_sub(90 * 86_400);
         let mut heard: Vec<String> = l.events.iter().filter(|e| e.at >= since).map(|e| e.track.id.clone()).collect();
         heard.extend(l.liked.iter().map(|t| t.id.clone()));
         heard.sort();
@@ -166,7 +166,7 @@ impl Taste {
     /// skipped or named "Not recommended" never comes back as a recommendation.
     /// `library_artists` (subscribed ones) stand in until history exists.
     pub fn build(l: &Listening, library_artists: Vec<(String, String)>) -> Self {
-        let now = unix_now();
+        let now = crate::unix_secs();
         let mut scores: HashMap<String, f64> = HashMap::new();
         let mut songs: HashMap<String, Track> = HashMap::new();
         for e in &l.events {
@@ -439,7 +439,7 @@ mod tests {
     }
 
     fn at(days_ago: f64) -> u64 {
-        unix_now() - (days_ago * 86_400.0) as u64
+        crate::unix_secs() - (days_ago * 86_400.0) as u64
     }
 
     fn listening_with_plays() -> Listening {

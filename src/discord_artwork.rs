@@ -627,10 +627,6 @@ struct Hosted {
     expires: u64,
 }
 
-fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
-}
-
 async fn upload(http: &reqwest::Client, bytes: &[u8], gif: bool) -> anyhow::Result<Hosted> {
     use reqwest::multipart::{Form, Part};
     let (name, mime) = if gif { ("bit-chord.gif", "image/gif") } else { ("bit-chord.png", "image/png") };
@@ -647,7 +643,7 @@ async fn upload(http: &reqwest::Client, bytes: &[u8], gif: bool) -> anyhow::Resu
             .json::<serde_json::Value>()
             .await?;
         let url = reply["files"][0]["url"].as_str().and_then(|url| hosted_url(url, "uguu.se")).context("Uguu returned no artwork URL")?;
-        Ok::<_, anyhow::Error>(Hosted { url, expires: now_secs() + 2 * 3600 })
+        Ok::<_, anyhow::Error>(Hosted { url, expires: crate::unix_secs() + 2 * 3600 })
     };
     if let Ok(hosted) = uguu.await {
         return Ok(hosted);
@@ -662,7 +658,7 @@ async fn upload(http: &reqwest::Client, bytes: &[u8], gif: bool) -> anyhow::Resu
         .text()
         .await?;
     let url = hosted_url(reply.trim(), "catbox.moe").context("Litterbox returned no artwork URL")?;
-    Ok(Hosted { url, expires: now_secs() + 66 * 3600 })
+    Ok(Hosted { url, expires: crate::unix_secs() + 66 * 3600 })
 }
 
 fn hosted_url(url: &str, domain: &str) -> Option<String> {
@@ -743,11 +739,11 @@ async fn run(backend: &Backend, job: &Job, host: bool, preview: bool, track: Opt
     let location = path.join("host.json");
     let cached = || -> Option<Hosted> {
         let value: Hosted = serde_json::from_slice(&read_file(&location, 2048).ok()?).ok()?;
-        (value.expires > now_secs() && web_url(&value.url, 256).is_some()).then_some(value)
+        (value.expires > crate::unix_secs() && web_url(&value.url, 256).is_some()).then_some(value)
     };
     let hosted = host.then(cached).flatten();
     if !preview && let Some(h) = hosted.as_ref() {
-        return Ok((ResultImage { url: Some(h.url.clone()), preview: None }, Duration::from_secs(h.expires.saturating_sub(now_secs()))));
+        return Ok((ResultImage { url: Some(h.url.clone()), preview: None }, Duration::from_secs(h.expires.saturating_sub(crate::unix_secs()))));
     }
     let (bytes, new) = if let Ok(bytes) = read_file(&path.join("image"), MAX_GIF) { (bytes, false) } else { (render(backend, job, track).await?, true) };
     if new && std::fs::create_dir_all(&path).is_ok() {
@@ -777,7 +773,7 @@ async fn run(backend: &Backend, job: &Job, host: bool, preview: bool, track: Opt
     if new {
         trim(path.parent().expect("cache entry has a parent"));
     }
-    let ttl = hosted.as_ref().map_or(RETRY, |h| Duration::from_secs(h.expires.saturating_sub(now_secs())));
+    let ttl = hosted.as_ref().map_or(RETRY, |h| Duration::from_secs(h.expires.saturating_sub(crate::unix_secs())));
     let preview = if preview { tokio::task::spawn_blocking(move || make_preview(key, &bytes, animated)).await?.ok() } else { None };
     Ok((ResultImage { url: hosted.map(|h| h.url), preview }, ttl))
 }

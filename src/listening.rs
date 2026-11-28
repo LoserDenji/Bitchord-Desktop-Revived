@@ -140,7 +140,7 @@ impl Listening {
     }
 
     fn prune(&mut self) {
-        let since = unix_now() - SKIP_DAYS * 86_400;
+        let since = crate::unix_secs() - SKIP_DAYS * 86_400;
         self.skips.retain(|s| s.at >= since);
     }
 
@@ -169,7 +169,7 @@ impl Listening {
     /// The most played songs in the last `days`, by seconds listened; `offset`
     /// skips the very top, so "Keep listening" doesn't repeat Most played's head.
     pub fn most_played(&self, days: u64, offset: usize, limit: usize) -> Vec<Track> {
-        let since = unix_now() - days * 86_400;
+        let since = crate::unix_secs() - days * 86_400;
         // Seconds listened is the weight: the way Mochy's play-count query sums playTime.
         let mut sums: Vec<(&Track, u64)> = Default::default();
         let mut by_id: std::collections::HashMap<&str, usize> = Default::default();
@@ -188,7 +188,7 @@ impl Listening {
     /// The artists of what played in the last `days`, by seconds listened, with
     /// each artist's own share.
     pub fn top_artists(&self, days: u64, limit: usize) -> Vec<(crate::model::Link, u64)> {
-        let since = unix_now() - days * 86_400;
+        let since = crate::unix_secs() - days * 86_400;
         let mut sums: std::collections::HashMap<String, (crate::model::Link, u64)> = Default::default();
         for e in self.events.iter().filter(|e| e.at >= since) {
             if let Some(a) = e.track.artists.iter().find(|a| a.id.is_some()) {
@@ -204,7 +204,7 @@ impl Listening {
     /// The albums of what played in the last `days`, by seconds listened, a cover
     /// off one of their songs; `offset` skips the very top, as the songs' do.
     pub fn most_played_albums(&self, days: u64, offset: usize, limit: usize) -> Vec<(crate::model::Link, Vec<crate::model::Thumb>)> {
-        let since = unix_now() - days * 86_400;
+        let since = crate::unix_secs() - days * 86_400;
         let mut sums: Vec<(crate::model::Link, u64, Vec<crate::model::Thumb>)> = Default::default();
         let mut by_id: std::collections::HashMap<&str, usize> = Default::default();
         for e in self.events.iter().filter(|e| e.at >= since) {
@@ -223,7 +223,7 @@ impl Listening {
     /// Old favourites drifted from: what you played a lot of before the last month
     /// is five times what you've played of it since. Mochy's forgotten-favourites query.
     pub fn forgotten_favorites(&self) -> Vec<Track> {
-        let month_ago = unix_now() - 30 * 86_400;
+        let month_ago = crate::unix_secs() - 30 * 86_400;
         let mut old: std::collections::HashMap<&str, u64> = Default::default();
         let mut recent: std::collections::HashMap<&str, u64> = Default::default();
         let mut song: std::collections::HashMap<&str, &Track> = Default::default();
@@ -284,7 +284,7 @@ impl Listening {
         if self.seeded {
             return;
         }
-        let at = unix_now() - 1;
+        let at = crate::unix_secs() - 1;
         for (i, t) in history.into_iter().enumerate() {
             // One event each: the list only names songs, not how often they played.
             self.events.push_back(Event { at: at - i as u64 * 60, played: t.duration.unwrap_or(180), track: t });
@@ -373,10 +373,6 @@ fn take_over(dir: &Path, account: Option<&str>) {
     }
 }
 
-pub fn unix_now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,7 +383,7 @@ mod tests {
     }
 
     fn at(days_ago: f64) -> u64 {
-        unix_now() - (days_ago * 86_400.0) as u64
+        crate::unix_secs() - (days_ago * 86_400.0) as u64
     }
 
     #[test]
