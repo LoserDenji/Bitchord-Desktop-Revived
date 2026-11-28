@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use crate::backend::{Collection, Req};
 use crate::model::{Card, ShelfKind, Target, Track};
 
-use super::lists::{Arrival, Done, LIKED_MUSIC, Opened, Start};
+use super::lists::{Arrival, Done, LIBRARY_SONGS, LIKED_MUSIC, Opened, Start};
 use super::queue::QueueFill;
 use super::{App, shuffle};
 
@@ -20,6 +20,7 @@ impl App {
         let played = || self.played_title.as_ref().filter(|(t, _)| t == source).map(|(_, n)| n.clone());
         let (kind, name) = match source {
             Target::Playlist(id) if id == LIKED_MUSIC => ("playlist", "Liked Music".to_owned()),
+            Target::Playlist(id) if id == LIBRARY_SONGS => ("playlist", "Songs".to_owned()),
             Target::Playlist(id) => {
                 // Kept while it plays; the sidebar's list has the name if it went anyway.
                 let sidebar = || {
