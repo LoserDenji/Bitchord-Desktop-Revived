@@ -16,6 +16,7 @@ pub use self::window::Window;
 mod window;
 
 struct RedoxSocket {
+    focused: std::sync::atomic::AtomicBool,
     fd: usize,
 }
 
@@ -34,7 +35,7 @@ impl RedoxSocket {
     // were called at the same time by multiple threads.
     fn open_raw(path: &str) -> syscall::Result<Self> {
         let fd = syscall::open(path, syscall::O_RDWR | syscall::O_CLOEXEC)?;
-        Ok(Self { fd })
+        Ok(Self { fd, focused: Default::default() })
     }
 
     fn read(&self, buf: &mut [u8]) -> syscall::Result<()> {
@@ -213,12 +214,12 @@ impl MonitorHandle {
         let size = self.size().into();
         // FIXME this is not the real refresh rate
         // (it is guaranteed to support 32 bit color though)
-        std::iter::once(VideoModeHandle {
+        (self.size().width > 0 && self.size().height > 0).then_some(VideoModeHandle {
             size,
             bit_depth: 32,
             refresh_rate_millihertz: 60000,
             monitor: self.clone(),
-        })
+        }).into_iter()
     }
 }
 

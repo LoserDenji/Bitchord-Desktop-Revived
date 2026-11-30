@@ -97,7 +97,7 @@ impl Window {
             h,
             title: &attrs.title,
         })
-        .expect("failed to open window");
+        .map_err(|error| os_error!(OsError::new(error)))?;
 
         // Add to event socket.
         el.event_socket
@@ -106,7 +106,7 @@ impl Window {
                 flags: syscall::EventFlags::EVENT_READ,
                 data: window.fd,
             })
-            .unwrap();
+            .map_err(|error| os_error!(OsError::new(error)))?;
 
         let window_socket = Arc::new(window);
 
@@ -114,9 +114,11 @@ impl Window {
         {
             let mut creates = el.creates.lock().unwrap();
             creates.push_back(window_socket.clone());
+            if let Err(error) = el.wake_socket.wake() {
+                creates.pop_back();
+                return Err(os_error!(OsError::new(error)));
+            }
         }
-
-        el.wake_socket.wake().unwrap();
 
         Ok(Self {
             window_socket,
@@ -488,7 +490,7 @@ impl Window {
 
     #[inline]
     pub fn has_focus(&self) -> bool {
-        false
+        self.window_socket.focused.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[inline]

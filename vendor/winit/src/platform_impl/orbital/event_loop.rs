@@ -324,6 +324,7 @@ impl<T: 'static> EventLoop<T> {
 
     fn process_event<F>(
         window_id: WindowId,
+        window: &RedoxSocket,
         event_option: EventOption,
         event_state: &mut EventState,
         mut event_handler: F,
@@ -378,7 +379,12 @@ impl<T: 'static> EventLoop<T> {
                         event: event::KeyEvent {
                             logical_key,
                             physical_key,
-                            location: KeyLocation::Standard,
+                            location: match physical_key {
+                                PhysicalKey::Code(KeyCode::ShiftLeft | KeyCode::AltLeft | KeyCode::ControlLeft | KeyCode::SuperLeft) => KeyLocation::Left,
+                                PhysicalKey::Code(KeyCode::ShiftRight | KeyCode::AltRight | KeyCode::ControlRight | KeyCode::SuperRight) => KeyLocation::Right,
+                                PhysicalKey::Code(KeyCode::Numpad0 | KeyCode::Numpad1 | KeyCode::Numpad2 | KeyCode::Numpad3 | KeyCode::Numpad4 | KeyCode::Numpad5 | KeyCode::Numpad6 | KeyCode::Numpad7 | KeyCode::Numpad8 | KeyCode::Numpad9) => KeyLocation::Numpad,
+                                _ => KeyLocation::Standard,
+                            },
                             state: element_state(pressed),
                             repeat: false,
                             text,
@@ -453,6 +459,7 @@ impl<T: 'static> EventLoop<T> {
                 });
             },
             EventOption::Focus(FocusEvent { focused }) => {
+                window.focused.store(focused, std::sync::atomic::Ordering::Relaxed);
                 event_handler(event::Event::WindowEvent {
                     window_id: RootWindowId(window_id),
                     event: event::WindowEvent::Focused(focused),
@@ -560,6 +567,7 @@ impl<T: 'static> EventLoop<T> {
                     &self.window_target,
                 );
 
+                self.window_target.p.creates.lock().unwrap().retain(|window| window.fd as u64 != destroy_id.fd);
                 self.windows.retain(|(window, _event_state)| window.fd as u64 != destroy_id.fd);
             }
 
@@ -584,6 +592,7 @@ impl<T: 'static> EventLoop<T> {
                 for orbital_event in events {
                     Self::process_event(
                         window_id,
+                        window,
                         orbital_event.to_option(),
                         event_state,
                         |event| event_handler(event, &self.window_target),
@@ -618,10 +627,11 @@ impl<T: 'static> EventLoop<T> {
             }
 
             // To avoid deadlocks the redraws lock is not held during event processing.
-            while let Some(window_id) = {
-                let mut redraws = self.window_target.p.redraws.lock().unwrap();
-                redraws.pop_front()
-            } {
+            let redraws = std::mem::take(&mut *self.window_target.p.redraws.lock().unwrap());
+            for window_id in redraws {
+                if !self.windows.iter().any(|(window, _)| window.fd as u64 == window_id.fd) {
+                    continue;
+                }
                 event_handler(
                     event::Event::WindowEvent {
                         window_id: RootWindowId(window_id),
