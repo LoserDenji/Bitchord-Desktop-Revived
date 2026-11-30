@@ -2920,6 +2920,9 @@ struct Session {
     /// The song version that was playing for the current music video: the position is its.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     playing_as: Option<Track>,
+    /// Shuffled: the order to go back to, so shuffle is still on after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unshuffled: Option<Vec<Track>>,
 }
 
 /// The song playing now, for the event it's owed when it stops being current.
