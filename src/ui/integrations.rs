@@ -107,7 +107,9 @@ impl App {
 
     /// What's playing, as Discord would get it, paused or not.
     pub(super) fn discord_presence(&self) -> Option<crate::discord::Presence> {
-        if self.discord_finished == Some(self.generation) && self.resume_at.is_none() {
+        if self.finished_generation == Some(self.generation)
+            && (self.resume_at.is_none() || self.sleep_blocked_generation == Some(self.generation))
+        {
             return None;
         }
         let t = self.playing_track()?;

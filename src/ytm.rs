@@ -509,7 +509,14 @@ fn song_title(title: &str) -> String {
         "officiel", "full", "song", "with",
     ];
     const TRAILING: &[&str] = &["official music video", "official lyric video", "official video", "official audio", "official visualizer", "music video", "lyric video", "lyrical video", "video song", "full video"];
-    let mut t = title.split(" | ").next().unwrap_or(title).to_owned();
+    let mut parts = title.split(" | ");
+    let mut t = parts.next().unwrap_or(title).to_owned();
+    for part in parts {
+        if !words(part).split_whitespace().all(|w| VIDEO_WORDS.contains(&w)) {
+            t.push_str(" | ");
+            t.push_str(part);
+        }
+    }
     // Bracketed parts only about the video ("(Remix Official Video)" says more: it stays).
     let mut out = String::new();
     let mut rest = t.as_str();
@@ -655,6 +662,14 @@ fn without_guests(s: &str) -> &str {
         }
     }
     s
+}
+
+/// What to look a song's lyrics up by where only names match (LRCLib): its title without
+/// what marks a music video, a leading "Artist - " or a closing "(feat. …)", and its first
+/// artist.
+pub fn lyrics_names(t: &Track) -> (String, String) {
+    let title = without_artist(&song_title(&t.title), t);
+    (without_guests(&title).to_owned(), t.artists.first().map(|a| a.name.clone()).unwrap_or_default())
 }
 
 /// The album, and which of its rows are music videos rather than songs.
@@ -3322,6 +3337,14 @@ mod tests {
     }
 
     #[test]
+    fn lyrics_are_looked_up_by_the_bare_title_and_first_artist() {
+        let v = video("Dua Lipa - Levitating (feat. DaBaby) (Official Music Video)", &["Dua Lipa", "DaBaby"], 203);
+        assert_eq!(lyrics_names(&v), ("Levitating".to_owned(), "Dua Lipa".to_owned()));
+        // A song's own qualifiers stay: they're part of its name on LRCLib too.
+        assert_eq!(lyrics_names(&song("Together Forever (2022 Remaster)", &["Rick Astley"], 200)).0, "Together Forever (2022 Remaster)");
+    }
+
+    #[test]
     fn a_music_video_title_loses_its_video_markings() {
         assert_eq!(song_title("Ghostbusters (Official HD Video)"), "Ghostbusters");
         assert_eq!(song_title("Take On Me (Official Video) [4K]"), "Take On Me");
@@ -3331,6 +3354,7 @@ mod tests {
         assert_eq!(song_title("Together Forever (2022 Remaster)"), "Together Forever (2022 Remaster)");
         // Nothing left once the markings are off: keep the title.
         assert_eq!(song_title("Official Video"), "Official Video");
+        assert_eq!(song_title("Song | Live in Rio | Official Video"), "Song | Live in Rio");
         assert_eq!(song_title("Ça Plane Pour Moi (Clip Officiel)"), "Ça Plane Pour Moi");
     }
 

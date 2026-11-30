@@ -16,6 +16,9 @@
 //! platform has a portable build too (a `portable.txt` marker; inside the app bundle on
 //! macOS), which updates from the portable download. Dev builds never update themselves.
 //!
+//! A download is checked against the SHA-256 GitHub's API gives for it before it's
+//! unpacked or run, as is one kept from an earlier check.
+//!
 //! Release notes (the release's Markdown body) are kept per version: the one a check
 //! finds, and any other on request ([`Updater::notes`]), for the update dialog, the
 //! card shown after updating and Settings.
@@ -28,6 +31,8 @@
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+use sha2::{Digest, Sha256};
 
 const LATEST: &str = "https://api.github.com/repos/LoserDenji/Bitchord-Desktop-Revived/releases/latest";
 const ALL_RELEASES: &str = "https://api.github.com/repos/LoserDenji/Bitchord-Desktop-Revived/releases";
@@ -399,6 +404,8 @@ impl Updater {
             log::info!("update: {version} is out");
             return Ok(State::Available { version, url: url.to_owned() });
         }
+        let sum = asset_sha256(asset)
+            .ok_or_else(|| anyhow::anyhow!("release {tag} gives no supported SHA-256 for {want}"))?;
         let size = asset["size"].as_u64().unwrap_or(0);
         std::fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(&want);
@@ -426,6 +433,13 @@ impl Updater {
                 anyhow::bail!("download incomplete ({got} of {size} bytes)");
             }
             std::fs::rename(&part, &path)?;
+        }
+        // Against the hash GitHub's API gives for the asset, a download kept from an
+        // earlier check too: the right size doesn't say the file is the release's.
+        let got = file_sha256(&path)?;
+        if got != sum {
+            let _ = std::fs::remove_file(&path);
+            anyhow::bail!("{want}'s SHA-256 is {got}, not {sum}");
         }
         // Old downloads are no longer needed.
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
@@ -695,13 +709,39 @@ fn run_detached(script: &str) {
     }
 }
 
+/// A release asset's SHA-256 as GitHub's API gives it (`"digest": "sha256:<hex>"`), in
+/// lowercase hex.
+pub(crate) fn asset_sha256(asset: &serde_json::Value) -> Option<String> {
+    asset["digest"].as_str()?.strip_prefix("sha256:").map(str::to_ascii_lowercase)
+}
+
+fn file_sha256(path: &Path) -> std::io::Result<String> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 fn client() -> anyhow::Result<reqwest::Client> {
     Ok(crate::proxy::apply(reqwest::Client::builder()).user_agent(concat!("bitchord/", env!("CARGO_PKG_VERSION"))).connect_timeout(std::time::Duration::from_secs(10)).read_timeout(std::time::Duration::from_secs(30)).build()?)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{deb_version, in_flatpak, newer, pacman_package};
+    use super::{asset_sha256, deb_version, file_sha256, in_flatpak, newer, pacman_package};
+
+    #[test]
+    fn a_download_is_checked_against_the_assets_hash() {
+        use serde_json::json;
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(asset_sha256(&json!({ "digest": format!("sha256:{}", abc.to_uppercase()) })).as_deref(), Some(abc));
+        // Releases from before GitHub hashed assets, and another kind of hash.
+        assert_eq!(asset_sha256(&json!({ "digest": null })), None);
+        assert_eq!(asset_sha256(&json!({ "digest": "sha512:00" })), None);
+        let file = std::env::temp_dir().join(format!("bitchord-update-sum-{}", std::process::id()));
+        std::fs::write(&file, "abc").unwrap();
+        assert_eq!(file_sha256(&file).unwrap(), abc);
+        let _ = std::fs::remove_file(&file);
+    }
 
     #[test]
     fn a_flatpak_is_known_by_its_info_file() {

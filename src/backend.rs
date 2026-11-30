@@ -140,6 +140,10 @@ pub enum Req {
     Play { video_id: String, generation: u64, at: std::time::Duration, report: bool, song_of: Option<Track>, song: Option<Track>, track: Option<Track> },
     /// Resolve and download a track ahead of time so skipping to it is instant.
     Prefetch { video_id: String, song_of: Option<Track>, track: Option<Track> },
+    /// Open and queue the next track's decoder ahead of the current song's end for gapless playback.
+    StageNext { video_id: String, after: u64, generation: u64, song_of: Option<Track>, fallback_duration_ms: u64, track: Option<Track> },
+    /// A staged gapless track began playing: promote its buffer to `current` and report the play.
+    GaplessStarted { track: Track, generation: u64 },
     /// A video's stream, for showing it: the tallest at most `max_height`.
     VideoStream { video_id: String, max_height: u32 },
     /// A song's music video, for Now playing's Song/Video switch.
@@ -210,7 +214,7 @@ impl Req {
             Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } => "Comments",
             Req::PlayCollection { .. } => "Playback",
             Req::Play { .. } => "Playback",
-            Req::Prefetch { .. } => "Prefetch",
+            Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } => "Prefetch",
             Req::VideoStream { .. } | Req::MusicVideo(_) => "Video",
             Req::Like { .. } | Req::LikeMany { .. } | Req::Unlike(_) => "Like",
             Req::CreatePlaylist { .. } => "Create playlist",
@@ -230,7 +234,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Canvas { .. } | Req::SpotifyCanvas { .. } | Req::ArtistSignature { .. } | Req::Prefetch { .. } | Req::HomeMore(_) | Req::SeedTaste | Req::BecauseYouLike { .. } | Req::MoreLike { .. } | Req::GenreRows { .. } | Req::NewFromArtists(_) | Req::DailyDiscover { .. } | Req::AllTimeHits | Req::CommunityPlaylists(_) | Req::ArtistVideos(_) | Req::MusicVideo(_) | Req::AutoRadio { .. } | Req::Lyrics(_) | Req::Segments { .. } | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. })
+        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Canvas { .. } | Req::SpotifyCanvas { .. } | Req::ArtistSignature { .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::SeedTaste | Req::BecauseYouLike { .. } | Req::MoreLike { .. } | Req::GenreRows { .. } | Req::NewFromArtists(_) | Req::DailyDiscover { .. } | Req::AllTimeHits | Req::CommunityPlaylists(_) | Req::ArtistVideos(_) | Req::MusicVideo(_) | Req::AutoRadio { .. } | Req::Lyrics(_) | Req::Segments { .. } | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. })
     }
 }
 
@@ -822,6 +826,8 @@ pub fn is_downloaded(t: &Track) -> bool {
 
 /// A video id and its stream buffer.
 type StreamSlot = Arc<std::sync::Mutex<Option<(String, Arc<Shared>)>>>;
+/// A staged gapless track: generation, video id, and stream buffer.
+type StagedSlot = Arc<std::sync::Mutex<Option<(u64, String, Arc<Shared>)>>>;
 type SongCell = Arc<tokio::sync::OnceCell<Option<Track>>>;
 
 /// A music video's stream opened while its song was looked up. Left unused, it stops.
@@ -884,6 +890,8 @@ pub struct Backend {
     translate: Arc<crate::translate::Client>,
     /// The upcoming track, resolved and downloading ahead of time.
     prefetched: PrefetchSlot,
+    /// A track staged into the audio engine for gapless handoff.
+    staged: StagedSlot,
     /// The stream most recently started, kept so a replay of a fully downloaded song
     /// (repeat one, restart) doesn't download it again.
     current: StreamSlot,
@@ -984,7 +992,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), monochrome: Arc::new(providers::Monochrome::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), monochrome: Arc::new(providers::Monochrome::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -1551,6 +1559,18 @@ impl Backend {
                     self.prefetch(video_id, song_of, track).await?;
                     return Ok(None);
                 }
+                Req::StageNext { video_id, after, generation, song_of, fallback_duration_ms, track } => {
+                    self.stage_next(&video_id, after, generation, song_of.as_ref(), fallback_duration_ms, track.as_ref()).await?;
+                    return Ok(None);
+                }
+                Req::GaplessStarted { track, generation } => {
+                    if generation != self.audio.status.wanted_gen.load(Ordering::Acquire) { return Ok(None); }
+                    self.gapless_started(track.id.clone(), generation);
+                    if !crate::local::is_local(&track.id) {
+                        self.try_upgrade_hires(track.id.clone(), generation, track, false).await;
+                    }
+                    return Ok(None);
+                }
                 Req::VideoStream { video_id, max_height } => {
                     let found = async { innertube::video_stream(&self.http(), &video_id, &api.visitor_data(false).await?, max_height.into()).await }.await;
                     if let Err(e) = &found {
@@ -1964,6 +1984,7 @@ impl Backend {
 
     async fn lyrics_for(&self, t: &Track) -> std::sync::Arc<LyricsSet> {
         let artist = t.artist_line();
+        let (bare_song, main_artist) = crate::ytm::lyrics_names(t);
         // The playing video's own sources, alongside the outside ones: its captions
         // and its Lyrics tab, straight from YouTube (ForkChord's YouTubeLyrics.kt).
         // A replay's cached copy already carries them (they're folded in below), so
@@ -1979,6 +2000,8 @@ impl Backend {
                 Some(d) => Some(d),
                 None => self.stream_duration(&t.id).await,
             },
+            bare_song: &bare_song,
+            main_artist: &main_artist,
         };
         let (res, caps, tab) = if have_ytm {
             (self.lyrics.fetch(&query).await, Vec::new(), Vec::new())
@@ -2078,6 +2101,7 @@ impl Backend {
             return Ok(());
         }
         let mut video_id = song.as_ref().map_or(listed, |s| s.id.as_str()).to_owned();
+        self.clear_staged();
         // A reverted song must not replay its buffered hi-res copy: it re-resolves to YouTube.
         let reverted = self.reverted.lock().unwrap().contains(&video_id);
         let replay = self.current.lock().unwrap().take().filter(|(id, s)| !reverted && *id == video_id && s.is_complete()).map(|(_, s)| s);
@@ -2086,7 +2110,7 @@ impl Backend {
             match prefetched.take() {
                 // Not one whose download failed (refused, say): that opens afresh.
                 // Nor a file stream fetched before file streams turned out to be cut off.
-                Some((id, (s, deferred))) if id == video_id && s.error().is_none() && !(self.visionos_hls.load(Ordering::Relaxed) && s.segments.is_none() && !s.is_complete()) => Some((s, deferred)),
+                Some((id, (s, deferred))) if id == video_id && self.stream_usable(&s) => Some((s, deferred)),
                 // Replaying the current song keeps the next one's prefetch.
                 other if replay.is_some() => {
                     *prefetched = other;
@@ -2211,25 +2235,7 @@ impl Backend {
                     audio.send(AudioCmd::Start { generation, decoder, shared: shared2, at });
                     // Skipped past before it started: that one doesn't count.
                     if let Some((this, id)) = report.filter(|_| audio.status.wanted_gen.load(Ordering::Relaxed) == generation) {
-                        let rt = this.rt.clone();
-                        rt.spawn(async move {
-                            // The player request needs the current signatureTimestamp, or YouTube
-                            // leaves out the stats URL. Without a solver, try anyway as before.
-                            let sts = match this.jsc.player(&this.http()).await {
-                                Ok(p) => Some(p.sts),
-                                Err(e) => {
-                                    log::debug!("report play of {id} without signatureTimestamp: {e:#}");
-                                    None
-                                }
-                            };
-                            match ytm::report_play(&this.api, &id, sts).await {
-                                Ok(w) => {
-                                    log::debug!("reported play of {id}");
-                                    this.report_watchtime(&id, generation, w).await;
-                                }
-                                Err(e) => log::warn!("couldn't report play of {id}: {e:#}"),
-                            }
-                        });
+                        this.spawn_report_play(id, generation);
                     }
                     // Started from YouTube: look for a hi-res copy in the background, and
                     // swap it in place if one answers while the song is still the one wanted.
@@ -2259,6 +2265,159 @@ impl Backend {
             }
         });
         Ok(())
+    }
+
+    fn stream_usable(&self, s: &Arc<Shared>) -> bool {
+        s.error().is_none() && !(self.visionos_hls.load(Ordering::Relaxed) && s.segments.is_none() && !s.is_complete())
+    }
+
+    fn cancel_if_not_current(&self, s: &Arc<Shared>) {
+        let staged = self.staged.lock().unwrap();
+        let current = self.current.lock().unwrap();
+        if staged.as_ref().is_none_or(|(_, _, c)| !Arc::ptr_eq(c, s))
+            && current.as_ref().is_none_or(|(_, c)| !Arc::ptr_eq(c, s)) {
+            s.cancel();
+        }
+    }
+
+    /// Open the next song's decoder ahead of the current track's end and queue it for
+    /// gapless handoff. Errors fail quietly so normal end-of-track advance still runs.
+    async fn stage_next(&self, listed: &str, after: u64, generation: u64, song_of: Option<&Track>, fallback_duration_ms: u64, track: Option<&Track>) -> anyhow::Result<()> {
+        let still_staged = || {
+            self.audio.status.wanted_gen.load(Ordering::Relaxed) == after
+                && self.audio.status.staged_gen.load(Ordering::Acquire) == generation
+        };
+        if !still_staged() {
+            return Ok(());
+        }
+        let mut song = self.song_version(listed, song_of, PREFETCH_SONG_WAIT).await;
+        if !still_staged() {
+            return Ok(());
+        }
+        let mut video_id = song.as_ref().map_or(listed, |s| s.id.as_str()).to_owned();
+        let buffered = {
+            let mut slot = self.prefetched.lock().unwrap();
+            // Taking the prefetch also takes its deferred addons with it: a song the
+            // gapless handoff plays straight from the buffer doesn't get that fallback,
+            // and a failed stage leaves the normal play path to open the stream afresh.
+            slot.as_ref().is_some_and(|(id, (s, _))| *id == video_id && self.stream_usable(s)).then(|| slot.take().map(|(_, (s, _))| s)).flatten()
+        }
+        .or_else(|| self.current.lock().unwrap().as_ref().filter(|(id, s)| *id == video_id && s.is_complete()).map(|(_, s)| s.clone()));
+        let meta = song.clone().or_else(|| song_of.cloned()).or_else(|| track.cloned());
+        let shared = match buffered {
+            Some(s) => s,
+            None => match self.open_stream(&video_id, false, meta.as_ref()).await {
+                Ok(s) => s.0,
+                Err(e) if song.is_some() => {
+                    log::warn!("stage: {listed}'s song {video_id} failed ({e:#}); falling back to music video");
+                    (song, video_id) = (None, listed.to_owned());
+                    self.open_stream(listed, false, track.or(song_of)).await?.0
+                }
+                Err(e) => return Err(e),
+            },
+        };
+        if !still_staged() {
+            self.cancel_if_not_current(&shared);
+            return Ok(());
+        }
+        let old = {
+            let mut slot = self.staged.lock().unwrap();
+            if !still_staged() {
+                return Ok(());
+            }
+            slot.replace((generation, video_id, shared.clone()))
+        };
+        if let Some((_, _, old)) = old
+            && !Arc::ptr_eq(&old, &shared)
+        {
+            self.cancel_if_not_current(&old);
+        }
+        let (this, shared2) = (self.clone(), shared.clone());
+        tokio::task::spawn_blocking(move || {
+            let valid = || {
+                this.audio.status.wanted_gen.load(Ordering::Relaxed) == after
+                    && this.audio.status.staged_gen.load(Ordering::Acquire) == generation
+            };
+            let drop_if_stale = || {
+                let mut slot = this.staged.lock().unwrap();
+                if slot.as_ref().is_some_and(|(g, _, _)| *g == generation) {
+                    slot.take();
+                }
+                drop(slot);
+                this.cancel_if_not_current(&shared2);
+            };
+            match stream::decoder(shared, false) {
+                Ok(decoder) => {
+                    if !valid() {
+                        drop_if_stale();
+                        return;
+                    }
+                    // Pre-decode the first Tempo block and warm head blocks off the audio thread
+                    // so the real-time callback never stalls on the network at handoff.
+                    let song_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let stats = stream::Stats::of(&shared2, &decoder);
+                    let info = shared2.info.clone().map(|mut info| {
+                        info.sample_rate = Some(stats.sample_rate);
+                        info.channels = Some(stats.channels as u8);
+                        info
+                    });
+                    let metadata = Box::new(crate::audio::GaplessMetadata { song, stats, info });
+                    let tempo = Box::new(crate::audio::tempo::Tempo::new(decoder, this.audio.status.speed_arc(), std::time::Duration::ZERO, song_ms.clone()));
+                    if shared2.warm_head(std::time::Duration::from_secs(1)) && valid() {
+                        this.audio.send(AudioCmd::QueueNext { after, generation, tempo, song_ms, shared: shared2, fallback_duration_ms, metadata });
+                    } else {
+                        drop_if_stale();
+                    }
+                }
+                Err(e) => {
+                    log::debug!("stage gen {generation}: decoder failed ({e:#}); will fall back at end");
+                    drop_if_stale();
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn gapless_started(&self, video_id: String, generation: u64) {
+        {
+            let mut slot = self.staged.lock().unwrap();
+            if slot.as_ref().is_some_and(|(g, _, _)| *g == generation) {
+                let (_, id, s) = slot.take().unwrap();
+                *self.current.lock().unwrap() = Some((id, s));
+            }
+        }
+        if !crate::local::is_local(&video_id) && self.is_logged_in() && reports_plays() {
+            self.spawn_report_play(video_id, generation);
+        }
+    }
+
+    fn clear_staged(&self) {
+        let previous = self.staged.lock().unwrap().take();
+        if let Some((_, _, old)) = previous {
+            self.cancel_if_not_current(&old);
+        }
+    }
+
+    fn spawn_report_play(&self, id: String, generation: u64) {
+        let this = self.clone();
+        self.rt.spawn(async move {
+            // The player request needs the current signatureTimestamp, or YouTube
+            // leaves out the stats URL. Without a solver, try anyway as before.
+            let sts = match this.jsc.player(&this.http()).await {
+                Ok(p) => Some(p.sts),
+                Err(e) => {
+                    log::debug!("report play of {id} without signatureTimestamp: {e:#}");
+                    None
+                }
+            };
+            match ytm::report_play(&this.api, &id, sts).await {
+                Ok(w) => {
+                    log::debug!("reported play of {id}");
+                    this.report_watchtime(&id, generation, w).await;
+                }
+                Err(e) => log::warn!("couldn't report play of {id}: {e:#}"),
+            }
+        });
     }
 
     /// Report how much of play `generation` is heard, on the web player's schedule
@@ -3060,6 +3219,10 @@ impl Backend {
             if let Some((_, (stream, _))) = prefetched.take() {
                 stream.cancel();
             }
+            drop(prefetched);
+            self.audio.status.staged_gen.store(0, Ordering::Release);
+            self.audio.send(AudioCmd::ClearNext);
+            // The audio gate owns cancellation. Keep the record for a racing promotion.
         }
     }
 

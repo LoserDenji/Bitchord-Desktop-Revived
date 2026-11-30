@@ -164,6 +164,13 @@ impl Queue {
         !self.current().is_some_and(|t| self.hide_explicit && t.explicit)
     }
 
+    pub fn hold_at_end(&mut self, repeat_one: bool) {
+        if !repeat_one {
+            self.advance();
+        }
+        self.started();
+    }
+
     /// Back to the song before: false at the first.
     pub fn back(&mut self) -> bool {
         match self.index.filter(|&i| i > 0) {
@@ -386,6 +393,12 @@ impl Queue {
         {
             *i += 1;
         }
+    }
+
+    /// A radio reply can fill a sleeping or paused queue. Advance only for a stream
+    /// whose finish event already ran out of tracks; a pending finish handles itself.
+    pub fn extend_radio(&mut self, seed: &str, tracks: Vec<Track>, exhausted: bool) -> bool {
+        self.add_radio(seed, tracks) && exhausted && self.index.is_some() && !self.at_end()
     }
 
     /// Radio songs for `seed` join the end, without the seed or songs already queued.
@@ -632,6 +645,32 @@ mod tests {
         q.advance();
         assert!(q.restore(saved, |_| true).is_none());
         assert_eq!((ids(&q), q.index), (vec!["a", "y"], Some(1)));
+    }
+
+    #[test]
+    fn sleeping_at_an_outro_never_requests_playback_from_the_next_page() {
+        let mut q = queue(&["a", "b"], 0, Repeat::All);
+        q.hold_at_end(true);
+        assert_eq!(q.index, Some(0));
+        q.hold_at_end(false);
+        assert_eq!(q.index, Some(1));
+        q.fill = filling("PL", 1, false);
+        q.hold_at_end(false);
+        assert_eq!(q.index, Some(1));
+        let fill = q.fill_from("PL", 1, vec![track("c")], false, true).unwrap();
+        assert!(!fill.ran_out);
+        assert_eq!(q.index, Some(1));
+    }
+
+    #[test]
+    fn late_radio_fills_a_held_queue_without_starting_it() {
+        for exhausted in [true, false] {
+            let mut q = queue(&["seed"], 0, Repeat::Off);
+            assert_eq!(q.extend_radio("seed", vec![track("b")], exhausted), exhausted);
+            assert_eq!(q.index, Some(0));
+            assert!(q.advance()); // Next is still available after waking.
+            assert_eq!(q.current().unwrap().id, "b");
+        }
     }
 
     #[test]

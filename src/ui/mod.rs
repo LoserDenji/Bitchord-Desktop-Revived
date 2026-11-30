@@ -463,7 +463,6 @@ pub struct App {
     /// Last card sent to Discord, to send only real changes.
     discord_sent: Option<crate::discord::Card>,
     discord_updates: crate::discord::Updates,
-    discord_finished: Option<u64>,
     discord_edit: Option<(crate::discord::Prefs, std::time::Instant)>,
     discord_applied: Option<crate::discord::Prefs>,
     discord_artwork: crate::discord_artwork::Artwork,
@@ -631,6 +630,10 @@ pub struct App {
     // playback
     queue: Queue,
     generation: u64,
+    /// Monotonic counter for assigning play and staged-gapless generation numbers without collisions.
+    gen_counter: u64,
+    /// Next song staged into the audio engine ahead of the current track's end for gapless playback.
+    staged: Option<StagedNext>,
     buffering: bool,
     /// Unplayable songs skipped in a row; a run of them stops playback instead of
     /// racing through the queue.
@@ -827,6 +830,8 @@ pub struct App {
     time_left: bool,
     /// Skip the parts of music videos SponsorBlock marks as not music.
     sponsorblock: bool,
+    /// Play consecutive songs without a pause between them (Settings › Playback).
+    gapless: bool,
     /// Crossfade between songs, and over how many seconds.
     crossfade: bool,
     /// DJ-style handoff: the next song eases in under the last one (see `audio::Ramp`).
@@ -848,6 +853,12 @@ pub struct App {
     pending_mix: Option<MixFrom>,
     /// The song an Automix handoff came from, shown until the next one is louder.
     mix_from: Option<MixFrom>,
+    /// Last natural finish, for radio continuation and Discord presence.
+    finished_generation: Option<u64>,
+    /// This generation must not advance automatically after its sleep timer fires.
+    sleep_blocked_generation: Option<u64>,
+    /// The sleep timer, when it's set (not saved).
+    sleep: Option<Sleep>,
     /// SponsorBlock segments for a video, and when one was last skipped.
     segments: Option<(String, Vec<crate::sponsorblock::Segment>)>,
     segment_skipped: f64,
@@ -1198,7 +1209,8 @@ impl App {
             discord_enabled,
             discord_sent: None,
             discord_updates: Default::default(),
-            discord_finished: None,
+            finished_generation: None,
+            sleep_blocked_generation: None,
             discord_edit: None,
             discord_applied: None,
             discord_artwork: Default::default(),
@@ -1289,6 +1301,8 @@ impl App {
                 _ => Repeat::Off,
             }),
             generation: 0,
+            gen_counter: 0,
+            staged: None,
             buffering: false,
             skip_streak: 0,
             recoveries: 0,
@@ -1438,11 +1452,13 @@ impl App {
             disable_blur: get("disable_blur").is_some_and(|v| v == "1"),
             time_left: get("time_left").is_some_and(|v| v == "1"),
             sponsorblock: get("sponsorblock").is_some_and(|v| v == "1"),
+            gapless: get("gapless").is_none_or(|v| v == "1"),
             crossfade: get("crossfade").is_some_and(|v| v == "1"),
             automix: get("automix").is_some_and(|v| v == "1"),
             handoff: false,
             pending_mix: None,
             mix_from: None,
+            sleep: None,
             crossfade_secs: get("crossfade_secs").and_then(|v| v.parse().ok()).unwrap_or(5).clamp(1, CROSSFADE_MAX),
             eq_on: get("eq").is_some_and(|v| v == "1"),
             eq_gains: get("eq_gains").and_then(|v| parse_gains(&v)).unwrap_or_default(),
@@ -1613,6 +1629,7 @@ impl App {
         }
         app.rebuild_home_rows();
         app.audio.set_normalize(app.normalize);
+        app.set_gapless();
         app.set_crossfade();
         app.audio.set_pause_fade(app.pause_fade);
         app.set_eq();
@@ -2128,6 +2145,8 @@ impl eframe::App for App {
         self.clip_shown = false;
         self.sync_look();
         self.pump(ctx, now);
+        self.sync_sleep();
+        self.sync_staged();
         // A sorted playlist that loads again in a while, for its new order.
         if let Some(t) = self.sorting.values().filter_map(lists::SortWait::due).reduce(f64::min) {
             ctx.request_repaint_after(Duration::from_secs_f64((t - now).max(0.0)));
@@ -2709,6 +2728,7 @@ impl eframe::App for App {
         storage.set_string("source_priority", self.source_order.iter().map(|k| k.key()).collect::<Vec<_>>().join("\n"));
         storage.set_string("sponsorblock", b(self.sponsorblock));
         storage.set_string("time_left", b(self.time_left));
+        storage.set_string("gapless", b(self.gapless));
         storage.set_string("crossfade", b(self.crossfade));
         storage.set_string("automix", b(self.automix));
         storage.set_string("crossfade_secs", self.crossfade_secs.to_string());
@@ -2870,6 +2890,14 @@ struct AccountCache {
     playlists: Vec<Card>,
 }
 
+/// When the sleep timer pauses: at a moment (the audio thread pauses then, see
+/// `AudioCmd::SleepAt`), or once the song playing ends, holding the next one at its start.
+#[derive(Clone, Copy, PartialEq)]
+enum Sleep {
+    At(std::time::Instant),
+    SongEnd,
+}
+
 /// What's saved between launches so the player picks up where it left off.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Session {
@@ -2897,6 +2925,15 @@ struct PlayingAs {
     generation: u64,
     listed: String,
     song: Track,
+}
+
+/// The next track staged into the audio engine for gapless handoff behind `after`.
+struct StagedNext {
+    after: u64,
+    generation: u64,
+    repeat_one: bool,
+    want_song: bool,
+    track: Track,
 }
 
 
