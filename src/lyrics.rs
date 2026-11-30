@@ -11,6 +11,7 @@
 //!   LyricsPlus (community mirrors) and Genius (plain text fallback), plus the two
 //!   YouTube sources read straight off the playing video (its captions and its
 //!   Lyrics tab, see `ytm.rs`).
+//! - LRCLib directly, by the song's bare title, when the stream brought nothing from it.
 //!
 //! The API needs a JWT, obtained by exchanging a Cloudflare Turnstile token (see
 //! turnstile.rs). JWTs last 24 h and are cached on disk.
@@ -26,6 +27,7 @@ use serde_json::Value;
 const API: &str = "https://lyrics.api.dacubeking.com/";
 const UNISON_API: &str = "https://unison.betterlyrics.org/lyrics";
 const LRCRED_API: &str = "https://lrc.red/";
+const LRCLIB_SEARCH: &str = "https://lrclib.net/api/search";
 
 /// lrc.red's free API asks callers to identify themselves with a link.
 const LRCRED_UA: &str = concat!("BitChord/", env!("CARGO_PKG_VERSION"), " (+https://github.com/LoserDenji/Bitchord-Desktop-Revived)");
@@ -276,6 +278,9 @@ pub struct Query<'a> {
     pub artist: &'a str,
     pub album: Option<&'a str>,
     pub duration: Option<u32>,
+    /// The title and artist to match by name alone (LRCLib): see `ytm::lyrics_names`.
+    pub bare_song: &'a str,
+    pub main_artist: &'a str,
 }
 
 impl Client {
@@ -367,6 +372,14 @@ impl Client {
         sources.extend(paxsenix);
         sources.extend(lyricsplus);
         sources.extend(genius);
+        // The stream asks LRCLib by YouTube's own title, which misses "Song (Official
+        // Video)" and "Artist - Song"; and when the stream fails, LRCLib still answers.
+        if !sources.iter().any(|l| matches!(l.provider, Provider::LrclibSynced | Provider::LrclibPlain)) {
+            match self.fetch_lrclib(q).await {
+                Ok(s) => sources.extend(s),
+                Err(e) => log::info!("lrclib: {e:#}"),
+            }
+        }
         if sources.is_empty() {
             return Ok(std::sync::Arc::new(LyricsSet::default()));
         }
@@ -421,6 +434,27 @@ impl Client {
         }
         let v: Value = resp.error_for_status()?.json().await?;
         Ok(from_unison(&v["data"], q.duration.unwrap_or(0) as i32 * 1000))
+    }
+
+    /// LRCLib's best match by bare title and first artist: within 3 s of the song's length
+    /// (names alone could be a cover's), synced lyrics over plain, then the closest.
+    async fn fetch_lrclib(&self, q: &Query<'_>) -> anyhow::Result<Vec<Lyrics>> {
+        if q.bare_song.is_empty() || q.main_artist.is_empty() || q.duration.is_none_or(|d| d == 0) {
+            return Ok(vec![]);
+        }
+        let hits: Vec<Value> = self
+            .http
+            .get(LRCLIB_SEARCH)
+            .query(&[("track_name", q.bare_song), ("artist_name", q.main_artist)])
+            // LRCLib asks clients to say who they are.
+            .header(reqwest::header::USER_AGENT, concat!("BitChord/", env!("CARGO_PKG_VERSION"), " (+https://github.com/LoserDenji/Bitchord-Desktop-Revived)"))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(from_lrclib(&hits, q.duration.unwrap_or(0) as i32 * 1000))
     }
 
     /// lrc.red: find the track in its catalogue, then fetch its TTML (word or line timed).
@@ -1333,6 +1367,27 @@ pub fn from_stream(body: &str, q: &Query) -> Vec<Lyrics> {
             }
             _ => {}
         }
+    }
+    out
+}
+
+/// The best of LRCLib's search hits for a song `dur_ms` long.
+fn from_lrclib(hits: &[Value], dur_ms: i32) -> Vec<Lyrics> {
+    let off = |h: &Value| h["duration"].as_f64().map_or(i32::MAX, |d| ((d * 1000.0) as i32 - dur_ms).abs());
+    let text = |h: &Value, k: &str| h[k].as_str().filter(|t| !t.trim().is_empty()).map(str::to_owned);
+    let Some(best) = hits
+        .iter()
+        .filter(|h| h["instrumental"] != true && off(h) <= 3000)
+        .min_by_key(|h| (text(h, "syncedLyrics").is_none(), off(h)))
+    else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    if let Some(t) = text(best, "syncedLyrics") {
+        out.extend(Lyrics::new(Provider::LrclibSynced, parse_lrc(&t, dur_ms), None, lrc_songwriters(&t)));
+    }
+    if let Some(t) = text(best, "plainLyrics") {
+        out.extend(Lyrics::new(Provider::LrclibPlain, parse_plain(&t), None, vec![]));
     }
     out
 }
@@ -2383,6 +2438,22 @@ mod tests {
     }
 
     #[test]
+    fn lrclib_picks_the_closest_synced_hit() {
+        let hits: Vec<Value> = serde_json::from_value(serde_json::json!([
+            { "duration": 200.0, "plainLyrics": "far off" },
+            { "duration": 181.0, "plainLyrics": "plain only" },
+            { "duration": 182.5, "syncedLyrics": "[00:01.00]synced", "plainLyrics": "synced" },
+            { "duration": 180.0, "instrumental": true },
+        ]))
+        .unwrap();
+        let got = from_lrclib(&hits, 180_000);
+        assert_eq!(got.iter().map(|l| l.provider).collect::<Vec<_>>(), [Provider::LrclibSynced, Provider::LrclibPlain]);
+        assert_eq!(got[0].lines.iter().find(|l| !l.instrumental).unwrap().text, "synced");
+        // Nothing within 3 s: nothing, rather than another song's lyrics.
+        assert!(from_lrclib(&hits, 120_000).is_empty());
+    }
+
+    #[test]
     fn ttml_times() {
         assert_eq!(ttml_time("1:02.345"), 62345);
         assert_eq!(ttml_time("12.5s"), 12500);
@@ -2393,7 +2464,7 @@ mod tests {
     #[test]
     fn real_stream_parses_every_provider() {
         let Ok(body) = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/research/nandemonaiya.sse")) else { return };
-        let q = Query { video_id: "n89SKAymNfA", song: "Nandemonaiya - movie ver.", artist: "RADWIMPS", album: None, duration: Some(343) };
+        let q = Query { video_id: "n89SKAymNfA", song: "Nandemonaiya - movie ver.", artist: "RADWIMPS", album: None, duration: Some(343), bare_song: "", main_artist: "" };
         let got = from_stream(&body, &q);
         let keys: Vec<&str> = got.iter().map(|l| l.provider.key()).collect();
         assert!(keys.contains(&"bLyrics-richsynced"), "{keys:?}");

@@ -1964,6 +1964,7 @@ impl Backend {
 
     async fn lyrics_for(&self, t: &Track) -> std::sync::Arc<LyricsSet> {
         let artist = t.artist_line();
+        let (bare_song, main_artist) = crate::ytm::lyrics_names(t);
         // The playing video's own sources, alongside the outside ones: its captions
         // and its Lyrics tab, straight from YouTube (ForkChord's YouTubeLyrics.kt).
         // A replay's cached copy already carries them (they're folded in below), so
@@ -1979,6 +1980,8 @@ impl Backend {
                 Some(d) => Some(d),
                 None => self.stream_duration(&t.id).await,
             },
+            bare_song: &bare_song,
+            main_artist: &main_artist,
         };
         let (res, caps, tab) = if have_ytm {
             (self.lyrics.fetch(&query).await, Vec::new(), Vec::new())

@@ -657,6 +657,14 @@ fn without_guests(s: &str) -> &str {
     s
 }
 
+/// What to look a song's lyrics up by where only names match (LRCLib): its title without
+/// what marks a music video, a leading "Artist - " or a closing "(feat. …)", and its first
+/// artist.
+pub fn lyrics_names(t: &Track) -> (String, String) {
+    let title = without_artist(&song_title(&t.title), t);
+    (without_guests(&title).to_owned(), t.artists.first().map(|a| a.name.clone()).unwrap_or_default())
+}
+
 /// The album, and which of its rows are music videos rather than songs.
 fn parse_album(v: &Value, id: &str) -> Option<(Collection, Vec<usize>)> {
     let two = &v["contents"]["twoColumnBrowseResultsRenderer"];
@@ -3319,6 +3327,14 @@ mod tests {
         // Everyone on the video is on the song too.
         assert_eq!(sure_video(&song("Duet", &["Singer A"], 200), vec![video("Duet", &["Singer A", "Singer B"], 200)]), None);
         assert!(sure_video(&song("Duet", &["Singer A", "Singer B"], 200), vec![video("Duet", &["Singer A"], 200)]).is_some());
+    }
+
+    #[test]
+    fn lyrics_are_looked_up_by_the_bare_title_and_first_artist() {
+        let v = video("Dua Lipa - Levitating (feat. DaBaby) (Official Music Video)", &["Dua Lipa", "DaBaby"], 203);
+        assert_eq!(lyrics_names(&v), ("Levitating".to_owned(), "Dua Lipa".to_owned()));
+        // A song's own qualifiers stay: they're part of its name on LRCLib too.
+        assert_eq!(lyrics_names(&song("Together Forever (2022 Remaster)", &["Rick Astley"], 200)).0, "Together Forever (2022 Remaster)");
     }
 
     #[test]
