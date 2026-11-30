@@ -174,7 +174,7 @@ impl OpusSource {
                     let mut frames = n;
                     if is_last {
                         let tail = self.tail.lock().unwrap();
-                        let trim = discard_padding_frames(&tail.bytes, &packet.data);
+                        let trim = discard_padding_frames(&tail.bytes, self.track, &packet.data);
                         frames = frames.saturating_sub(trim);
                     }
                     self.buf.truncate(frames * ch);
@@ -260,9 +260,48 @@ fn ebml_vint(bytes: &[u8], keep_marker: bool) -> Option<(u64, usize)> {
     Some((val, len))
 }
 
+/// Isolate the last frame, including all three Matroska lacing modes.
+fn last_block_frame(flags: u8, payload: &[u8]) -> Option<&[u8]> {
+    let lace = (flags >> 1) & 3;
+    if lace == 0 { return Some(payload); }
+    let (&prior, mut data) = payload.split_first()?;
+    if prior == 0 { return None; }
+    let mut skip = 0usize;
+    match lace {
+        1 => for _ in 0..prior {
+            loop {
+                let (&size, rest) = data.split_first()?;
+                data = rest;
+                skip = skip.checked_add(size as usize)?;
+                if size != 255 { break; }
+            }
+        },
+        2 => {
+            let count = usize::from(prior) + 1;
+            if !data.len().is_multiple_of(count) { return None; }
+            skip = data.len() - data.len() / count;
+        }
+        3 => {
+            let mut previous = 0i64;
+            for i in 0..prior {
+                // All-ones is a valid lace integer, unlike an element size.
+                let n = data.first()?.leading_zeros() as usize + 1;
+                if n > 8 { return None; }
+                let bytes = data.get(..n)?;
+                let raw = bytes.iter().fold(0i64, |v, &b| (v << 8) | i64::from(b)) & ((1i64 << (7 * n)) - 1);
+                data = &data[n..];
+                previous = if i == 0 { raw } else { previous.checked_add(raw - ((1i64 << (7*n - 1)) - 1))? };
+                skip = skip.checked_add(usize::try_from(previous).ok()?)?;
+            }
+        }
+        _ => unreachable!(),
+    }
+    data.get(skip..)
+}
+
 /// Parses one Matroska `BlockGroup` body (`0xA0`); returns trailing 48 kHz frames to trim
 /// if its `Block` (`0xA1`) carries `last_packet`.
-fn parse_block_group(mut body: &[u8], last_packet: &[u8]) -> Option<usize> {
+fn parse_block_group(mut body: &[u8], track: u32, last_packet: &[u8]) -> Option<usize> {
     let (mut matched, mut discard_ns) = (false, None);
     while !body.is_empty() {
         let (id, id_len) = ebml_vint(body, true)?;
@@ -273,9 +312,10 @@ fn parse_block_group(mut body: &[u8], last_packet: &[u8]) -> Option<usize> {
         match id {
             0xA1 => {
                 // Block header: TrackNumber VINT (1..=4) + 2-byte timecode + 1-byte flags.
-                if let Some((_, tn)) = ebml_vint(data, false)
+                if let Some((number, tn)) = ebml_vint(data, false)
+                    && number == u64::from(track)
                     && tn <= 4
-                    && data.get(tn + 3..) == Some(last_packet)
+                    && last_block_frame(*data.get(tn + 2)?, data.get(tn + 3..)?) == Some(last_packet)
                 {
                     matched = true;
                 }
@@ -295,7 +335,7 @@ fn parse_block_group(mut body: &[u8], last_packet: &[u8]) -> Option<usize> {
 
 /// Extracts trailing 48 kHz frames to trim from the last Opus packet by locating its
 /// Matroska `BlockGroup` (`0xA0`) in `tail` and reading `DiscardPadding` (`0x75A2`, ns).
-fn discard_padding_frames(tail: &[u8], last_packet: &[u8]) -> usize {
+fn discard_padding_frames(tail: &[u8], track: u32, last_packet: &[u8]) -> usize {
     if last_packet.is_empty() {
         return 0;
     }
@@ -305,7 +345,7 @@ fn discard_padding_frames(tail: &[u8], last_packet: &[u8]) -> usize {
         }
         let Some((len, sz_len)) = ebml_vint(&tail[i + 1..], false) else { continue };
         let Some(body) = usize::try_from(len).ok().and_then(|l| tail.get(i + 1 + sz_len..i + 1 + sz_len + l)) else { continue };
-        if let Some(frames) = parse_block_group(body, last_packet) {
+        if let Some(frames) = parse_block_group(body, track, last_packet) {
             return frames;
         }
     }
@@ -320,6 +360,16 @@ mod tests {
     use rodio::Source;
 
     #[test]
+    fn laced_block_matches_only_its_complete_final_frame() {
+        use super::last_block_frame;
+        assert_eq!(last_block_frame(2, &[1, 3, 8, 8, 8, 9, 7]), Some(&[9, 7][..]));
+        assert_eq!(last_block_frame(4, &[1, 8, 8, 9, 7]), Some(&[9, 7][..]));
+        assert_eq!(last_block_frame(6, &[2, 0x82, 0xBE, 8, 8, 8, 9, 7]), Some(&[9, 7][..]));
+        assert_eq!(last_block_frame(2, &[1, 255]), None);
+        assert_eq!(last_block_frame(4, &[1, 8, 8, 9]), None);
+    }
+
+    #[test]
     fn discard_padding_parses_real_webm_block_groups() {
         // Real tail layout from YouTube's WebM Opus streams (DiscardPadding before Block).
         let pkt = [0xAAu8; 505];
@@ -329,7 +379,8 @@ mod tests {
         let len = bg.len();
         let mut stream = vec![0x00, 0x11, 0x22, 0xA0, (0x40 | (len >> 8)) as u8, (len & 0xFF) as u8];
         stream.extend_from_slice(&bg);
-        assert_eq!(discard_padding_frames(&stream, &pkt), 915);
+        assert_eq!(discard_padding_frames(&stream, 1, &pkt), 915);
+        assert_eq!(discard_padding_frames(&stream, 2, &pkt), 0);
 
         // 3-byte DiscardPadding (6,583,333 ns = 316 frames) after Block.
         let pkt2 = [0x55u8; 20];
@@ -338,18 +389,18 @@ mod tests {
         bg2.extend_from_slice(&[0x75, 0xA2, 0x83, 0x64, 0x74, 0x25]);
         let mut stream2 = vec![0xA0, 0x80 | bg2.len() as u8];
         stream2.extend_from_slice(&bg2);
-        assert_eq!(discard_padding_frames(&stream2, &pkt2), 316);
+        assert_eq!(discard_padding_frames(&stream2, 1, &pkt2), 316);
 
         // Negative DiscardPadding trims nothing.
         let mut bg3 = vec![0x75, 0xA2, 0x81, 0xF0, 0xA1, 0x80 | 24, 0x81, 0x00, 0x00, 0x00];
         bg3.extend_from_slice(&pkt2);
         let mut stream3 = vec![0xA0, 0x80 | bg3.len() as u8];
         stream3.extend_from_slice(&bg3);
-        assert_eq!(discard_padding_frames(&stream3, &pkt2), 0);
+        assert_eq!(discard_padding_frames(&stream3, 1, &pkt2), 0);
 
         // Unrelated packet bytes containing 0x75 0xA2 must not false-match.
         let fake = [0xA0, 0x88, 0x75, 0xA2, 0x83, 0x64, 0x74, 0x25, 0x00, 0x00];
-        assert_eq!(discard_padding_frames(&fake, &pkt2), 0);
+        assert_eq!(discard_padding_frames(&fake, 1, &pkt2), 0);
     }
 
     /// The first `left` samples of a source, keeping its spans as they are.

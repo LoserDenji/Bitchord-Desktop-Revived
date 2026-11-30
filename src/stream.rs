@@ -282,7 +282,7 @@ impl Shared {
     /// Wait up to `max_wait` for the first `HEAD_BLOCKS` (~320 KB / ~10 s at 256 kbps, or
     /// two HLS segments) to land in memory, so a staged gapless track doesn't stall the
     /// audio callback on the network right after handoff.
-    pub fn warm_head(&self, max_wait: Duration) {
+    pub fn warm_head(&self, max_wait: Duration) -> bool {
         let deadline = std::time::Instant::now() + max_wait;
         let mut inner = self.inner.lock().unwrap();
         let need = HEAD_BLOCKS.min(inner.blocks.len());
@@ -296,6 +296,7 @@ impl Shared {
                 break;
             }
         }
+        need > 0 && !inner.cancelled && inner.error.is_none() && inner.blocks[..need].iter().all(Option::is_some)
     }
 
     /// Too big to keep whole: blocks behind the reader get dropped as it goes, so a
@@ -866,6 +867,9 @@ impl StreamReader {
     /// Block `idx`, once it's here; an error if the download failed or stopped first.
     pub fn block_at(&mut self, idx: usize) -> io::Result<Bytes> {
         let mut inner = self.shared.inner.lock().unwrap();
+        if idx >= inner.blocks.len() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "block beyond end of stream"));
+        }
         inner.want = idx;
         if idx != self.block {
             self.block = idx;
@@ -1003,13 +1007,13 @@ pub struct Mp4Trim<S> {
 impl<S: rodio::Source> Mp4Trim<S> {
     fn new(inner: S, elst: Option<Mp4Elst>) -> Self {
         let (channels, rate) = (inner.channels().get() as usize, inner.sample_rate().get());
-        let scale = |v: u64, ts: u32| ((v as u128 * rate as u128 + ts as u128 / 2) / ts as u128) as usize;
+        let scale = |v: u64, ts: u32| usize::try_from((v as u128 * rate as u128 + ts as u128 / 2) / ts as u128).ok();
         let (lead_samples, total_samples) = match elst {
             Some(e) if e.media_timescale > 0 && e.movie_timescale > 0 => {
                 let lead = scale(e.media_time, e.media_timescale);
                 // Ignore non-gapless edit lists that skip deep into a track.
-                if lead <= rate as usize {
-                    let total = (e.segment_duration > 0).then(|| scale(e.segment_duration, e.movie_timescale) * channels);
+                if let Some(lead) = lead.filter(|v| *v <= rate as usize) {
+                    let total = (e.segment_duration > 0).then(|| scale(e.segment_duration, e.movie_timescale)?.checked_mul(channels)).flatten();
                     (lead * channels, total)
                 } else {
                     (0, None)
@@ -1117,11 +1121,14 @@ fn parse_mp4_elst(mut head: &[u8]) -> Option<Mp4Elst> {
         head = head.get(usize::try_from(size).ok()?..)?;
     };
     let movie_timescale = mp4_timescale(crate::video::find(moov, &["mvhd"])?)?;
-    crate::video::boxes(moov).filter(|(k, _)| *k == b"trak").find_map(|(_, trak)| {
-        let (segment_duration, media_time) = mp4_elst_entry(crate::video::find(trak, &["edts", "elst"])?)?;
-        let media_timescale = mp4_timescale(crate::video::find(trak, &["mdia", "mdhd"])?)?;
-        Some(Mp4Elst { movie_timescale, media_timescale, segment_duration, media_time })
-    })
+    let mut tracks = crate::video::boxes(moov).filter(|(k, trak)| {
+        *k == b"trak" && crate::video::find(trak, &["mdia", "hdlr"]).and_then(|h| h.get(8..12)) == Some(b"soun")
+    });
+    let (_, trak) = tracks.next()?;
+    if tracks.next().is_some() { return None; }
+    let (segment_duration, media_time) = mp4_elst_entry(crate::video::find(trak, &["edts", "elst"])?)?;
+    let media_timescale = mp4_timescale(crate::video::find(trak, &["mdia", "mdhd"])?)?;
+    Some(Mp4Elst { movie_timescale, media_timescale, segment_duration, media_time })
 }
 
 /// What the decoder is being fed, for stats for nerds: the codec, the rate and channels
@@ -1366,10 +1373,18 @@ mod tests {
         elst[12..16].copy_from_slice(&16u32.to_be_bytes()); // media_time = 16 frames
         elst[16..18].copy_from_slice(&1i16.to_be_bytes()); // media_rate = 1.0
         let edts = box_bytes(b"edts", &box_bytes(b"elst", &elst));
-        let mdia = box_bytes(b"mdia", &box_bytes(b"mdhd", &mdhd));
+        let mut media = box_bytes(b"mdhd", &mdhd);
+        media.extend(box_bytes(b"hdlr", b"\0\0\0\0\0\0\0\0soun"));
+        let mdia = box_bytes(b"mdia", &media);
         let mut trak_body = edts;
         trak_body.extend_from_slice(&mdia);
         let mut moov_body = box_bytes(b"mvhd", &mvhd);
+        let mut video = trak_body.clone();
+        let handler = video.windows(4).position(|kind| kind == b"soun").unwrap();
+        video[handler..handler + 4].copy_from_slice(b"vide");
+        let edit = video.windows(4).position(|kind| kind == b"elst").unwrap();
+        video[edit + 16..edit + 20].copy_from_slice(&42u32.to_be_bytes());
+        moov_body.extend(box_bytes(b"trak", &video));
         moov_body.extend_from_slice(&box_bytes(b"trak", &trak_body));
         let mut mp4 = box_bytes(b"ftyp", b"dash\0\0\0\0");
         mp4.extend_from_slice(&box_bytes(b"moov", &moov_body));
@@ -1378,6 +1393,9 @@ mod tests {
         assert_eq!(parsed, super::Mp4Elst { movie_timescale: 44_100, media_timescale: 44_100, segment_duration: 100, media_time: 16 });
 
         // Large embedded cover art in `udta` pushing `moov` past the 64 KB first block still parses.
+        let mut ambiguous = moov_body.clone();
+        ambiguous.extend(box_bytes(b"trak", &trak_body));
+        assert_eq!(super::parse_mp4_elst(&box_bytes(b"moov", &ambiguous)), None);
         let mut big_moov_body = moov_body;
         big_moov_body.extend_from_slice(&box_bytes(b"udta", &vec![0u8; 80_000]));
         let mut big_mp4 = box_bytes(b"ftyp", b"dash\0\0\0\0");
