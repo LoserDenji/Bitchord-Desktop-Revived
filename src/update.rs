@@ -404,10 +404,12 @@ impl Updater {
             log::info!("update: {version} is out");
             return Ok(State::Available { version, url: url.to_owned() });
         }
+        let sum = asset_sha256(asset)
+            .ok_or_else(|| anyhow::anyhow!("release {tag} gives no supported SHA-256 for {want}"))?;
         let size = asset["size"].as_u64().unwrap_or(0);
         std::fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(&want);
-        if asset_sha256(asset).is_none() || std::fs::metadata(&path).map(|m| m.len()).ok() != Some(size) || size == 0 {
+        if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(size) || size == 0 {
             log::info!("update: downloading {version} ({size} bytes)");
             self.set(State::Downloading { version: version.clone(), percent: 0 });
             let mut resp = http.get(url).send().await?.error_for_status()?;
@@ -434,15 +436,10 @@ impl Updater {
         }
         // Against the hash GitHub's API gives for the asset, a download kept from an
         // earlier check too: the right size doesn't say the file is the release's.
-        match asset_sha256(asset) {
-            Some(sum) => {
-                let got = file_sha256(&path)?;
-                if got != sum {
-                    let _ = std::fs::remove_file(&path);
-                    anyhow::bail!("{want}'s SHA-256 is {got}, not {sum}");
-                }
-            }
-            None => log::warn!("update: release {tag} gives no SHA-256 for {want}, so it isn't checked"),
+        let got = file_sha256(&path)?;
+        if got != sum {
+            let _ = std::fs::remove_file(&path);
+            anyhow::bail!("{want}'s SHA-256 is {got}, not {sum}");
         }
         // Old downloads are no longer needed.
         if let Ok(rd) = std::fs::read_dir(&self.dir) {

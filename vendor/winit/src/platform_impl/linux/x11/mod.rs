@@ -305,11 +305,11 @@ impl<T: 'static> EventLoop<T> {
                 waker: waker.clone(),
             },
             device_events: Default::default(),
-            focused: Cell::new(true),
+            focused: Cell::new(false),
         };
 
         // Set initial device event filter.
-        window_target.update_listen_device_events(true);
+        window_target.update_listen_device_events(false);
 
         let root_window_target =
             RootAEL { p: PlatformActiveEventLoop::X(window_target), _marker: PhantomData };

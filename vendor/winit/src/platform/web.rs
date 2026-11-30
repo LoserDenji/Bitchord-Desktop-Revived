@@ -120,8 +120,8 @@ pub trait WindowAttributesExtWebSys {
     /// Enabled by default.
     fn with_prevent_default(self, prevent_default: bool) -> Self;
 
-    /// Whether the canvas should be focusable using the tab key. This is necessary to capture
-    /// canvas keyboard events.
+    /// Whether the canvas can receive focus using the tab key. The canvas can still be
+    /// focused programmatically when this is disabled.
     ///
     /// Enabled by default.
     fn with_focusable(self, focusable: bool) -> Self;

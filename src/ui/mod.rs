@@ -855,6 +855,8 @@ pub struct App {
     mix_from: Option<MixFrom>,
     /// Last natural finish, for radio continuation and Discord presence.
     finished_generation: Option<u64>,
+    /// Late radio replies must not resume this generation after its sleep timer fires.
+    sleep_blocked_radio_generation: Option<u64>,
     /// The sleep timer, when it's set (not saved).
     sleep: Option<Sleep>,
     /// SponsorBlock segments for a video, and when one was last skipped.
@@ -1208,6 +1210,7 @@ impl App {
             discord_sent: None,
             discord_updates: Default::default(),
             finished_generation: None,
+            sleep_blocked_radio_generation: None,
             discord_edit: None,
             discord_applied: None,
             discord_artwork: Default::default(),

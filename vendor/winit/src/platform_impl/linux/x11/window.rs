@@ -54,6 +54,7 @@ pub struct SharedState {
     pub restore_position: Option<(i32, i32)>,
     // Used to restore video mode after exiting fullscreen
     pub desktop_video_mode: Option<(randr::Crtc, randr::Mode)>,
+    pending_mode_restore: Option<(randr::Crtc, randr::Mode)>,
     pub frame_extents: Option<util::FrameExtentsHeuristic>,
     pub min_inner_size: Option<Size>,
     pub max_inner_size: Option<Size>,
@@ -94,6 +95,7 @@ impl SharedState {
             desired_fullscreen: None,
             restore_position: None,
             desktop_video_mode: None,
+            pending_mode_restore: None,
             frame_extents: None,
             min_inner_size: None,
             max_inner_size: None,
@@ -716,6 +718,16 @@ impl UnownedWindow {
             Visibility::Yes => (),
         }
 
+        // Recover the desktop mode before querying a new target, which might be
+        // the display whose rollback failed last time.
+        if let Some((id, mode)) = shared_state_lock.pending_mode_restore {
+            match self.xconn.set_crtc_config(id, mode) {
+                Ok(()) => shared_state_lock.pending_mode_restore = None,
+                Err(err) if fullscreen.is_some() => return Err(err),
+                Err(err) => tracing::warn!("Failed to restore second display: {err}"),
+            }
+        }
+
         let old_fullscreen = shared_state_lock.fullscreen.clone();
         if old_fullscreen == fullscreen {
             return Ok(None);
@@ -743,6 +755,7 @@ impl UnownedWindow {
                 if let Err(err) = self.xconn.set_crtc_config(id, mode) {
                     if let Some((new, restore)) = new_desktop {
                         if let Err(rollback) = self.xconn.set_crtc_config(new, restore) {
+                            shared_state_lock.pending_mode_restore = Some((new, restore));
                             tracing::warn!("Failed to restore second display: {rollback}");
                         }
                     }
@@ -1376,11 +1389,19 @@ impl UnownedWindow {
         height: u32,
         shared_state: &SharedState,
     ) -> (u32, u32) {
-        let scale_factor = new_scale_factor / old_scale_factor;
+        let ratio = new_scale_factor / old_scale_factor;
+        let new_width = (width as f64 * ratio).round() as u32;
+        let new_height = (height as f64 * ratio).round() as u32;
+
         self.update_normal_hints(|normal_hints| {
-            let dpi_adjuster = |size: Size| -> (i32, i32) { cast_size_to_hint(size, scale_factor) };
-            let max_size = shared_state.max_inner_size.map(dpi_adjuster);
-            let min_size = shared_state.min_inner_size.map(dpi_adjuster);
+            let dpi_adjuster = |size: Size| cast_size_to_hint(size, new_scale_factor);
+            let (min_size, max_size) =
+                if shared_state.is_resizable || util::wm_name_is_one_of(&["Xfwm4"]) {
+                    (shared_state.min_inner_size.map(dpi_adjuster), shared_state.max_inner_size.map(dpi_adjuster))
+                } else {
+                    let fixed_size = Some(cast_physical_size_to_hint(PhysicalSize::new(new_width, new_height)));
+                    (fixed_size, fixed_size)
+                };
             let resize_increments = shared_state.resize_increments.map(dpi_adjuster);
             let base_size = shared_state.base_size.map(dpi_adjuster);
 
@@ -1390,9 +1411,6 @@ impl UnownedWindow {
             normal_hints.base_size = base_size;
         })
         .expect("Failed to update normal hints");
-
-        let new_width = (width as f64 * scale_factor).round() as u32;
-        let new_height = (height as f64 * scale_factor).round() as u32;
 
         (new_width, new_height)
     }

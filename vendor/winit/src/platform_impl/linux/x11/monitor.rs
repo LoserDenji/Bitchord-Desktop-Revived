@@ -255,9 +255,10 @@ impl XConnection {
             }
 
             let is_primary = crtc.outputs.contains(&primary);
-            has_primary |= is_primary;
-            let monitor = MonitorHandle::new(self, &resources, *crtc_id, crtc, is_primary);
-            available_monitors.extend(monitor);
+            if let Some(monitor) = MonitorHandle::new(self, &resources, *crtc_id, crtc, is_primary) {
+                available_monitors.push(monitor);
+                has_primary |= is_primary;
+            }
         }
 
         // If we don't have a primary monitor, just pick one ourselves!

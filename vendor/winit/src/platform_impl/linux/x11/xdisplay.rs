@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
@@ -54,6 +54,7 @@ pub struct XConnection {
 
     /// Atom for the XSettings screen.
     xsettings_screen: Option<xproto::Atom>,
+    watched_settings_owners: Mutex<HashSet<xproto::Window>>,
 
     pub latest_error: Mutex<Option<XError>>,
     pub cursor_cache: Mutex<HashMap<Option<CursorIcon>, ffi::Cursor>>,
@@ -124,7 +125,7 @@ impl XConnection {
             .reply()
             .map_err(|e| XNotSupported::XcbConversionError(Arc::new(e)))?;
 
-        Ok(XConnection {
+        let connection = XConnection {
             xlib,
             xcursor,
             xinput2,
@@ -139,7 +140,10 @@ impl XConnection {
             cursor_cache: Default::default(),
             randr_version: (randr_version.major_version, randr_version.minor_version),
             xsettings_screen,
-        })
+            watched_settings_owners: Mutex::default(),
+        };
+        connection.watch_settings_owner();
+        Ok(connection)
     }
 
     fn new_xsettings_screen(xcb: &XCBConnection, default_screen: usize) -> Option<xproto::Atom> {
@@ -156,21 +160,28 @@ impl XConnection {
         let mask = xcb.get_window_attributes(root).ok()?.reply().ok()?.your_event_mask;
         xcb.change_window_attributes(root, &xproto::ChangeWindowAttributesAux::new()
             .event_mask(mask | xproto::EventMask::STRUCTURE_NOTIFY)).ok()?.check().ok()?;
-        Self::watch_settings_owner(xcb, xsettings_screen);
         Some(xsettings_screen)
     }
 
-    pub(super) fn watch_settings_owner(xcb: &XCBConnection, selection: xproto::Atom) {
+    pub(super) fn watch_settings_owner(&self) {
         let watch = || {
+            let selection = self.xsettings_screen?;
+            let xcb = self.xcb_connection();
             let owner = xcb.get_selection_owner(selection).ok()?.reply().ok()?.owner;
             if owner != x11rb::NONE {
                 let mask = xcb.get_window_attributes(owner).ok()?.reply().ok()?.your_event_mask;
                 xcb.change_window_attributes(owner, &xproto::ChangeWindowAttributesAux::new()
-                    .event_mask(mask | xproto::EventMask::PROPERTY_CHANGE)).ok()?.check().ok()?;
+                    .event_mask(mask | xproto::EventMask::PROPERTY_CHANGE | xproto::EventMask::STRUCTURE_NOTIFY))
+                    .ok()?.check().ok()?;
+                self.watched_settings_owners.lock().unwrap().insert(owner);
             }
             Some(())
         };
         let _ = watch();
+    }
+
+    pub(super) fn forget_settings_owner(&self, window: xproto::Window) -> bool {
+        self.watched_settings_owners.lock().unwrap().remove(&window)
     }
 
     /// Checks whether an error has been triggered by the previous function calls.

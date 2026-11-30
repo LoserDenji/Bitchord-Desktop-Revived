@@ -558,12 +558,12 @@ impl ActiveEventLoop {
                     canvas.set_current_size(new_size);
                     if canvas.old_size() != new_size {
                         canvas.set_old_size(new_size);
+                        canvas.request_animation_frame();
                         drop(canvas);
                         runner.send_event(Event::WindowEvent {
                             window_id: RootWindowId(id),
                             event: WindowEvent::Resized(new_size),
                         });
-                        handle.borrow().request_animation_frame();
                     }
                 }
             },

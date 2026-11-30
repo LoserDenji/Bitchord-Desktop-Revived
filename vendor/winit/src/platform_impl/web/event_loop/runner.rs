@@ -46,6 +46,7 @@ pub struct Execution {
     wait_until_strategy: Cell<WaitUntilStrategy>,
     exit: Cell<bool>,
     runner: RefCell<RunnerEnum>,
+    iteration_in_progress: Cell<bool>,
     suspended: Cell<bool>,
     event_loop_recreation: Cell<bool>,
     events: RefCell<VecDeque<EventWrapper>>,
@@ -53,7 +54,7 @@ pub struct Execution {
     window: web_sys::Window,
     document: Document,
     #[allow(clippy::type_complexity)]
-    all_canvases: RefCell<Vec<(WindowId, Weak<RefCell<backend::Canvas>>, DispatchRunner<Inner>)>>,
+    all_canvases: RefCell<Vec<(WindowId, Weak<RefCell<backend::Canvas>>, Rc<DispatchRunner<Inner>>)>>,
     redraw_pending: RefCell<HashSet<WindowId>>,
     destroy_pending: RefCell<VecDeque<WindowId>>,
     page_transition_event_handle: RefCell<Option<backend::PageTransitionEventHandle>>,
@@ -153,6 +154,7 @@ impl Shared {
                 wait_until_strategy: Cell::new(WaitUntilStrategy::default()),
                 exit: Cell::new(false),
                 runner: RefCell::new(RunnerEnum::Pending),
+                iteration_in_progress: Cell::new(false),
                 suspended: Cell::new(false),
                 event_loop_recreation: Cell::new(false),
                 events: RefCell::new(VecDeque::new()),
@@ -193,7 +195,7 @@ impl Shared {
         canvas: Weak<RefCell<backend::Canvas>>,
         runner: DispatchRunner<Inner>,
     ) {
-        self.0.all_canvases.borrow_mut().push((id, canvas, runner));
+        self.0.all_canvases.borrow_mut().push((id, canvas, Rc::new(runner)));
     }
 
     pub fn notify_destroy_window(&self, id: WindowId) {
@@ -399,6 +401,11 @@ impl Shared {
                             let intersects = canvas.borrow().is_intersecting;
                             if let (false, Some(true) | None) | (true, Some(true)) = (is_visible, intersects)
                             {
+                                let registered = runner.0.all_canvases.borrow().iter()
+                                    .any(|(registered_id, ..)| *registered_id == id);
+                                if !registered || runner.0.destroy_pending.borrow().contains(&id) {
+                                    continue;
+                                }
                                 runner.send_event(Event::WindowEvent {
                                     window_id: id,
                                     event: WindowEvent::Occluded(!is_visible),
@@ -501,7 +508,7 @@ impl Shared {
             return;
         }
         // If we can run the event processing right now, or need to queue this and wait for later
-        let mut process_immediately = true;
+        let mut process_immediately = !self.0.iteration_in_progress.get();
         match self.0.runner.try_borrow().as_ref().map(Deref::deref) {
             Ok(RunnerEnum::Running(ref runner)) => {
                 // If we're currently polling, queue this and wait for the poll() method to be
@@ -553,7 +560,16 @@ impl Shared {
     fn process_destroy_pending_windows(&self) {
         loop {
             let Some(id) = self.0.destroy_pending.borrow_mut().pop_front() else { break };
-            self.0.all_canvases.borrow_mut().retain(|&(item_id, ..)| item_id != id);
+            let removed = {
+                let mut canvases = self.0.all_canvases.borrow_mut();
+                canvases.iter().position(|&(item_id, ..)| item_id == id)
+                    .map(|index| canvases.remove(index))
+            };
+            if let Some((_, canvas, _runner)) = removed {
+                if let Some(canvas) = canvas.upgrade() {
+                    canvas.borrow_mut().remove_listeners();
+                }
+            }
             self.handle_event(Event::WindowEvent {
                 window_id: id,
                 event: crate::event::WindowEvent::Destroyed,
@@ -567,6 +583,7 @@ impl Shared {
     //
     // This will also process any events that have been queued or that are queued during processing
     fn run_until_cleared<E: Into<EventWrapper>>(&self, events: impl Iterator<Item = E>) {
+        self.0.iteration_in_progress.set(true);
         for event in events {
             self.handle_event(event.into());
         }
@@ -588,7 +605,18 @@ impl Shared {
         // event should be emitted
         if self.is_closed() {
             self.handle_loop_destroyed();
+        } else if self.control_flow() != ControlFlow::Poll && !self.0.destroy_pending.borrow().is_empty() {
+            // A redraw or AboutToWait callback can drop a window after the destruction pass.
+            let shared = Rc::downgrade(&self.0);
+            self.window().queue_microtask(&Closure::once_into_js(move || {
+                if let Some(shared) = shared.upgrade() {
+                    if !shared.destroy_pending.borrow().is_empty() {
+                        Shared(shared).send_events::<EventWrapper>(iter::empty());
+                    }
+                }
+            }).unchecked_into());
         }
+        self.0.iteration_in_progress.set(false);
     }
 
     fn handle_unload(&self) {
@@ -626,10 +654,10 @@ impl Shared {
             if !is_closed && self.0.runner.borrow().maybe_runner().is_some() {
                 // Pre-fetch window commands to avoid having to wait until the next event loop cycle
                 // and potentially block other threads in the meantime.
-                for (_, window, runner) in self.0.all_canvases.borrow().iter() {
-                    if let Some(window) = window.upgrade() {
+                let canvases = self.0.all_canvases.borrow().clone();
+                for (_, window, runner) in canvases {
+                    if let Some(_window) = window.upgrade() {
                         runner.run();
-                        drop(window)
                     }
                 }
 

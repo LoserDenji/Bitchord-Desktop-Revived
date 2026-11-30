@@ -2,8 +2,10 @@
 //! reads the container and `rusty-opus` (pure Rust) decodes the packets. rodio's own
 //! decoder only knows Symphonia's codecs, and Symphonia has no Opus.
 
+use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
 use std::num::NonZero;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -58,6 +60,7 @@ struct Media {
     len: u64,
     pos: u64,
     tail: Arc<Mutex<Tail>>,
+    reading_tail: Arc<AtomicBool>,
 }
 
 impl Read for Media {
@@ -68,6 +71,7 @@ impl Read for Media {
             self.pos += n as u64;
             if self.pos > self.len.saturating_sub(TAIL_BYTES as u64) {
                 self.tail.lock().unwrap().record(start, &buf[..n]);
+                self.reading_tail.store(true, Ordering::Relaxed);
             }
         }
         Ok(n)
@@ -78,6 +82,7 @@ impl Seek for Media {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         let p = self.reader.seek(pos)?;
         self.pos = p;
+        self.reading_tail.store(p >= self.len.saturating_sub(TAIL_BYTES as u64), Ordering::Relaxed);
         Ok(p)
     }
 }
@@ -103,10 +108,12 @@ pub struct OpusSource {
     /// Samples (interleaved) still to drop: the encoder's pre-skip, or the preroll before a seek target.
     skip: usize,
     duration: Option<Duration>,
-    /// One-packet lookahead so we recognize the final packet and trim its `DiscardPadding`.
-    pending: Option<Packet>,
+    /// Look ahead far enough near EOF to keep all the final Block's laces together.
+    pending: VecDeque<Packet>,
+    final_block: Option<(usize, usize)>,
     eof: bool,
     tail: Arc<Mutex<Tail>>,
+    reading_tail: Arc<AtomicBool>,
 }
 
 impl OpusSource {
@@ -114,7 +121,11 @@ impl OpusSource {
     /// it opens after the first block whether or not it'll be seeked.
     pub fn new(reader: StreamReader, len: u64, duration_ms: u64) -> anyhow::Result<Self> {
         let tail = Arc::new(Mutex::new(Tail::new(len)));
-        let mss = MediaSourceStream::new(Box::new(Media { reader, len, pos: 0, tail: tail.clone() }), Default::default());
+        let reading_tail = Arc::new(AtomicBool::new(false));
+        let mss = MediaSourceStream::new(
+            Box::new(Media { reader, len, pos: 0, tail: tail.clone(), reading_tail: reading_tail.clone() }),
+            Default::default(),
+        );
         let format = MkvReader::try_new(mss, &FormatOptions::default())?;
         let track = format.tracks().iter().find(|t| t.codec_params.codec == CODEC_TYPE_OPUS).ok_or_else(|| anyhow::anyhow!("no Opus track"))?;
         // OpusHead (RFC 7845 §5.1): channel count at byte 9, pre-skip at 10-11.
@@ -133,9 +144,11 @@ impl OpusSource {
             pos: 0,
             skip: pre_skip * channels as usize,
             duration: (duration_ms > 0).then(|| Duration::from_millis(duration_ms)),
-            pending: None,
+            pending: VecDeque::new(),
+            final_block: None,
             eof: false,
             tail,
+            reading_tail,
         })
     }
 
@@ -155,38 +168,61 @@ impl OpusSource {
         }
     }
 
-    /// Decode the next packet into `buf`; false at the end (or when the download failed).
+    fn fill_pending(&mut self) {
+        // Symphonia reads the entire BlockGroup before emitting its first lace. If
+        // that group is in the captured tail, we can hold at most 256 laces plus
+        // one lookahead packet to recognize EOF, without delaying earlier audio.
+        while !self.eof {
+            let limit = if self.reading_tail.load(Ordering::Relaxed) { 257 } else { 2 };
+            if self.pending.len() >= limit {
+                break;
+            }
+            if let Some(packet) = self.next_track_packet() {
+                self.pending.push_back(packet);
+            } else if let Some(last) = self.pending.back() {
+                let tail = self.tail.lock().unwrap();
+                self.final_block = discard_padding(&tail.bytes, self.track, &last.data);
+            }
+        }
+    }
+
+    /// Decode the next span into `buf`; false at the end (or when the download failed).
     fn refill(&mut self) -> bool {
+        let ch = self.channels as usize;
         loop {
-            let packet = match self.pending.take() {
-                Some(p) => p,
-                None => match self.next_track_packet() {
-                    Some(p) => p,
-                    None => return false,
-                },
+            self.fill_pending();
+            self.buf.clear();
+            self.pos = 0;
+            if self.pending.is_empty() {
+                return false;
+            }
+
+            let (packets, trim) = match self.final_block {
+                // A seek can leave only the last few laces of this Block to decode.
+                Some((packets, trim)) if packets >= self.pending.len() => {
+                    self.final_block = None;
+                    (self.pending.len(), trim)
+                }
+                _ => (1, 0),
             };
-            self.pending = self.next_track_packet();
-            let is_last = self.pending.is_none();
-            let ch = self.channels as usize;
-            self.buf.resize(MAX_FRAME * ch, 0.0);
-            match self.decoder.decode(&packet.data, MAX_FRAME, &mut self.buf) {
-                Ok(n) => {
-                    let mut frames = n;
-                    if is_last {
-                        let tail = self.tail.lock().unwrap();
-                        let trim = discard_padding_frames(&tail.bytes, self.track, &packet.data);
-                        frames = frames.saturating_sub(trim);
-                    }
-                    self.buf.truncate(frames * ch);
-                    let drop = self.skip.min(self.buf.len());
-                    self.skip -= drop;
-                    self.pos = drop;
-                    if self.pos < self.buf.len() {
-                        return true;
+            for packet in self.pending.drain(..packets) {
+                let start = self.buf.len();
+                self.buf.resize(start + MAX_FRAME * ch, 0.0);
+                match self.decoder.decode(&packet.data, MAX_FRAME, &mut self.buf[start..]) {
+                    Ok(frames) => self.buf.truncate(start + frames * ch),
+                    // A damaged packet: skip it rather than end the song.
+                    Err(e) => {
+                        self.buf.truncate(start);
+                        log::debug!("opus: {e:?}");
                     }
                 }
-                // A damaged packet: skip it rather than end the song.
-                Err(e) => log::debug!("opus: {e:?}"),
+            }
+            self.buf.truncate(self.buf.len().saturating_sub(trim.saturating_mul(ch)));
+            let drop = self.skip.min(self.buf.len());
+            self.skip -= drop;
+            self.pos = drop;
+            if self.pos < self.buf.len() {
+                return true;
             }
         }
     }
@@ -205,7 +241,7 @@ impl Iterator for OpusSource {
 }
 
 impl rodio::Source for OpusSource {
-    /// A span per decoded packet, as rodio's own decoders do. Without an end (`None`),
+    /// Report decoded spans, as rodio's own decoders do. Without an end (`None`),
     /// the resampler after a player's queue keeps 48 kHz for the songs queued after
     /// this one, and a 44.1 kHz song then plays 9 % fast.
     fn current_span_len(&self) -> Option<usize> {
@@ -236,7 +272,8 @@ impl rodio::Source for OpusSource {
         }
         self.buf.clear();
         self.pos = 0;
-        self.pending = None;
+        self.pending.clear();
+        self.final_block = None;
         self.eof = false;
         self.skip = (ahead * RATE as f64) as usize * self.channels as usize;
         Ok(())
@@ -299,10 +336,10 @@ fn last_block_frame(flags: u8, payload: &[u8]) -> Option<&[u8]> {
     data.get(skip..)
 }
 
-/// Parses one Matroska `BlockGroup` body (`0xA0`); returns trailing 48 kHz frames to trim
-/// if its `Block` (`0xA1`) carries `last_packet`.
-fn parse_block_group(mut body: &[u8], track: u32, last_packet: &[u8]) -> Option<usize> {
-    let (mut matched, mut discard_ns) = (false, None);
+/// Parses a Matroska `BlockGroup` body for the packet count and trailing 48 kHz frames
+/// to trim if its `Block` (`0xA1`) ends in `last_packet`.
+fn parse_block_group(mut body: &[u8], track: u32, last_packet: &[u8]) -> Option<(usize, usize)> {
+    let (mut packets, mut discard_ns) = (None, None);
     while !body.is_empty() {
         let (id, id_len) = ebml_vint(body, true)?;
         let (len, sz_len) = ebml_vint(&body[id_len..], false)?;
@@ -317,7 +354,8 @@ fn parse_block_group(mut body: &[u8], track: u32, last_packet: &[u8]) -> Option<
                     && tn <= 4
                     && last_block_frame(*data.get(tn + 2)?, data.get(tn + 3..)?) == Some(last_packet)
                 {
-                    matched = true;
+                    let flags = data[tn + 2];
+                    packets = Some(if flags & 6 == 0 { 1 } else { usize::from(data[tn + 3]) + 1 });
                 }
             }
             0x75A2 if !data.is_empty() && data.len() <= 8 => {
@@ -327,17 +365,18 @@ fn parse_block_group(mut body: &[u8], track: u32, last_packet: &[u8]) -> Option<
             _ => {}
         }
     }
-    matched.then(|| match discard_ns {
+    let frames = match discard_ns {
         Some(ns) if ns > 0 => ((ns as u128 * RATE as u128 + 500_000_000) / 1_000_000_000) as usize,
         _ => 0,
-    })
+    };
+    Some((packets?, frames))
 }
 
-/// Extracts trailing 48 kHz frames to trim from the last Opus packet by locating its
-/// Matroska `BlockGroup` (`0xA0`) in `tail` and reading `DiscardPadding` (`0x75A2`, ns).
-fn discard_padding_frames(tail: &[u8], track: u32, last_packet: &[u8]) -> usize {
+/// Extracts the packet count and trailing 48 kHz frames to trim from the final
+/// Matroska `BlockGroup` by locating it in the recorded tail.
+fn discard_padding(tail: &[u8], track: u32, last_packet: &[u8]) -> Option<(usize, usize)> {
     if last_packet.is_empty() {
-        return 0;
+        return None;
     }
     for i in (0..tail.len()).rev() {
         if tail[i] != 0xA0 {
@@ -345,16 +384,20 @@ fn discard_padding_frames(tail: &[u8], track: u32, last_packet: &[u8]) -> usize 
         }
         let Some((len, sz_len)) = ebml_vint(&tail[i + 1..], false) else { continue };
         let Some(body) = usize::try_from(len).ok().and_then(|l| tail.get(i + 1 + sz_len..i + 1 + sz_len + l)) else { continue };
-        if let Some(frames) = parse_block_group(body, track, last_packet) {
-            return frames;
+        if let Some(padding) = parse_block_group(body, track, last_packet) {
+            return Some(padding);
         }
     }
-    0
+    None
 }
 
 #[cfg(test)]
 mod tests {
-    use super::discard_padding_frames;
+    use super::discard_padding;
+
+    fn discard_padding_frames(tail: &[u8], track: u32, packet: &[u8]) -> usize {
+        discard_padding(tail, track, packet).map_or(0, |(_, frames)| frames)
+    }
     use std::time::{Duration, Instant};
 
     use rodio::Source;
@@ -401,6 +444,47 @@ mod tests {
         // Unrelated packet bytes containing 0x75 0xA2 must not false-match.
         let fake = [0xA0, 0x88, 0x75, 0xA2, 0x83, 0x64, 0x74, 0x25, 0x00, 0x00];
         assert_eq!(discard_padding_frames(&fake, 1, &pkt2), 0);
+    }
+
+    #[test]
+    fn discard_padding_trims_across_final_block_laces() {
+        fn element(id: &[u8], data: &[u8]) -> Vec<u8> {
+            assert!(data.len() < 127);
+            [id, &[0x80 | data.len() as u8], data].concat()
+        }
+
+        let ebml = element(&[0x1A, 0x45, 0xDF, 0xA3], &element(&[0x42, 0x82], b"webm"));
+        let timestamp_scale = element(&[0x2A, 0xD7, 0xB1], &[0x0F, 0x42, 0x40]);
+        let info = element(&[0x15, 0x49, 0xA9, 0x66], &timestamp_scale);
+        let audio = [
+            element(&[0xB5], &48_000f32.to_be_bytes()),
+            element(&[0x9F], &[2]),
+        ].concat();
+        let track = [
+            element(&[0xD7], &[1]),
+            element(&[0x73, 0xC5], &[1]),
+            element(&[0x83], &[2]),
+            element(&[0x86], b"A_OPUS"),
+            element(&[0xE1], &audio),
+        ].concat();
+        let tracks = element(&[0x16, 0x54, 0xAE, 0x6B], &element(&[0xAE], &track));
+        // A 20 ms Opus silence packet (960 frames), repeated in two fixed-size laces.
+        let silence = [0xF8, 0xFF, 0xFE];
+        let block = element(&[0xA1], &[&[0x81, 0, 20, 4, 1][..], &silence, &silence].concat());
+        let preceding = element(&[0xA3], &[&[0x81, 0, 0, 0x80][..], &silence].concat());
+
+        for (ns, expected) in [(5_000_000i32, 1680), (30_000_000, 480)] {
+            let padding = element(&[0x75, 0xA2], &ns.to_be_bytes());
+            let group = element(&[0xA0], &[&block[..], &padding].concat());
+            let cluster = element(&[0x1F, 0x43, 0xB6, 0x75], &[&[0xE7, 0x81, 0][..], &preceding, &group].concat());
+            let segment = element(&[0x18, 0x53, 0x80, 0x67], &[&info[..], &tracks, &cluster].concat());
+            let data = [&ebml[..], &segment].concat();
+            let len = data.len() as u64;
+            let shared = crate::stream::Shared::from_bytes_with_format(data, 60, None, crate::stream::Format::Opus, None);
+            let source = super::OpusSource::new(crate::stream::StreamReader::new(shared), len, 60).unwrap();
+            let channels = source.channels().get() as usize;
+            assert_eq!(source.count() / channels, 960 + expected);
+        }
     }
 
     /// The first `left` samples of a source, keeping its spans as they are.

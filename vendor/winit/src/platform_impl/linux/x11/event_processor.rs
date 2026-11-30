@@ -426,7 +426,7 @@ impl EventProcessor {
         if xev.message_type == atoms[MANAGER] as c_ulong && xev.format == 32 && window == wt.root {
             let selection = xev.data.get_long(1) as xproto::Atom;
             if wt.xconn.xsettings_screen() == Some(selection) {
-                super::XConnection::watch_settings_owner(wt.xconn.xcb_connection(), selection);
+                wt.xconn.watch_settings_owner();
                 self.process_dpi_change(&mut callback);
             }
             return;
@@ -836,6 +836,11 @@ impl EventProcessor {
         let wt = Self::window_target(&self.target);
 
         let window = xev.window as xproto::Window;
+        if wt.xconn.forget_settings_owner(window) {
+            wt.xconn.watch_settings_owner();
+            self.process_dpi_change(&mut callback);
+            return;
+        }
         let window_id = mkwid(window);
 
         // In the event that the window's been destroyed without being dropped first, we

@@ -1244,6 +1244,12 @@ impl WindowDelegate {
     /// user clicking on the green fullscreen button or programmatically by
     /// `toggleFullScreen:`
     pub(crate) fn restore_state_from_fullscreen(&self) {
+        let fullscreen = self.ivars().fullscreen.borrow().clone();
+        if let Some(Fullscreen::Exclusive(mode)) = fullscreen {
+            if let Some(original) = self.ivars().desktop_mode.take() {
+                restore_and_release_display(&mode.monitor(), Some(original));
+            }
+        }
         self.ivars().fullscreen.replace(None);
 
         let maximized = self.ivars().maximized.get();

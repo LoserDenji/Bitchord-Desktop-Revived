@@ -697,37 +697,28 @@ impl Window {
         let window = self.window;
         let window_state = Arc::clone(&self.window_state);
 
-        let mut window_state_lock = window_state.lock().unwrap();
-        let old_fullscreen = window_state_lock.fullscreen.clone();
-
-        match (&old_fullscreen, &fullscreen) {
-            // Return if we already are in the same fullscreen mode
-            _ if old_fullscreen == fullscreen => return,
-            // Return if saved Borderless(monitor) is the same as current monitor when requested
-            // fullscreen is Borderless(None)
-            (Some(Fullscreen::Borderless(Some(monitor))), Some(Fullscreen::Borderless(None)))
-                if *monitor == monitor::current_monitor(window) =>
-            {
-                return
-            },
-            _ => {},
-        }
-
-        window_state_lock.fullscreen.clone_from(&fullscreen);
-        drop(window_state_lock);
-
         self.thread_executor.execute_in_thread(move || {
             let _ = &window;
-            // Change video mode if we're transitioning to or from exclusive
-            // fullscreen
-            let rollback = || {
-                let mut state = window_state.lock().unwrap();
-                if state.fullscreen == fullscreen { state.fullscreen.clone_from(&old_fullscreen); }
-            };
+            let old_fullscreen = window_state.lock().unwrap().fullscreen.clone();
+
+            match (&old_fullscreen, &fullscreen) {
+                // Return if we already are in the same fullscreen mode
+                _ if old_fullscreen == fullscreen => return,
+                // Return if saved Borderless(monitor) is the same as current monitor when requested
+                // fullscreen is Borderless(None)
+                (Some(Fullscreen::Borderless(Some(monitor))), Some(Fullscreen::Borderless(None)))
+                    if *monitor == monitor::current_monitor(window) =>
+                {
+                    return
+                },
+                _ => {},
+            }
+
+            // Change the video mode before committing the corresponding window state.
             match (&old_fullscreen, &fullscreen) {
                 (_, Some(Fullscreen::Exclusive(video_mode))) => {
                     let monitor = video_mode.monitor();
-                    let Ok(monitor_info) = monitor::get_monitor_info(monitor.hmonitor()) else { rollback(); return };
+                    let Ok(monitor_info) = monitor::get_monitor_info(monitor.hmonitor()) else { return };
 
                     let res = unsafe {
                         ChangeDisplaySettingsExW(
@@ -739,7 +730,7 @@ impl Window {
                         )
                     };
 
-                    if res != DISP_CHANGE_SUCCESSFUL { warn!("Display mode change failed: {res}"); rollback(); return; }
+                    if res != DISP_CHANGE_SUCCESSFUL { warn!("Display mode change failed: {res}"); return; }
                 },
                 (Some(Fullscreen::Exclusive(_)), _) => {
                     let res = unsafe {
@@ -752,7 +743,7 @@ impl Window {
                         )
                     };
 
-                    if res != DISP_CHANGE_SUCCESSFUL { warn!("Display mode change failed: {res}"); rollback(); return; }
+                    if res != DISP_CHANGE_SUCCESSFUL { warn!("Display mode change failed: {res}"); return; }
                 },
                 _ => (),
             }
@@ -771,7 +762,9 @@ impl Window {
             }
 
             // Update window style
-            WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
+            let mut state = window_state.lock().unwrap();
+            state.fullscreen.clone_from(&fullscreen);
+            WindowState::set_window_flags(state, window, |f| {
                 f.set(
                     WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN,
                     matches!(fullscreen, Some(Fullscreen::Exclusive(_))),

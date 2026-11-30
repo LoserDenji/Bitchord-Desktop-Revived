@@ -102,13 +102,10 @@ impl Canvas {
         // sequential keyboard navigation, but its order is defined by the
         // document's source order.
         // https://developer.mozilla.org/en-US/docs/Web/HTML/Global_attributes/tabindex
-        if attr.platform_specific.focusable {
-            canvas
-                .set_attribute("tabindex", "0")
-                .map_err(|_| os_error!(OsError("Failed to set a tabindex".to_owned())))?;
-        } else {
-            canvas.remove_attribute("tabindex").map_err(|_| os_error!(OsError("Failed to remove tabindex".to_owned())))?;
-        }
+        let tabindex = if attr.platform_specific.focusable { "0" } else { "-1" };
+        canvas
+            .set_attribute("tabindex", tabindex)
+            .map_err(|_| os_error!(OsError("Failed to set a tabindex".to_owned())))?;
 
         let style = Style::new(&window, &canvas);
 

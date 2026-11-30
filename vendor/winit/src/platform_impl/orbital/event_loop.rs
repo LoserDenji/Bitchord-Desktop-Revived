@@ -629,7 +629,18 @@ impl<T: 'static> EventLoop<T> {
             // To avoid deadlocks the redraws lock is not held during event processing.
             let redraws = std::mem::take(&mut *self.window_target.p.redraws.lock().unwrap());
             for window_id in redraws {
+                if self.window_target.p.destroys.lock().unwrap().contains(&window_id) {
+                    continue;
+                }
                 if !self.windows.iter().any(|(window, _)| window.fd as u64 == window_id.fd) {
+                    let pending = self.window_target.p.creates.lock().unwrap()
+                        .iter().any(|window| window.fd as u64 == window_id.fd);
+                    if pending {
+                        let mut redraws = self.window_target.p.redraws.lock().unwrap();
+                        if !redraws.contains(&window_id) {
+                            redraws.push_back(window_id);
+                        }
+                    }
                     continue;
                 }
                 event_handler(

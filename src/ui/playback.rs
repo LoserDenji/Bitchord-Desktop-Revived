@@ -413,7 +413,7 @@ impl App {
             Some(_) if self.jam.active() => self.set_sleep(None),
             Some(Sleep::At(at)) if at <= std::time::Instant::now() => {
                 self.sleep = None;
-                self.finished_generation = None;
+                self.sleep_blocked_radio_generation = Some(self.generation);
                 // The audio thread's pause doesn't hold back a song still loading: it would
                 // start once it came. Call it off, to wait where it was for Play.
                 if self.buffering {

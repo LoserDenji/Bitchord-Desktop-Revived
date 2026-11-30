@@ -12,8 +12,12 @@ use crate::ytm::HomePage;
 
 use super::{Action, App, Dialog, HomeRows, HomeState, LibTab, MixFrom, Page, PlayingAs, Sleep, dev_var, shuffle};
 
-fn radio_can_continue(finished: Option<u64>, generation: u64, held_or_busy: bool, sleep: Option<Sleep>, now: std::time::Instant) -> bool {
-    finished == Some(generation) && !held_or_busy && !matches!(sleep, Some(Sleep::At(at)) if at <= now)
+fn radio_can_continue(
+    finished: Option<u64>, generation: u64, held_or_busy: bool,
+    sleep_blocked: Option<u64>, sleep: Option<Sleep>, now: std::time::Instant,
+) -> bool {
+    finished == Some(generation) && !held_or_busy && sleep_blocked != Some(generation)
+        && !matches!(sleep, Some(Sleep::At(at)) if at <= now)
 }
 
 #[cfg(test)]
@@ -23,10 +27,17 @@ mod radio_tests {
     #[test]
     fn radio_reply_at_the_sleep_deadline_keeps_the_exhausted_track_paused() {
         let now = std::time::Instant::now();
-        assert!(!radio_can_continue(Some(4), 4, false, Some(Sleep::At(now)), now));
-        assert!(!radio_can_continue(Some(4), 5, false, None, now));
-        assert!(!radio_can_continue(Some(4), 4, true, None, now));
-        assert!(radio_can_continue(Some(4), 4, false, Some(Sleep::At(now + Duration::from_secs(1))), now));
+        assert!(!radio_can_continue(Some(4), 4, false, None, Some(Sleep::At(now)), now));
+        assert!(!radio_can_continue(Some(4), 5, false, None, None, now));
+        assert!(!radio_can_continue(Some(4), 4, true, None, None, now));
+        assert!(radio_can_continue(Some(4), 4, false, None, Some(Sleep::At(now + Duration::from_secs(1))), now));
+    }
+
+    #[test]
+    fn radio_reply_after_sleep_expiry_respects_the_blocked_generation() {
+        let now = std::time::Instant::now();
+        assert!(!radio_can_continue(Some(4), 4, false, Some(4), None, now));
+        assert!(radio_can_continue(Some(5), 5, false, Some(4), None, now));
     }
 }
 
@@ -553,7 +564,8 @@ impl App {
                     }
                 }
                 let exhausted = radio_can_continue(self.finished_generation, self.generation,
-                    self.resume_at.is_some() || self.buffering || self.playing(), self.sleep, std::time::Instant::now());
+                    self.resume_at.is_some() || self.buffering || self.playing(),
+                    self.sleep_blocked_radio_generation, self.sleep, std::time::Instant::now());
                 if self.queue.extend_radio(&seed, tracks, exhausted) {
                     // The track ended while radio was loading: continue now.
                     self.next();

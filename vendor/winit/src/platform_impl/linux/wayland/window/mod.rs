@@ -204,6 +204,7 @@ impl Window {
         event_queue.roundtrip(&mut state).map_err(|error| {
             state.windows.get_mut().remove(&window_id);
             state.window_requests.get_mut().remove(&window_id);
+            state.window_compositor_updates.retain(|update| update.window_id != window_id);
             os_error!(OsError::WaylandError(Arc::new(WaylandError::Dispatch(error))))
         })?;
 
@@ -212,6 +213,7 @@ impl Window {
             event_queue.blocking_dispatch(&mut state).map_err(|error| {
                 state.windows.get_mut().remove(&window_id);
                 state.window_requests.get_mut().remove(&window_id);
+                state.window_compositor_updates.retain(|update| update.window_id != window_id);
                 os_error!(OsError::WaylandError(Arc::new(WaylandError::Dispatch(error))))
             })?;
         }
