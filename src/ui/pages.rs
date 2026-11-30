@@ -329,8 +329,10 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], ord
     let ListCtx { sel, page, own } = cx;
     let selecting = sel.on(page);
     let mods = ui.input(|i| i.modifiers);
-    let g = arrive::group(ui, ("list", page));
-    widgets::visible_rows(ui, order.map_or(tracks.len(), |o| o.len()), |ui, k| {
+    let count = order.map_or(tracks.len(), |o| o.len());
+    let height = count as f32 * widgets::ROW_H + count.saturating_sub(1) as f32 * ui.spacing().item_spacing.y;
+    let g = arrive::group_in(ui, ("list", page), height);
+    widgets::visible_rows(ui, count, |ui, k| {
         let i = order.map_or(k, |o| o[k]);
         let t = &tracks[i];
         // Keyed on the song as well as the place: a song's open menu closes when the order

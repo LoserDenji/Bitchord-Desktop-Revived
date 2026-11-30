@@ -50,13 +50,18 @@ pub fn page(ctx: &egui::Context, changed: f64) {
 /// A group of items about to be laid out where `ui`'s cursor is: when it first came into
 /// view, None while it hasn't (what's laid out off screen isn't seen arriving).
 pub fn group(ui: &Ui, key: impl Hash + std::fmt::Debug) -> Option<f64> {
+    group_in(ui, key, 24.0)
+}
+
+/// For lists that can enter view with their start already scrolled past.
+pub fn group_in(ui: &Ui, key: impl Hash + std::fmt::Debug, height: f32) -> Option<f64> {
     let id = Id::unique("arrive").with(key);
     let at = ui.ctx().data(|d| d.get_temp::<Shown>(shown_id()).and_then(|s| s.groups.get(&id).copied()));
     if at.is_some() {
         return at;
     }
-    let top = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width().max(1.0), 24.0));
-    if !ui.is_rect_visible(top) {
+    let bounds = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width().max(1.0), height));
+    if !ui.is_rect_visible(bounds) || !ui.clip_rect().intersect(bounds).is_positive() {
         return None;
     }
     let now = ui.input(|i| i.time);
@@ -89,10 +94,10 @@ fn ease_out_quint(t: f32) -> f32 {
 /// points below, fading in a little behind the movement so it settles before it's
 /// fully there. Only what's drawn moves; it takes its place in the layout at once.
 pub fn item<R>(ui: &mut Ui, since: Option<f64>, seq: usize, rise: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let Some(since) = since else { return add(ui) };
-    let p = progress(since, seq, ui.input(|i| i.time));
+    let p = since.map_or(1.0, |since| progress(since, seq, ui.input(|i| i.time)));
     if p >= 1.0 {
-        return add(ui);
+        // The scope owns widget IDs, including the IDs of any open menus.
+        return ui.scope(add).inner;
     }
     ui.ctx().request_repaint();
     let layer = ui.layer_id();
@@ -118,6 +123,30 @@ pub fn item<R>(ui: &mut Ui, since: Option<f64>, seq: usize, rise: f32, add: impl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_can_arrive_when_only_its_later_rows_are_visible() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let top = ui.cursor().min;
+            ui.set_clip_rect(Rect::from_min_size(top + vec2(0.0, 60.0), vec2(200.0, 80.0)));
+            assert!(group_in(ui, "offscreen", 56.0).is_none());
+            assert!(group_in(ui, "visible", 120.0).is_some());
+        }).drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn an_item_keeps_its_widget_id_before_during_and_after_arrival() {
+        let ctx = egui::Context::default();
+        let mut ids = Vec::new();
+        for (time, since) in [(0.0, None), (1.0, Some(1.0)), (3.0, Some(1.0))] {
+            ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
+                ids.push(item(ui, since, 0, 16.0, |ui| ui.button("Card").id));
+            }).drop_without_applying_deltas();
+        }
+        assert_eq!(ids[0], ids[1]);
+        assert_eq!(ids[1], ids[2]);
+    }
 
     #[test]
     fn items_start_one_after_another_and_stop_at_the_cap() {
