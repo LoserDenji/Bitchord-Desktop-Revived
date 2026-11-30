@@ -122,6 +122,96 @@ fn chevron_down(ui: &Ui, center: egui::Pos2, half: f32, color: Color32) {
     ui.painter().circle_filled(point, stroke.width / 2.0, color);
 }
 
+/// The side panel's motion for this pass: which panel is showing or leaving, and how far
+/// the slide has got.
+struct PanelMotion {
+    /// The panel that would show, or the one leaving (never `Art`).
+    tab: NpTab,
+    /// Linear 0..1 over the transition; each part eases its own slice of it.
+    p: f32,
+    panel_vis: f32,
+    art_vis: f32,
+}
+
+/// Whether the lyrics panel should be shown given the track's lyric state:
+/// `loaded_lyrics` is `None` while lyrics are still fetching for the new track, in which
+/// case we hold `prev_open` so switching between songs without lyrics stays centered
+/// without flashing the loading spinner.
+fn lyrics_panel_wanted(loaded_lyrics: Option<bool>, prev_open: bool) -> bool {
+    match loaded_lyrics {
+        Some(true) => true,
+        Some(false) => false,
+        None => prev_open,
+    }
+}
+
+/// The panel's state for one pass: switching tabs and lyrics loading each change what's
+/// wanted, and the same pass must answer the same.
+#[derive(Clone, Copy)]
+struct PanelState {
+    pass: u64,
+    tab: NpTab,
+    last_panel: NpTab,
+    lyrics_open: bool,
+    want: bool,
+}
+
+/// The side panel (lyrics / up next / comments) slides in and out when its chip is
+/// toggled, and when switching between songs with and without lyrics. Called again in
+/// the same pass it gives the same answer.
+fn panel_motion(app: &App, ctx: &egui::Context, no_lyrics: bool) -> PanelMotion {
+    let state_id = egui::Id::unique("np-panel-state");
+    let pass = ctx.cumulative_pass_nr();
+    let prev = ctx.data(|d| d.get_temp::<PanelState>(state_id));
+    let state = match prev {
+        Some(s) if s.pass == pass => s,
+        prev => {
+            let mut last_panel = prev.map_or(NpTab::Lyrics, |s| s.last_panel);
+            if app.np_tab != NpTab::Art {
+                last_panel = app.np_tab;
+            }
+            // Manually switching into Lyrics opens the panel even while lyrics are loading.
+            let mut lyrics_open = prev.is_none_or(|s| s.lyrics_open);
+            if app.np_tab == NpTab::Lyrics && prev.is_some_and(|s| s.tab != NpTab::Lyrics) {
+                lyrics_open = true;
+            }
+            let want = match app.np_tab {
+                NpTab::Art => false,
+                NpTab::UpNext | NpTab::Comments => true,
+                NpTab::Lyrics => {
+                    let loaded_lyrics = if no_lyrics {
+                        Some(false)
+                    } else if app.lyrics.is_some() {
+                        Some(true)
+                    } else {
+                        None
+                    };
+                    let open = lyrics_panel_wanted(loaded_lyrics, lyrics_open);
+                    lyrics_open = open;
+                    open
+                }
+            };
+            let next = PanelState { pass, tab: app.np_tab, last_panel, lyrics_open, want };
+            ctx.data_mut(|d| d.insert_temp(state_id, next));
+            next
+        }
+    };
+    let p = ctx.animate_bool_with_time(egui::Id::unique("np-panel"), state.want, 0.6 * theme::speed());
+    if p > 0.0 && p < 1.0 {
+        // Every frame while sliding, not the now-playing view's usual 30 fps.
+        ctx.request_repaint();
+    }
+    // Whichever is leaving slides and fades out over the first 45%, then the other
+    // comes in over the last 70%, both easing out, in either direction.
+    let (panel_vis, art_vis) = if state.want {
+        (theme::ease_out((p - 0.3) / 0.7), 1.0 - theme::ease_out(p / 0.45))
+    } else {
+        let q = 1.0 - p;
+        (1.0 - theme::ease_out(q / 0.45), theme::ease_out((q - 0.3) / 0.7))
+    };
+    PanelMotion { tab: state.last_panel, p, panel_vis, art_vis }
+}
+
 fn body(app: &mut App, ui: &mut Ui, now: f64) {
     use crate::preset::{Layout, Side};
     // An Automix handoff keeps the outgoing song here until the next one is the louder
@@ -213,31 +303,13 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
     // What the margins came off: the whole player. The queue panel runs to its edge so
     // its scroll bar hugs the window's edge.
     let full = area.expand2(vec2(32.0, 20.0));
-    // The side panel (lyrics / up next) slides in and out when its chip is toggled.
-    // A song without lyrics shows just the artwork, with no transition.
-    let last_id = egui::Id::unique("np-last-panel");
-    let panel_tab = if app.np_tab == NpTab::Art {
-        ui.ctx().data(|d| d.get_temp(last_id)).unwrap_or(NpTab::Lyrics)
-    } else {
-        ui.ctx().data_mut(|d| d.insert_temp(last_id, app.np_tab));
-        app.np_tab
-    };
-    // Linear 0..1 over the transition; each part eases its own slice of it.
-    let shown = ui.ctx().animate_bool_with_time(egui::Id::unique("np-panel"), app.np_tab != NpTab::Art, 0.6 * theme::speed());
-    if shown > 0.0 && shown < 1.0 {
-        // Every frame while sliding, not the now-playing view's usual 30 fps.
-        ui.ctx().request_repaint();
-    }
+    // The side panel (lyrics / up next) slides in and out when its chip is toggled, or
+    // between songs with and without lyrics.
+    let motion = panel_motion(app, ui.ctx(), no_lyrics);
+    let panel_tab = motion.tab;
+    let p = motion.p;
     let ppp = ui.ctx().pixels_per_point();
-    let p = if panel_tab == NpTab::Lyrics && no_lyrics { 0.0 } else { shown };
-    // Whichever is leaving slides and fades out over the first 45%, then the other
-    // comes in over the last 70%, both easing out, in either direction.
-    let (panel_vis, art_vis) = if app.np_tab != NpTab::Art {
-        (theme::ease_out((p - 0.3) / 0.7), 1.0 - theme::ease_out(p / 0.45))
-    } else {
-        let q = 1.0 - p;
-        (1.0 - theme::ease_out(q / 0.45), theme::ease_out((q - 0.3) / 0.7))
-    };
+    let (panel_vis, art_vis) = (motion.panel_vis, motion.art_vis);
     // The cover gliding between its two places (wide layouts): a gentle S-curve.
     let glide = p * p * (3.0 - 2.0 * p);
     let lyrics_only = narrow || cs.layout == Layout::LyricsOnly;
@@ -2160,4 +2232,21 @@ fn mini_text(ui: &mut Ui, text: &str, on: bool, tip: &str) -> egui::Response {
 
 fn lang_name(code: &str) -> &str {
     super::lyric_prefs::LANGUAGES.iter().find(|(c, _)| *c == code).map_or(code, |(_, n)| n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lyrics_panel_wanted;
+
+    #[test]
+    fn lyrics_panel_holds_state_while_loading_and_tracks_lyrics_availability() {
+        // Switching between two songs without lyrics stays centered while loading.
+        assert!(!lyrics_panel_wanted(None, false));
+        assert!(!lyrics_panel_wanted(Some(false), false));
+        // Once lyrics arrive, the panel opens.
+        assert!(lyrics_panel_wanted(Some(true), false));
+        // Switching away from a song with lyrics keeps the panel open while loading, then closes.
+        assert!(lyrics_panel_wanted(None, true));
+        assert!(!lyrics_panel_wanted(Some(false), true));
+    }
 }
