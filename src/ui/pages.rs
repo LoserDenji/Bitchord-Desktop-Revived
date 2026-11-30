@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 use egui::{Align2, Color32, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
 
+use super::arrive;
 use super::row_drag;
 use super::widgets::{self, RowOpts, card, chip, h_scroll, named, paint_cover, pill, shelf_header, shelf_header_ext, track_row, video_card};
 use super::{Action, App, Dialog, HomeRows, LibTab, Page, ProviderVerdicts, Selection};
@@ -49,6 +50,7 @@ fn feed_tile(ui: &Ui, square: bool) -> f32 {
 }
 
 pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
+    arrive::page(ui.ctx(), app.page_changed);
     let t = theme::ease_out(((now - app.page_changed) / 0.32) as f32);
     if t < 1.0 {
         // The fade-in finishes even when nothing else is drawing frames.
@@ -222,16 +224,15 @@ fn card_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &mut Vec<A
     if cards.is_empty() {
         return;
     }
-    reveal(ui, id, |ui| {
-        let (l, r) = shelf_header(ui, title, None, None, widgets::shelf_overflows(ui, id));
-        let nudge = r as i32 - l as i32;
-        let tile = feed_tile(ui, true);
-        h_scroll(ui, id, nudge, cards.len(), tile, 20.0, |ui| {
-            ui.spacing_mut().item_spacing.x = 20.0;
-            for c in cards {
-                card(ui, c, tile, false, None, acts);
-            }
-        });
+    let g = arrive::group(ui, id);
+    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, None, None, widgets::shelf_overflows(ui, id)));
+    let nudge = r as i32 - l as i32;
+    let tile = feed_tile(ui, true);
+    h_scroll(ui, id, nudge, cards.len(), tile, 20.0, |ui| {
+        ui.spacing_mut().item_spacing.x = 20.0;
+        for (i, c) in cards.iter().enumerate() {
+            arrive::item(ui, g, 1 + i, 16.0, |ui| card(ui, c, tile, false, None, acts));
+        }
     });
 }
 
@@ -241,50 +242,22 @@ fn video_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &mut Vec<
     if cards.is_empty() {
         return;
     }
-    reveal(ui, id, |ui| {
-        let (l, r) = shelf_header(ui, title, None, None, widgets::shelf_overflows(ui, id));
-        let nudge = r as i32 - l as i32;
-        // four across a wide window, the frames keeping the phone card's proportions;
-        // on a narrower one, fewer and wider rather than a frame cut off at the edge
-        let width = ui.available_width();
-        let mut cols = 4.0;
-        while cols > 1.0 && (width - 20.0 * (cols - 1.0)) / cols < 240.0 {
-            cols -= 1.0;
+    let g = arrive::group(ui, id);
+    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, None, None, widgets::shelf_overflows(ui, id)));
+    let nudge = r as i32 - l as i32;
+    // four across a wide window, the frames keeping the phone card's proportions;
+    // on a narrower one, fewer and wider rather than a frame cut off at the edge
+    let width = ui.available_width();
+    let mut cols = 4.0;
+    while cols > 1.0 && (width - 20.0 * (cols - 1.0)) / cols < 240.0 {
+        cols -= 1.0;
+    }
+    let tile = ((width - 20.0 * (cols - 1.0)) / cols).min(330.0).min(width - 40.0);
+    h_scroll(ui, id, nudge, cards.len(), tile, 20.0, |ui| {
+        ui.spacing_mut().item_spacing.x = 20.0;
+        for (i, c) in cards.iter().enumerate() {
+            arrive::item(ui, g, 1 + i, 16.0, |ui| video_card(ui, c, tile, acts));
         }
-        let tile = ((width - 20.0 * (cols - 1.0)) / cols).min(330.0).min(width - 40.0);
-        h_scroll(ui, id, nudge, cards.len(), tile, 20.0, |ui| {
-            ui.spacing_mut().item_spacing.x = 20.0;
-            for c in cards {
-                video_card(ui, c, tile, acts);
-            }
-        });
-    });
-}
-
-/// A shelf's first appearance on screen: it fades in over half a second, the way
-/// Mochy's TV rows reveal as the list carries them in — rows rise out of the page
-/// instead of sitting there. Once it's played, it stays.
-fn reveal(ui: &mut Ui, id: &str, body: impl FnOnce(&mut Ui)) {
-    let vid = egui::Id::unique(("shelf-reveal", id));
-    let now = ui.ctx().input(|i| i.time);
-    // anything at or above the view's bottom edge has been reached; below the
-    // fold, a shelf keeps still until the scroll brings it in
-    let top = ui.cursor().top();
-    let on_screen = top <= ui.clip_rect().bottom();
-    let mut start = ui.ctx().data(|d| d.get_temp::<f64>(vid)).unwrap_or(f64::INFINITY);
-    if start.is_infinite() && on_screen {
-        start = now;
-    }
-    let t = if start.is_finite() { (((now - start) / 0.45) as f32).clamp(0.0, 1.0) } else { 0.0 };
-    if t < 1.0 {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
-    }
-    // re-set every frame: temp data dies two frames after its last write
-    ui.ctx().data_mut(|d| d.insert_temp(vid, start));
-    let te = theme::ease_out(t);
-    ui.scope(|ui| {
-        ui.set_opacity(0.05 + 0.95 * te);
-        body(ui);
     });
 }
 
@@ -294,7 +267,8 @@ fn card_row_all(ui: &mut Ui, id: &str, title: &str, cards: &[Card], all: bool, a
     if cards.is_empty() {
         return;
     }
-    let (l, r, show_all) = widgets::shelf_header_ext(ui, title, None, None, widgets::shelf_overflows(ui, id), all);
+    let g = arrive::group(ui, id);
+    let (l, r, show_all) = arrive::item(ui, g, 0, 10.0, |ui| widgets::shelf_header_ext(ui, title, None, None, widgets::shelf_overflows(ui, id), all));
     if show_all {
         acts.push(open());
     }
@@ -302,8 +276,8 @@ fn card_row_all(ui: &mut Ui, id: &str, title: &str, cards: &[Card], all: bool, a
     let tile = feed_tile(ui, true);
     h_scroll(ui, id, nudge, cards.len(), tile, 20.0, |ui| {
         ui.spacing_mut().item_spacing.x = 20.0;
-        for c in cards {
-            card(ui, c, tile, false, None, acts);
+        for (i, c) in cards.iter().enumerate() {
+            arrive::item(ui, g, 1 + i, 16.0, |ui| card(ui, c, tile, false, None, acts));
         }
     });
 }
@@ -312,7 +286,8 @@ fn card_row_all(ui: &mut Ui, id: &str, title: &str, cards: &[Card], all: bool, a
 /// song starts its radio. Returns whether the arrows reached the end.
 #[allow(clippy::too_many_arguments)]
 fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, strap: Option<&str>, tracks: &[Track], rows: usize) -> bool {
-    let (l, r) = shelf_header(ui, title, strap, None, widgets::shelf_overflows(ui, id));
+    let g = arrive::group(ui, id);
+    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, strap, None, widgets::shelf_overflows(ui, id)));
     let nudge = r as i32 - l as i32;
     let col_w = feed_tile(ui, false);
     let tracks: Vec<&Track> = tracks.iter().filter(|t| rows_ctx.shows(t)).collect();
@@ -325,7 +300,7 @@ fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
                 ui.vertical(|ui| {
                     for (i, t) in col.iter().enumerate() {
                         let o = rows_ctx.opts(liked, t, None, false);
-                        if track_row(ui, t, &o, acts).clicked() {
+                        if arrive::item(ui, g, 1 + c + i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
                             picked = Some(c * rows + i);
                         }
                     }
@@ -354,6 +329,7 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], ord
     let ListCtx { sel, page, own } = cx;
     let selecting = sel.on(page);
     let mods = ui.input(|i| i.modifiers);
+    let g = arrive::group(ui, ("list", page));
     widgets::visible_rows(ui, order.map_or(tracks.len(), |o| o.len()), |ui, k| {
         let i = order.map_or(k, |o| o[k]);
         let t = &tracks[i];
@@ -367,7 +343,7 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], ord
                 remove: own.then_some(i),
                 ..rows.opts(liked, t, number(i, t), show_album)
             };
-            if track_row(ui, t, &o, acts).clicked() {
+            if arrive::item(ui, g, k, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
                 if selecting || mods.command || mods.shift {
                     // A run of picks is of the rows on show, in their order on screen.
                     sel.pick(page, i, mods.shift, order);
@@ -605,19 +581,18 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
                     continue;
                 }
                 let (strap, thumb) = if s.title == "Listen again" { (None, None) } else { (s.strapline.as_deref(), s.strap_thumb.as_deref()) };
-                reveal(ui, &id, |ui| {
-                    let (l, r) = shelf_header(ui, &s.title, strap, thumb, widgets::shelf_overflows(ui, &id));
-                    let nudge = r as i32 - l as i32;
-                    let tile = feed_tile(ui, true);
-                    let acts = &mut app.actions;
-                    let liked = &app.liked;
-                    h_scroll(ui, &id, nudge, cards.len(), tile, 20.0, |ui| {
-                        ui.spacing_mut().item_spacing.x = 20.0;
-                        for c in cards {
-                            let is_liked = matches!(&c.target, Target::Song(t) if liked.contains(&t.id));
-                            card(ui, c, tile, is_liked, None, acts);
-                        }
-                    });
+                let g = arrive::group(ui, &id);
+                let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, &s.title, strap, thumb, widgets::shelf_overflows(ui, &id)));
+                let nudge = r as i32 - l as i32;
+                let tile = feed_tile(ui, true);
+                let acts = &mut app.actions;
+                let liked = &app.liked;
+                h_scroll(ui, &id, nudge, cards.len(), tile, 20.0, |ui| {
+                    ui.spacing_mut().item_spacing.x = 20.0;
+                    for (i, c) in cards.iter().enumerate() {
+                        let is_liked = matches!(&c.target, Target::Song(t) if liked.contains(&t.id));
+                        arrive::item(ui, g, 1 + i, 16.0, |ui| card(ui, c, tile, is_liked, None, acts));
+                    }
                 });
             }
             ShelfKind::Songs { tracks, rows: n } => {
@@ -663,34 +638,33 @@ fn draw_local_row(hr: &HomeRows, which: usize, ui: &mut Ui, rows_ctx: &Rows, lik
 
 /// "Most played", each song with its rank in front of it — Mochy's HomeTrackGrid.
 fn ranked_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, tracks: &[Track]) {
-    reveal(ui, id, |ui| {
-        let (l, r) = shelf_header(ui, title, None, None, widgets::shelf_overflows(ui, id));
-        let nudge = r as i32 - l as i32;
-        let col_w = feed_tile(ui, false);
-        let tracks: Vec<&Track> = tracks.iter().filter(|t| rows_ctx.shows(t)).collect();
-        let mut picked = None;
-        h_scroll(ui, id, nudge, tracks.len().div_ceil(3), col_w, 20.0, |ui| {
-            ui.spacing_mut().item_spacing.x = 20.0;
-            for (c, col) in tracks.chunks(3).enumerate() {
-                ui.allocate_ui(vec2(col_w, 3.0 * 60.0), |ui| {
-                    ui.set_width(col_w);
-                    ui.vertical(|ui| {
-                        for (i, t) in col.iter().enumerate() {
-                            // the rank, not a track number: 1 to 20 in front of each song
-                            let o = rows_ctx.opts(liked, t, Some(c * 3 + i + 1), false);
-                            let o = RowOpts { rank: true, ..o };
-                            if track_row(ui, t, &o, acts).clicked() {
-                                picked = Some(c * 3 + i);
-                            }
+    let g = arrive::group(ui, id);
+    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, None, None, widgets::shelf_overflows(ui, id)));
+    let nudge = r as i32 - l as i32;
+    let col_w = feed_tile(ui, false);
+    let tracks: Vec<&Track> = tracks.iter().filter(|t| rows_ctx.shows(t)).collect();
+    let mut picked = None;
+    h_scroll(ui, id, nudge, tracks.len().div_ceil(3), col_w, 20.0, |ui| {
+        ui.spacing_mut().item_spacing.x = 20.0;
+        for (c, col) in tracks.chunks(3).enumerate() {
+            ui.allocate_ui(vec2(col_w, 3.0 * 60.0), |ui| {
+                ui.set_width(col_w);
+                ui.vertical(|ui| {
+                    for (i, t) in col.iter().enumerate() {
+                        // the rank, not a track number: 1 to 20 in front of each song
+                        let o = rows_ctx.opts(liked, t, Some(c * 3 + i + 1), false);
+                        let o = RowOpts { rank: true, ..o };
+                        if arrive::item(ui, g, 1 + c + i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
+                            picked = Some(c * 3 + i);
                         }
-                    });
+                    }
                 });
-            }
-        });
-        if let Some(i) = picked {
-            acts.push(Action::Radio(Track::clone(tracks[i])));
+            });
         }
     });
+    if let Some(i) = picked {
+        acts.push(Action::Radio(Track::clone(tracks[i])));
+    }
 }
 
 /// One of Home's recommendation rows (the HomeRecommender port): a song grid with
@@ -706,55 +680,54 @@ fn reco_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
         crate::recommend::Kind::YourGenre => "Because you listen to",
         crate::recommend::Kind::NewGenre => "Try something new",
     };
-    reveal(ui, id, |ui| {
-        let (l, right, show_all) = shelf_header_ext(ui, &r.title, Some(strap), r.thumb.as_deref(), widgets::shelf_overflows(ui, id), r.endpoint.is_some());
-        if show_all {
-            match r.endpoint.as_ref() {
-                Some(crate::recommend::Endpoint::Artist(id)) => acts.push(Action::Go(Page::Artist(id.clone()))),
-                Some(crate::recommend::Endpoint::Mood(params)) => acts.push(Action::Go(Page::Mood(params.clone()))),
-                None => {}
-            }
+    let g = arrive::group(ui, id);
+    let (l, right, show_all) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, &r.title, Some(strap), r.thumb.as_deref(), widgets::shelf_overflows(ui, id), r.endpoint.is_some()));
+    if show_all {
+        match r.endpoint.as_ref() {
+            Some(crate::recommend::Endpoint::Artist(id)) => acts.push(Action::Go(Page::Artist(id.clone()))),
+            Some(crate::recommend::Endpoint::Mood(params)) => acts.push(Action::Go(Page::Mood(params.clone()))),
+            None => {}
         }
-        let tracks: Vec<&Track> = r.tracks.iter().filter(|t| rows_ctx.shows(t)).collect();
-        if tracks.is_empty() {
-            return;
-        }
-        let nudge = right as i32 - l as i32;
-        if r.endpoint.is_none() {
-            // Nothing behind a Show all: the songs are the row's whole worth, and
-            // covers say more than thin rows do at that size.
-            let tile = feed_tile(ui, true);
-            h_scroll(ui, id, nudge, tracks.len(), tile, 20.0, |ui| {
-                ui.spacing_mut().item_spacing.x = 20.0;
-                for t in &tracks {
-                    let is_liked = liked.contains(&t.id);
-                    card(ui, &super::responses::song_card(t), tile, is_liked, None, acts);
-                }
-            });
-            return;
-        }
-        let col_w = feed_tile(ui, false);
-        let mut picked = None;
-        h_scroll(ui, id, nudge, tracks.len().div_ceil(3), col_w, 20.0, |ui| {
+    }
+    let tracks: Vec<&Track> = r.tracks.iter().filter(|t| rows_ctx.shows(t)).collect();
+    if tracks.is_empty() {
+        return;
+    }
+    let nudge = right as i32 - l as i32;
+    if r.endpoint.is_none() {
+        // Nothing behind a Show all: the songs are the row's whole worth, and
+        // covers say more than thin rows do at that size.
+        let tile = feed_tile(ui, true);
+        h_scroll(ui, id, nudge, tracks.len(), tile, 20.0, |ui| {
             ui.spacing_mut().item_spacing.x = 20.0;
-            for (c, col) in tracks.chunks(3).enumerate() {
-                ui.allocate_ui(vec2(col_w, 3.0 * 60.0), |ui| {
-                    ui.set_width(col_w);
-                    ui.vertical(|ui| {
-                        for (i, t) in col.iter().enumerate() {
-                            let o = rows_ctx.opts(liked, t, None, false);
-                            if track_row(ui, t, &o, acts).clicked() {
-                                picked = Some(c * 3 + i);
-                            }
-                        }
-                    });
-                });
+            for (i, t) in tracks.iter().enumerate() {
+                let is_liked = liked.contains(&t.id);
+                arrive::item(ui, g, 1 + i, 16.0, |ui| card(ui, &super::responses::song_card(t), tile, is_liked, None, acts));
             }
         });
-        if let Some(i) = picked {
-            acts.push(Action::Radio(Track::clone(tracks[i])));
+        return;
+    }
+    let col_w = feed_tile(ui, false);
+    let mut picked = None;
+    h_scroll(ui, id, nudge, tracks.len().div_ceil(3), col_w, 20.0, |ui| {
+        ui.spacing_mut().item_spacing.x = 20.0;
+        for (c, col) in tracks.chunks(3).enumerate() {
+            ui.allocate_ui(vec2(col_w, 3.0 * 60.0), |ui| {
+                ui.set_width(col_w);
+                ui.vertical(|ui| {
+                    for (i, t) in col.iter().enumerate() {
+                        let o = rows_ctx.opts(liked, t, None, false);
+                        if arrive::item(ui, g, 1 + c + i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
+                            picked = Some(c * 3 + i);
+                        }
+                    }
+                });
+            });
         }
     });
+    if let Some(i) = picked {
+        acts.push(Action::Radio(Track::clone(tracks[i])));
+    }
 }
 
 // ------------------------------------------------------------------ new
@@ -779,7 +752,8 @@ fn new(app: &mut App, ui: &mut Ui, now: f64) {
 
 /// A group of Moods & genres: its categories in as many columns as fit, each opening its page.
 fn mood_grid(ui: &mut Ui, g: &crate::ytm::MoodGroup, acts: &mut Vec<Action>) {
-    shelf_header(ui, &g.title, None, None, false);
+    let arr = arrive::group(ui, ("moods", &g.title));
+    arrive::item(ui, arr, 0, 10.0, |ui| shelf_header(ui, &g.title, None, None, false));
     let gap = 14.0;
     let w = ui.available_width();
     let cols = ((w + gap) / (190.0 + gap)).floor().max(1.0);
@@ -787,8 +761,8 @@ fn mood_grid(ui: &mut Ui, g: &crate::ytm::MoodGroup, acts: &mut Vec<Action>) {
     let bw = ((w - gap * (cols - 1.0)) / cols - 0.5).max(60.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(gap, gap);
-        for m in &g.moods {
-            if mood_button(ui, m, bw).clicked() {
+        for (i, m) in g.moods.iter().enumerate() {
+            if arrive::item(ui, arr, 1 + i / 2, 10.0, |ui| mood_button(ui, m, bw)).clicked() {
                 acts.push(Action::Go(Page::Mood(m.params.clone())));
             }
         }
@@ -928,13 +902,14 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         ui.vertical(|ui| {
             ui.label(RichText::new("Songs").font(theme::bold(24.0)));
             ui.add_space(8.0);
+            let g = arrive::group(ui, "search-songs");
             for (i, t) in tracks.iter().copied().take(4).enumerate() {
                 // Its own scope, so a picked-up row dims alone.
                 ui.push_id(i, |ui| {
                     row_drag::grip(ui, drag, ids("songs"), i, t);
                     // The album beside the artist, as every other song row shows it.
                     let o = RowOpts { pick, ..rows.opts(liked, t, None, true) };
-                    if track_row(ui, t, &o, acts).clicked() {
+                    if arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
                         acts.push(play(t));
                     }
                 });
@@ -948,11 +923,12 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         ui.add_space(26.0);
         ui.label(RichText::new("Videos").font(theme::bold(24.0)));
         ui.add_space(10.0);
+        let g = arrive::group(ui, "search-videos");
         for (i, t) in videos.iter().copied().take(6).enumerate() {
             ui.push_id(("videos", i), |ui| {
                 row_drag::grip(ui, drag, ids("videos"), i, t);
                 let o = RowOpts { pick, ..rows.opts(liked, t, None, false) };
-                if track_row(ui, t, &o, acts).clicked() {
+                if arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
                     acts.push(play(t));
                 }
             });
@@ -963,11 +939,12 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         ui.add_space(26.0);
         ui.label(RichText::new("More songs").font(theme::bold(24.0)));
         ui.add_space(10.0);
+        let g = arrive::group(ui, "search-more");
         for (i, t) in tracks.iter().copied().skip(4).enumerate() {
             ui.push_id(("more", i), |ui| {
                 row_drag::grip(ui, drag, ids("more"), i, t);
                 let o = RowOpts { pick, ..rows.opts(liked, t, None, true) };
-                if track_row(ui, t, &o, acts).clicked() {
+                if arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
                     acts.push(play(t));
                 }
             });
@@ -980,11 +957,12 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         ui.add_space(26.0);
         ui.label(RichText::new("Episodes").font(theme::bold(24.0)));
         ui.add_space(10.0);
+        let g = arrive::group(ui, "search-episodes");
         for (i, t) in episodes.iter().copied().take(6).enumerate() {
             ui.push_id(("episodes", i), |ui| {
                 row_drag::grip(ui, drag, ids("episodes"), i, t);
                 let o = RowOpts { pick, ..rows.opts(liked, t, None, false) };
-                if track_row(ui, t, &o, acts).clicked() {
+                if arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts)).clicked() {
                     // An episode plays alone: a radio from it would queue songs after it.
                     acts.push(match play(t) {
                         Action::Radio(t) => Action::Play(vec![t], 0),
@@ -1735,11 +1713,12 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
     ui.add_space(12.0);
     // `pinned`: on Library › Playlists, where playlists are pinned.
     let grid = |ui: &mut Ui, cards: &[Card], order: &[usize], pinned: Option<&[String]>, acts: &mut Vec<Action>| {
+        let g = arrive::group(ui, "library-grid");
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(20.0, 22.0);
-            for &i in order {
+            for (k, &i) in order.iter().enumerate() {
                 let pin = pinned.map(|p| matches!(&cards[i].target, Target::Playlist(id) if p.contains(id)));
-                card(ui, &cards[i], CARD, false, pin, acts);
+                arrive::item(ui, g, k, 16.0, |ui| card(ui, &cards[i], CARD, false, pin, acts));
             }
         });
     };
