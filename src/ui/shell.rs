@@ -233,6 +233,12 @@ const PIN_TILT: f32 = 45.0;
 pub const SIDEBAR_W: f32 = 236.0;
 pub const RAIL_W: f32 = 76.0;
 
+/// The rail's width: the panel's own, or wider where the window buttons sit over its
+/// top (macOS), so its edge doesn't run up against them.
+pub fn rail_w() -> f32 {
+    RAIL_W.max(super::titlebar::rail_min())
+}
+
 /// How collapsed the sidebar is, 0 (full) to 1 (icon rail), eased over the toggle.
 pub fn sidebar_collapse(app: &App, ctx: &egui::Context) -> f32 {
     let t = ctx.animate_bool_with_time(egui::Id::unique("sidebar-collapse"), app.sidebar_collapsed, 0.28 * theme::speed());
@@ -267,7 +273,12 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let a = ((1.0 - t) * 1.5 - 0.5).clamp(0.0, 1.0);
     // Content width when expanded: text keeps its truncation while the panel narrows.
     let w = ui.available_width();
-    let full_w = w + (SIDEBAR_W - RAIL_W) * t;
+    let full_w = w + (SIDEBAR_W - rail_w()) * t;
+    // The icons sit `ICON_X` in, which centres them on the rail; a rail made wider (to
+    // clear macOS's window buttons) moves them over by half what it added, as it
+    // collapses.
+    let shift = (rail_w() - RAIL_W).max(0.0) / 2.0 * t;
+    let icon_x = ICON_X + shift;
 
     // Logo, with the page history on its line. The chevron pair is placed by hand rather
     // than laid out after the logo, so it can end up centred in the rail: it hugs the
@@ -279,7 +290,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let row_left = ui.cursor().left();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(8.0);
+        ui.add_space(8.0 + shift);
         let (r, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
         app_logo(ui, r, theme::with_alpha(Color32::WHITE, a));
         let resp = named(resp, "Home");
@@ -317,7 +328,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
         let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.2);
         let icon_fg = nav_bg(ui, look, rect, h, s);
-        glyphs::draw(ui, pos2(rect.left() + ICON_X, rect.center().y), size, glyph, icon_fg);
+        glyphs::draw(ui, pos2(rect.left() + icon_x, rect.center().y), size, glyph, icon_fg);
         if a > 0.0 {
             let fg = theme::lerp_color(theme::text_dim(), theme::text(), (h + s).min(1.0));
             let font = if selected { theme::semibold(15.0) } else { theme::regular(15.0) };
@@ -388,7 +399,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 // The spinner animates every frame: give up on a request that never answered.
                 if app.library_requested.elapsed() < std::time::Duration::from_secs(20) {
                     ui.horizontal(|ui| {
-                        ui.add_space(ICON_X - 8.0);
+                        ui.add_space(icon_x - 8.0);
                         ui.spinner();
                     });
                 } else if t < 0.5 {
@@ -461,7 +472,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     ui.painter().rect_filled(rect, 8.0, theme::with_alpha(accent, 0.18));
                     ui.painter().rect_stroke(rect, 8.0, egui::Stroke::new(1.5, accent), egui::StrokeKind::Inside);
                 }
-                let img = Rect::from_center_size(pos2(rect.left() + ICON_X, rect.center().y), Vec2::splat(36.0));
+                let img = Rect::from_center_size(pos2(rect.left() + icon_x, rect.center().y), Vec2::splat(36.0));
                 paint_cover(ui, img, &c.thumbs, theme::thumb_radius(), 1.0);
                 if let Target::Album(id) | Target::Playlist(id) = &c.target {
                     widgets::download_veil(ui, img, theme::thumb_radius(), id);
@@ -525,7 +536,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
         nav(ui, glyphs::SETTINGS, LUCIDE, "Settings", Page::Settings, p == Page::Settings, &mut go_to);
         if transferring {
-            super::transfer::sidebar_card(app, ui, collapsed, a, ICON_X);
+            super::transfer::sidebar_card(app, ui, collapsed, a, icon_x);
         }
         if let Some(v) = &ready {
             ui.add_space(6.0);
@@ -537,7 +548,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             }
             let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
             ui.painter().rect_filled(rect, 12.0, theme::with_alpha(look.accent, 0.22 + 0.12 * h));
-            glyphs::draw(ui, pos2(rect.left() + ICON_X, rect.center().y), LUCIDE, glyphs::SPARKLES, theme::text());
+            glyphs::draw(ui, pos2(rect.left() + icon_x, rect.center().y), LUCIDE, glyphs::SPARKLES, theme::text());
             if a > 0.0 {
                 ui.painter().text(pos2(rect.left() + 46.0, rect.top() + 17.0), Align2::LEFT_CENTER, title, theme::semibold(13.5), theme::with_alpha(theme::text(), a));
                 ui.painter().text(pos2(rect.left() + 46.0, rect.top() + 35.0), Align2::LEFT_CENTER, format!("BitChord {v}"), theme::regular(12.0), theme::with_alpha(theme::text(), 0.75 * a));
