@@ -407,7 +407,7 @@ impl Updater {
         let size = asset["size"].as_u64().unwrap_or(0);
         std::fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(&want);
-        if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(size) || size == 0 {
+        if asset_sha256(asset).is_none() || std::fs::metadata(&path).map(|m| m.len()).ok() != Some(size) || size == 0 {
             log::info!("update: downloading {version} ({size} bytes)");
             self.set(State::Downloading { version: version.clone(), percent: 0 });
             let mut resp = http.get(url).send().await?.error_for_status()?;
