@@ -477,6 +477,15 @@ impl App {
     /// stream, rather than letting it end early and skip to the next one. If that keeps
     /// failing, stay on the song, ready to resume from there.
     pub(super) fn recover(&mut self, at: Duration, failure: crate::stream::DownloadFailure) {
+        if super::responses::timed_sleep_blocks_advance(
+            self.generation, self.sleep_blocked_generation, self.sleep, std::time::Instant::now(),
+        ) {
+            // A fresh decoder would start playing again despite the expired timer.
+            self.resume_counts = false;
+            self.hold_interrupted_track(at);
+            return;
+        }
+
         const MAX_RECOVERIES: u32 = 3;
         let reason = failure.reason;
         if failure.offer_backup && self.offer_backup_stream(at) {

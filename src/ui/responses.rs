@@ -12,7 +12,7 @@ use crate::ytm::HomePage;
 
 use super::{Action, App, Dialog, HomeRows, HomeState, LibTab, MixFrom, Page, PlayingAs, Sleep, dev_var, shuffle};
 
-fn timed_sleep_blocks_advance(
+pub(super) fn timed_sleep_blocks_advance(
     generation: u64, sleep_blocked: Option<u64>, sleep: Option<Sleep>, now: std::time::Instant,
 ) -> bool {
     sleep_blocked == Some(generation) || matches!(sleep, Some(Sleep::At(at)) if at <= now)
