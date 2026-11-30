@@ -142,6 +142,8 @@ pub struct AudioStatus {
     silenced: AtomicU32,
     /// Pausing and playing again are instant, with no fade (Settings › Sound).
     instant_pause: AtomicBool,
+    /// A song ends where it goes silent for good (Settings › Playback).
+    skip_silence: AtomicBool,
     /// The equalizer's settings, applied to everything on its way to the device.
     eq: Arc<eq::EqParams>,
     /// Playback speed, applied to each song as it plays.
@@ -783,6 +785,10 @@ impl AudioHandle {
         self.send(AudioCmd::Volume(self.volume()));
     }
 
+    pub fn set_skip_silence(&self, on: bool) {
+        self.status.skip_silence.store(on, Ordering::Relaxed);
+    }
+
     /// Takes effect at once, gliding there. `no_clip` turns everything down by the
     /// curve's highest boost, leaving room for it in loud songs.
     pub fn set_eq(&self, on: bool, gains: &eq::Gains, no_clip: bool) {
@@ -1205,6 +1211,22 @@ impl Output {
     }
 }
 
+/// Quieter than this (about -60 dBFS) is silence, for `silent_tail`.
+const SILENT_LEVEL: f32 = 0.001;
+/// How long silence lasts before the rest of the song is skipped.
+const SILENT_FOR: Duration = Duration::from_secs(3);
+
+/// Whether the song has been silent for `SILENT_FOR` of its own time (so a stalled
+/// download doesn't count), in its second half: a quiet intro or a pause mid-song isn't
+/// an ending. `quiet_from` keeps where the silence began.
+fn silent_tail(quiet_from: &mut Option<Duration>, level: f32, pos: Duration, length: Option<Duration>) -> bool {
+    if level >= SILENT_LEVEL || length.is_none_or(|d| pos * 2 < d) {
+        *quiet_from = None;
+        return false;
+    }
+    pos.saturating_sub(*quiet_from.get_or_insert(pos)) >= SILENT_FOR
+}
+
 /// Empties the player without waiting on the device. rodio's `clear` waits for the device
 /// to skip what's in it, which never happens while the device is let go (a song paused that
 /// long), nor while a device that's gone still looks open (until `DeviceLost` arrives): a new
@@ -1394,6 +1416,8 @@ fn run(
     // When the sleep timer pauses.
     let mut sleep_at: Option<Instant> = None;
     let mut sleep_revision = 0u64;
+    // Where the playing song went silent, for `silent_tail`.
+    let mut quiet_from: Option<Duration> = None;
     loop {
         // Poll while playing so the position stays fresh and the end is noticed; idle otherwise.
         let timeout = if (current != 0 || !fading.is_empty()) && !player.is_paused() { Duration::from_millis(100) } else { Duration::from_secs(3600) };
@@ -1455,6 +1479,7 @@ fn run(
                     status.duration_ms.store(s.duration_ms, Ordering::Relaxed);
                 }
                 length = status.duration();
+                quiet_from = None;
                 if let Some(old) = shared.replace(s.clone())
                     && !Arc::ptr_eq(&old, &s)
                 {
@@ -1533,6 +1558,7 @@ fn run(
                 seekable = false;
                 ending_sent = false;
                 prepare_sent = false;
+                quiet_from = None;
                 let dur_ms = if q.shared.duration_ms > 0 { q.shared.duration_ms } else { q.fallback_duration_ms };
                 status.duration_ms.store(dur_ms, Ordering::Relaxed);
                 length = status.duration();
@@ -1550,6 +1576,8 @@ fn run(
                 log::debug!("audio: seek to {at:?} via new decoder (seekable: {s})");
                 seekable = s;
                 let paused = player.is_paused();
+                // Silence before the seek isn't silence after it (a hidden track's start).
+                quiet_from = None;
                 clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), true);
                 clear(&mut player, &output);
                 fade_out = Arc::new(AtomicU32::new(0));
@@ -1616,6 +1644,7 @@ fn run(
                 }
                 seekable = s_seekable;
                 ending_sent = false;
+                quiet_from = None;
                 status.stream_ms.store(s.duration_ms, Ordering::Relaxed);
                 // The upgraded stream picks up at the same needle, not at the old one's
                 // last reading.
@@ -1718,6 +1747,8 @@ fn run(
                 if current == 0 {
                     continue;
                 }
+                // Silence before the seek isn't silence after it (a hidden track's start).
+                quiet_from = None;
                 clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), false);
                 // Seeking ends a crossfade: the new song alone from here.
                 for f in &fading {
@@ -1914,6 +1945,28 @@ fn run(
                 prepare_sent = true;
                 let _ = events.send(AudioEvent::PrepareNext { generation: current });
                 wake();
+            }
+            // Silence to the end (or before a hidden track): over now, as if it had ended.
+            // Not once the next song chained behind it has started (the level and position
+            // are still catching up to it), nor while a seek is on its way.
+            let next_started = queued.as_ref().is_some_and(|q| q.phase.load(Ordering::Acquire) == STARTED);
+            if status.skip_silence.load(Ordering::Relaxed)
+                && !status.hushed.load(Ordering::Relaxed)
+                && !next_started
+                && !seek_busy.load(Ordering::Acquire)
+                && silent_tail(&mut quiet_from, status.level(), pos, length)
+            {
+                if queued.is_some() {
+                    // The next song is chained behind for gapless: end only this one, and the
+                    // next goes on from it without a gap, as at its real end.
+                    if fade_out.load(Ordering::Relaxed) != QUICK_FADE_MS {
+                        log::info!("audio: silent from {:?} on, going on to the next song", quiet_from);
+                        fade_out.store(QUICK_FADE_MS, Ordering::Relaxed);
+                    }
+                } else {
+                    log::info!("audio: silent from {:?} on, ending the song there", quiet_from);
+                    clear(&mut player, &output);
+                }
             }
             // Paused just before the end, the song's over only once it's played again:
             // the next one mustn't start playing.
@@ -2493,5 +2546,25 @@ mod tests {
         assert!((audio.volume() - 0.5).abs() < 1e-6);
         audio.set_log_volume(false);
         assert!((audio.volume() - 0.125).abs() < 1e-6);
+    }
+
+    #[test]
+    fn only_silence_lasting_to_the_end_of_the_second_half_skips() {
+        let s = Duration::from_secs;
+        let len = Some(s(200));
+        let mut from = None;
+        // A quiet first half never counts.
+        assert!(!silent_tail(&mut from, 0.0, s(10), len));
+        assert!(!silent_tail(&mut from, 0.0, s(50), len));
+        // A short pause in the second half, then music again, starts over.
+        assert!(!silent_tail(&mut from, 0.0, s(120), len));
+        assert!(!silent_tail(&mut from, 0.2, s(122), len));
+        assert!(!silent_tail(&mut from, 0.0, s(124), len));
+        assert!(!silent_tail(&mut from, 0.0, s(126), len));
+        assert!(silent_tail(&mut from, 0.0, s(127), len));
+        // No length, no way to tell the second half.
+        let mut from = None;
+        assert!(!silent_tail(&mut from, 0.0, s(190), None));
+        assert!(!silent_tail(&mut from, 0.0, s(195), None));
     }
 }
