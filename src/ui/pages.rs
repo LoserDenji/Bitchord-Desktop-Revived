@@ -1064,8 +1064,10 @@ fn top_result(ui: &mut Ui, c: &Card, pick: bool, liked: bool, acts: &mut Vec<Act
                 t => Action::Open(t.clone()),
             });
         }
-        // Right-click the box for the same menu the tile's ⋮ carries.
-        egui::Popup::context_menu(&resp).show(|ui| widgets::card_menu_contents(ui, c, liked, None, acts));
+        // Right-click the box for the same menu the tile's ⋮ carries, anywhere on it —
+        // over the play button and linked names too, which take the click themselves.
+        let behavior = if matches!(c.target, Target::Song(_)) { egui::PopupCloseBehavior::CloseOnClickOutside } else { egui::PopupCloseBehavior::CloseOnClick };
+        widgets::right_click_menu(&resp).close_behavior(behavior).show(|ui| widgets::card_menu_contents(ui, c, liked, None, acts));
     });
 }
 

@@ -741,8 +741,9 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<bool>, a
     let more_rect = Rect::from_center_size(pos2(rect.right() - 16.0, sub_y + 8.0), Vec2::splat(30.0));
     let more = more_button(ui, more_rect, resp.id.with("more"), "Options");
     egui::Popup::menu(&more).show(|ui| card_menu_contents(ui, c, liked, pin, acts));
-    // Right-click anywhere on the tile opens the same menu.
-    egui::Popup::context_menu(&resp).show(|ui| card_menu_contents(ui, c, liked, pin, acts));
+    // Right-click anywhere on the tile opens the same menu, even over the play button,
+    // a linked name or the more button, which take the click themselves.
+    right_click_menu(&resp).show(|ui| card_menu_contents(ui, c, liked, pin, acts));
 
     if play_hit {
         match &c.target {
@@ -964,6 +965,21 @@ pub fn menu_action(ui: &mut Ui, glyph: Option<char>, label: &str) -> bool {
             ui.painter().text(at, Align2::CENTER_CENTER, "↗", theme::semibold(17.0), color);
         }
     })
+}
+
+/// A menu that a right-click anywhere on `resp` opens at the pointer, even over the
+/// buttons and links inside it, which take the click themselves. Any other click on
+/// it closes the menu.
+pub fn right_click_menu<'a>(resp: &Response) -> egui::Popup<'a> {
+    egui::Popup::menu(resp)
+        .open_memory(if resp.container_secondary_clicked() {
+            Some(egui::SetOpenCommand::Bool(true))
+        } else if resp.container_clicked() {
+            Some(egui::SetOpenCommand::Bool(false))
+        } else {
+            None
+        })
+        .at_pointer_fixed()
 }
 
 /// A menu row for one of several choices (a Sort menu's orders), ticked when it's the one
