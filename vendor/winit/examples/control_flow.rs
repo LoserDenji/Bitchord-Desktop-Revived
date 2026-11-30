@@ -1,5 +1,6 @@
 #![allow(clippy::single_match)]
 
+#[cfg(not(target_family = "wasm"))]
 use std::thread;
 #[cfg(not(web_platform))]
 use std::time;
@@ -20,6 +21,7 @@ mod fill;
 mod tracing;
 
 const WAIT_TIME: time::Duration = time::Duration::from_millis(100);
+#[cfg(not(target_family = "wasm"))]
 const POLL_SLEEP_TIME: time::Duration = time::Duration::from_millis(100);
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +138,7 @@ impl ApplicationHandler for ControlFlowDemo {
                 }
             },
             Mode::Poll => {
+                #[cfg(not(target_family = "wasm"))]
                 thread::sleep(POLL_SLEEP_TIME);
                 event_loop.set_control_flow(ControlFlow::Poll);
             },
