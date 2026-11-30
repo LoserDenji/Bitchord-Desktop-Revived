@@ -74,7 +74,6 @@ extern "C" {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
-    pub fn CGRestorePermanentDisplayConfiguration();
     pub fn CGDisplayCapture(display: CGDirectDisplayID) -> CGError;
     pub fn CGDisplayRelease(display: CGDirectDisplayID) -> CGError;
     pub fn CGConfigureDisplayFadeEffect(
@@ -114,7 +113,7 @@ extern "C" {
     pub fn CGDisplayModeGetPixelHeight(mode: CGDisplayModeRef) -> usize;
     pub fn CGDisplayModeGetRefreshRate(mode: CGDisplayModeRef) -> f64;
     pub fn CGDisplayModeCopyPixelEncoding(mode: CGDisplayModeRef) -> CFStringRef;
-    pub fn CGDisplayModeRetain(mode: CGDisplayModeRef);
+    pub fn CGDisplayModeRetain(mode: CGDisplayModeRef) -> CGDisplayModeRef;
     pub fn CGDisplayModeRelease(mode: CGDisplayModeRef);
 
     // Wildly used private APIs; Apple uses them for their Terminal.app.

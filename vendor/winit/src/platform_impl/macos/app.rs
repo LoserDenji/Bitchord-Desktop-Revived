@@ -22,6 +22,9 @@ static mut ORIGINAL: Cell<Option<SendEvent>> = Cell::new(None);
 extern "C" fn send_event(app: &NSApplication, sel: Sel, event: &NSEvent) {
     let mtm = MainThreadMarker::from(app);
 
+    let original = unsafe { ORIGINAL.get().expect("no existing sendEvent: handler set") };
+    let Some(delegate) = ApplicationDelegate::registered(mtm) else { return original(app, sel, event) };
+
     // Normally, holding Cmd + any key never sends us a `keyUp` event for that key.
     // Overriding `sendEvent:` fixes that. (https://stackoverflow.com/a/15294196)
     // Fun fact: Firefox still has this bug! (https://bugzilla.mozilla.org/show_bug.cgi?id=1299553)
@@ -42,11 +45,9 @@ extern "C" fn send_event(app: &NSApplication, sel: Sel, event: &NSEvent) {
 
     // Events are generally scoped to the window level, so the best way
     // to get device events is to listen for them on NSApplication.
-    let delegate = ApplicationDelegate::get(mtm);
     maybe_dispatch_device_event(&delegate, event);
 
-    let _ = mtm;
-    let original = unsafe { ORIGINAL.get().expect("no existing sendEvent: handler set") };
+
     original(app, sel, event)
 }
 

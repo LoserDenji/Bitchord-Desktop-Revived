@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use core_graphics::display::{CGDisplay, CGPoint};
+use core_graphics::display::{CGDisplay, CGDisplayCopyDisplayMode, CGPoint};
 use monitor::VideoModeHandle;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -112,6 +112,7 @@ pub(crate) struct State {
     /// This field tracks the current fullscreen state of the window
     /// (as seen by `WindowDelegate`).
     fullscreen: RefCell<Option<Fullscreen>>,
+    desktop_mode: RefCell<Option<monitor::NativeDisplayMode>>,
     // If it is attempted to toggle fullscreen when in_fullscreen_transition is true,
     // Set target_fullscreen and do after fullscreen transition is end.
     target_fullscreen: RefCell<Option<Option<Fullscreen>>>,
@@ -122,6 +123,7 @@ pub(crate) struct State {
     standard_frame: Cell<Option<NSRect>>,
     is_simple_fullscreen: Cell<bool>,
     saved_style: Cell<Option<NSWindowStyleMask>>,
+    deferred_decorations: Cell<bool>,
     is_borderless_game: Cell<bool>,
 }
 
@@ -151,6 +153,9 @@ declare_class!(
         #[method(windowWillClose:)]
         fn window_will_close(&self, _: Option<&AnyObject>) {
             trace_scope!("windowWillClose:");
+            if let Some(Fullscreen::Exclusive(mode)) = self.ivars().fullscreen.replace(None) {
+                restore_and_release_display(&mode.monitor(), self.ivars().desktop_mode.take());
+            }
             // `setDelegate:` retains the previous value and then autoreleases it
             autoreleasepool(|_| {
                 // Since El Capitan, we need to be careful that delegate methods can't
@@ -330,8 +335,11 @@ declare_class!(
         fn window_did_fail_to_enter_fullscreen(&self, _: Option<&AnyObject>) {
             trace_scope!("windowDidFailToEnterFullScreen:");
             self.ivars().in_fullscreen_transition.set(false);
-            self.ivars().target_fullscreen.replace(None);
-            if self.ivars().initial_fullscreen.get() {
+            if let Some(target) = self.ivars().target_fullscreen.take() {
+                self.ivars().initial_fullscreen.set(false);
+                self.restore_state_from_fullscreen();
+                self.set_fullscreen(target);
+            } else if self.ivars().initial_fullscreen.get() {
                 unsafe {
                     self.window().performSelector_withObject_afterDelay(
                         sel!(toggleFullScreen:),
@@ -367,7 +375,7 @@ declare_class!(
     unsafe impl NSDraggingDestination for WindowDelegate {
         /// Invoked when the dragged image enters destination bounds or frame
         #[method(draggingEntered:)]
-        fn dragging_entered(&self, sender: &NSObject) -> bool {
+        fn dragging_entered(&self, sender: &NSObject) -> objc2_app_kit::NSDragOperation {
             trace_scope!("draggingEntered:");
 
             use std::path::PathBuf;
@@ -375,16 +383,20 @@ declare_class!(
             let pb: Retained<NSPasteboard> = unsafe { msg_send_id![sender, draggingPasteboard] };
             let filenames = match pb.propertyListForType(unsafe { NSFilenamesPboardType }) {
                 Some(filenames) => filenames,
-                None => return false.into(),
+                None => return objc2_app_kit::NSDragOperation::None,
             };
-            let filenames: Retained<NSArray<NSString>> = unsafe { Retained::cast(filenames) };
+            let is_array: bool = unsafe { objc2::msg_send![&*filenames, isKindOfClass: NSArray::<NSObject>::class()] };
+            if !is_array { return objc2_app_kit::NSDragOperation::None; }
+            let objects: Retained<NSArray<NSObject>> = unsafe { Retained::cast(filenames) };
+            if !objects.iter().all(|item| item.is_kind_of::<NSString>()) { return objc2_app_kit::NSDragOperation::None; }
+            let filenames: Retained<NSArray<NSString>> = unsafe { Retained::cast(objects) };
 
             filenames.into_iter().for_each(|file| {
                 let path = PathBuf::from(file.to_string());
                 self.queue_event(WindowEvent::HoveredFile(path));
             });
 
-            true
+            objc2_app_kit::NSDragOperation::Copy
         }
 
         /// Invoked when the image is released
@@ -406,7 +418,11 @@ declare_class!(
                 Some(filenames) => filenames,
                 None => return false.into(),
             };
-            let filenames: Retained<NSArray<NSString>> = unsafe { Retained::cast(filenames) };
+            let is_array: bool = unsafe { objc2::msg_send![&*filenames, isKindOfClass: NSArray::<NSObject>::class()] };
+            if !is_array { return false.into(); }
+            let objects: Retained<NSArray<NSObject>> = unsafe { Retained::cast(filenames) };
+            if !objects.iter().all(|item| item.is_kind_of::<NSString>()) { return false.into(); }
+            let filenames: Retained<NSArray<NSString>> = unsafe { Retained::cast(objects) };
 
             filenames.into_iter().for_each(|file| {
                 let path = PathBuf::from(file.to_string());
@@ -729,11 +745,13 @@ impl WindowDelegate {
             save_presentation_opts: Cell::new(None),
             initial_fullscreen: Cell::new(attrs.fullscreen.is_some()),
             fullscreen: RefCell::new(None),
+            desktop_mode: RefCell::new(None),
             target_fullscreen: RefCell::new(None),
             in_fullscreen_transition: Cell::new(false),
             standard_frame: Cell::new(None),
             is_simple_fullscreen: Cell::new(false),
             saved_style: Cell::new(None),
+            deferred_decorations: Cell::new(false),
             is_borderless_game: Cell::new(attrs.platform_specific.borderless_game),
         });
         let delegate: Retained<WindowDelegate> = unsafe { msg_send_id![super(delegate), init] };
@@ -1211,8 +1229,10 @@ impl WindowDelegate {
     }
 
     fn saved_style(&self) -> NSWindowStyleMask {
-        let base_mask =
-            self.ivars().saved_style.take().unwrap_or_else(|| self.window().styleMask());
+        let mut base_mask = self.ivars().saved_style.take().unwrap_or_else(|| self.window().styleMask());
+        if self.ivars().deferred_decorations.replace(false) {
+            base_mask.set(NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable, self.ivars().decorations.get());
+        }
         if self.ivars().resizable.get() {
             base_mask | NSWindowStyleMask::Resizable
         } else {
@@ -1319,7 +1339,7 @@ impl WindowDelegate {
         // If the fullscreen is on a different monitor, we must move the window
         // to that monitor before we toggle fullscreen (as `toggleFullScreen`
         // does not take a screen parameter, but uses the current screen)
-        if let Some(ref fullscreen) = fullscreen {
+        let target_screen = if let Some(ref fullscreen) = fullscreen {
             let new_screen = match fullscreen {
                 Fullscreen::Borderless(Some(monitor)) => monitor.clone(),
                 Fullscreen::Borderless(None) => {
@@ -1331,14 +1351,11 @@ impl WindowDelegate {
                 },
                 Fullscreen::Exclusive(video_mode) => video_mode.monitor(),
             }
-            .ns_screen(mtm)
-            .unwrap();
+            .ns_screen(mtm);
+            let Some(new_screen) = new_screen else { return };
 
-            let old_screen = self.window().screen().unwrap();
-            if old_screen != new_screen {
-                unsafe { self.window().setFrameOrigin(new_screen.frame().origin) };
-            }
-        }
+            Some(new_screen)
+        } else { None };
 
         if let Some(Fullscreen::Exclusive(ref video_mode)) = fullscreen {
             // Note: `enterFullScreenMode:withOptions:` seems to do the exact
@@ -1357,9 +1374,12 @@ impl WindowDelegate {
 
             let mut fade_token = ffi::kCGDisplayFadeReservationInvalidToken;
 
-            if matches!(old_fullscreen, Some(Fullscreen::Borderless(_))) {
-                self.ivars().save_presentation_opts.replace(Some(app.presentationOptions()));
-            }
+            let already_captured = matches!(&old_fullscreen, Some(Fullscreen::Exclusive(old)) if old.monitor().native_identifier() == display_id);
+            let desktop_mode = if already_captured { None } else {
+                let original = unsafe { CGDisplayCopyDisplayMode(display_id) };
+                if original.is_null() { return; }
+                Some(monitor::NativeDisplayMode(original as _))
+            };
 
             unsafe {
                 // Fade to black (and wait for the fade to complete) to hide the
@@ -1379,16 +1399,12 @@ impl WindowDelegate {
                     );
                 }
 
-                assert_eq!(ffi::CGDisplayCapture(display_id), ffi::kCGErrorSuccess);
-            }
-
-            unsafe {
-                let result = ffi::CGDisplaySetDisplayMode(
+                let capture = already_captured || ffi::CGDisplayCapture(display_id) == ffi::kCGErrorSuccess;
+                let configured = capture && ffi::CGDisplaySetDisplayMode(
                     display_id,
                     video_mode.native_mode.0,
                     std::ptr::null(),
-                );
-                assert!(result == ffi::kCGErrorSuccess, "failed to set video mode");
+                ) == ffi::kCGErrorSuccess;
 
                 // After the display has been configured, fade back in
                 // asynchronously
@@ -1405,6 +1421,23 @@ impl WindowDelegate {
                     );
                     ffi::CGReleaseDisplayFadeReservation(fade_token);
                 }
+                if !configured {
+                    if capture && !already_captured { ffi::CGDisplayRelease(display_id); }
+                    warn!("Could not configure exclusive fullscreen on display {display_id}");
+                    return;
+                }
+                if let Some(original) = desktop_mode {
+                    if let Some(Fullscreen::Exclusive(old)) = &old_fullscreen {
+                        restore_and_release_display(&old.monitor(), self.ivars().desktop_mode.take());
+                    }
+                    self.ivars().desktop_mode.replace(Some(original));
+                }
+            }
+        }
+
+        if let Some(screen) = target_screen {
+            if self.window().screen().as_deref() != Some(&*screen) {
+                unsafe { self.window().setFrameOrigin(screen.frame().origin) };
             }
         }
 
@@ -1447,7 +1480,7 @@ impl WindowDelegate {
                 toggle_fullscreen(self.window());
             },
             (Some(Fullscreen::Exclusive(ref video_mode)), None) => {
-                restore_and_release_display(&video_mode.monitor());
+                restore_and_release_display(&video_mode.monitor(), self.ivars().desktop_mode.take());
                 toggle_fullscreen(self.window());
             },
             (Some(Fullscreen::Borderless(_)), Some(Fullscreen::Exclusive(_))) => {
@@ -1478,7 +1511,7 @@ impl WindowDelegate {
                 );
                 app.setPresentationOptions(presentation_options);
 
-                restore_and_release_display(&video_mode.monitor());
+                restore_and_release_display(&video_mode.monitor(), self.ivars().desktop_mode.take());
 
                 // Restore the normal window level following the Borderless fullscreen
                 // `CGShieldingWindowLevel() + 1` hack.
@@ -1502,6 +1535,7 @@ impl WindowDelegate {
         // If we're in fullscreen mode, we wait to apply decoration changes
         // until we're in `window_did_exit_fullscreen`.
         if fullscreen {
+            self.ivars().deferred_decorations.set(true);
             return;
         }
 
@@ -1709,12 +1743,18 @@ impl WindowDelegate {
     }
 }
 
-fn restore_and_release_display(monitor: &MonitorHandle) {
+fn restore_and_release_display(monitor: &MonitorHandle, original: Option<monitor::NativeDisplayMode>) {
     let available_monitors = monitor::available_monitors();
     if available_monitors.contains(monitor) {
         unsafe {
-            ffi::CGRestorePermanentDisplayConfiguration();
-            assert_eq!(ffi::CGDisplayRelease(monitor.native_identifier()), ffi::kCGErrorSuccess);
+            if let Some(mode) = original {
+                if ffi::CGDisplaySetDisplayMode(monitor.native_identifier(), mode.0, std::ptr::null()) != ffi::kCGErrorSuccess {
+                    warn!("Could not restore the original display mode");
+                }
+            }
+            if ffi::CGDisplayRelease(monitor.native_identifier()) != ffi::kCGErrorSuccess {
+                warn!("Could not release exclusive display");
+            }
         };
     } else {
         warn!(
@@ -1739,7 +1779,8 @@ impl WindowExtMacOS for WindowDelegate {
         let is_simple_fullscreen = self.ivars().is_simple_fullscreen.get();
 
         // Do nothing if native fullscreen is active.
-        if is_native_fullscreen
+        if self.ivars().in_fullscreen_transition.get()
+            || is_native_fullscreen
             || (fullscreen && is_simple_fullscreen)
             || (!fullscreen && !is_simple_fullscreen)
         {

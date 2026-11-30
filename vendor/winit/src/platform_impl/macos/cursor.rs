@@ -33,7 +33,7 @@ pub(crate) fn cursor_from_image(cursor: &CursorImage) -> Retained<NSCursor> {
     let height = cursor.height;
 
     let bitmap = unsafe {
-        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
             NSBitmapImageRep::alloc(),
             std::ptr::null_mut::<*mut c_uchar>(),
             width as isize,
@@ -43,6 +43,7 @@ pub(crate) fn cursor_from_image(cursor: &CursorImage) -> Retained<NSCursor> {
             true,
             false,
             NSDeviceRGBColorSpace,
+            objc2_app_kit::NSBitmapFormat::AlphaNonpremultiplied,
             width as isize * 4,
             32,
         ).unwrap()
@@ -143,7 +144,7 @@ unsafe fn load_webkit_cursor(name: &NSString) -> Retained<NSCursor> {
         }
     }
     let mut y = 0.0;
-    if let Some(n) = info.get(&*ns_string!("hotx")) {
+    if let Some(n) = info.get(&*ns_string!("hoty")) {
         if n.is_kind_of::<NSNumber>() {
             let ptr: *const NSObject = n;
             let ptr: *const NSNumber = ptr.cast();

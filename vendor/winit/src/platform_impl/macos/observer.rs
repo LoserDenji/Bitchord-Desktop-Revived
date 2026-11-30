@@ -118,7 +118,7 @@ impl RunLoop {
         priority: CFIndex,
         handler: CFRunLoopObserverCallBack,
         context: *mut CFRunLoopObserverContext,
-    ) {
+    ) -> CFRunLoopObserverRef {
         let observer = unsafe {
             CFRunLoopObserverCreate(
                 ptr::null_mut(),
@@ -130,6 +130,7 @@ impl RunLoop {
             )
         };
         unsafe { CFRunLoopAddObserver(self.0, observer, kCFRunLoopCommonModes) };
+        observer
     }
 
     /// Submit a closure to run on the main thread as the next step in the run loop, before other
@@ -202,7 +203,24 @@ impl RunLoop {
     }
 }
 
-pub fn setup_control_flow_observers(mtm: MainThreadMarker, panic_info: Weak<PanicInfo>) {
+pub struct Observers {
+    native: [CFRunLoopObserverRef; 2],
+    context: *const PanicInfo,
+}
+
+impl Drop for Observers {
+    fn drop(&mut self) {
+        unsafe {
+            for observer in self.native {
+                core_foundation::runloop::CFRunLoopObserverInvalidate(observer);
+                CFRelease(observer.cast());
+            }
+            drop(Weak::from_raw(self.context));
+        }
+    }
+}
+
+pub fn setup_control_flow_observers(mtm: MainThreadMarker, panic_info: Weak<PanicInfo>) -> Observers {
     let run_loop = RunLoop::main(mtm);
     unsafe {
         let mut context = CFRunLoopObserverContext {
@@ -212,18 +230,19 @@ pub fn setup_control_flow_observers(mtm: MainThreadMarker, panic_info: Weak<Pani
             release: None,
             copyDescription: None,
         };
-        run_loop.add_observer(
+        let begin = run_loop.add_observer(
             kCFRunLoopAfterWaiting,
             CFIndex::MIN,
             control_flow_begin_handler,
             &mut context as *mut _,
         );
-        run_loop.add_observer(
+        let end = run_loop.add_observer(
             kCFRunLoopExit | kCFRunLoopBeforeWaiting,
             CFIndex::MAX,
             control_flow_end_handler,
             &mut context as *mut _,
         );
+        Observers { native: [begin, end], context: context.info.cast() }
     }
 }
 

@@ -59,6 +59,7 @@ impl std::fmt::Debug for VideoModeHandle {
     }
 }
 
+#[derive(Debug)]
 pub struct NativeDisplayMode(pub ffi::CGDisplayModeRef);
 
 unsafe impl Send for NativeDisplayMode {}
@@ -191,8 +192,9 @@ pub fn available_monitors() -> VecDeque<MonitorHandle> {
     if let Ok(displays) = CGDisplay::active_displays() {
         let mut monitors = VecDeque::with_capacity(displays.len());
         for display in displays {
-            // Display ID just fetched from `CGGetActiveDisplayList`, should be fine to unwrap.
-            monitors.push_back(MonitorHandle::new(display).expect("invalid display ID"));
+            if let Some(monitor) = MonitorHandle::new(display) {
+                monitors.push_back(monitor);
+            }
         }
         monitors
     } else {
@@ -235,7 +237,7 @@ impl MonitorHandle {
         let display = CGDisplay::new(self.display_id());
         let height = display.pixels_high();
         let width = display.pixels_wide();
-        PhysicalSize::from_logical::<_, f64>((width as f64, height as f64), self.scale_factor())
+        PhysicalSize::new(width as u32, height as u32)
     }
 
     #[inline]
@@ -259,8 +261,11 @@ impl MonitorHandle {
 
     pub fn refresh_rate_millihertz(&self) -> Option<u32> {
         unsafe {
-            let current_display_mode =
-                NativeDisplayMode(CGDisplayCopyDisplayMode(self.display_id()) as _);
+            let mode = CGDisplayCopyDisplayMode(self.display_id());
+            if mode.is_null() {
+                return None;
+            }
+            let current_display_mode = NativeDisplayMode(mode as _);
             let refresh_rate = ffi::CGDisplayModeGetRefreshRate(current_display_mode.0);
             if refresh_rate > 0.0 {
                 return Some((refresh_rate * 1000.0).round() as u32);
@@ -280,7 +285,7 @@ impl MonitorHandle {
                 return None;
             }
 
-            (time.time_scale as i64).checked_div(time.time_value).map(|v| (v * 1000) as u32)
+            (i64::from(time.time_scale) * 1000).checked_div(time.time_value).and_then(|v| u32::try_from(v).ok())
         }
     }
 
@@ -302,8 +307,7 @@ impl MonitorHandle {
                     let modes: Vec<_> = (0..array_count)
                         .map(move |i| {
                             let mode = CFArrayGetValueAtIndex(array, i) as *mut _;
-                            ffi::CGDisplayModeRetain(mode);
-                            mode
+                            NativeDisplayMode(ffi::CGDisplayModeRetain(mode))
                         })
                         .collect();
                     CFRelease(array as *const _);
@@ -311,7 +315,8 @@ impl MonitorHandle {
                 }
             };
 
-            modes.into_iter().map(move |mode| {
+            modes.into_iter().map(move |native_mode| {
+                let mode = native_mode.0;
                 let cg_refresh_rate_hertz = ffi::CGDisplayModeGetRefreshRate(mode);
 
                 // CGDisplayModeGetRefreshRate returns 0.0 for any display that
@@ -343,7 +348,7 @@ impl MonitorHandle {
                     refresh_rate_millihertz,
                     bit_depth,
                     monitor: monitor.clone(),
-                    native_mode: NativeDisplayMode(mode),
+                    native_mode,
                 }
             })
         }

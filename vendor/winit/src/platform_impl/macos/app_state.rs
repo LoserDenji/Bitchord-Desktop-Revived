@@ -172,14 +172,17 @@ impl ApplicationDelegate {
     }
 
     pub fn get(mtm: MainThreadMarker) -> Retained<Self> {
+        Self::registered(mtm).expect("the Winit delegate is not registered")
+    }
+
+    pub fn registered(mtm: MainThreadMarker) -> Option<Retained<Self>> {
         let app = NSApplication::sharedApplication(mtm);
-        let delegate =
-            unsafe { app.delegate() }.expect("a delegate was not configured on the application");
+        let delegate = unsafe { app.delegate() }?;
         if delegate.is_kind_of::<Self>() {
             // SAFETY: Just checked that the delegate is an instance of `ApplicationDelegate`
-            unsafe { Retained::cast(delegate) }
+            Some(unsafe { Retained::cast(delegate) })
         } else {
-            panic!("tried to get a delegate that was not the one Winit has registered")
+            None
         }
     }
 

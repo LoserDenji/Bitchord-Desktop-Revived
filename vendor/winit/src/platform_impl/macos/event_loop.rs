@@ -169,12 +169,14 @@ impl ActiveEventLoop {
 fn map_user_event<T: 'static>(
     mut handler: impl FnMut(Event<T>, &RootWindowTarget),
     receiver: Rc<mpsc::Receiver<T>>,
+    wake: EventLoopProxy<T>,
 ) -> impl FnMut(Event<HandlePendingUserEvents>, &RootWindowTarget) {
     move |event, window_target| match event.map_nonuser_event() {
         Ok(event) => (handler)(event, window_target),
         Err(_) => {
-            for event in receiver.try_iter() {
+            for (n, event) in receiver.try_iter().take(64).enumerate() {
                 (handler)(Event::UserEvent(event), window_target);
+                if n == 63 { wake.wake(); }
             }
         },
     }
@@ -197,6 +199,7 @@ pub struct EventLoop<T: 'static> {
     receiver: Rc<mpsc::Receiver<T>>,
 
     window_target: RootWindowTarget,
+    _observers: super::observer::Observers,
     panic_info: Rc<PanicInfo>,
 }
 
@@ -244,7 +247,7 @@ impl<T> EventLoop<T> {
         override_send_event(&app);
 
         let panic_info: Rc<PanicInfo> = Default::default();
-        setup_control_flow_observers(mtm, Rc::downgrade(&panic_info));
+        let observers = setup_control_flow_observers(mtm, Rc::downgrade(&panic_info));
 
         let (sender, receiver) = mpsc::channel();
         Ok(EventLoop {
@@ -256,6 +259,7 @@ impl<T> EventLoop<T> {
                 p: ActiveEventLoop { delegate, mtm },
                 _marker: PhantomData,
             },
+            _observers: observers,
             panic_info,
         })
     }
@@ -279,7 +283,7 @@ impl<T> EventLoop<T> {
     where
         F: FnMut(Event<T>, &RootWindowTarget),
     {
-        let handler = map_user_event(handler, self.receiver.clone());
+        let handler = map_user_event(handler, self.receiver.clone(), self.create_proxy());
 
         self.delegate.set_event_handler(handler, || {
             autoreleasepool(|_| {
@@ -318,7 +322,7 @@ impl<T> EventLoop<T> {
     where
         F: FnMut(Event<T>, &RootWindowTarget),
     {
-        let handler = map_user_event(handler, self.receiver.clone());
+        let handler = map_user_event(handler, self.receiver.clone(), self.create_proxy());
 
         self.delegate.set_event_handler(handler, || {
             autoreleasepool(|_| {
@@ -429,7 +433,7 @@ pub(super) fn stop_app_immediately(app: &NSApplication) {
 /// see <https://github.com/rust-windowing/winit/issues/4135>.
 pub(super) fn notify_windows_of_exit(app: &NSApplication) {
     for window in app.windows() {
-        window.close();
+        if window.is_kind_of::<super::window::WinitWindow>() { window.close(); }
     }
 }
 
@@ -470,6 +474,7 @@ unsafe impl<T: Send> Sync for EventLoopProxy<T> {}
 impl<T> Drop for EventLoopProxy<T> {
     fn drop(&mut self) {
         unsafe {
+            core_foundation::runloop::CFRunLoopSourceInvalidate(self.source);
             CFRelease(self.source as _);
         }
     }
@@ -512,12 +517,16 @@ impl<T> EventLoopProxy<T> {
 
     pub fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {
         self.sender.send(event).map_err(|mpsc::SendError(x)| EventLoopClosed(x))?;
+        self.wake();
+        Ok(())
+    }
+
+    fn wake(&self) {
         unsafe {
             // let the main thread know there's a new event
             CFRunLoopSourceSignal(self.source);
             let rl = CFRunLoopGetMain();
             CFRunLoopWakeUp(rl);
         }
-        Ok(())
     }
 }
