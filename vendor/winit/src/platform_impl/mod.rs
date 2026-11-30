@@ -7,6 +7,8 @@ mod android;
 mod ios;
 #[cfg(any(x11_platform, wayland_platform))]
 mod linux;
+#[cfg(any(android_platform, x11_platform, wayland_platform))]
+mod linux_scancode;
 #[cfg(macos_platform)]
 mod macos;
 #[cfg(orbital_platform)]

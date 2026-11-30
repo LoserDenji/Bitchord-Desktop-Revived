@@ -140,9 +140,10 @@ pub struct EventLoop<T: 'static> {
     loop_running: bool,                        // Dispatched `NewEvents<Init>`
     running: bool,
     pending_redraw: bool,
+    last_scale_factor: f64,
     cause: StartCause,
     ignore_volume_keys: bool,
-    combining_accent: Option<char>,
+
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -176,6 +177,7 @@ impl<T: 'static> EventLoop<T> {
                     app: android_app.clone(),
                     control_flow: Cell::new(ControlFlow::default()),
                     exit: Cell::new(false),
+                    combining_accent: Default::default(),
                     redraw_requester: RedrawRequester::new(
                         &redraw_flag,
                         android_app.create_waker(),
@@ -189,9 +191,10 @@ impl<T: 'static> EventLoop<T> {
             loop_running: false,
             running: false,
             pending_redraw: false,
+            last_scale_factor: MonitorHandle::new(android_app.clone()).scale_factor(),
             cause: StartCause::Init,
             ignore_volume_keys: attributes.ignore_volume_keys,
-            combining_accent: None,
+
         })
     }
 
@@ -244,18 +247,13 @@ impl<T: 'static> EventLoop<T> {
                 },
                 MainEvent::ConfigChanged { .. } => {
                     let monitor = MonitorHandle::new(self.android_app.clone());
-                    let old_scale_factor = monitor.scale_factor();
                     let scale_factor = monitor.scale_factor();
-                    if (scale_factor - old_scale_factor).abs() < f64::EPSILON {
-                        let new_inner_size = Arc::new(Mutex::new(
-                            MonitorHandle::new(self.android_app.clone()).size(),
-                        ));
+                    if scale_factor != self.last_scale_factor {
+                        self.last_scale_factor = scale_factor;
                         let event = event::Event::WindowEvent {
                             window_id: window::WindowId(WindowId),
                             event: event::WindowEvent::ScaleFactorChanged {
-                                inner_size_writer: InnerSizeWriter::new(Arc::downgrade(
-                                    &new_inner_size,
-                                )),
+                                inner_size_writer: InnerSizeWriter::new(Default::default()),
                                 scale_factor,
                             },
                         };
@@ -287,9 +285,7 @@ impl<T: 'static> EventLoop<T> {
                     warn!("TODO: forward onStop notification to application");
                 },
                 MainEvent::Destroy => {
-                    // XXX: maybe exit mainloop to drop things before being
-                    // killed by the OS?
-                    warn!("TODO: forward onDestroy notification to application");
+                    self.window_target().exit();
                 },
                 MainEvent::InsetsChanged { .. } => {
                     // XXX: how to forward this state to applications?
@@ -415,7 +411,7 @@ impl<T: 'static> EventLoop<T> {
                                 phase,
                                 location,
                                 id: pointer.pointer_id() as u64,
-                                force: Some(Force::Normalized(pointer.pressure() as f64)),
+                                force: Some(Force::Normalized(f64::from(pointer.pressure().clamp(0.0, 1.0)))),
                             }),
                         };
                         callback(event, self.window_target());
@@ -443,7 +439,7 @@ impl<T: 'static> EventLoop<T> {
                         let key_char = keycodes::character_map_and_combine_key(
                             android_app,
                             key,
-                            &mut self.combining_accent,
+                            &mut self.window_target.p.combining_accent.lock().unwrap(),
                         );
 
                         let logical_key = keycodes::to_logical(key_char, keycode);
@@ -459,7 +455,10 @@ impl<T: 'static> EventLoop<T> {
                                 device_id: event::DeviceId(DeviceId(key.device_id())),
                                 event: event::KeyEvent {
                                     state,
-                                    physical_key: keycodes::to_physical_key(keycode),
+                                    physical_key: u32::try_from(key.scan_code()).ok()
+                                        .and_then(crate::platform_impl::linux_scancode::key_code)
+                                        .map(crate::keyboard::PhysicalKey::Code)
+                                        .unwrap_or_else(|| keycodes::to_physical_key(keycode)),
                                     logical_key,
                                     location: keycodes::to_location(keycode),
                                     repeat: key.repeat_count() > 0,
@@ -474,7 +473,7 @@ impl<T: 'static> EventLoop<T> {
                 }
             },
             _ => {
-                warn!("Unknown android_activity input event {event:?}")
+                warn!("Unknown android_activity input event")
             },
         }
 
@@ -549,7 +548,7 @@ impl<T: 'static> EventLoop<T> {
         self.pending_redraw |= self.redraw_flag.get_and_reset();
 
         timeout =
-            if self.running && (self.pending_redraw || self.user_events_receiver.has_incoming()) {
+            if (self.running && self.pending_redraw) || self.user_events_receiver.has_incoming() {
                 // If we already have work to do then we don't want to block on the next poll
                 Some(Duration::ZERO)
             } else {
@@ -565,7 +564,7 @@ impl<T: 'static> EventLoop<T> {
             };
 
         let app = self.android_app.clone(); // Don't borrow self as part of poll expression
-        app.poll_events(timeout, |poll_event| {
+        app.poll_events(timeout.map(|t| t.min(Duration::from_millis(i32::MAX as u64))), |poll_event| {
             let mut main_event = None;
 
             match poll_event {
@@ -579,8 +578,7 @@ impl<T: 'static> EventLoop<T> {
                     // a wake up here so we can ignore the wake up if there are no events/requests.
                     // We also ignore wake ups while suspended.
                     self.pending_redraw |= self.redraw_flag.get_and_reset();
-                    if !self.running
-                        || (!self.pending_redraw && !self.user_events_receiver.has_incoming())
+                    if !(self.running && self.pending_redraw) && !self.user_events_receiver.has_incoming()
                     {
                         return;
                     }
@@ -657,6 +655,7 @@ pub struct ActiveEventLoop {
     control_flow: Cell<ControlFlow>,
     exit: Cell<bool>,
     redraw_requester: RedrawRequester,
+    combining_accent: Arc<Mutex<Option<char>>>,
 }
 
 impl ActiveEventLoop {
@@ -777,6 +776,7 @@ pub struct PlatformSpecificWindowAttributes;
 pub(crate) struct Window {
     app: AndroidApp,
     redraw_requester: RedrawRequester,
+    combining_accent: Arc<Mutex<Option<char>>>,
 }
 
 impl Window {
@@ -786,7 +786,7 @@ impl Window {
     ) -> Result<Self, error::OsError> {
         // FIXME this ignores requested window attributes
 
-        Ok(Self { app: el.app.clone(), redraw_requester: el.redraw_requester.clone() })
+        Ok(Self { app: el.app.clone(), redraw_requester: el.redraw_requester.clone(), combining_accent: el.combining_accent.clone() })
     }
 
     pub(crate) fn maybe_queue_on_main(&self, f: impl FnOnce(&Self) + Send + 'static) {
@@ -1043,7 +1043,7 @@ impl Window {
         String::new()
     }
 
-    pub fn reset_dead_keys(&self) {}
+    pub fn reset_dead_keys(&self) { *self.combining_accent.lock().unwrap() = None; }
 }
 
 #[derive(Default, Clone, Debug)]

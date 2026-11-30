@@ -184,13 +184,13 @@ pub fn character_map_and_combine_key(
                 let combined_unicode = if let Some(accent) = combining_accent {
                     match key_map.get_dead_char(*accent, unicode) {
                         Ok(Some(key)) => Some(key),
-                        Ok(None) => None,
+                        Ok(None) => Some(unicode),
                         Err(err) => {
                             tracing::warn!(
                                 "KeyEvent: Failed to combine 'dead key' accent '{accent}' with \
                                  '{unicode}': {err:?}"
                             );
-                            None
+                            Some(unicode)
                         },
                     }
                 } else {

@@ -55,7 +55,7 @@
 //! [agdk_releases]: https://developer.android.com/games/agdk/download#agdk-libraries
 //! [Gradle]: https://developer.android.com/studio/build
 //!
-//! For more details, refer to these `android-activity` [example applications](https://github.com/rust-mobile/android-activity/tree/main/examples).
+//! For more details, refer to the [Winit Android examples](https://github.com/rust-mobile/rust-android-examples).
 //!
 //! ## Converting from `ndk-glue` to `android-activity`
 //!
