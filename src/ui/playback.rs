@@ -18,6 +18,23 @@ use super::{App, MixFrom, PlayingAs, Repeat, Session, Sleep, StagedNext, Watched
 /// becomes the louder of the two at 65% of the mix. That's when the player follows it.
 const MIX_SWITCH: f32 = 0.65;
 
+fn segment_holds_for_sleep(end: f64, duration: f64, sleep: Option<Sleep>) -> bool {
+    end >= duration - 1.0 && sleep == Some(Sleep::SongEnd)
+}
+
+#[cfg(test)]
+mod sleep_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_terminal_skip_consumes_end_of_song() {
+        assert!(!segment_holds_for_sleep(98.99, 100.0, Some(Sleep::SongEnd)));
+        assert!(segment_holds_for_sleep(99.0, 100.0, Some(Sleep::SongEnd)));
+        assert!(!segment_holds_for_sleep(100.0, 100.0, None));
+        assert!(!segment_holds_for_sleep(100.0, 100.0, Some(Sleep::At(std::time::Instant::now()))));
+    }
+}
+
 impl App {
     pub fn current(&self) -> Option<&Track> {
         self.queue.current()
@@ -361,6 +378,7 @@ impl App {
         self.playing_as = None;
         self.queue_source = None;
         self.listened_at = q.watched_at;
+        self.clear_staged();
         self.audio.send(AudioCmd::Stop);
         self.hold_at_start(&track);
         self.toast(format!("Picked up \"{}\" from your other device. Press play to carry on.", track.title));
@@ -375,7 +393,7 @@ impl App {
         self.resume_counts = true;
         self.request_art();
         self.show_in_media(track);
-        self.backend.request(Req::Lyrics(track.clone()));
+        self.refresh_lyrics(track.clone());
     }
 
     /// Set the sleep timer, or call it off with `None`.
@@ -395,11 +413,12 @@ impl App {
             Some(_) if self.jam.active() => self.set_sleep(None),
             Some(Sleep::At(at)) if at <= std::time::Instant::now() => {
                 self.sleep = None;
+                self.finished_generation = None;
                 // The audio thread's pause doesn't hold back a song still loading: it would
                 // start once it came. Call it off, to wait where it was for Play.
                 if self.buffering {
                     let at = self.audio.status.position();
-                    self.generation += 1;
+                    self.generation = self.alloc_generation();
                     self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
                     self.audio.send(AudioCmd::Stop);
                     self.seek_drag = None;
@@ -414,12 +433,16 @@ impl App {
     /// The song ran out with the sleep timer set to its end: the next song waits at its
     /// start, paused (on Repeat one, or at the end of the queue, this one does).
     pub(super) fn sleep_at_song_end(&mut self) {
+        // An outro skip can arrive while the decoder (and its successor) is still live.
+        // Retire this generation before disarming the audio thread's end guard.
+        self.generation = self.alloc_generation();
+        self.audio.status.wanted_gen.store(self.generation, Ordering::Release);
+        self.clear_staged();
+        self.audio.send(AudioCmd::Stop);
         self.set_sleep(None);
         // At the end of what has come of a playlist still loading, `advance` marks the queue
         // to play on when the rest arrives: not while asleep, so this song waits instead.
-        if !self.repeats_one() && !self.queue.advance() {
-            self.queue.started();
-        }
+        self.queue.hold_at_end(self.repeats_one());
         self.playing_as = None;
         let Some(track) = self.current().cloned() else { return };
         self.hold_at_start(&track);
@@ -665,7 +688,7 @@ impl App {
         } else {
             self.queue.upcoming()
         }?;
-        (!(self.hide_explicit && track.explicit)).then_some(track)
+        (!self.current().is_some_and(|t| t.episode) && !track.episode && !(self.hide_explicit && track.explicit)).then_some(track)
     }
 
     /// Stage the next track's decoder ahead of the current song's end for gapless handoff.
@@ -680,7 +703,7 @@ impl App {
         let generation = self.alloc_generation();
         let fallback_duration_ms = track.duration.map_or(0, |d| d as u64 * 1000);
         self.audio.status.staged_gen.store(generation, Ordering::Release);
-        self.staged = Some(StagedNext { after, generation, repeat_one, want_song: song_of.is_some(), track: track.clone(), song: None });
+        self.staged = Some(StagedNext { after, generation, repeat_one, want_song: song_of.is_some(), track: track.clone() });
         let video_id = track.id.clone();
         self.backend.request(Req::StageNext { video_id, after, generation, song_of, fallback_duration_ms, track: Some(track) });
     }
@@ -723,7 +746,7 @@ impl App {
 
     /// The staged gapless track `generation` began playing seamlessly after the previous song:
     /// advance the queue and refresh UI/media/lyrics without touching the audio player.
-    pub(super) fn on_gapless_advanced(&mut self, generation: u64) {
+    pub(super) fn on_gapless_advanced(&mut self, generation: u64, metadata: crate::audio::GaplessMetadata) {
         self.sync_staged();
         let Some(staged) = self.staged.take().filter(|s| s.generation == generation) else {
             // `clear_staged` raced with the audio thread's gate: the engine already switched
@@ -757,7 +780,9 @@ impl App {
         self.buffering = false;
         self.seek_drag = None;
         let track = self.current().cloned().unwrap_or(staged.track);
-        let shown = match staged.song {
+        self.audio_info = metadata.info.map(|info| (generation, info));
+        self.stream_stats = Some((generation, metadata.stats));
+        let shown = match metadata.song {
             Some(song) => {
                 let song = Track { album: song.album.or(track.album.clone()), thumbs: if song.thumbs.is_empty() { track.thumbs.clone() } else { song.thumbs }, ..song };
                 self.playing_as = Some(PlayingAs { generation, listed: track.id.clone(), song: song.clone() });
@@ -768,7 +793,7 @@ impl App {
                 track
             }
         };
-        self.backend.request(Req::GaplessStarted { video_id: shown.id.clone(), generation });
+        self.backend.request(Req::GaplessStarted { track: shown.clone(), generation });
         self.show_in_media(&shown);
         if let Some(m) = &mut self.media {
             m.start(Duration::ZERO);
@@ -872,7 +897,9 @@ impl App {
         };
         self.segment_skipped = now;
         log::info!("sponsorblock: skipping {:.1}–{:.1} s", seg.start, seg.end);
-        if seg.end >= duration - 1.0 {
+        if segment_holds_for_sleep(seg.end, duration, self.sleep) {
+            self.sleep_at_song_end();
+        } else if seg.end >= duration - 1.0 {
             if self.repeats_one() {
                 self.play_current();
             } else {

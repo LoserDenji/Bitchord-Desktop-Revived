@@ -143,7 +143,7 @@ pub enum Req {
     /// Open and queue the next track's decoder ahead of the current song's end for gapless playback.
     StageNext { video_id: String, after: u64, generation: u64, song_of: Option<Track>, fallback_duration_ms: u64, track: Option<Track> },
     /// A staged gapless track began playing: promote its buffer to `current` and report the play.
-    GaplessStarted { video_id: String, generation: u64 },
+    GaplessStarted { track: Track, generation: u64 },
     /// A video's stream, for showing it: the tallest at most `max_height`.
     VideoStream { video_id: String, max_height: u32 },
     /// A song's music video, for Now playing's Song/Video switch.
@@ -494,8 +494,6 @@ pub enum Resp {
     /// Play `generation` is the song version of the music video that was asked for
     /// (`None`: that song wouldn't start, and the music video plays after all).
     PlayingAs { generation: u64, listed: String, song: Option<Track> },
-    /// A staged gapless track resolved to its song version before transitioning.
-    StagedSong { generation: u64, listed: String, song: Track },
     LoggedIn(bool),
     /// A past search left the account's history; the list already shows it gone.
     SearchForgotten,
@@ -1565,8 +1563,12 @@ impl Backend {
                     self.stage_next(&video_id, after, generation, song_of.as_ref(), fallback_duration_ms, track.as_ref()).await?;
                     return Ok(None);
                 }
-                Req::GaplessStarted { video_id, generation } => {
-                    self.gapless_started(video_id, generation);
+                Req::GaplessStarted { track, generation } => {
+                    if generation != self.audio.status.wanted_gen.load(Ordering::Acquire) { return Ok(None); }
+                    self.gapless_started(track.id.clone(), generation);
+                    if !crate::local::is_local(&track.id) {
+                        self.try_upgrade_hires(track.id.clone(), generation, track, false).await;
+                    }
                     return Ok(None);
                 }
                 Req::VideoStream { video_id, max_height } => {
@@ -2270,7 +2272,10 @@ impl Backend {
     }
 
     fn cancel_if_not_current(&self, s: &Arc<Shared>) {
-        if self.current.lock().unwrap().as_ref().is_none_or(|(_, c)| !Arc::ptr_eq(c, s)) {
+        let staged = self.staged.lock().unwrap();
+        let current = self.current.lock().unwrap();
+        if staged.as_ref().is_none_or(|(_, _, c)| !Arc::ptr_eq(c, s))
+            && current.as_ref().is_none_or(|(_, c)| !Arc::ptr_eq(c, s)) {
             s.cancel();
         }
     }
@@ -2306,7 +2311,7 @@ impl Backend {
                 Err(e) if song.is_some() => {
                     log::warn!("stage: {listed}'s song {video_id} failed ({e:#}); falling back to music video");
                     (song, video_id) = (None, listed.to_owned());
-                    self.open_stream(listed, false, meta.as_ref()).await?.0
+                    self.open_stream(listed, false, track.or(song_of)).await?.0
                 }
                 Err(e) => return Err(e),
             },
@@ -2315,11 +2320,14 @@ impl Backend {
             self.cancel_if_not_current(&shared);
             return Ok(());
         }
-        if let Some(song) = song {
-            let _ = self.tx.send(Resp::StagedSong { generation, listed: listed.to_owned(), song });
-            (self.wake)();
-        }
-        if let Some((_, _, old)) = self.staged.lock().unwrap().replace((generation, video_id, shared.clone()))
+        let old = {
+            let mut slot = self.staged.lock().unwrap();
+            if !still_staged() {
+                return Ok(());
+            }
+            slot.replace((generation, video_id, shared.clone()))
+        };
+        if let Some((_, _, old)) = old
             && !Arc::ptr_eq(&old, &shared)
         {
             self.cancel_if_not_current(&old);
@@ -2347,10 +2355,16 @@ impl Backend {
                     // Pre-decode the first Tempo block and warm head blocks off the audio thread
                     // so the real-time callback never stalls on the network at handoff.
                     let song_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let stats = stream::Stats::of(&shared2, &decoder);
+                    let info = shared2.info.clone().map(|mut info| {
+                        info.sample_rate = Some(stats.sample_rate);
+                        info.channels = Some(stats.channels as u8);
+                        info
+                    });
+                    let metadata = Box::new(crate::audio::GaplessMetadata { song, stats, info });
                     let tempo = Box::new(crate::audio::tempo::Tempo::new(decoder, this.audio.status.speed_arc(), std::time::Duration::ZERO, song_ms.clone()));
-                    shared2.warm_head(std::time::Duration::from_secs(1));
-                    if valid() {
-                        this.audio.send(AudioCmd::QueueNext { after, generation, tempo, song_ms, shared: shared2, fallback_duration_ms });
+                    if shared2.warm_head(std::time::Duration::from_secs(1)) && valid() {
+                        this.audio.send(AudioCmd::QueueNext { after, generation, tempo, song_ms, shared: shared2, fallback_duration_ms, metadata });
                     } else {
                         drop_if_stale();
                     }
@@ -2365,23 +2379,21 @@ impl Backend {
     }
 
     fn gapless_started(&self, video_id: String, generation: u64) {
-        let promoted = {
+        {
             let mut slot = self.staged.lock().unwrap();
-            slot.as_ref().is_some_and(|(g, _, _)| *g == generation).then(|| {
+            if slot.as_ref().is_some_and(|(g, _, _)| *g == generation) {
                 let (_, id, s) = slot.take().unwrap();
-                (id, s)
-            })
-        };
-        if let Some(cur) = promoted {
-            *self.current.lock().unwrap() = Some(cur);
+                *self.current.lock().unwrap() = Some((id, s));
+            }
         }
-        if self.is_logged_in() && reports_plays() {
+        if !crate::local::is_local(&video_id) && self.is_logged_in() && reports_plays() {
             self.spawn_report_play(video_id, generation);
         }
     }
 
     fn clear_staged(&self) {
-        if let Some((_, _, old)) = self.staged.lock().unwrap().take() {
+        let previous = self.staged.lock().unwrap().take();
+        if let Some((_, _, old)) = previous {
             self.cancel_if_not_current(&old);
         }
     }
@@ -3210,7 +3222,7 @@ impl Backend {
             drop(prefetched);
             self.audio.status.staged_gen.store(0, Ordering::Release);
             self.audio.send(AudioCmd::ClearNext);
-            self.clear_staged();
+            // The audio gate owns cancellation. Keep the record for a racing promotion.
         }
     }
 

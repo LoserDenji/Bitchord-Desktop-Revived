@@ -12,6 +12,24 @@ use crate::ytm::HomePage;
 
 use super::{Action, App, Dialog, HomeRows, HomeState, LibTab, MixFrom, Page, PlayingAs, Sleep, dev_var, shuffle};
 
+fn radio_can_continue(finished: Option<u64>, generation: u64, held_or_busy: bool, sleep: Option<Sleep>, now: std::time::Instant) -> bool {
+    finished == Some(generation) && !held_or_busy && !matches!(sleep, Some(Sleep::At(at)) if at <= now)
+}
+
+#[cfg(test)]
+mod radio_tests {
+    use super::*;
+
+    #[test]
+    fn radio_reply_at_the_sleep_deadline_keeps_the_exhausted_track_paused() {
+        let now = std::time::Instant::now();
+        assert!(!radio_can_continue(Some(4), 4, false, Some(Sleep::At(now)), now));
+        assert!(!radio_can_continue(Some(4), 5, false, None, now));
+        assert!(!radio_can_continue(Some(4), 4, true, None, now));
+        assert!(radio_can_continue(Some(4), 4, false, Some(Sleep::At(now + Duration::from_secs(1))), now));
+    }
+}
+
 impl App {
     pub(super) fn pump(&mut self, ctx: &egui::Context, now: f64) {
         // Whatever the song on now has got of actual listening, before anything else
@@ -62,7 +80,7 @@ impl App {
             match ev {
                 AudioEvent::Finished { generation } if generation == self.generation => {
                     // The queue keeps the last song selected even when its stream has ended.
-                    self.discord_finished = Some(generation);
+                    self.finished_generation = Some(generation);
                     if !self.jam.follows() {
                         if self.sleep == Some(Sleep::SongEnd) {
                             self.sleep_at_song_end();
@@ -110,7 +128,7 @@ impl App {
                 }
                 AudioEvent::Ending { .. } => {}
                 AudioEvent::PrepareNext { generation } => self.stage_next(generation),
-                AudioEvent::GaplessAdvanced { generation } => self.on_gapless_advanced(generation),
+                AudioEvent::GaplessAdvanced { generation, metadata } => self.on_gapless_advanced(generation, *metadata),
                 AudioEvent::Interrupted { generation, at, failure } if generation == self.generation => self.recover(at, failure),
                 AudioEvent::Interrupted { .. } => {}
                 AudioEvent::Error(e) => self.toast(e),
@@ -534,8 +552,9 @@ impl App {
                         self.store_listening();
                     }
                 }
-                let was_at_end = self.queue.add_radio(&seed, tracks);
-                if was_at_end && self.queue.index.is_some() && !self.buffering && !self.playing() {
+                let exhausted = radio_can_continue(self.finished_generation, self.generation,
+                    self.resume_at.is_some() || self.buffering || self.playing(), self.sleep, std::time::Instant::now());
+                if self.queue.extend_radio(&seed, tracks, exhausted) {
                     // The track ended while radio was loading: continue now.
                     self.next();
                 } else if !self.buffering {
@@ -651,14 +670,6 @@ impl App {
                         self.show_in_media(&shown);
                         self.refresh_lyrics(shown);
                     }
-                }
-            }
-            Resp::StagedSong { generation, listed, song } => {
-                if let Some(staged) = &mut self.staged
-                    && staged.generation == generation
-                    && staged.track.id == listed
-                {
-                    staged.song = Some(song);
                 }
             }
             Resp::MusicVideo { song, video } => {

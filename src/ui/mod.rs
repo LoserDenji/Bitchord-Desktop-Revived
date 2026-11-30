@@ -463,7 +463,6 @@ pub struct App {
     /// Last card sent to Discord, to send only real changes.
     discord_sent: Option<crate::discord::Card>,
     discord_updates: crate::discord::Updates,
-    discord_finished: Option<u64>,
     discord_edit: Option<(crate::discord::Prefs, std::time::Instant)>,
     discord_applied: Option<crate::discord::Prefs>,
     discord_artwork: crate::discord_artwork::Artwork,
@@ -854,6 +853,8 @@ pub struct App {
     pending_mix: Option<MixFrom>,
     /// The song an Automix handoff came from, shown until the next one is louder.
     mix_from: Option<MixFrom>,
+    /// Last natural finish, for radio continuation and Discord presence.
+    finished_generation: Option<u64>,
     /// The sleep timer, when it's set (not saved).
     sleep: Option<Sleep>,
     /// SponsorBlock segments for a video, and when one was last skipped.
@@ -1206,7 +1207,7 @@ impl App {
             discord_enabled,
             discord_sent: None,
             discord_updates: Default::default(),
-            discord_finished: None,
+            finished_generation: None,
             discord_edit: None,
             discord_applied: None,
             discord_artwork: Default::default(),
@@ -2930,7 +2931,6 @@ struct StagedNext {
     repeat_one: bool,
     want_song: bool,
     track: Track,
-    song: Option<Track>,
 }
 
 

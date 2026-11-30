@@ -20,12 +20,18 @@ pub mod eq;
 pub mod limiter;
 pub mod tempo;
 
+pub struct GaplessMetadata {
+    pub song: Option<crate::model::Track>,
+    pub stats: stream::Stats,
+    pub info: Option<crate::hires::Info>,
+}
+
 pub enum AudioCmd {
     /// A decoder is ready for playback generation `generation`; stale generations are dropped.
     /// A decoder started mid-song (`at` > 0) is the seekable kind.
     Start { generation: u64, decoder: TrackDecoder, shared: Arc<Shared>, at: Duration },
     /// Queue the next song's pre-warmed `Tempo` source directly behind `after` for gapless playback.
-    QueueNext { after: u64, generation: u64, tempo: Box<tempo::Tempo<TrackDecoder>>, song_ms: Arc<AtomicU64>, shared: Arc<Shared>, fallback_duration_ms: u64 },
+    QueueNext { after: u64, generation: u64, tempo: Box<tempo::Tempo<TrackDecoder>>, song_ms: Arc<AtomicU64>, shared: Arc<Shared>, fallback_duration_ms: u64, metadata: Box<GaplessMetadata> },
     /// Drop any queued gapless next track that hasn't started yet (queue/settings changed).
     ClearNext,
     /// Internal: the queued gapless track `generation` just started pulling samples.
@@ -58,6 +64,7 @@ pub enum AudioCmd {
     /// Pause at this moment (the sleep timer); None calls it off. Kept here rather than
     /// in the UI, which may not draw a frame while the window is in the tray.
     SleepAt(Option<Instant>),
+    SleepExpired(u64),
 }
 
 pub enum AudioEvent {
@@ -67,7 +74,7 @@ pub enum AudioEvent {
     /// Close enough to the end that the next song's decoder should be staged for gapless handoff.
     PrepareNext { generation: u64 },
     /// The staged gapless track `generation` is now playing seamlessly after the previous one.
-    GaplessAdvanced { generation: u64 },
+    GaplessAdvanced { generation: u64, metadata: Box<GaplessMetadata> },
     /// The song's download failed, so playback stopped at `at` (or a seek to `at`
     /// couldn't be served). Reopening the song there resolves a fresh stream.
     Interrupted { generation: u64, at: Duration, failure: stream::DownloadFailure },
@@ -587,11 +594,12 @@ impl<S: rodio::Source> Iterator for Meter<S> {
     type Item = rodio::Sample;
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(gate) = self.gate.take() {
-            if gate.cancelled.load(Ordering::Acquire) || gate.prev_failed.load(Ordering::Acquire) || self.status.hushed.load(Ordering::Acquire) || self.status.stop_at_end.load(Ordering::Relaxed) {
+            if gate.prev_failed.load(Ordering::Acquire) || self.status.hushed.load(Ordering::Acquire) || self.status.stop_at_end.load(Ordering::Relaxed)
+                || gate.phase.compare_exchange(STAGED, STARTED, Ordering::AcqRel, Ordering::Acquire).is_err()
+            {
                 self.aborted = true;
                 return None;
             }
-            gate.started.store(true, Ordering::Release);
             let _ = gate.tx.send(AudioCmd::GaplessStarted(gate.generation));
             // Resync pause and normalization gain with the outgoing song so sample #0 is seamless.
             self.pause = 1.0 - f32::from_bits(self.status.faded.load(Ordering::Relaxed));
@@ -864,16 +872,57 @@ struct Fading {
     natural: bool,
 }
 
+type SourceSlot<S> = Arc<std::sync::Mutex<Option<S>>>;
+
+/// Rodio owns this entry until the preceding song ends. The command thread can
+/// take its decoder back until the mixer first pulls it.
+struct PendingSource<S> {
+    slot: SourceSlot<S>,
+    inner: Option<S>,
+    rate: rodio::SampleRate,
+    channels: rodio::ChannelCount,
+    span: Option<usize>,
+    duration: Option<Duration>,
+}
+
+impl<S: rodio::Source> PendingSource<S> {
+    fn new(source: S) -> Self {
+        Self { rate: source.sample_rate(), channels: source.channels(), span: source.current_span_len(),
+            duration: source.total_duration(), slot: Arc::new(std::sync::Mutex::new(Some(source))), inner: None }
+    }
+}
+
+impl<S: rodio::Source> Iterator for PendingSource<S> {
+    type Item = rodio::Sample;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.inner.is_none() { self.inner = self.slot.lock().unwrap().take(); }
+        self.inner.as_mut()?.next()
+    }
+}
+
+impl<S: rodio::Source> rodio::Source for PendingSource<S> {
+    fn channels(&self) -> rodio::ChannelCount { self.inner.as_ref().map_or(self.channels, rodio::Source::channels) }
+    fn sample_rate(&self) -> rodio::SampleRate { self.inner.as_ref().map_or(self.rate, rodio::Source::sample_rate) }
+    fn total_duration(&self) -> Option<Duration> { self.duration }
+    fn current_span_len(&self) -> Option<usize> { self.inner.as_ref().map_or(self.span, rodio::Source::current_span_len) }
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        if let Some(source) = self.inner.as_mut() { source.try_seek(pos) }
+        else if let Some(source) = self.slot.lock().unwrap().as_mut() { source.try_seek(pos) }
+        else { Ok(()) }
+    }
+}
+
 /// A song queued right behind the playing one in `player` for gapless handoff.
 struct Queued {
+    source: SourceSlot<Meter<tempo::Tempo<TrackDecoder>>>,
+    metadata: Box<GaplessMetadata>,
     generation: u64,
     shared: Arc<Shared>,
     fallback_duration_ms: u64,
     fade_out: Arc<AtomicU32>,
     song_ms: Arc<AtomicU64>,
     norm: Arc<AtomicU32>,
-    cancelled: Arc<AtomicBool>,
-    started: Arc<AtomicBool>,
+    phase: Arc<AtomicU8>,
 }
 
 /// How far before a song ends to open and queue the next song's decoder for gapless playback.
@@ -915,11 +964,14 @@ const NORM_GLIDE_TAU_MS: u32 = 5;
 
 /// One-shot gate checked on sample #0 of a queued gapless track: aborts cleanly if
 /// cancelled, pausing, or the previous download failed; otherwise signals handoff.
+const STAGED: u8 = 0;
+const STARTED: u8 = 1;
+const CANCELLED: u8 = 2;
+
 struct GaplessGate {
     generation: u64,
-    cancelled: Arc<AtomicBool>,
+    phase: Arc<AtomicU8>,
     prev_failed: Arc<AtomicBool>,
-    started: Arc<AtomicBool>,
     tx: Sender<AudioCmd>,
 }
 
@@ -1315,11 +1367,11 @@ fn run(
         status.staged_gen.store(0, Ordering::Release);
         *prepare_sent = false;
         let Some(q) = queued.as_ref() else { return false };
-        if !discard && q.started.load(Ordering::Acquire) {
+        if q.phase.compare_exchange(STAGED, CANCELLED, Ordering::AcqRel, Ordering::Acquire) == Err(STARTED) && !discard {
             return false;
         }
-        q.cancelled.store(true, Ordering::Release);
         let q = queued.take().unwrap();
+        q.source.lock().unwrap().take();
         if cur_shared.is_none_or(|c| !Arc::ptr_eq(c, &q.shared)) {
             q.shared.cancel();
         }
@@ -1338,6 +1390,7 @@ fn run(
     let mut pause_at: Option<Instant> = None;
     // When the sleep timer pauses.
     let mut sleep_at: Option<Instant> = None;
+    let mut sleep_revision = 0u64;
     loop {
         // Poll while playing so the position stays fresh and the end is noticed; idle otherwise.
         let timeout = if (current != 0 || !fading.is_empty()) && !player.is_paused() { Duration::from_millis(100) } else { Duration::from_secs(3600) };
@@ -1415,7 +1468,7 @@ fn run(
                 status.set_position(at.as_millis() as u64);
                 status.playing.store(true, Ordering::Relaxed);
             }
-            Ok(AudioCmd::QueueNext { after, generation, tempo: next_tempo, song_ms: next_song_ms, shared: s, fallback_duration_ms }) => {
+            Ok(AudioCmd::QueueNext { after, generation, tempo: next_tempo, song_ms: next_song_ms, shared: s, fallback_duration_ms, metadata }) => {
                 let prev_failed = (after == current
                     && current != 0
                     && status.staged_gen.load(Ordering::Acquire) == generation
@@ -1433,11 +1486,13 @@ fn run(
                 };
                 let gain = norm_gain(&status, Some(&s));
                 let (next_fade_out, next_norm) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(gain.to_bits())));
-                let (cancelled, started) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-                let gate = GaplessGate { generation, cancelled: cancelled.clone(), prev_failed, started: started.clone(), tx: tx.clone() };
-                player.append(Meter::new(*next_tempo, status.clone(), 0, next_fade_out.clone(), false, s.tempo.clone()).with_norm(next_norm.clone()).with_gate(gate));
+                let phase = Arc::new(AtomicU8::new(STAGED));
+                let gate = GaplessGate { generation, phase: phase.clone(), prev_failed, tx: tx.clone() };
+                let pending = PendingSource::new(Meter::new(*next_tempo, status.clone(), 0, next_fade_out.clone(), false, s.tempo.clone()).with_norm(next_norm.clone()).with_gate(gate));
+                let source = pending.slot.clone();
+                player.append(pending);
                 log::debug!("audio: queued gapless generation {generation} behind {after} (norm {gain:.3})");
-                queued = Some(Queued { generation, shared: s, fallback_duration_ms, fade_out: next_fade_out, song_ms: next_song_ms, norm: next_norm, cancelled, started });
+                queued = Some(Queued { source, generation, shared: s, fallback_duration_ms, fade_out: next_fade_out, song_ms: next_song_ms, norm: next_norm, phase, metadata });
             }
             Ok(AudioCmd::ClearNext) => {
                 if clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), false) {
@@ -1482,8 +1537,7 @@ fn run(
                 status.stream_ms.store(q.shared.duration_ms, Ordering::Relaxed);
                 status.started_gen.store(q.generation, Ordering::Release);
                 status.set_position(song_pos(&song_ms).as_millis() as u64);
-                status.playing.store(true, Ordering::Relaxed);
-                let _ = events.send(AudioEvent::GaplessAdvanced { generation: q.generation });
+                let _ = events.send(AudioEvent::GaplessAdvanced { generation: q.generation, metadata: q.metadata });
                 wake();
             }
             Ok(AudioCmd::Replace { generation, seek, decoder, at, seekable: s }) => {
@@ -1509,6 +1563,11 @@ fn run(
             }
             Ok(AudioCmd::Upgrade { generation, decoder, shared: s, at, seekable: s_seekable }) => {
                 if generation != current || generation != status.wanted_gen.load(Ordering::Relaxed) {
+                    s.cancel();
+                    continue;
+                }
+                clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), false);
+                if queued.is_some() {
                     s.cancel();
                     continue;
                 }
@@ -1559,7 +1618,8 @@ fn run(
                 // last reading.
                 status.set_position(at.as_millis() as u64);
             }
-            Ok(AudioCmd::Pause) => {
+            Ok(AudioCmd::SleepExpired(revision)) if sleep_revision != revision => continue,
+            Ok(AudioCmd::Pause | AudioCmd::SleepExpired(_)) => {
                 log::debug!("audio: pause at {:?}", song_pos(&song_ms));
                 // Cancel any unstarted or in-flight gapless track so pausing near the end
                 // can't start the next song; resuming re-stages it if still near the end.
@@ -1732,7 +1792,10 @@ fn run(
                     output.open(tx.clone(), &status);
                 }
             }
-            Ok(AudioCmd::SleepAt(at)) => sleep_at = at,
+            Ok(AudioCmd::SleepAt(at)) => {
+                sleep_revision = sleep_revision.wrapping_add(1);
+                sleep_at = at;
+            }
             Ok(AudioCmd::Volume(v)) => {
                 let v = slider_gain(&status, v);
                 player.set_volume(v);
@@ -1756,7 +1819,7 @@ fn run(
         if sleep_at.is_some_and(|at| at <= Instant::now()) {
             sleep_at = None;
             log::info!("audio: sleep timer, pausing");
-            let _ = tx.send(AudioCmd::Pause);
+            let _ = tx.send(AudioCmd::SleepExpired(sleep_revision));
         }
         if current != 0 && dev_lost.is_some_and(|lost| song_pos(&song_ms) >= lost) {
             dev_lost = None;
@@ -1873,6 +1936,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn removing_a_queued_decoder_releases_its_samples_while_the_player_is_paused() {
+        use std::num::NonZero;
+        let (mixer, mut output) = rodio::mixer::mixer(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap());
+        let player = Player::connect_new(&mixer);
+        player.pause();
+        let samples = |v| rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap(), vec![v; 128]);
+        player.append(samples(0.25));
+        let next = PendingSource::new(samples(0.5));
+        let slot = next.slot.clone();
+        player.append(next);
+        assert!(slot.lock().unwrap().take().is_some());
+        player.append(samples(0.75));
+        player.play();
+        let heard: Vec<_> = output.by_ref().take(256).collect();
+        assert_eq!(&heard[..128], &[0.25; 128]);
+        assert_eq!(&heard[128..], &[0.75; 128]);
+    }
+
+    #[test]
     fn gapless_chains_without_a_silent_sample_and_glides_normalization_smoothly() {
         use std::num::NonZero;
         let (mixer, mut source) = rodio::mixer::mixer(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap());
@@ -1880,7 +1962,7 @@ mod tests {
         player.set_volume(1.0);
         let status = Arc::new(AudioStatus::default());
         let (tx, rx) = unbounded();
-        let started = Arc::new(AtomicBool::new(false));
+        let phase = Arc::new(AtomicU8::new(STAGED));
         let first = rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap(), vec![1.0; 128]);
         let second = rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap(), vec![1.0; 2400]);
         player.append(Meter::new(first, status.clone(), 0, Arc::new(AtomicU32::new(0)), false, Default::default()).with_norm(Arc::new(AtomicU32::new(0.5f32.to_bits()))));
@@ -1889,9 +1971,8 @@ mod tests {
                 .with_norm(Arc::new(AtomicU32::new(0.25f32.to_bits())))
                 .with_gate(GaplessGate {
                     generation: 2,
-                    cancelled: Arc::new(AtomicBool::new(false)),
+                    phase: phase.clone(),
                     prev_failed: Arc::new(AtomicBool::new(false)),
-                    started: started.clone(),
                     tx,
                 }),
         );
@@ -1904,7 +1985,7 @@ mod tests {
         assert!((out[128] - out[127]).abs() < 0.005, "step click at boundary: {} -> {}", out[127], out[128]);
         assert!(out[128..].iter().all(|s| (0.249..=0.501).contains(s)));
         assert!((out.last().copied().unwrap() - 0.25).abs() < 1e-4);
-        assert!(started.load(Ordering::Acquire));
+        assert_eq!(phase.load(Ordering::Acquire), STARTED);
         assert!(matches!(rx.try_recv(), Ok(AudioCmd::GaplessStarted(2))));
     }
 
@@ -1917,22 +1998,21 @@ mod tests {
             player.set_volume(1.0);
             let status = Arc::new(AudioStatus::default());
             let (tx, rx) = unbounded();
-            let started = Arc::new(AtomicBool::new(false));
+            let phase = Arc::new(AtomicU8::new(if cancel { CANCELLED } else { STAGED }));
             let first = rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap(), vec![0.8; 64]);
             let second = rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap(), vec![0.4; 64]);
             player.append(Meter::new(first, status.clone(), 0, Arc::new(AtomicU32::new(0)), false, Default::default()));
             player.append(Meter::new(second, status.clone(), 0, Arc::new(AtomicU32::new(0)), false, Default::default()).with_gate(GaplessGate {
                 generation: 2,
-                cancelled: Arc::new(AtomicBool::new(cancel)),
+                phase: phase.clone(),
                 prev_failed: Arc::new(AtomicBool::new(fail)),
-                started: started.clone(),
                 tx,
             }));
             player.play();
             let out: Vec<f32> = source.by_ref().take(128).collect();
             assert!(out[..64].iter().all(|&s| (s - 0.8).abs() < 1e-5));
             assert!(out[64..].iter().all(|&s| s == 0.0));
-            assert!(!started.load(Ordering::Acquire));
+            assert_ne!(phase.load(Ordering::Acquire), STARTED);
             assert!(rx.try_recv().is_err());
             assert!(player.empty());
         }
