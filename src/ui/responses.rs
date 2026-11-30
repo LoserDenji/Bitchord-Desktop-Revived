@@ -107,10 +107,10 @@ impl App {
                 AudioEvent::Finished { generation } if generation == self.generation => {
                     // The queue keeps the last song selected even when its stream has ended.
                     self.finished_generation = Some(generation);
-                    if !self.jam.follows()
-                        && !timed_sleep_blocks_advance(generation, self.sleep_blocked_generation, self.sleep, std::time::Instant::now())
-                    {
-                        if self.sleep == Some(Sleep::SongEnd) {
+                    if !self.jam.follows() {
+                        if timed_sleep_blocks_advance(generation, self.sleep_blocked_generation, self.sleep, std::time::Instant::now()) {
+                            self.hold_finished_for_sleep();
+                        } else if self.sleep == Some(Sleep::SongEnd) {
                             self.sleep_at_song_end();
                         } else if self.repeats_one() {
                             self.play_current();

@@ -453,12 +453,19 @@ impl App {
         self.hold_at_start(&track);
     }
 
+    pub(super) fn hold_finished_for_sleep(&mut self) {
+        // Finished retired the decoder. Explicit Play must load this upload again from its start.
+        self.sleep_blocked_generation = Some(self.generation);
+        self.resume_counts = true;
+        self.hold_interrupted_track(Duration::ZERO);
+    }
+
     pub(super) fn session_json(&self) -> Option<String> {
         let (queue, index) = self.queue.saved()?;
         serde_json::to_string(&Session {
             queue: queue.to_vec(),
             index,
-            position_ms: self.audio.status.position().as_millis() as u64,
+            position_ms: self.resume_at.unwrap_or_else(|| self.audio.status.position()).as_millis() as u64,
             duration_ms: self.audio.status.duration_ms.load(Ordering::Relaxed),
             listened_at: if self.playing() { crate::unix_secs() } else { self.listened_at },
             playing_as: self.playing_as().cloned(),
