@@ -54,6 +54,7 @@ enum Act {
     FullScreen,
     Jam,
     NewPlaylist,
+    Recognize,
 }
 
 /// Listed in this order when nothing ranks one above another.
@@ -215,6 +216,7 @@ fn entries(app: &App) -> Vec<Entry> {
         (true, false) => "Leave the jam",
     };
     add(Group::Actions, act(Act::Jam), jam, "", icon::USERS);
+    add(Group::Actions, act(Act::Recognize), "Recognize song", "Experimental", icon::HEADPHONES);
     if app.logged_in {
         add(Group::Actions, act(Act::NewPlaylist), "New playlist", "", icon::LIST_PLUS);
     }
@@ -482,6 +484,7 @@ fn run_command(app: &mut App, ctx: &egui::Context, cmd: Command) {
                 app.actions.push(Action::Go(Page::Jam));
             }
             Act::NewPlaylist => app.actions.push(Action::NewPlaylist(Vec::new())),
+            Act::Recognize => super::recognize::start(app),
         },
     }
 }

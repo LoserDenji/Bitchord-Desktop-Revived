@@ -41,6 +41,7 @@ pub use titlebar::{custom as custom_titlebar, drop_caption, init as init_titleba
 #[cfg(target_os = "macos")]
 pub use titlebar::set_view as set_titlebar_view;
 mod transfer;
+mod recognize;
 mod undo;
 mod wheel;
 mod widgets;
@@ -946,6 +947,13 @@ pub struct App {
     /// The Spotify transfer, running on the network runtime.
     transfer: Arc<crate::transfer::Transfer>,
     xfer: transfer::Setup,
+    /// Recognize song (Shazam): what it's doing or found.
+    recognize: Arc<crate::recognize::Recognizer>,
+    /// It paused our playback to listen; play again once it has.
+    recognizing: recognize::Recognizing,
+    /// Whether the window runs under Wayland, refreshed each frame (it can't be raised
+    /// or focused there; the recognize card brings the app back without a frame at hand).
+    wayland: bool,
     /// Listen together: the room we're in, if any.
     jam: jam::Session,
     /// Listen together: the relay to use; empty for the app's own.
@@ -1517,6 +1525,9 @@ impl App {
             signing_in: Default::default(),
             transfer: transfer_handle,
             xfer: Default::default(),
+            recognize: crate::recognize::Recognizer::new(),
+            recognizing: Default::default(),
+            wayland: false,
             jam: Default::default(),
             jam_server: String::new(),
             jam_user: String::new(),
@@ -2202,6 +2213,7 @@ impl eframe::App for App {
         }
         transfer::poll(self, ctx, now);
         let wayland = integrations::is_wayland(frame);
+        self.wayland = wayland;
         if crate::deeplink::take_show() {
             self.bring_back(ctx, wayland);
         }
@@ -2272,6 +2284,7 @@ impl eframe::App for App {
             self.set_mini(ctx, on, now);
         }
         self.mini.tick(ctx, now);
+        recognize::tick(self, ctx);
         self.tray_window(ctx, frame);
         self.window_hidden = self.hidden_to_tray || ctx.input(|i| i.viewport().minimized == Some(true));
         if let Some((slot, result)) = self.discord_artwork.take_import() {
@@ -2355,6 +2368,9 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // The recognize card's own window shows with the app's in the tray or minimized
+        // too, so it goes on before the hidden window's early return.
+        recognize::popout(self, &ctx);
         if self.window_hidden {
             // Hidden to the tray or minimized: nothing decodes for.
             if self.video.take().is_some() {
@@ -2539,6 +2555,7 @@ impl eframe::App for App {
         notes::dialog(self, &ctx);
         if let Some(url) = self.share_pending.take() { ctx.copy_text(url); }
         shell::suggestions(self, &ctx);
+        recognize::inline(self, &ctx);
         shell::toast(self, &ctx, now);
 
         // The player keeps the window buttons too: the top right stays the window's.
