@@ -24,6 +24,12 @@ pub enum AudioCmd {
     /// A decoder is ready for playback generation `generation`; stale generations are dropped.
     /// A decoder started mid-song (`at` > 0) is the seekable kind.
     Start { generation: u64, decoder: TrackDecoder, shared: Arc<Shared>, at: Duration },
+    /// Queue the next song's pre-warmed `Tempo` source directly behind `after` for gapless playback.
+    QueueNext { after: u64, generation: u64, tempo: Box<tempo::Tempo<TrackDecoder>>, song_ms: Arc<AtomicU64>, shared: Arc<Shared>, fallback_duration_ms: u64 },
+    /// Drop any queued gapless next track that hasn't started yet (queue/settings changed).
+    ClearNext,
+    /// Internal: the queued gapless track `generation` just started pulling samples.
+    GaplessStarted(u64),
     /// A decoder positioned at `at`, replacing the current one; only the latest seek's lands.
     Replace { generation: u64, seek: u64, decoder: TrackDecoder, at: Duration, seekable: bool },
     /// Seamlessly upgrade the current stream to hi-res in place: same generation, same
@@ -58,6 +64,10 @@ pub enum AudioEvent {
     Finished { generation: u64 },
     /// Close enough to the end that the next song should start, to crossfade into it.
     Ending { generation: u64 },
+    /// Close enough to the end that the next song's decoder should be staged for gapless handoff.
+    PrepareNext { generation: u64 },
+    /// The staged gapless track `generation` is now playing seamlessly after the previous one.
+    GaplessAdvanced { generation: u64 },
     /// The song's download failed, so playback stopped at `at` (or a seek to `at`
     /// couldn't be served). Reopening the song there resolves a fresh stream.
     Interrupted { generation: u64, at: Duration, failure: stream::DownloadFailure },
@@ -81,6 +91,8 @@ pub struct AudioStatus {
     pub playing: AtomicBool,
     /// Generation the UI most recently asked for; the engine ignores older decoders.
     pub wanted_gen: AtomicU64,
+    /// Generation of the gapless next track currently staged by the UI (0 = none).
+    pub staged_gen: AtomicU64,
     /// Generation the engine last started, set once its length is in.
     started_gen: AtomicU64,
     /// The length its stream gave, 0 when it gave none (`duration_ms` then keeps the UI's).
@@ -94,6 +106,9 @@ pub struct AudioStatus {
     /// What normalization does to the playing song, in dB (f32 bits); NaN when it does
     /// nothing (off, or YouTube gave no loudness for it).
     norm_db: AtomicU32,
+    /// Current normalization gain being applied by the active `Meter` (f32 bits; 0 = unset),
+    /// so a gapless next track glides smoothly from the previous song's gain instead of stepping.
+    active_norm: AtomicU32,
     /// The volume slider follows loudness (cubic) rather than amplitude.
     log_volume: AtomicBool,
     /// Smoothed output loudness 0..1 (f32 bits), for audio-reactive visuals.
@@ -106,6 +121,8 @@ pub struct AudioStatus {
     /// crossfade's `Ending`), so it plays out and ends with `Finished`. Anything that would
     /// start the next song early has to check this.
     pub stop_at_end: AtomicBool,
+    /// Chain consecutive songs sample-accurately without a gap (Settings › Playback).
+    gapless: AtomicBool,
     /// Paused, or on the way there: songs fade to silence, and back up when it's cleared
     /// (see `Meter`).
     hushed: AtomicBool,
@@ -137,6 +154,10 @@ pub struct AudioStatus {
 impl AudioStatus {
     pub fn speed(&self) -> f32 {
         self.speed.get()
+    }
+
+    pub fn speed_arc(&self) -> Arc<tempo::Speed> {
+        self.speed.clone()
     }
 
     pub fn position(&self) -> Duration {
@@ -399,16 +420,23 @@ impl MixFx {
 }
 
 /// Pass-through source that tracks loudness (RMS over ~23 ms windows, smoothed) and
-/// applies crossfade ramps. `fade_out` is set by the audio thread to the fade-out
-/// length in ms (0 = keep playing); a new value restarts it from the current gain.
-/// On top of that, it fades to silence while `hushed`, and back up from wherever it got
-/// to when that's cleared, so pausing and playing again quickly never jumps.
+/// applies per-song normalization gain and crossfade ramps. `fade_out` is set by the audio
+/// thread to the fade-out length in ms (0 = keep playing); a new value restarts it from
+/// the current gain. On top of that, it fades to silence while `hushed`, and back up from
+/// wherever it got to when that's cleared, so pausing and playing again quickly never jumps.
 struct Meter<S> {
     inner: S,
     status: Arc<AudioStatus>,
+    /// Target normalization gain (f32 bits), applied per-source with a short glide so
+    /// gapless loudness changes never step.
+    norm: Arc<AtomicU32>,
+    cur_norm: f32,
+    norm_alpha: f32,
     fade_out: Arc<AtomicU32>,
     seen_out: u32,
     ramp: Option<Ramp>,
+    gate: Option<GaplessGate>,
+    aborted: bool,
     /// The pause fade's gain, how far it moves each sample (with the fade on, and off),
     /// and `silenced` as last seen.
     pause: f32,
@@ -524,13 +552,29 @@ impl<S: rodio::Source> Meter<S> {
         // A decoder put in mid-fade (a seek's) carries on from there; while paused, from silence.
         let pause = 1.0 - f32::from_bits(status.faded.load(Ordering::Relaxed));
         let seen_silenced = status.silenced.load(Ordering::Relaxed);
-        let mut m = Self { inner, status, fade_out, seen_out: 0, ramp: None, pause, pause_step: 0.0, instant_step: 0.0, seen_silenced, mix, acc: 0.0, n: 0, smooth: 0.0, tempo, analysis, analysis_acc: 0.0, fx };
+        let mut m = Self {
+            inner, status, norm: Arc::new(AtomicU32::new(1f32.to_bits())), cur_norm: 1.0, norm_alpha: 1.0,
+            fade_out, seen_out: 0, ramp: None, gate: None, aborted: false,
+            pause, pause_step: 0.0, instant_step: 0.0, seen_silenced, mix, acc: 0.0, n: 0, smooth: 0.0, tempo, analysis, analysis_acc: 0.0, fx,
+        };
         m.pause_step = 1.0 / m.samples(PAUSE_FADE_MS) as f32;
         m.instant_step = 1.0 / m.samples(INSTANT_FADE_MS) as f32;
+        m.norm_alpha = 1.0 - (-1.0 / m.samples(NORM_GLIDE_TAU_MS) as f32).exp();
         if fade_in_ms > 0 {
             m.ramp = Some(if mix { Ramp::MixIn { at: 0, len: m.samples(fade_in_ms) } } else { Ramp::In { at: 0, len: m.samples(fade_in_ms) } });
         }
         m
+    }
+
+    fn with_norm(mut self, norm: Arc<AtomicU32>) -> Self {
+        self.cur_norm = f32::from_bits(norm.load(Ordering::Relaxed));
+        self.norm = norm;
+        self
+    }
+
+    fn with_gate(mut self, gate: GaplessGate) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     fn samples(&self, ms: u32) -> u32 {
@@ -542,6 +586,24 @@ impl<S: rodio::Source> Meter<S> {
 impl<S: rodio::Source> Iterator for Meter<S> {
     type Item = rodio::Sample;
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(gate) = self.gate.take() {
+            if gate.cancelled.load(Ordering::Acquire) || gate.prev_failed.load(Ordering::Acquire) || self.status.hushed.load(Ordering::Acquire) || self.status.stop_at_end.load(Ordering::Relaxed) {
+                self.aborted = true;
+                return None;
+            }
+            gate.started.store(true, Ordering::Release);
+            let _ = gate.tx.send(AudioCmd::GaplessStarted(gate.generation));
+            // Resync pause and normalization gain with the outgoing song so sample #0 is seamless.
+            self.pause = 1.0 - f32::from_bits(self.status.faded.load(Ordering::Relaxed));
+            self.seen_silenced = self.status.silenced.load(Ordering::Relaxed);
+            let prev = self.status.active_norm.load(Ordering::Relaxed);
+            if prev != 0 {
+                self.cur_norm = f32::from_bits(prev);
+            }
+        }
+        if self.aborted {
+            return None;
+        }
         let out = self.fade_out.load(Ordering::Relaxed);
         if out != self.seen_out {
             self.seen_out = out;
@@ -558,7 +620,15 @@ impl<S: rodio::Source> Iterator for Meter<S> {
         {
             return None;
         }
-        let mut s = self.inner.next()?;
+        let target_norm = f32::from_bits(self.norm.load(Ordering::Relaxed));
+        if self.cur_norm != target_norm {
+            let diff = target_norm - self.cur_norm;
+            self.cur_norm = if diff.abs() < 1e-5 { target_norm } else { self.cur_norm + diff * self.norm_alpha };
+        }
+        if self.seen_out == 0 {
+            self.status.active_norm.store(self.cur_norm.to_bits(), Ordering::Relaxed);
+        }
+        let mut s = self.inner.next()? * self.cur_norm;
         if !self.tempo.done {
             self.analysis_acc += s * s;
         }
@@ -683,6 +753,17 @@ impl AudioHandle {
 
     pub fn set_crossfade(&self, secs: u32) {
         self.status.crossfade_ms.store(secs * 1000, Ordering::Relaxed);
+        if secs > 0 {
+            self.send(AudioCmd::ClearNext);
+        }
+    }
+
+    /// Whether consecutive songs chain sample-accurately without a pause between them.
+    pub fn set_gapless(&self, on: bool) {
+        self.status.gapless.store(on, Ordering::Relaxed);
+        if !on {
+            self.send(AudioCmd::ClearNext);
+        }
     }
 
     /// Whether pausing fades out and playing again fades back in; off, both are instant.
@@ -773,6 +854,7 @@ struct Fading {
     /// Where the fading song is up to, on its own clock (see `Tempo`).
     song_ms: Arc<AtomicU64>,
     shared: Option<Arc<Shared>>,
+    norm: Arc<AtomicU32>,
     out: Arc<AtomicU32>,
     /// Still at full volume, waiting for the next song to start (as Morphe does): when
     /// that was asked for, and how much of this song was left then.
@@ -781,6 +863,21 @@ struct Fading {
     /// musical phrase.
     natural: bool,
 }
+
+/// A song queued right behind the playing one in `player` for gapless handoff.
+struct Queued {
+    generation: u64,
+    shared: Arc<Shared>,
+    fallback_duration_ms: u64,
+    fade_out: Arc<AtomicU32>,
+    song_ms: Arc<AtomicU64>,
+    norm: Arc<AtomicU32>,
+    cancelled: Arc<AtomicBool>,
+    started: Arc<AtomicBool>,
+}
+
+/// How far before a song ends to open and queue the next song's decoder for gapless playback.
+const GAPLESS_STAGE_BEFORE: Duration = Duration::from_secs(10);
 
 impl Fading {
     /// Start the fade-out, over what's left of the song if that's shorter. Returns its length.
@@ -811,6 +908,20 @@ const PAUSE_FADE_MS: u32 = 200;
 /// With the fade off (Settings › Sound), pausing and playing again still ramp, this
 /// briefly: too short to hear, but cutting off at full volume would click.
 const INSTANT_FADE_MS: u32 = 5;
+
+/// Time constant for smoothing normalization gain changes across gapless transitions
+/// (or when toggling normalization mid-song), preventing an audible step click.
+const NORM_GLIDE_TAU_MS: u32 = 5;
+
+/// One-shot gate checked on sample #0 of a queued gapless track: aborts cleanly if
+/// cancelled, pausing, or the previous download failed; otherwise signals handoff.
+struct GaplessGate {
+    generation: u64,
+    cancelled: Arc<AtomicBool>,
+    prev_failed: Arc<AtomicBool>,
+    started: Arc<AtomicBool>,
+    tx: Sender<AudioCmd>,
+}
 
 /// How long after a pause the players really pause: once the fade has gone through the
 /// device's buffer.
@@ -1175,12 +1286,16 @@ fn run(
     }
     let mut player = Player::connect_new(&output.mixer);
     player.set_volume(slider_gain(&status, volume));
-    // The playing source's fade-out control (see `Meter`).
+    // The playing source's fade-out and normalization controls (see `Meter`).
     let mut fade_out = Arc::new(AtomicU32::new(0));
+    let mut norm = Arc::new(AtomicU32::new(1f32.to_bits()));
     // Songs fading out under the current one (more than one only for a moment).
     let mut fading: Vec<Fading> = Vec::new();
-    // Whether `Ending` went out for this generation.
+    // Next song queued right behind the current one in `player` for gapless playback.
+    let mut queued: Option<Queued> = None;
+    // Whether `Ending` (crossfade) or `PrepareNext` (gapless) went out for this generation.
     let mut ending_sent = false;
+    let mut prepare_sent = false;
     // The playing song's length. Not `status.duration()` at a handoff: the UI has
     // already put the next song's there.
     let mut length: Option<Duration> = None;
@@ -1192,6 +1307,24 @@ fn run(
     let mut song_ms = Arc::new(AtomicU64::new(0));
     let song_pos = |ms: &AtomicU64| Duration::from_millis(ms.load(Ordering::Relaxed));
     let tempo = |decoder, from, ms: &Arc<AtomicU64>| tempo::Tempo::new(decoder, status.speed.clone(), from, ms.clone());
+    // Cancels any staged or queued gapless track and resets staging state. With `discard`
+    // true (the player itself is being cleared, replaced, or ran out), drops a queued entry
+    // even if it just started; with `discard` false (ClearNext, Pause, Seek, DeviceLost),
+    // keeps an already-started entry so its pending `GaplessStarted` message still promotes it.
+    let clear_queued = |queued: &mut Option<Queued>, prepare_sent: &mut bool, cur_shared: Option<&Arc<Shared>>, discard: bool| -> bool {
+        status.staged_gen.store(0, Ordering::Release);
+        *prepare_sent = false;
+        let Some(q) = queued.as_ref() else { return false };
+        if !discard && q.started.load(Ordering::Acquire) {
+            return false;
+        }
+        q.cancelled.store(true, Ordering::Release);
+        let q = queued.take().unwrap();
+        if cur_shared.is_none_or(|c| !Arc::ptr_eq(c, &q.shared)) {
+            q.shared.cancel();
+        }
+        true
+    };
     // Whether the playing decoder can seek in place (it indexed the whole file).
     let mut seekable = false;
     // Latest seek; a slower, older seek's decoder must not land after a newer one.
@@ -1220,6 +1353,7 @@ fn run(
                     let _ = events.send(AudioEvent::Error("No audio output device".into()));
                     wake();
                 }
+                clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), true);
                 clear(&mut player, &output);
                 // A song asked for while paused plays. What was fading out under the paused
                 // one goes, rather than come back up.
@@ -1230,7 +1364,7 @@ fn run(
                 let gain = norm_gain(&status, Some(&s));
                 show_norm(&status, Some(&s));
                 log::info!("audio: loudness {:?} dB, normalization gain {gain:.3}", s.loudness_db);
-                player.set_volume(slider_gain(&status, f32::from_bits(status.volume.load(Ordering::Relaxed))) * gain);
+                player.set_volume(slider_gain(&status, f32::from_bits(status.volume.load(Ordering::Relaxed))));
                 // Fade in only over a song still playing, both over the same length.
                 fading.retain(|f| {
                     if f.player.empty() {
@@ -1251,13 +1385,14 @@ fn run(
                     log::debug!("audio: crossfade into generation {generation} over {fade_in} ms");
                 }
                 fade_out = Arc::new(AtomicU32::new(0));
+                norm = Arc::new(AtomicU32::new(gain.to_bits()));
                 let mix = fade_in > 0 && status.automix.load(Ordering::Relaxed);
                 status.bpm.store(s.tempo.get().copied().flatten().unwrap_or(0.0).to_bits(), Ordering::Relaxed);
                 status.mix_duration_ms.store(fade_in, Ordering::Relaxed);
                 status.mix_active.store(mix, Ordering::Relaxed);
                 status.mix_generation.store(generation, Ordering::Release);
                 song_ms = Arc::new(AtomicU64::new(0));
-                player.append(Meter::new(tempo(decoder, at, &song_ms), status.clone(), fade_in, fade_out.clone(), mix, s.tempo.clone()));
+                player.append(Meter::new(tempo(decoder, at, &song_ms), status.clone(), fade_in, fade_out.clone(), mix, s.tempo.clone()).with_norm(norm.clone()));
                 player.play();
                 // 0 means the stream didn't say; keep the length the UI already knows.
                 if s.duration_ms > 0 {
@@ -1280,6 +1415,77 @@ fn run(
                 status.set_position(at.as_millis() as u64);
                 status.playing.store(true, Ordering::Relaxed);
             }
+            Ok(AudioCmd::QueueNext { after, generation, tempo: next_tempo, song_ms: next_song_ms, shared: s, fallback_duration_ms }) => {
+                let prev_failed = (after == current
+                    && current != 0
+                    && status.staged_gen.load(Ordering::Acquire) == generation
+                    && !player.empty()
+                    && status.gapless.load(Ordering::Relaxed)
+                    && !status.hushed.load(Ordering::Relaxed)
+                    && queued.is_none())
+                    .then(|| shared.as_ref().map(|c| c.failed_flag()))
+                    .flatten();
+                let Some(prev_failed) = prev_failed else {
+                    if shared.as_ref().is_none_or(|c| !Arc::ptr_eq(c, &s)) {
+                        s.cancel();
+                    }
+                    continue;
+                };
+                let gain = norm_gain(&status, Some(&s));
+                let (next_fade_out, next_norm) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(gain.to_bits())));
+                let (cancelled, started) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+                let gate = GaplessGate { generation, cancelled: cancelled.clone(), prev_failed, started: started.clone(), tx: tx.clone() };
+                player.append(Meter::new(*next_tempo, status.clone(), 0, next_fade_out.clone(), false, s.tempo.clone()).with_norm(next_norm.clone()).with_gate(gate));
+                log::debug!("audio: queued gapless generation {generation} behind {after} (norm {gain:.3})");
+                queued = Some(Queued { generation, shared: s, fallback_duration_ms, fade_out: next_fade_out, song_ms: next_song_ms, norm: next_norm, cancelled, started });
+            }
+            Ok(AudioCmd::ClearNext) => {
+                if clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), false) {
+                    log::debug!("audio: cleared queued gapless track");
+                }
+            }
+            Ok(AudioCmd::GaplessStarted(generation)) => {
+                if !queued.as_ref().is_some_and(|q| q.generation == generation) {
+                    continue;
+                }
+                let q = queued.take().unwrap();
+                // If the UI concurrently asked for a different song, don't override it.
+                if status.wanted_gen.compare_exchange(current, q.generation, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+                    log::debug!("audio: dropping gapless generation {generation}, wanted_gen moved on");
+                    clear(&mut player, &output);
+                    if shared.as_ref().is_none_or(|c| !Arc::ptr_eq(c, &q.shared)) {
+                        q.shared.cancel();
+                    }
+                    current = 0;
+                    continue;
+                }
+                let _ = status.staged_gen.compare_exchange(q.generation, 0, Ordering::AcqRel, Ordering::Relaxed);
+                log::debug!("audio: gapless switched {current} -> {generation}");
+                if let Some(old) = shared.replace(q.shared.clone())
+                    && !Arc::ptr_eq(&old, &q.shared)
+                {
+                    old.cancel();
+                }
+                current = q.generation;
+                fade_out = q.fade_out;
+                song_ms = q.song_ms;
+                norm = q.norm;
+                // The queued decoder opened non-seekable; a seek builds a new one off-thread
+                // (see `SeekJob`), as a non-seekable start always does here.
+                seekable = false;
+                ending_sent = false;
+                prepare_sent = false;
+                let dur_ms = if q.shared.duration_ms > 0 { q.shared.duration_ms } else { q.fallback_duration_ms };
+                status.duration_ms.store(dur_ms, Ordering::Relaxed);
+                length = status.duration();
+                show_norm(&status, Some(&q.shared));
+                status.stream_ms.store(q.shared.duration_ms, Ordering::Relaxed);
+                status.started_gen.store(q.generation, Ordering::Release);
+                status.set_position(song_pos(&song_ms).as_millis() as u64);
+                status.playing.store(true, Ordering::Relaxed);
+                let _ = events.send(AudioEvent::GaplessAdvanced { generation: q.generation });
+                wake();
+            }
             Ok(AudioCmd::Replace { generation, seek, decoder, at, seekable: s }) => {
                 if generation != current || seek != seek_seq {
                     continue;
@@ -1287,11 +1493,12 @@ fn run(
                 log::debug!("audio: seek to {at:?} via new decoder (seekable: {s})");
                 seekable = s;
                 let paused = player.is_paused();
+                clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), true);
                 clear(&mut player, &output);
                 fade_out = Arc::new(AtomicU32::new(0));
                 let analysis = shared.as_ref().expect("a current generation has a stream").tempo.clone();
                 song_ms = Arc::new(AtomicU64::new(0));
-                player.append(Meter::new(tempo(decoder, at, &song_ms), status.clone(), 0, fade_out.clone(), false, analysis));
+                player.append(Meter::new(tempo(decoder, at, &song_ms), status.clone(), 0, fade_out.clone(), false, analysis).with_norm(norm.clone()));
                 if !paused {
                     player.play();
                 }
@@ -1315,7 +1522,7 @@ fn run(
                     // The YouTube copy fades out under the hi-res one, like a short crossfade.
                     fade_out.store(QUICK_FADE_MS, Ordering::Relaxed);
                     let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
-                    fading.push(Fading { player: old, song_ms: song_ms.clone(), shared: shared.take(), out: fade_out.clone(), waiting: None, natural: false });
+                    fading.push(Fading { player: old, song_ms: song_ms.clone(), shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: None, natural: false });
                 } else {
                     clear(&mut player, &output);
                     if let Some(old) = shared.take() {
@@ -1325,13 +1532,14 @@ fn run(
                 let gain = norm_gain(&status, Some(&s));
                 show_norm(&status, Some(&s));
                 log::info!("audio: hi-res loudness {:?} dB, normalization gain {gain:.3}", s.loudness_db);
-                player.set_volume(slider_gain(&status, f32::from_bits(status.volume.load(Ordering::Relaxed))) * gain);
+                player.set_volume(slider_gain(&status, f32::from_bits(status.volume.load(Ordering::Relaxed))));
+                norm = Arc::new(AtomicU32::new(gain.to_bits()));
                 fade_out = Arc::new(AtomicU32::new(0));
                 let fade_in = if !paused { QUICK_FADE_MS } else { 0 };
                 let analysis = s.tempo.clone();
                 status.bpm.store(s.tempo.get().copied().flatten().unwrap_or(0.0).to_bits(), Ordering::Relaxed);
                 song_ms = Arc::new(AtomicU64::new(0));
-                player.append(Meter::new(tempo(decoder, at, &song_ms), status.clone(), fade_in, fade_out.clone(), false, analysis));
+                player.append(Meter::new(tempo(decoder, at, &song_ms), status.clone(), fade_in, fade_out.clone(), false, analysis).with_norm(norm.clone()));
                 if !paused {
                     player.play();
                 }
@@ -1353,6 +1561,9 @@ fn run(
             }
             Ok(AudioCmd::Pause) => {
                 log::debug!("audio: pause at {:?}", song_pos(&song_ms));
+                // Cancel any unstarted or in-flight gapless track so pausing near the end
+                // can't start the next song; resuming re-stages it if still near the end.
+                clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), false);
                 // Fade out first; the players pause once it's done (below). Another pause
                 // meanwhile (the media controls' and the window's) doesn't put that off.
                 // With the fade off, it's over in a few ms.
@@ -1390,17 +1601,20 @@ fn run(
                     && !player.empty()
                     && fading.iter().all(|f| f.player.empty()) =>
             {
+                // Cancel any staged gapless track before handing the old player over to fade out.
+                clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), true);
                 // Keeps playing at full volume until the next song starts (see `Start`).
                 // In real time, at the speed it's playing.
                 let left = length.map(|d| d.saturating_sub(song_pos(&song_ms)).div_f32(status.speed()));
                 log::debug!("audio: handing off from generation {current}, {left:?} left");
                 let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
-                fading.push(Fading { player: old, song_ms: song_ms.clone(), shared: shared.take(), out: fade_out.clone(), waiting: Some((Instant::now(), left)), natural: ending_sent });
+                fading.push(Fading { player: old, song_ms: song_ms.clone(), shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: Some((Instant::now(), left)), natural: ending_sent });
                 current = 0;
                 status.playing.store(false, Ordering::Relaxed);
                 status.set_position(0);
             }
             Ok(cmd @ (AudioCmd::Stop | AudioCmd::Handoff)) => {
+                clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), true);
                 if matches!(cmd, AudioCmd::Handoff) {
                     // Skipping again mid-crossfade: everything playing goes, quickly enough
                     // to sound like a cut but without a click, and the next song comes in
@@ -1413,7 +1627,7 @@ fn run(
                     if current != 0 && !player.is_paused() && !player.empty() {
                         fade_out.store(QUICK_FADE_MS, Ordering::Relaxed);
                         let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
-                        fading.push(Fading { player: old, song_ms: song_ms.clone(), shared: shared.take(), out: fade_out.clone(), waiting: None, natural: false });
+                        fading.push(Fading { player: old, song_ms: song_ms.clone(), shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: None, natural: false });
                     } else {
                         clear(&mut player, &output);
                     }
@@ -1441,6 +1655,7 @@ fn run(
                 if current == 0 {
                     continue;
                 }
+                clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), false);
                 // Seeking ends a crossfade: the new song alone from here.
                 for f in &fading {
                     f.out.store(QUICK_FADE_MS, Ordering::Relaxed);
@@ -1500,6 +1715,7 @@ fn run(
                 // unplugging headphones does, rather than carry on out of the speakers.
                 if output.device != was && !player.is_paused() && (current != 0 || !fading.is_empty()) {
                     log::info!("audio: output device gone, pausing");
+                    clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), false);
                     status.hushed.store(true, Ordering::Relaxed);
                     status.silence();
                     pause_at = None;
@@ -1519,13 +1735,18 @@ fn run(
             Ok(AudioCmd::SleepAt(at)) => sleep_at = at,
             Ok(AudioCmd::Volume(v)) => {
                 let v = slider_gain(&status, v);
-                player.set_volume(v * norm_gain(&status, shared.as_deref()));
+                player.set_volume(v);
+                norm.store(norm_gain(&status, shared.as_deref()).to_bits(), Ordering::Relaxed);
                 // The level may be what changed.
                 if shared.is_some() {
                     show_norm(&status, shared.as_deref());
                 }
+                if let Some(q) = &queued {
+                    q.norm.store(norm_gain(&status, Some(&q.shared)).to_bits(), Ordering::Relaxed);
+                }
                 for f in &fading {
-                    f.player.set_volume(v * norm_gain(&status, f.shared.as_deref()));
+                    f.player.set_volume(v);
+                    f.norm.store(norm_gain(&status, f.shared.as_deref()).to_bits(), Ordering::Relaxed);
                 }
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
@@ -1611,9 +1832,27 @@ fn run(
                 let _ = events.send(AudioEvent::Ending { generation: current });
                 wake();
             }
+            // Stage the next song's decoder ahead of the end so it chains sample-accurately.
+            // Not a podcast feed's file, for the same reason `Ending` isn't.
+            let stage_before = GAPLESS_STAGE_BEFORE.mul_f32(status.speed());
+            if !prepare_sent
+                && queued.is_none()
+                && crossfade.is_zero()
+                && status.gapless.load(Ordering::Relaxed)
+                && !status.stop_at_end.load(Ordering::Relaxed)
+                && !status.hushed.load(Ordering::Relaxed)
+                && let Some(d) = length
+                && pos + stage_before >= d
+                && shared.as_ref().is_some_and(|s| s.error().is_none() && !s.feed)
+            {
+                prepare_sent = true;
+                let _ = events.send(AudioEvent::PrepareNext { generation: current });
+                wake();
+            }
             // Paused just before the end, the song's over only once it's played again:
             // the next one mustn't start playing.
             if player.empty() && !status.hushed.load(Ordering::Relaxed) {
+                clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), true);
                 // A failed download ends the decoder early: that's not the song ending.
                 let event = match shared.as_ref().and_then(|s| s.failure()) {
                     Some(failure) => AudioEvent::Interrupted { generation: current, at: song_pos(&song_ms), failure },
@@ -1632,6 +1871,72 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gapless_chains_without_a_silent_sample_and_glides_normalization_smoothly() {
+        use std::num::NonZero;
+        let (mixer, mut source) = rodio::mixer::mixer(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap());
+        let player = Player::connect_new(&mixer);
+        player.set_volume(1.0);
+        let status = Arc::new(AudioStatus::default());
+        let (tx, rx) = unbounded();
+        let started = Arc::new(AtomicBool::new(false));
+        let first = rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap(), vec![1.0; 128]);
+        let second = rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap(), vec![1.0; 2400]);
+        player.append(Meter::new(first, status.clone(), 0, Arc::new(AtomicU32::new(0)), false, Default::default()).with_norm(Arc::new(AtomicU32::new(0.5f32.to_bits()))));
+        player.append(
+            Meter::new(second, status.clone(), 0, Arc::new(AtomicU32::new(0)), false, Default::default())
+                .with_norm(Arc::new(AtomicU32::new(0.25f32.to_bits())))
+                .with_gate(GaplessGate {
+                    generation: 2,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    prev_failed: Arc::new(AtomicBool::new(false)),
+                    started: started.clone(),
+                    tx,
+                }),
+        );
+        player.play();
+
+        let out: Vec<f32> = source.by_ref().take(128 + 2400).collect();
+        // First 128 samples at 0.5; zero silent samples at the boundary; normalization glides
+        // smoothly from 0.5 down to 0.25 without a step click.
+        assert!(out[..128].iter().all(|&s| (s - 0.5).abs() < 1e-5));
+        assert!((out[128] - out[127]).abs() < 0.005, "step click at boundary: {} -> {}", out[127], out[128]);
+        assert!(out[128..].iter().all(|s| (0.249..=0.501).contains(s)));
+        assert!((out.last().copied().unwrap() - 0.25).abs() < 1e-4);
+        assert!(started.load(Ordering::Acquire));
+        assert!(matches!(rx.try_recv(), Ok(AudioCmd::GaplessStarted(2))));
+    }
+
+    #[test]
+    fn cancelled_or_failed_gapless_track_plays_nothing() {
+        use std::num::NonZero;
+        for (cancel, fail) in [(true, false), (false, true)] {
+            let (mixer, mut source) = rodio::mixer::mixer(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap());
+            let player = Player::connect_new(&mixer);
+            player.set_volume(1.0);
+            let status = Arc::new(AudioStatus::default());
+            let (tx, rx) = unbounded();
+            let started = Arc::new(AtomicBool::new(false));
+            let first = rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap(), vec![0.8; 64]);
+            let second = rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap(), vec![0.4; 64]);
+            player.append(Meter::new(first, status.clone(), 0, Arc::new(AtomicU32::new(0)), false, Default::default()));
+            player.append(Meter::new(second, status.clone(), 0, Arc::new(AtomicU32::new(0)), false, Default::default()).with_gate(GaplessGate {
+                generation: 2,
+                cancelled: Arc::new(AtomicBool::new(cancel)),
+                prev_failed: Arc::new(AtomicBool::new(fail)),
+                started: started.clone(),
+                tx,
+            }));
+            player.play();
+            let out: Vec<f32> = source.by_ref().take(128).collect();
+            assert!(out[..64].iter().all(|&s| (s - 0.8).abs() < 1e-5));
+            assert!(out[64..].iter().all(|&s| s == 0.0));
+            assert!(!started.load(Ordering::Acquire));
+            assert!(rx.try_recv().is_err());
+            assert!(player.empty());
+        }
+    }
 
     #[test]
     fn pausing_fades_out_and_playing_again_fades_back_from_there() {

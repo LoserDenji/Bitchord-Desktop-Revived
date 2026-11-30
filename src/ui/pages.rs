@@ -2451,6 +2451,17 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
         });
         if !app.automix {
             divider(ui);
+            // Off (and shown off) while crossfade is on: songs overlap rather than chaining end to end.
+            ui.add_enabled_ui(!app.crossfade, |ui| {
+                setting_row(ui, "Gapless playback", Some("Play consecutive songs without a pause between them, for albums and live sets that run together."), |ui| {
+                    let mut on = !app.crossfade && app.gapless;
+                    if toggle(ui, &mut on, "Gapless playback").changed() {
+                        app.gapless = on;
+                        app.set_gapless();
+                    }
+                });
+            });
+            divider(ui);
             setting_row(ui, "Crossfade songs", Some("Blend the end of each song into the start of the next."), |ui| {
                 if toggle(ui, &mut app.crossfade, "Crossfade songs").changed() {
                     app.set_crossfade();
