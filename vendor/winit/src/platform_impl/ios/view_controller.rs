@@ -2,7 +2,7 @@ use std::cell::Cell;
 
 use objc2::rc::Retained;
 use objc2::{declare_class, msg_send_id, mutability, ClassType, DeclaredClass};
-use objc2_foundation::{MainThreadMarker, NSObject};
+use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol};
 use objc2_ui_kit::{
     UIDevice, UIInterfaceOrientationMask, UIRectEdge, UIResponder, UIStatusBarStyle,
     UIUserInterfaceIdiom, UIView, UIViewController,
@@ -129,8 +129,12 @@ impl WinitViewController {
             },
         };
         self.ivars().supported_orientations.set(mask);
-        #[allow(deprecated)]
-        UIViewController::attemptRotationToDeviceOrientation(mtm);
+        if self.respondsToSelector(objc2::sel!(setNeedsUpdateOfSupportedInterfaceOrientations)) {
+            unsafe { self.setNeedsUpdateOfSupportedInterfaceOrientations() };
+        } else {
+            #[allow(deprecated)]
+            UIViewController::attemptRotationToDeviceOrientation(mtm);
+        }
     }
 
     pub(crate) fn new(

@@ -1,7 +1,6 @@
 //! # iOS / UIKit
 //!
-//! Winit has an OS requirement of iOS 8 or higher, and is regularly tested on
-//! iOS 9.3.
+//! Choose a deployment target supported by both your Rust toolchain and Xcode.
 //!
 //! ## Window initialization
 //!
@@ -14,13 +13,10 @@
 //!
 //! ## Building app
 //!
-//! To build ios app you will need rustc built for this targets:
+//! Install the Rust target matching the destination:
 //!
-//!  - armv7-apple-ios
-//!  - armv7s-apple-ios
-//!  - i386-apple-ios
-//!  - aarch64-apple-ios
-//!  - x86_64-apple-ios
+//! - Device: `aarch64-apple-ios`
+//! - Simulator: `aarch64-apple-ios-sim` (Apple Silicon) or `x86_64-apple-ios` (Intel)
 //!
 //! Then
 //!
@@ -172,6 +168,8 @@ pub trait WindowExtIOS {
     ///
     /// The default is to not recognize gestures.
     /// Installs [`UIPanGestureRecognizer`](https://developer.apple.com/documentation/uikit/uipangesturerecognizer) onto view
+    ///
+    /// To change the touch limits of an installed recognizer, disable it and enable it again.
     ///
     /// Set the minimum number of touches required: [`minimumNumberOfTouches`](https://developer.apple.com/documentation/uikit/uipangesturerecognizer/1621208-minimumnumberoftouches)
     ///

@@ -72,7 +72,7 @@ declare_class!(
             let screen = window.screen();
             let screen_space = screen.coordinateSpace();
             let screen_frame = self.convertRect_toCoordinateSpace(window_bounds, &screen_space);
-            let scale_factor = screen.scale();
+            let scale_factor = self.contentScaleFactor();
             let size = crate::dpi::LogicalSize {
                 width: screen_frame.size.width as f64,
                 height: screen_frame.size.height as f64,
@@ -129,7 +129,6 @@ declare_class!(
                 width: screen_frame.size.width as f64,
                 height: screen_frame.size.height as f64,
             };
-            let window_id = RootWindowId(window.id());
             app_state::handle_nonuser_events(
                 mtm,
                 std::iter::once(EventWrapper::ScaleFactorChanged(
@@ -138,13 +137,7 @@ declare_class!(
                         scale_factor,
                         suggested_size: size.to_physical(scale_factor),
                     },
-                ))
-                .chain(std::iter::once(EventWrapper::StaticEvent(
-                    Event::WindowEvent {
-                        window_id,
-                        event: WindowEvent::Resized(size.to_physical(scale_factor)),
-                    },
-                ))),
+                )),
             );
         }
 
@@ -183,12 +176,11 @@ declare_class!(
                 }
                 UIGestureRecognizerState::Ended => {
                     let last_scale: f64 = self.ivars().pinch_last_delta.replace(0.0);
-                    (TouchPhase::Moved, recognizer.scale() - last_scale)
+                    (TouchPhase::Ended, recognizer.scale() - last_scale)
                 }
                 UIGestureRecognizerState::Cancelled | UIGestureRecognizerState::Failed => {
-                    self.ivars().rotation_last_delta.set(0.0);
-                    // Pass -delta so that action is reversed
-                    (TouchPhase::Cancelled, -recognizer.scale())
+                    let last = self.ivars().pinch_last_delta.replace(0.0);
+                    (TouchPhase::Cancelled, 1.0 - last)
                 }
                 state => panic!("unexpected recognizer state: {state:?}"),
             };
@@ -308,7 +300,7 @@ declare_class!(
                 window_id: RootWindowId(window.id()),
                 event: WindowEvent::PanGesture {
                     device_id: DEVICE_ID,
-                    delta: PhysicalPosition::new(dx as _, dy as _),
+                    delta: PhysicalPosition::new((dx * self.contentScaleFactor()) as _, (dy * self.contentScaleFactor()) as _),
                     phase,
                 },
             });

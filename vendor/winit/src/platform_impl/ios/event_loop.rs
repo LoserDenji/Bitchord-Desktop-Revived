@@ -13,7 +13,7 @@ use core_foundation::runloop::{
 };
 use objc2::rc::Retained;
 use objc2::{msg_send_id, ClassType};
-use objc2_foundation::{MainThreadMarker, NSNotificationCenter, NSObject};
+use objc2_foundation::{MainThreadMarker, NSNotificationCenter};
 use objc2_ui_kit::{
     UIApplication, UIApplicationDidBecomeActiveNotification,
     UIApplicationDidEnterBackgroundNotification, UIApplicationDidFinishLaunchingNotification,
@@ -122,12 +122,14 @@ impl OwnedDisplayHandle {
 fn map_user_event<T: 'static>(
     mut handler: impl FnMut(Event<T>, &RootActiveEventLoop),
     receiver: mpsc::Receiver<T>,
+    wake: EventLoopProxy<T>,
 ) -> impl FnMut(Event<HandlePendingUserEvents>, &RootActiveEventLoop) {
     move |event, window_target| match event.map_nonuser_event() {
         Ok(event) => (handler)(event, window_target),
         Err(_) => {
-            for event in receiver.try_iter() {
+            for (n, event) in receiver.try_iter().take(64).enumerate() {
                 (handler)(Event::UserEvent(event), window_target);
+                if n == 63 { wake.wake(); }
             }
         },
     }
@@ -139,17 +141,14 @@ pub struct EventLoop<T: 'static> {
     receiver: Receiver<T>,
     window_target: RootActiveEventLoop,
 
-    // Since iOS 9.0, we no longer need to remove the observers before they are deallocated; the
-    // system instead cleans it up next time it would have posted a notification to it.
-    //
-    // Though we do still need to keep the observers around to prevent them from being deallocated.
-    _did_finish_launching_observer: Retained<NSObject>,
-    _did_become_active_observer: Retained<NSObject>,
-    _will_resign_active_observer: Retained<NSObject>,
-    _will_enter_foreground_observer: Retained<NSObject>,
-    _did_enter_background_observer: Retained<NSObject>,
-    _will_terminate_observer: Retained<NSObject>,
-    _did_receive_memory_warning_observer: Retained<NSObject>,
+    // Keep block registrations alive through UIApplicationMain, and remove them if the unused loop drops.
+    _did_finish_launching_observer: super::notification_center::Observer,
+    _did_become_active_observer: super::notification_center::Observer,
+    _will_resign_active_observer: super::notification_center::Observer,
+    _will_enter_foreground_observer: super::notification_center::Observer,
+    _did_enter_background_observer: super::notification_center::Observer,
+    _will_terminate_observer: super::notification_center::Observer,
+    _did_receive_memory_warning_observer: super::notification_center::Observer,
 }
 
 #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -283,7 +282,8 @@ impl<T: 'static> EventLoop<T> {
              `EventLoop::run_app` calls `UIApplicationMain` on iOS",
         );
 
-        let handler = map_user_event(handler, self.receiver);
+        let wake = self.create_proxy();
+        let handler = map_user_event(handler, self.receiver, wake);
 
         let handler = unsafe {
             std::mem::transmute::<
@@ -392,13 +392,17 @@ impl<T> EventLoopProxy<T> {
 
     pub fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {
         self.sender.send(event).map_err(|::std::sync::mpsc::SendError(x)| EventLoopClosed(x))?;
+        self.wake();
+        Ok(())
+    }
+
+    fn wake(&self) {
         unsafe {
             // let the main thread know there's a new event
             CFRunLoopSourceSignal(self.source);
             let rl = CFRunLoopGetMain();
             CFRunLoopWakeUp(rl);
         }
-        Ok(())
     }
 }
 

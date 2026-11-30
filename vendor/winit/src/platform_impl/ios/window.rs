@@ -179,8 +179,13 @@ impl Inner {
             origin: CGPoint { x: position.x as _, y: position.y as _ },
             size: screen_frame.size,
         };
-        let bounds = self.rect_from_screen_space(new_screen_frame);
-        self.window.setBounds(bounds);
+        // A top-level UIWindow's frame is in screen coordinates.
+        let frame = if let Some(parent) = self.window.superview() {
+            parent.convertRect_fromCoordinateSpace(new_screen_frame, &self.window.screen().coordinateSpace())
+        } else {
+            new_screen_frame
+        };
+        self.window.setFrame(frame);
     }
 
     pub fn inner_size(&self) -> PhysicalSize<u32> {
@@ -528,7 +533,9 @@ impl Window {
         let view_controller = WinitViewController::new(mtm, &window_attributes, &view);
         let window = WinitUIWindow::new(mtm, &window_attributes, frame, &view_controller);
 
-        app_state::set_key_window(mtm, &window);
+        if window_attributes.visible {
+            app_state::set_key_window(mtm, &window);
+        }
 
         // Like the Windows and macOS backends, we send a `ScaleFactorChanged` and `Resized`
         // event on window creation if the DPI factor != 1.0
@@ -543,20 +550,13 @@ impl Window {
                 width: screen_frame.size.width as f64,
                 height: screen_frame.size.height as f64,
             };
-            let window_id = RootWindowId(window.id());
             app_state::handle_nonuser_events(
                 mtm,
                 std::iter::once(EventWrapper::ScaleFactorChanged(app_state::ScaleFactorChanged {
                     window: window.clone(),
                     scale_factor,
                     suggested_size: size.to_physical(scale_factor),
-                }))
-                .chain(std::iter::once(EventWrapper::StaticEvent(
-                    Event::WindowEvent {
-                        window_id,
-                        event: WindowEvent::Resized(size.to_physical(scale_factor)),
-                    },
-                ))),
+                })),
             );
         }
 
@@ -662,11 +662,6 @@ impl Inner {
     fn rect_to_screen_space(&self, rect: CGRect) -> CGRect {
         let screen_space = self.window.screen().coordinateSpace();
         self.window.convertRect_toCoordinateSpace(rect, &screen_space)
-    }
-
-    fn rect_from_screen_space(&self, rect: CGRect) -> CGRect {
-        let screen_space = self.window.screen().coordinateSpace();
-        self.window.convertRect_fromCoordinateSpace(rect, &screen_space)
     }
 
     fn safe_area_screen_space(&self) -> CGRect {
