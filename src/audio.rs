@@ -1950,8 +1950,9 @@ fn run(
             // Not once the next song chained behind it has started (the level and position
             // are still catching up to it), nor while a seek is on its way.
             let next_started = queued.as_ref().is_some_and(|q| q.phase.load(Ordering::Acquire) == STARTED);
-            if status.skip_silence.load(Ordering::Relaxed)
-                && !status.hushed.load(Ordering::Relaxed)
+            if !status.skip_silence.load(Ordering::Relaxed) {
+                quiet_from = None;
+            } else if !status.hushed.load(Ordering::Relaxed)
                 && !next_started
                 && !seek_busy.load(Ordering::Acquire)
                 && silent_tail(&mut quiet_from, status.level(), pos, length)
