@@ -317,6 +317,7 @@ web_sys = { package = "web-sys", version = "0.3.70", features = [
     "HtmlCanvasElement",
     "HtmlElement",
     "HtmlImageElement",
+    "CanvasRenderingContext2d",
     "ImageBitmap",
     "ImageBitmapOptions",
     "ImageBitmapRenderingContext",

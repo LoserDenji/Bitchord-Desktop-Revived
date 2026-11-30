@@ -116,8 +116,8 @@ impl Runner {
             EventWrapper::Event(event) => (self.event_handler)(event),
             EventWrapper::ScaleChange { canvas, size, scale } => {
                 if let Some(canvas) = canvas.upgrade() {
-                    canvas.borrow().handle_scale_change(
-                        runner,
+                    backend::Canvas::handle_scale_change(
+                        &canvas, runner,
                         |event| (self.event_handler)(event),
                         size,
                         scale,
@@ -198,6 +198,7 @@ impl Shared {
 
     pub fn notify_destroy_window(&self, id: WindowId) {
         self.0.destroy_pending.borrow_mut().push_back(id);
+        self.send_events::<EventWrapper>(iter::empty());
     }
 
     // Set the event callback to use for the event loop runner
@@ -210,6 +211,9 @@ impl Shared {
             *runner = RunnerEnum::Running(Runner::new(event_handler));
         }
         self.init();
+        if self.exiting() {
+            return;
+        }
 
         *self.0.page_transition_event_handle.borrow_mut() = Some(backend::on_page_transition(
             self.window().clone(),
@@ -384,18 +388,19 @@ impl Shared {
             "visibilitychange",
             Closure::new(move |_| {
                 if !runner.0.suspended.get() {
-                    for (id, canvas, _) in &*runner.0.all_canvases.borrow() {
+                    let canvases: Vec<_> = runner.0.all_canvases.borrow().iter().map(|(id, canvas, _)| (*id, canvas.clone())).collect();
+                    for (id, canvas) in canvases {
                         if let Some(canvas) = canvas.upgrade() {
                             let is_visible = backend::is_visible(runner.document());
                             // only fire if:
                             // - not visible and intersects
                             // - not visible and we don't know if it intersects yet
                             // - visible and intersects
-                            if let (false, Some(true) | None) | (true, Some(true)) =
-                                (is_visible, canvas.borrow().is_intersecting)
+                            let intersects = canvas.borrow().is_intersecting;
+                            if let (false, Some(true) | None) | (true, Some(true)) = (is_visible, intersects)
                             {
                                 runner.send_event(Event::WindowEvent {
-                                    window_id: *id,
+                                    window_id: id,
                                     event: WindowEvent::Occluded(!is_visible),
                                 });
                             }
@@ -435,6 +440,10 @@ impl Shared {
     // Run the logic for waking from a WaitUntil, which involves clearing the queue
     // Generally there shouldn't be events built up when this is called
     pub fn resume_time_reached(&self, start: Instant, requested_resume: Instant) {
+        if Instant::now() < requested_resume {
+            self.apply_control_flow();
+            return;
+        }
         let start_cause =
             Event::NewEvents(StartCause::ResumeTimeReached { start, requested_resume });
         self.run_until_cleared(iter::once(start_cause));
@@ -542,7 +551,8 @@ impl Shared {
     // Process the destroy-pending windows. This should only be called from
     // `run_until_cleared`, somewhere between emitting `NewEvents` and `AboutToWait`.
     fn process_destroy_pending_windows(&self) {
-        while let Some(id) = self.0.destroy_pending.borrow_mut().pop_front() {
+        loop {
+            let Some(id) = self.0.destroy_pending.borrow_mut().pop_front() else { break };
             self.0.all_canvases.borrow_mut().retain(|&(item_id, ..)| item_id != id);
             self.handle_event(Event::WindowEvent {
                 window_id: id,
@@ -593,51 +603,53 @@ impl Shared {
     //
     // It should only ever be called from `run_until_cleared`.
     fn handle_event(&self, event: impl Into<EventWrapper>) {
-        if self.is_closed() {
-            self.exit();
-        }
-        match *self.0.runner.borrow_mut() {
-            RunnerEnum::Running(ref mut runner) => {
-                runner.handle_single_event(self, event);
-            },
-            // If an event is being handled without a runner somehow, add it to the event queue so
-            // it will eventually be processed
-            RunnerEnum::Pending => self.0.events.borrow_mut().push_back(event.into()),
-            // If the Runner has been destroyed, there is nothing to do.
-            RunnerEnum::Destroyed => return,
-        }
+        let mut pending = event.into();
+        loop {
+            if self.is_closed() {
+                self.exit();
+            }
+            match *self.0.runner.borrow_mut() {
+                RunnerEnum::Running(ref mut runner) => {
+                    runner.handle_single_event(self, pending);
+                },
+                // If an event is being handled without a runner somehow, add it to the event queue so
+                // it will eventually be processed
+                RunnerEnum::Pending => { self.0.events.borrow_mut().push_back(pending); return; },
+                // If the Runner has been destroyed, there is nothing to do.
+                RunnerEnum::Destroyed => return,
+            }
 
-        let is_closed = self.exiting();
+            let is_closed = self.exiting();
 
-        // Don't take events out of the queue if the loop is closed or the runner doesn't exist
-        // If the runner doesn't exist and this method recurses, it will recurse infinitely
-        if !is_closed && self.0.runner.borrow().maybe_runner().is_some() {
-            // Pre-fetch window commands to avoid having to wait until the next event loop cycle
-            // and potentially block other threads in the meantime.
-            for (_, window, runner) in self.0.all_canvases.borrow().iter() {
-                if let Some(window) = window.upgrade() {
-                    runner.run();
-                    drop(window)
+            // Don't take events out of the queue if the loop is closed or the runner doesn't exist
+            // If the runner doesn't exist and this method recurses, it will recurse infinitely
+            if !is_closed && self.0.runner.borrow().maybe_runner().is_some() {
+                // Pre-fetch window commands to avoid having to wait until the next event loop cycle
+                // and potentially block other threads in the meantime.
+                for (_, window, runner) in self.0.all_canvases.borrow().iter() {
+                    if let Some(window) = window.upgrade() {
+                        runner.run();
+                        drop(window)
+                    }
                 }
-            }
 
-            // Take an event out of the queue and handle it
-            // Make sure not to let the borrow_mut live during the next handle_event
-            let event = {
-                let mut events = self.0.events.borrow_mut();
+                // Take an event out of the queue and handle it
+                // Make sure not to let the borrow_mut live during the next handle_event
+                let event = {
+                    let mut events = self.0.events.borrow_mut();
 
-                // Pre-fetch `UserEvent`s to avoid having to wait until the next event loop cycle.
-                events.extend(
-                    iter::repeat(Event::UserEvent(()))
-                        .take(self.0.proxy_spawner.fetch())
-                        .map(EventWrapper::from),
-                );
+                    // Pre-fetch `UserEvent`s to avoid having to wait until the next event loop cycle.
+                    events.extend(
+                        iter::repeat(Event::UserEvent(()))
+                            .take(self.0.proxy_spawner.fetch())
+                            .map(EventWrapper::from),
+                    );
 
-                events.pop_front()
-            };
-            if let Some(event) = event {
-                self.handle_event(event);
-            }
+                    events.pop_front()
+                };
+                let Some(next) = event else { return };
+                pending = next;
+            } else { return; }
         }
     }
 

@@ -92,9 +92,9 @@ impl Canvas {
         if attr.platform_specific.append && !document.contains(Some(&canvas)) {
             document
                 .body()
-                .expect("Failed to get body from document")
+                .ok_or_else(|| os_error!(OsError("Document has no body".to_owned())))?
                 .append_child(&canvas)
-                .expect("Failed to append canvas to body");
+                .map_err(|_| os_error!(OsError("Failed to append canvas to body".to_owned())))?;
         }
 
         // A tabindex is needed in order to capture local keyboard events.
@@ -106,6 +106,8 @@ impl Canvas {
             canvas
                 .set_attribute("tabindex", "0")
                 .map_err(|_| os_error!(OsError("Failed to set a tabindex".to_owned())))?;
+        } else {
+            canvas.remove_attribute("tabindex").map_err(|_| os_error!(OsError("Failed to remove tabindex".to_owned())))?;
         }
 
         let style = Style::new(&window, &canvas);
@@ -458,18 +460,19 @@ impl Canvas {
     }
 
     pub(crate) fn handle_scale_change(
-        &self,
+        canvas: &std::rc::Rc<std::cell::RefCell<Self>>,
         runner: &super::super::event_loop::runner::Shared,
         event_handler: impl FnOnce(crate::event::Event<()>),
         current_size: PhysicalSize<u32>,
         scale: f64,
     ) {
         // First, we send the `ScaleFactorChanged` event:
-        self.set_current_size(current_size);
+        canvas.borrow().set_current_size(current_size);
+        let id = canvas.borrow().id;
         let new_size = {
             let new_size = Arc::new(Mutex::new(current_size));
             event_handler(crate::event::Event::WindowEvent {
-                window_id: RootWindowId(self.id),
+                window_id: RootWindowId(id),
                 event: crate::event::WindowEvent::ScaleFactorChanged {
                     scale_factor: scale,
                     inner_size_writer: InnerSizeWriter::new(Arc::downgrade(&new_size)),
@@ -484,18 +487,19 @@ impl Canvas {
             // Then we resize the canvas to the new size, a new
             // `Resized` event will be sent by the `ResizeObserver`:
             let new_size = new_size.to_logical(scale);
-            super::set_canvas_size(self.document(), self.raw(), self.style(), new_size);
+            let canvas = canvas.borrow();
+            super::set_canvas_size(canvas.document(), canvas.raw(), canvas.style(), new_size);
 
             // Set the size might not trigger the event because the calculation is inaccurate.
-            self.on_resize_scale
+            canvas.on_resize_scale
                 .as_ref()
                 .expect("expected Window to still be active")
                 .notify_resize();
-        } else if self.old_size() != new_size {
+        } else if canvas.borrow().old_size() != new_size {
             // Then we at least send a resized event.
-            self.set_old_size(new_size);
+            canvas.borrow().set_old_size(new_size);
             runner.send_event(crate::event::Event::WindowEvent {
-                window_id: RootWindowId(self.id),
+                window_id: RootWindowId(id),
                 event: crate::event::WindowEvent::Resized(new_size),
             })
         }

@@ -30,6 +30,7 @@ impl From<ButtonsState> for MouseButton {
             ButtonsState::MIDDLE => MouseButton::Middle,
             ButtonsState::BACK => MouseButton::Back,
             ButtonsState::FORWARD => MouseButton::Forward,
+            _ if value.bits() == 32 => MouseButton::Other(5),
             _ => MouseButton::Other(value.bits()),
         }
     }
@@ -43,6 +44,7 @@ impl From<MouseButton> for ButtonsState {
             MouseButton::Middle => ButtonsState::MIDDLE,
             MouseButton::Back => ButtonsState::BACK,
             MouseButton::Forward => ButtonsState::FORWARD,
+            MouseButton::Other(5) => ButtonsState::from_bits_retain(32),
             MouseButton::Other(value) => ButtonsState::from_bits_retain(value),
         }
     }
@@ -152,6 +154,12 @@ pub fn mouse_scroll_delta(
 
     match event.delta_mode() {
         WheelEvent::DOM_DELTA_LINE => Some(MouseScrollDelta::LineDelta(x as f32, y as f32)),
+        WheelEvent::DOM_DELTA_PAGE => {
+            let width = window.inner_width().ok()?.as_f64()?;
+            let height = window.inner_height().ok()?.as_f64()?;
+            let delta = LogicalPosition::new(x * width, y * height).to_physical(super::scale_factor(window));
+            Some(MouseScrollDelta::PixelDelta(delta))
+        },
         WheelEvent::DOM_DELTA_PIXEL => {
             let delta = LogicalPosition::new(x, y).to_physical(super::scale_factor(window));
             Some(MouseScrollDelta::PixelDelta(delta))
@@ -235,9 +243,10 @@ pub fn mouse_modifiers(event: &MouseEvent) -> ModifiersState {
 
 pub fn pointer_move_event(event: PointerEvent) -> impl Iterator<Item = PointerEvent> {
     // make a single iterator depending on the availability of coalesced events
-    if has_coalesced_events_support(&event) {
+    let events = has_coalesced_events_support(&event).then(|| event.get_coalesced_events());
+    if let Some(events) = events.filter(|events| events.length() != 0) {
         None.into_iter().chain(
-            Some(event.get_coalesced_events().into_iter().map(PointerEvent::unchecked_from_js))
+            Some(events.into_iter().map(PointerEvent::unchecked_from_js))
                 .into_iter()
                 .flatten(),
         )

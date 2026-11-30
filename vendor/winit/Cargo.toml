@@ -367,6 +367,7 @@ features = [
     "HtmlCanvasElement",
     "HtmlElement",
     "HtmlImageElement",
+    "CanvasRenderingContext2d",
     "ImageBitmap",
     "ImageBitmapOptions",
     "ImageBitmapRenderingContext",

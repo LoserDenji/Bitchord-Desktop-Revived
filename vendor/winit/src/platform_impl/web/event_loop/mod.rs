@@ -38,12 +38,13 @@ impl<T> EventLoop<T> {
     {
         let target = RootActiveEventLoop { p: self.elw.p.clone(), _marker: PhantomData };
 
-        // SAFETY: Don't use `move` to make sure we leak the `event_handler` and `target`.
-        let handler: Box<dyn FnMut(Event<()>)> = Box::new(|event| {
+        // The handler owns its receiver so dropping it disconnects surviving proxies.
+        let receiver = self.user_event_receiver;
+        let handler: Box<dyn FnMut(Event<()>)> = Box::new(move |event| {
             let event = match event.map_nonuser_event() {
                 Ok(event) => event,
                 Err(Event::UserEvent(())) => Event::UserEvent(
-                    self.user_event_receiver
+                    receiver
                         .try_recv()
                         .expect("handler woken up without user event"),
                 ),

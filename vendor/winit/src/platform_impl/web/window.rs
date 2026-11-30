@@ -25,7 +25,7 @@ pub struct Inner {
     id: WindowId,
     pub window: web_sys::Window,
     canvas: Rc<RefCell<backend::Canvas>>,
-    destroy_fn: Option<Box<dyn FnOnce()>>,
+    destroy_fn: std::cell::Cell<Option<Box<dyn FnOnce()>>>,
 }
 
 impl Window {
@@ -51,7 +51,7 @@ impl Window {
         let runner = target.runner.clone();
         let destroy_fn = Box::new(move || runner.notify_destroy_window(RootWI(id)));
 
-        let inner = Inner { id, window: window.clone(), canvas, destroy_fn: Some(destroy_fn) };
+        let inner = Inner { id, window: window.clone(), canvas, destroy_fn: std::cell::Cell::new(Some(destroy_fn)) };
 
         inner.set_title(&attr.title);
         inner.set_maximized(attr.maximized);
@@ -417,6 +417,14 @@ impl Inner {
 
     pub fn reset_dead_keys(&self) {
         // Not supported
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.inner.dispatch(|inner| {
+            if let Some(notify) = inner.destroy_fn.take() { notify(); }
+        });
     }
 }
 

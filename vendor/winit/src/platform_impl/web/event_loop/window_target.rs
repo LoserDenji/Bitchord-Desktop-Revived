@@ -538,11 +538,11 @@ impl ActiveEventLoop {
         canvas.on_resize_scale(
             {
                 let runner = self.runner.clone();
-                let canvas = canvas_clone.clone();
+                let canvas = Rc::downgrade(&canvas_clone);
 
                 move |size, scale| {
                     runner.send_event(EventWrapper::ScaleChange {
-                        canvas: Rc::downgrade(&canvas),
+                        canvas: canvas.clone(),
                         size,
                         scale,
                     })
@@ -550,18 +550,20 @@ impl ActiveEventLoop {
             },
             {
                 let runner = self.runner.clone();
-                let canvas = canvas_clone.clone();
+                let canvas = Rc::downgrade(&canvas_clone);
 
                 move |new_size| {
-                    let canvas = canvas.borrow();
+                    let Some(handle) = canvas.upgrade() else { return };
+                    let canvas = handle.borrow();
                     canvas.set_current_size(new_size);
                     if canvas.old_size() != new_size {
                         canvas.set_old_size(new_size);
+                        drop(canvas);
                         runner.send_event(Event::WindowEvent {
                             window_id: RootWindowId(id),
                             event: WindowEvent::Resized(new_size),
                         });
-                        canvas.request_animation_frame();
+                        handle.borrow().request_animation_frame();
                     }
                 }
             },

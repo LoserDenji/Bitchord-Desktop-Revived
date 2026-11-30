@@ -16,8 +16,8 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    Blob, Document, DomException, HtmlCanvasElement, HtmlImageElement, ImageBitmap,
-    ImageBitmapOptions, ImageBitmapRenderingContext, ImageData, PremultiplyAlpha, Url, Window,
+    Blob, Document, DomException, HtmlCanvasElement, HtmlImageElement,
+    ImageData, Url,
 };
 
 use super::backend::Style;
@@ -73,7 +73,7 @@ impl CustomCursor {
         match source {
             CustomCursorSource::Image(image) => Self::build_spawn(
                 event_loop,
-                from_rgba(event_loop.runner.window(), event_loop.runner.document().clone(), &image),
+                from_rgba(event_loop.runner.document().clone(), &image),
                 false,
             ),
             CustomCursorSource::Url { url, hotspot_x, hotspot_y } => Self::build_spawn(
@@ -218,7 +218,7 @@ impl CursorHandler {
         match cursor {
             Cursor::Icon(icon) => {
                 if let SelectedCursor::Icon(old_icon)
-                | SelectedCursor::Loading { previous: Previous::Icon(old_icon), .. } =
+                =
                     &this.cursor
                 {
                     if *old_icon == icon {
@@ -308,7 +308,7 @@ impl CursorHandler {
             this.visible = false;
             this.style.set("cursor", "none");
 
-            if let SelectedCursor::Animation { animation, .. } = &this.cursor {
+            if let SelectedCursor::Animation { animation, .. } | SelectedCursor::Loading { previous: Previous::Animation { animation, .. }, .. } = &this.cursor {
                 animation.0.cancel();
             }
         } else if visible && !this.visible {
@@ -497,7 +497,6 @@ impl Drop for AnimationDropper {
 }
 
 fn from_rgba(
-    window: &Window,
     document: Document,
     image: &CursorImage,
 ) -> impl Future<Output = Result<Image, CustomCursorError>> {
@@ -538,23 +537,8 @@ fn from_rgba(
     );
     let image_data = result.expect("found wrong image size");
 
-    // 2. Create an `ImageBitmap` from the `ImageData`.
-    //
-    // We call `createImageBitmap()` before spawning the future,
-    // to not have to clone the image buffer.
-    let options = ImageBitmapOptions::new();
-    options.set_premultiply_alpha(PremultiplyAlpha::None);
-    let bitmap = JsFuture::from(
-        window
-            .create_image_bitmap_with_image_data_and_image_bitmap_options(&image_data, &options)
-            .expect("unexpected exception in `createImageBitmap()`"),
-    );
-
     let CursorImage { width, height, hotspot_x, hotspot_y, .. } = *image;
     async move {
-        let bitmap: ImageBitmap =
-            bitmap.await.expect("found invalid state in `ImageData`").unchecked_into();
-
         let canvas: HtmlCanvasElement =
             document.create_element("canvas").expect("invalid tag name").unchecked_into();
         #[allow(clippy::disallowed_methods)]
@@ -562,15 +546,10 @@ fn from_rgba(
         #[allow(clippy::disallowed_methods)]
         canvas.set_height(height as u32);
 
-        // 3. Draw `ImageBitmap` on an `HTMLCanvasElement`.
-        let context: ImageBitmapRenderingContext = canvas
-            .get_context("bitmaprenderer")
-            .expect("unexpected exception in `HTMLCanvasElement.getContext()`")
-            .expect("`bitmaprenderer` context unsupported")
-            .unchecked_into();
-        context.transfer_from_image_bitmap(&bitmap);
-        drop(bitmap);
-        drop(context);
+        let context: web_sys::CanvasRenderingContext2d = canvas
+            .get_context("2d")
+            .ok().flatten().ok_or(CustomCursorError::Blob)?.unchecked_into();
+        context.put_image_data(&image_data, 0.0, 0.0).map_err(|_| CustomCursorError::Blob)?;
 
         // 4. Create a `Blob` from the `HTMLCanvasElement`.
         //
@@ -580,7 +559,7 @@ fn from_rgba(
         // Keep in mind that `HTMLCanvasElement.toBlob()` can call the callback immediately.
         let value = Rc::new(RefCell::new(None));
         let waker = Rc::new(RefCell::<Option<Waker>>::new(None));
-        let callback = Closure::once({
+        let callback = Closure::once_into_js({
             let value = value.clone();
             let waker = waker.clone();
             move |blob: Option<Blob>| {
@@ -591,7 +570,7 @@ fn from_rgba(
             }
         });
         canvas
-            .to_blob(callback.as_ref().unchecked_ref())
+            .to_blob(callback.unchecked_ref())
             .expect("failed with `SecurityError` despite only source coming from memory");
         let blob = future::poll_fn(|cx| {
             if let Some(blob) = value.borrow_mut().take() {
@@ -637,7 +616,7 @@ async fn from_url(
     }
 
     Ok(Image {
-        style: format!("url({}) {hotspot_x} {hotspot_y}, auto", url.url()),
+        style: format!("url(\"{}\") {hotspot_x} {hotspot_y}, auto", image.src().replace('\\', "\\\\").replace('"', "\\\"")),
         _object_url: match url {
             UrlType::Plain(_) => None,
             UrlType::Object(object_url) => Some(object_url),

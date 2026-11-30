@@ -22,7 +22,7 @@ impl Key {
             "Symbol" => NamedKey::Symbol,
             "SymbolLock" => NamedKey::SymbolLock,
             "Hyper" => NamedKey::Hyper,
-            "Meta" => NamedKey::Super,
+            "Meta" | "Super" => NamedKey::Super,
             "Enter" => NamedKey::Enter,
             "Tab" => NamedKey::Tab,
             " " => NamedKey::Space,
