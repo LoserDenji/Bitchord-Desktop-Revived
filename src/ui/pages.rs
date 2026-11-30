@@ -1130,8 +1130,12 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             }
             if let Some(d) = c.description.as_deref().filter(|d| !d.trim().is_empty()) {
                 ui.add_space(6.0);
-                let g = widgets::galley_wrapped(ui, d.trim(), theme::regular(13.5), theme::text_dim(), ui.available_width(), 2);
-                ui.label(g);
+                let trimmed = d.trim();
+                let g = widgets::galley_wrapped(ui, trimmed, theme::regular(13.5), theme::text_dim(), ui.available_width(), 2);
+                let resp = ui.label(g.clone());
+                if widgets::is_elided(&g, trimmed) {
+                    resp.on_hover_text(trimmed);
+                }
             }
             ui.add_space(16.0);
             let target = if is_album { Target::Album(id.to_owned()) } else { Target::Playlist(id.to_owned()) };
@@ -4293,9 +4297,17 @@ fn setting_row_shown(ui: &mut Ui, title: &str, desc: Option<&str>, control_w: f3
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let fade = if ui.is_enabled() { 1.0 } else { 0.45 };
     let top = rect.center().y - text_h / 2.0;
-    ui.painter().galley(pos2(rect.left(), top), title_g.clone(), theme::with_alpha(theme::text(), fade));
-    if let Some(g) = desc_g {
-        ui.painter().galley(pos2(rect.left(), top + title_g.size().y + 3.0), g, theme::with_alpha(theme::text_dim(), fade));
+    let title_pos = pos2(rect.left(), top);
+    ui.painter().galley(title_pos, title_g.clone(), theme::with_alpha(theme::text(), fade));
+    if fade >= 0.06 {
+        widgets::tip_if_elided(ui, Rect::from_min_size(title_pos, title_g.size()), &title_g, title);
+    }
+    if let (Some(d), Some(g)) = (desc, desc_g) {
+        let desc_pos = pos2(rect.left(), top + title_g.size().y + 3.0);
+        ui.painter().galley(desc_pos, g.clone(), theme::with_alpha(theme::text_dim(), fade));
+        if fade >= 0.06 {
+            widgets::tip_if_elided(ui, Rect::from_min_size(desc_pos, g.size()), &g, d);
+        }
     }
     let ctl = Rect::from_min_max(pos2(rect.left() + text_w + 20.0, rect.top()), rect.max);
     let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(ctl).layout(egui::Layout::right_to_left(egui::Align::Center)));
