@@ -281,12 +281,27 @@ impl<T: 'static> EventLoop<T> {
             //
             // Checking for flush error is essential to perform an exit with error, since
             // once we have a protocol error, we could get stuck retrying...
-            if self.connection.flush().is_err() {
-                self.set_exit_code(1);
-                return;
-            }
+            let writable = match self.connection.flush() {
+                Ok(()) => None,
+                Err(sctk::reexports::client::backend::WaylandError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    let fd = match self.connection.as_fd().try_clone_to_owned() {
+                        Ok(fd) => fd,
+                        Err(_) => { self.set_exit_code(1); return; },
+                    };
+                    let source = calloop::generic::Generic::new(fd, calloop::Interest::WRITE, calloop::Mode::Level);
+                    match self.event_loop.handle().insert_source(source, |_, _, _| Ok(calloop::PostAction::Continue)) {
+                        Ok(token) => Some(token),
+                        Err(_) => { self.set_exit_code(1); return; },
+                    }
+                },
+                Err(_) => { self.set_exit_code(1); return; },
+            };
 
-            if let Err(error) = self.loop_dispatch(timeout) {
+            let result = self.loop_dispatch(timeout);
+            if let Some(token) = writable {
+                self.event_loop.handle().remove(token);
+            }
+            if let Err(error) = result {
                 // NOTE We exit on errors from dispatches, since if we've got protocol error
                 // libwayland-client/wayland-rs will inform us anyway, but crashing downstream is
                 // not really an option. Instead we inform that the event loop got

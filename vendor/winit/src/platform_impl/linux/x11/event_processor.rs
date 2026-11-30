@@ -80,6 +80,10 @@ impl EventProcessor {
         F: FnMut(&RootAEL, Event<T>),
     {
         self.process_xevent(xev, &mut callback);
+        self.drain_ime(callback);
+    }
+
+    pub fn drain_ime<T: 'static>(&mut self, mut callback: impl FnMut(&RootAEL, Event<T>)) {
 
         let window_target = Self::window_target_mut(&mut self.target);
 
@@ -95,7 +99,7 @@ impl EventProcessor {
                     ime.send_xim_spot(window_id, x, y);
                 },
                 ImeRequest::Allow(window_id, allowed) => {
-                    ime.set_ime_allowed(window_id, allowed);
+                    ime.set_ime_allowed(window_id, allowed, self.active_window == Some(window_id as _));
                 },
             }
         }
@@ -419,6 +423,15 @@ impl EventProcessor {
         let window = xev.window as xproto::Window;
         let window_id = mkwid(window);
 
+        if xev.message_type == atoms[MANAGER] as c_ulong && xev.format == 32 && window == wt.root {
+            let selection = xev.data.get_long(1) as xproto::Atom;
+            if wt.xconn.xsettings_screen() == Some(selection) {
+                super::XConnection::watch_settings_owner(wt.xconn.xcb_connection(), selection);
+                self.process_dpi_change(&mut callback);
+            }
+            return;
+        }
+
         if xev.data.get_long(0) as xproto::Atom == wt.wm_delete_window {
             let event = Event::WindowEvent { window_id, event: WindowEvent::CloseRequested };
             callback(&self.target, event);
@@ -452,6 +465,7 @@ impl EventProcessor {
         }
 
         if xev.message_type == atoms[XdndEnter] as c_ulong {
+            self.dnd.reset();
             let source_window = xev.data.get_long(0) as xproto::Window;
             let flags = xev.data.get_long(1);
             let version = flags >> 24;
@@ -513,7 +527,7 @@ impl EventProcessor {
             }
 
             self.dnd.source_window = Some(source_window);
-            if self.dnd.result.is_none() {
+            if self.dnd.result.is_none() && self.dnd.request.is_none() {
                 let time = if version >= 1 {
                     xev.data.get_long(3) as xproto::Timestamp
                 } else {
@@ -521,6 +535,7 @@ impl EventProcessor {
                     x11rb::CURRENT_TIME
                 };
 
+                self.dnd.request = Some((window, time));
                 // Log this timestamp.
                 wt.xconn.set_timestamp(time);
 
@@ -539,31 +554,12 @@ impl EventProcessor {
         }
 
         if xev.message_type == atoms[XdndDrop] as c_ulong {
-            let (source_window, state) = if let Some(source_window) = self.dnd.source_window {
-                if let Some(Ok(ref path_list)) = self.dnd.result {
-                    for path in path_list {
-                        let event = Event::WindowEvent {
-                            window_id,
-                            event: WindowEvent::DroppedFile(path.clone()),
-                        };
-                        callback(&self.target, event);
-                    }
-                }
-                (source_window, DndState::Accepted)
+            let source = xev.data.get_long(0) as xproto::Window;
+            if self.dnd.source_window == Some(source) && self.dnd.request.is_some() {
+                self.dnd.drop_pending = true;
             } else {
-                // `source_window` won't be part of our DND state if we already rejected the drop in
-                // our `XdndPosition` handler.
-                let source_window = xev.data.get_long(0) as xproto::Window;
-                (source_window, DndState::Rejected)
-            };
-
-            unsafe {
-                self.dnd
-                    .send_finished(window, source_window, state)
-                    .expect("Failed to send `XdndFinished` message.");
+                self.finish_file_drop(window, source, &mut callback);
             }
-
-            self.dnd.reset();
             return;
         }
 
@@ -572,6 +568,20 @@ impl EventProcessor {
             let event = Event::WindowEvent { window_id, event: WindowEvent::HoveredFileCancelled };
             callback(&self.target, event);
         }
+    }
+
+    fn finish_file_drop<T: 'static>(&mut self, window: xproto::Window, source: xproto::Window, mut callback: impl FnMut(&RootAEL, Event<T>)) {
+        let mut state = DndState::Rejected;
+        if self.dnd.source_window == Some(source) {
+            if let Some(Ok(paths)) = self.dnd.result.take() {
+                for path in paths {
+                    callback(&self.target, Event::WindowEvent { window_id: mkwid(window), event: WindowEvent::DroppedFile(path) });
+                }
+                state = DndState::Accepted;
+            }
+            self.dnd.reset();
+        }
+        unsafe { self.dnd.send_finished(window, source, state).expect("Failed to finish file drop") };
     }
 
     fn selection_notify<T: 'static, F>(&mut self, xev: &XSelectionEvent, mut callback: F)
@@ -587,24 +597,22 @@ impl EventProcessor {
         // Set the timestamp.
         wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
 
-        if xev.property != atoms[XdndSelection] as c_ulong {
+        if xev.selection != atoms[XdndSelection] as c_ulong || xev.target != atoms[TextUriList] as c_ulong
+            || !self.dnd.request.is_some_and(|(w, t)| w == window && (t == x11rb::CURRENT_TIME || t == xev.time as u32)) {
             return;
         }
-
-        // This is where we receive data from drag and drop
-        self.dnd.result = None;
-        if let Ok(mut data) = unsafe { self.dnd.read_data(window) } {
-            let parse_result = self.dnd.parse_data(&mut data);
-            if let Ok(ref path_list) = parse_result {
-                for path in path_list {
-                    let event = Event::WindowEvent {
-                        window_id,
-                        event: WindowEvent::HoveredFile(path.clone()),
-                    };
-                    callback(&self.target, event);
-                }
+        self.dnd.request = None;
+        let result = if xev.property == atoms[XdndSelection] as c_ulong {
+            unsafe { self.dnd.read_data(window) }.ok().and_then(|mut data| self.dnd.parse_data(&mut data).ok())
+        } else { None };
+        if let Some(paths) = &result {
+            for path in paths {
+                callback(&self.target, Event::WindowEvent { window_id, event: WindowEvent::HoveredFile(path.clone()) });
             }
-            self.dnd.result = Some(parse_result);
+        }
+        self.dnd.result = Some(result.ok_or(super::dnd::DndDataParseError::EmptyData));
+        if self.dnd.drop_pending {
+            if let Some(source) = self.dnd.source_window { self.finish_file_drop(window, source, callback); }
         }
     }
 
@@ -1666,7 +1674,7 @@ impl EventProcessor {
         unsafe {
             let mut state: XkbStateRec = std::mem::zeroed();
             if (wt.xconn.xlib.XkbGetState)(wt.xconn.display, XkbId::USE_CORE_KBD.into(), &mut state)
-                == xlib::True
+                == i32::from(xlib::Success)
             {
                 xkb_state.update_modifiers(
                     state.base_mods as u32,
@@ -1848,7 +1856,8 @@ impl EventProcessor {
                 .find(|prev_monitor| prev_monitor.name == new_monitor.name)
                 .map(|prev_monitor| prev_monitor.scale_factor);
             if Some(new_monitor.scale_factor) != maybe_prev_scale_factor {
-                for window in wt.windows.borrow().iter().filter_map(|(_, w)| w.upgrade()) {
+                let windows: Vec<_> = wt.windows.borrow().values().filter_map(|w| w.upgrade()).collect();
+                for window in windows {
                     window.refresh_dpi_for_monitor(&new_monitor, maybe_prev_scale_factor, |event| {
                         callback(&self.target, event);
                     })

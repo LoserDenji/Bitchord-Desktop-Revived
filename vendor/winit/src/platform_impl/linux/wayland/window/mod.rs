@@ -202,12 +202,16 @@ impl Window {
 
         // Do a roundtrip.
         event_queue.roundtrip(&mut state).map_err(|error| {
+            state.windows.get_mut().remove(&window_id);
+            state.window_requests.get_mut().remove(&window_id);
             os_error!(OsError::WaylandError(Arc::new(WaylandError::Dispatch(error))))
         })?;
 
         // XXX Wait for the initial configure to arrive.
         while !window_state.lock().unwrap().is_configured() {
             event_queue.blocking_dispatch(&mut state).map_err(|error| {
+                state.windows.get_mut().remove(&window_id);
+                state.window_requests.get_mut().remove(&window_id);
                 os_error!(OsError::WaylandError(Arc::new(WaylandError::Dispatch(error))))
             })?;
         }
@@ -587,15 +591,15 @@ impl Window {
 
         if hittest {
             surface.set_input_region(None);
-            Ok(())
         } else {
             let region = Region::new(&*self.compositor).map_err(|_| {
                 ExternalError::Os(os_error!(OsError::Misc("failed to set input region.")))
             })?;
             region.add(0, 0, 0, 0);
             surface.set_input_region(Some(region.wl_region()));
-            Ok(())
         }
+        self.request_redraw();
+        Ok(())
     }
 
     #[inline]

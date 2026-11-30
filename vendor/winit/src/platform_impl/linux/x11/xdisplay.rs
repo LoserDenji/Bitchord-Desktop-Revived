@@ -151,21 +151,26 @@ impl XConnection {
             .ok()?
             .atom;
 
-        // Get PropertyNotify events from the XSETTINGS window.
-        // TODO: The XSETTINGS window here can change. In the future, listen for DestroyNotify on
-        // this window in order to accommodate for a changed window here.
-        let selector_window = xcb.get_selection_owner(xsettings_screen).ok()?.reply().ok()?.owner;
-
-        xcb.change_window_attributes(
-            selector_window,
-            &xproto::ChangeWindowAttributesAux::new()
-                .event_mask(xproto::EventMask::PROPERTY_CHANGE),
-        )
-        .ok()?
-        .check()
-        .ok()?;
-
+        // Subscribe before querying the owner so a racing MANAGER announcement is retained.
+        let root = xcb.setup().roots.get(default_screen)?.root;
+        let mask = xcb.get_window_attributes(root).ok()?.reply().ok()?.your_event_mask;
+        xcb.change_window_attributes(root, &xproto::ChangeWindowAttributesAux::new()
+            .event_mask(mask | xproto::EventMask::STRUCTURE_NOTIFY)).ok()?.check().ok()?;
+        Self::watch_settings_owner(xcb, xsettings_screen);
         Some(xsettings_screen)
+    }
+
+    pub(super) fn watch_settings_owner(xcb: &XCBConnection, selection: xproto::Atom) {
+        let watch = || {
+            let owner = xcb.get_selection_owner(selection).ok()?.reply().ok()?.owner;
+            if owner != x11rb::NONE {
+                let mask = xcb.get_window_attributes(owner).ok()?.reply().ok()?.your_event_mask;
+                xcb.change_window_attributes(owner, &xproto::ChangeWindowAttributesAux::new()
+                    .event_mask(mask | xproto::EventMask::PROPERTY_CHANGE)).ok()?.check().ok()?;
+            }
+            Some(())
+        };
+        let _ = watch();
     }
 
     /// Checks whether an error has been triggered by the previous function calls.

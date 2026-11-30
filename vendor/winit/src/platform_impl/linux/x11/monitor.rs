@@ -254,7 +254,7 @@ impl XConnection {
                 continue;
             }
 
-            let is_primary = crtc.outputs[0] == primary;
+            let is_primary = crtc.outputs.contains(&primary);
             has_primary |= is_primary;
             let monitor = MonitorHandle::new(self, &resources, *crtc_id, crtc, is_primary);
             available_monitors.extend(monitor);

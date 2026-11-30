@@ -1,5 +1,5 @@
 use std::ffi::{CStr, CString, IntoStringError};
-use std::os::raw::{c_char, c_ulong, c_ushort};
+use std::os::raw::{c_ulong, c_ushort};
 use std::sync::{Arc, Mutex};
 use std::{env, fmt, ptr};
 
@@ -145,6 +145,7 @@ impl InputMethodResult {
 
 #[derive(Debug, Clone)]
 enum GetXimServersError {
+    MissingAtomName,
     XError(#[allow(dead_code)] XError),
     GetPropertyError(#[allow(dead_code)] util::GetPropertyError),
     InvalidUtf8(#[allow(dead_code)] IntoStringError),
@@ -168,7 +169,7 @@ unsafe fn get_xim_servers(xconn: &Arc<XConnection>) -> Result<Vec<String>, GetXi
 
     let root = unsafe { (xconn.xlib.XDefaultRootWindow)(xconn.display) };
 
-    let mut atoms: Vec<ffi::Atom> = xconn
+    let atoms: Vec<ffi::Atom> = xconn
         .get_property::<xproto::Atom>(
             root as xproto::Window,
             servers_atom,
@@ -179,25 +180,16 @@ unsafe fn get_xim_servers(xconn: &Arc<XConnection>) -> Result<Vec<String>, GetXi
         .map(|atom| atom as _)
         .collect::<Vec<_>>();
 
-    let mut names: Vec<*const c_char> = Vec::with_capacity(atoms.len());
-    unsafe {
-        (xconn.xlib.XGetAtomNames)(
-            xconn.display,
-            atoms.as_mut_ptr(),
-            atoms.len() as _,
-            names.as_mut_ptr() as _,
-        )
-    };
-    unsafe { names.set_len(atoms.len()) };
-
-    let mut formatted_names = Vec::with_capacity(names.len());
-    for name in names {
-        let string = unsafe { CStr::from_ptr(name) }
-            .to_owned()
-            .into_string()
-            .map_err(GetXimServersError::InvalidUtf8)?;
+    let mut formatted_names = Vec::with_capacity(atoms.len());
+    for atom in atoms {
+        let name = unsafe { (xconn.xlib.XGetAtomName)(xconn.display, atom) };
+        if name.is_null() {
+            xconn.check_errors().map_err(GetXimServersError::XError)?;
+            return Err(GetXimServersError::MissingAtomName);
+        }
+        let string = unsafe { CStr::from_ptr(name) }.to_owned();
         unsafe { (xconn.xlib.XFree)(name as _) };
-        formatted_names.push(string.replace("@server=", "@im="));
+        formatted_names.push(string.into_string().map_err(GetXimServersError::InvalidUtf8)?.replace("@server=", "@im="));
     }
     xconn.check_errors().map_err(GetXimServersError::XError)?;
     Ok(formatted_names)
@@ -250,8 +242,15 @@ impl PotentialInputMethod {
 
     pub fn open_im(&mut self, xconn: &Arc<XConnection>) -> Option<InputMethod> {
         let im = unsafe { open_im(xconn, &self.name.c_string) };
-        self.successful = Some(im.is_some());
-        im.and_then(|im| InputMethod::new(xconn, im, self.name.string.clone()))
+        let result = im.and_then(|im| {
+            let method = InputMethod::new(xconn, im, self.name.string.clone());
+            if method.is_none() {
+                let _ = unsafe { super::inner::close_im(xconn, im) };
+            }
+            method
+        });
+        self.successful = Some(result.is_some());
+        result
     }
 }
 

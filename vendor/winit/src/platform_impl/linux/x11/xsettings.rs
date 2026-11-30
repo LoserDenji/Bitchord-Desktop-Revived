@@ -30,6 +30,8 @@ impl XConnection {
         // Get the current owner of the screen's settings.
         let owner = self.xcb_connection().get_selection_owner(xsettings_screen)?.reply()?;
 
+        if owner.owner == x11rb::NONE { return Ok(None); }
+
         // Read the _XSETTINGS_SETTINGS property.
         let data: Vec<u8> =
             self.get_property(owner.owner, atoms[_XSETTINGS_SETTINGS], atoms[_XSETTINGS_SETTINGS])?;
@@ -49,7 +51,7 @@ impl XConnection {
                 },
             };
 
-            Ok(Some(base_dpi / DPI_MULTIPLIER))
+            Ok((base_dpi > 0.0).then_some(base_dpi / DPI_MULTIPLIER))
         } else {
             Ok(None)
         }
@@ -161,8 +163,8 @@ impl<'a> Parser<'a> {
     fn new(bytes: &'a [u8]) -> Result<Self> {
         let (endianness, bytes) = bytes.split_first().ok_or_else(|| ParserError::ran_out(1, 0))?;
         let endianness = match *endianness {
-            BIG_ENDIAN => Endianness::Big,
-            LITTLE_ENDIAN => Endianness::Little,
+            1 | BIG_ENDIAN => Endianness::Big,
+            0 | LITTLE_ENDIAN => Endianness::Little,
             _ => Endianness::native(),
         };
 

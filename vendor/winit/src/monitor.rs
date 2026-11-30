@@ -34,7 +34,7 @@ impl PartialOrd for VideoModeHandle {
 
 impl Ord for VideoModeHandle {
     fn cmp(&self, other: &VideoModeHandle) -> std::cmp::Ordering {
-        self.monitor().cmp(&other.monitor()).then(
+        let order = self.monitor().cmp(&other.monitor()).then(
             self.size()
                 .cmp(&other.size())
                 .then(
@@ -43,7 +43,16 @@ impl Ord for VideoModeHandle {
                         .then(self.bit_depth().cmp(&other.bit_depth())),
                 )
                 .reverse(),
-        )
+        );
+        #[cfg(x11_platform)]
+        if order.is_eq() {
+            use platform_impl::VideoModeHandle::X;
+            #[allow(irrefutable_let_patterns)]
+            if let (X(a), X(b)) = (&self.video_mode, &other.video_mode) {
+                return a.native_mode.cmp(&b.native_mode);
+            }
+        }
+        order
     }
 }
 

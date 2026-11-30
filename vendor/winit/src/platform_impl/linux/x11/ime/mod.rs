@@ -28,8 +28,8 @@ pub enum ImeEvent {
     Disabled,
 }
 
-pub type ImeReceiver = Receiver<ImeRequest>;
-pub type ImeSender = Sender<ImeRequest>;
+pub(super) type ImeReceiver = super::PeekableReceiver<ImeRequest>;
+pub(super) type ImeSender = super::WakeSender<ImeRequest>;
 pub type ImeEventReceiver = Receiver<(ffi::Window, ImeEvent)>;
 pub type ImeEventSender = Sender<(ffi::Window, ImeEvent)>;
 
@@ -54,6 +54,7 @@ pub(crate) struct Ime {
     // The actual meat of this struct is boxed away, since it needs to have a fixed location in
     // memory so we can pass a pointer to it around.
     inner: Box<ImeInner>,
+    key: Option<CallbackKey>,
 }
 
 impl Ime {
@@ -63,16 +64,10 @@ impl Ime {
     ) -> Result<Self, ImeCreationError> {
         let potential_input_methods = PotentialInputMethods::new(&xconn);
 
-        let (mut inner, client_data) = {
-            let mut inner = Box::new(ImeInner::new(xconn, potential_input_methods, event_sender));
-            let inner_ptr = Box::into_raw(inner);
-            let client_data = inner_ptr as _;
-            let destroy_callback =
-                ffi::XIMCallback { client_data, callback: Some(xim_destroy_callback) };
-            inner = unsafe { Box::from_raw(inner_ptr) };
-            inner.destroy_callback = destroy_callback;
-            (inner, client_data)
-        };
+        let mut inner = Box::new(ImeInner::new(xconn, potential_input_methods, event_sender));
+        let key = CallbackKey::new(&mut inner);
+        let client_data = key.data();
+        inner.destroy_callback = ffi::XIMCallback { client_data, callback: Some(xim_destroy_callback) };
 
         let xconn = Arc::clone(&inner.xconn);
 
@@ -95,7 +90,7 @@ impl Ime {
                 result?;
             }
             inner.im = Some(input_method);
-            Ok(Ime { xconn, inner })
+            Ok(Ime { xconn, inner, key: Some(key) })
         } else {
             Err(ImeCreationError::OpenFailure(Box::new(inner.potential_input_methods)))
         }
@@ -194,7 +189,7 @@ impl Ime {
         }
     }
 
-    pub fn set_ime_allowed(&mut self, window: ffi::Window, allowed: bool) {
+    pub fn set_ime_allowed(&mut self, window: ffi::Window, allowed: bool, focused: bool) {
         if self.is_destroyed() {
             return;
         }
@@ -205,11 +200,19 @@ impl Ime {
             }
         }
 
-        // Remove context for that window.
-        let _ = self.remove_context(window);
-
-        // Create new context supporting IME input.
-        let _ = self.create_context(window, allowed);
+        let old = self.inner.contexts.remove(&window);
+        if self.create_context(window, allowed).is_err() {
+            if let Some(old) = old {
+                self.inner.contexts.insert(window, old);
+            }
+            return;
+        }
+        if let Some(Some(old)) = old {
+            let _ = unsafe { self.inner.destroy_ic_if_necessary(old.ic) };
+        }
+        if focused {
+            let _ = self.focus(window);
+        }
     }
 
     pub fn is_ime_allowed(&self, window: ffi::Window) -> bool {
@@ -225,6 +228,7 @@ impl Ime {
 
 impl Drop for Ime {
     fn drop(&mut self) {
+        drop(self.key.take());
         unsafe {
             let _ = self.inner.destroy_all_contexts_if_necessary();
             let _ = self.inner.close_im_if_necessary();

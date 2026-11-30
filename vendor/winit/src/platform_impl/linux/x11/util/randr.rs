@@ -164,7 +164,7 @@ impl XConnection {
         let crtc =
             self.xcb_connection().randr_get_crtc_info(crtc_id, x11rb::CURRENT_TIME)?.reply()?;
 
-        self.xcb_connection()
+        let reply = self.xcb_connection()
             .randr_set_crtc_config(
                 crtc_id,
                 crtc.timestamp,
@@ -175,9 +175,12 @@ impl XConnection {
                 crtc.rotation,
                 &crtc.outputs,
             )?
-            .reply()
-            .map(|_| ())
-            .map_err(Into::into)
+            .reply()?;
+        if reply.status == randr::SetConfig::SUCCESS {
+            Ok(())
+        } else {
+            Err(X11Error::ModeChangeRejected)
+        }
     }
 
     pub fn get_crtc_mode(&self, crtc_id: randr::Crtc) -> Result<randr::Mode, X11Error> {

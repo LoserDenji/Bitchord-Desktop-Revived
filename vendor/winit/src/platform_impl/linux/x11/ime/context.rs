@@ -1,4 +1,6 @@
-use std::ffi::CStr;
+extern "C" {
+    fn mbstowcs(dest: *mut libc::wchar_t, src: *const libc::c_char, n: usize) -> usize;
+}
 use std::os::raw::c_short;
 use std::sync::Arc;
 use std::{mem, ptr};
@@ -94,19 +96,21 @@ extern "C" fn preedit_draw_callback(
         Vec::new()
     } else {
         let xim_text = unsafe { &mut *(call_data.text) };
-        if xim_text.encoding_is_wchar > 0 {
-            return;
-        }
+        let ptr = unsafe { xim_text.string.multi_byte };
+        if ptr.is_null() { return; }
+        let len = usize::from(xim_text.length);
+        let mut converted;
+        let wide = if xim_text.encoding_is_wchar != 0 {
+            // Xlib's two union members are pointers; x11-dl misdeclares wide_char.
+            unsafe { std::slice::from_raw_parts(ptr.cast::<libc::wchar_t>(), len) }
+        } else {
+            converted = vec![0; len];
+            let written = unsafe { mbstowcs(converted.as_mut_ptr(), ptr, len) };
+            if written > len { return; }
+            &converted[..written]
+        };
+        wide.iter().map(|&c| char::from_u32(c as u32).unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
 
-        let new_text = unsafe { xim_text.string.multi_byte };
-
-        if new_text.is_null() {
-            return;
-        }
-
-        let new_text = unsafe { CStr::from_ptr(new_text) };
-
-        String::from(new_text.to_str().expect("Invalid UTF-8 String from IME")).chars().collect()
     };
     let mut old_text_tail = client_data.text.split_off(chg_range.end);
     client_data.text.truncate(chg_range.start);
@@ -198,12 +202,12 @@ impl ImeContext {
         event_sender: ImeEventSender,
         allowed: bool,
     ) -> Result<Self, ImeContextCreationError> {
-        let client_data = Box::into_raw(Box::new(ImeContextClientData {
+        let mut client_data = Box::new(ImeContextClientData {
             window,
             event_sender,
             text: Vec::new(),
             cursor_pos: 0,
-        }));
+        });
 
         let style = if allowed { im.preedit_style } else { im.none_style };
 
@@ -214,7 +218,7 @@ impl ImeContext {
                     im.im,
                     style,
                     window,
-                    client_data as ffi::XPointer,
+                    (&mut *client_data as *mut ImeContextClientData).cast(),
                 )
             },
             Style::Nothing(style) => unsafe {
@@ -226,13 +230,16 @@ impl ImeContext {
         }
         .ok_or(ImeContextCreationError::Null)?;
 
-        xconn.check_errors().map_err(ImeContextCreationError::XError)?;
+        if let Err(error) = xconn.check_errors() {
+            let _ = unsafe { super::inner::destroy_ic(xconn, ic) };
+            return Err(ImeContextCreationError::XError(error));
+        }
 
         let mut context = ImeContext {
             ic,
             ic_spot: ffi::XPoint { x: 0, y: 0 },
             allowed,
-            _client_data: unsafe { Box::from_raw(client_data) },
+            _client_data: client_data,
         };
 
         // Set the spot location, if it's present.

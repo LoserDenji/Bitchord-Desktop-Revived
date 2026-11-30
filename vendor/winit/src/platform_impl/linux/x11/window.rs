@@ -326,6 +326,19 @@ impl UnownedWindow {
             wid
         };
 
+        struct PendingWindow<'a>(&'a XConnection, Option<xproto::Window>);
+        impl Drop for PendingWindow<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.1 {
+                    if let Ok(cookie) = self.0.xcb_connection().destroy_window(id) {
+                        cookie.ignore_error();
+                    }
+                    let _ = self.0.xcb_connection().flush();
+                }
+            }
+        }
+        let mut pending = PendingWindow(xconn, Some(xwindow));
+
         // The COPY_FROM_PARENT is a special value for the visual used to copy
         // the visual from the parent window, thus we have to query the visual
         // we've got when we built the window above.
@@ -435,8 +448,8 @@ impl UnownedWindow {
             }
 
             let shared_state = window.shared_state.get_mut().unwrap();
-            shared_state.min_inner_size = min_inner_size.map(Into::into);
-            shared_state.max_inner_size = max_inner_size.map(Into::into);
+            shared_state.min_inner_size = window_attrs.min_inner_size;
+            shared_state.max_inner_size = window_attrs.max_inner_size;
             shared_state.resize_increments = window_attrs.resize_increments;
             shared_state.base_size = window_attrs.platform_specific.x11.base_size;
 
@@ -564,6 +577,7 @@ impl UnownedWindow {
         // We never want to give the user a broken window, since by then, it's too late to handle.
         let window = leap!(xconn.sync_with_server().map(|_| window));
 
+        pending.1 = None;
         Ok(window)
     }
 
@@ -706,34 +720,38 @@ impl UnownedWindow {
         if old_fullscreen == fullscreen {
             return Ok(None);
         }
-        shared_state_lock.fullscreen.clone_from(&fullscreen);
+        let target_mode = match &fullscreen {
+            Some(Fullscreen::Exclusive(PlatformVideoModeHandle::X(mode))) => {
+                let monitor = mode.monitor.as_ref().unwrap();
+                if monitor.is_dummy() { return Ok(None); }
+                Some((monitor.id, mode.native_mode))
+            },
+            _ => None,
+        };
 
-        match (&old_fullscreen, &fullscreen) {
-            // Store the desktop video mode before entering exclusive
-            // fullscreen, so we can restore it upon exit, as XRandR does not
-            // provide a mechanism to set this per app-session or restore this
-            // to the desktop video mode as macOS and Windows do
-            (&None, &Some(Fullscreen::Exclusive(PlatformVideoModeHandle::X(ref video_mode))))
-            | (
-                &Some(Fullscreen::Borderless(_)),
-                &Some(Fullscreen::Exclusive(PlatformVideoModeHandle::X(ref video_mode))),
-            ) => {
-                let monitor = video_mode.monitor.as_ref().unwrap();
-                shared_state_lock.desktop_video_mode = Some((
-                    monitor.id,
-                    self.xconn.get_crtc_mode(monitor.id).expect("Failed to get desktop video mode"),
-                ));
-            },
-            // Restore desktop video mode upon exiting exclusive fullscreen
-            (&Some(Fullscreen::Exclusive(_)), &None)
-            | (&Some(Fullscreen::Exclusive(_)), &Some(Fullscreen::Borderless(_))) => {
-                let (monitor_id, mode_id) = shared_state_lock.desktop_video_mode.take().unwrap();
-                self.xconn
-                    .set_crtc_config(monitor_id, mode_id)
-                    .expect("failed to restore desktop video mode");
-            },
-            _ => (),
+        let old_desktop = shared_state_lock.desktop_video_mode;
+        let new_desktop = match target_mode {
+            Some((id, _)) if old_desktop.is_some_and(|(old, _)| old == id) => old_desktop,
+            Some((id, _)) => Some((id, self.xconn.get_crtc_mode(id)?)),
+            None => None,
+        };
+        if let Some((id, mode)) = target_mode {
+            self.xconn.set_crtc_config(id, mode)?;
         }
+        if let Some((id, mode)) = old_desktop {
+            if new_desktop.map(|(new, _)| new) != Some(id) {
+                if let Err(err) = self.xconn.set_crtc_config(id, mode) {
+                    if let Some((new, restore)) = new_desktop {
+                        if let Err(rollback) = self.xconn.set_crtc_config(new, restore) {
+                            tracing::warn!("Failed to restore second display: {rollback}");
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        shared_state_lock.desktop_video_mode = new_desktop;
+        shared_state_lock.fullscreen.clone_from(&fullscreen);
 
         drop(shared_state_lock);
 
@@ -749,15 +767,15 @@ impl UnownedWindow {
                 flusher.map(Some)
             },
             Some(fullscreen) => {
-                let (video_mode, monitor) = match fullscreen {
+                let monitor = match fullscreen {
                     Fullscreen::Exclusive(PlatformVideoModeHandle::X(ref video_mode)) => {
-                        (Some(video_mode), video_mode.monitor.clone().unwrap())
+                        video_mode.monitor.clone().unwrap()
                     },
                     Fullscreen::Borderless(Some(PlatformMonitorHandle::X(monitor))) => {
-                        (None, monitor)
+                        monitor
                     },
                     Fullscreen::Borderless(None) => {
-                        (None, self.shared_state_lock().last_monitor.clone())
+                        self.shared_state_lock().last_monitor.clone()
                     },
                     #[cfg(wayland_platform)]
                     _ => unreachable!(),
@@ -768,39 +786,8 @@ impl UnownedWindow {
                     return Ok(None);
                 }
 
-                if let Some(video_mode) = video_mode {
-                    // FIXME: this is actually not correct if we're setting the
-                    // video mode to a resolution higher than the current
-                    // desktop resolution, because XRandR does not automatically
-                    // reposition the monitors to the right and below this
-                    // monitor.
-                    //
-                    // What ends up happening is we will get the fullscreen
-                    // window showing up on those monitors as well, because
-                    // their virtual position now overlaps with the monitor that
-                    // we just made larger..
-                    //
-                    // It'd be quite a bit of work to handle this correctly (and
-                    // nobody else seems to bother doing this correctly either),
-                    // so we're just leaving this broken. Fixing this would
-                    // involve storing all CRTCs upon entering fullscreen,
-                    // restoring them upon exit, and after entering fullscreen,
-                    // repositioning displays to the right and below this
-                    // display. I think there would still be edge cases that are
-                    // difficult or impossible to handle correctly, e.g. what if
-                    // a new monitor was plugged in while in fullscreen?
-                    //
-                    // I think we might just want to disallow setting the video
-                    // mode higher than the current desktop video mode (I'm sure
-                    // this will make someone unhappy, but it's very unusual for
-                    // games to want to do this anyway).
-                    self.xconn
-                        .set_crtc_config(monitor.id, video_mode.native_mode)
-                        .expect("failed to set video mode");
-                }
-
                 let window_position = self.outer_position_physical();
-                self.shared_state_lock().restore_position = Some(window_position);
+                self.shared_state_lock().restore_position.get_or_insert(window_position);
                 let monitor_origin: (i32, i32) = monitor.position().into();
                 self.set_position_inner(monitor_origin.0, monitor_origin.1)
                     .expect_then_ignore_error("Failed to set window position");
@@ -818,11 +805,13 @@ impl UnownedWindow {
 
     #[inline]
     pub(crate) fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
-        if let Some(flusher) =
-            self.set_fullscreen_inner(fullscreen).expect("Failed to change window fullscreen state")
-        {
-            flusher.check().expect("Failed to change window fullscreen state");
-            self.invalidate_cached_frame_extents();
+        match self.set_fullscreen_inner(fullscreen) {
+            Ok(Some(flusher)) => match flusher.check() {
+                Ok(()) => self.invalidate_cached_frame_extents(),
+                Err(err) => tracing::warn!("Fullscreen request failed: {err}"),
+            },
+            Ok(None) => {},
+            Err(err) => tracing::warn!("Fullscreen request failed: {err}"),
         }
     }
 
@@ -1763,7 +1752,7 @@ impl UnownedWindow {
     pub fn focus_window(&self) {
         let atoms = self.xconn.atoms();
         let state_atom = atoms[WM_STATE];
-        let state_type_atom = atoms[CARD32];
+        let state_type_atom = state_atom;
         let is_minimized = if let Ok(state) =
             self.xconn.get_property::<u32>(self.xwindow, state_atom, state_type_atom)
         {

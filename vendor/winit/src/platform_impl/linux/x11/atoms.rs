@@ -33,7 +33,6 @@ macro_rules! atom_manager {
 
 atom_manager! {
     // General Use Atoms
-    CARD32,
     UTF8_STRING,
     WM_CHANGE_STATE,
     WM_CLIENT_MACHINE,
@@ -101,6 +100,7 @@ atom_manager! {
     _NET_SUPPORTED,
     _NET_SUPPORTING_WM_CHECK,
     _XEMBED,
+    MANAGER,
     _XSETTINGS_SETTINGS
 }
 

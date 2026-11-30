@@ -138,6 +138,7 @@ pub struct ActiveEventLoop {
     redraw_sender: WakeSender<WindowId>,
     activation_sender: WakeSender<ActivationToken>,
     device_events: Cell<DeviceEvents>,
+    focused: Cell<bool>,
 }
 
 pub struct EventLoop<T: 'static> {
@@ -189,22 +190,23 @@ impl<T: 'static> EventLoop<T> {
         unsafe {
             // Remember default locale to restore it if target locale is unsupported
             // by Xlib
-            let default_locale = setlocale(LC_CTYPE, ptr::null());
+            let locale = setlocale(LC_CTYPE, ptr::null());
+            let default_locale = (!locale.is_null()).then(|| CStr::from_ptr(locale).to_owned());
             setlocale(LC_CTYPE, b"\0".as_ptr() as *const _);
 
             // Check if set locale is supported by Xlib.
             // If not, calls to some Xlib functions like `XSetLocaleModifiers`
             // will fail.
             let locale_supported = (xconn.xlib.XSupportsLocale)() == 1;
-            if !locale_supported {
+            if let Some(default_locale) = default_locale.filter(|_| !locale_supported) {
                 let unsupported_locale = setlocale(LC_CTYPE, ptr::null());
                 warn!(
                     "Unsupported locale \"{}\". Restoring default locale \"{}\".",
                     CStr::from_ptr(unsupported_locale).to_string_lossy(),
-                    CStr::from_ptr(default_locale).to_string_lossy()
+                    default_locale.to_string_lossy()
                 );
                 // Restore default locale
-                setlocale(LC_CTYPE, default_locale);
+                setlocale(LC_CTYPE, default_locale.as_ptr());
             }
         }
 
@@ -290,7 +292,7 @@ impl<T: 'static> EventLoop<T> {
             control_flow: Cell::new(ControlFlow::default()),
             exit: Cell::new(None),
             windows: Default::default(),
-            ime_sender,
+            ime_sender: WakeSender { sender: ime_sender, waker: waker.clone() },
             xconn,
             wm_delete_window,
             net_wm_ping,
@@ -303,6 +305,7 @@ impl<T: 'static> EventLoop<T> {
                 waker: waker.clone(),
             },
             device_events: Default::default(),
+            focused: Cell::new(true),
         };
 
         // Set initial device event filter.
@@ -316,7 +319,7 @@ impl<T: 'static> EventLoop<T> {
             dnd,
             devices: Default::default(),
             randr_event_offset,
-            ime_receiver,
+            ime_receiver: PeekableReceiver::from_recv(ime_receiver),
             ime_event_receiver,
             xi2ext,
             xfiltered_modifiers: VecDeque::with_capacity(MAX_MOD_REPLAY_LEN),
@@ -438,6 +441,8 @@ impl<T: 'static> EventLoop<T> {
         self.event_processor.poll()
             || self.user_receiver.has_incoming()
             || self.redraw_receiver.has_incoming()
+            || self.activation_receiver.has_incoming()
+            || self.event_processor.ime_receiver.has_incoming()
     }
 
     pub fn poll_events_with_timeout<F>(&mut self, mut timeout: Option<Duration>, mut callback: F)
@@ -519,6 +524,7 @@ impl<T: 'static> EventLoop<T> {
 
         // Process all pending events
         self.drain_events(callback);
+        self.event_processor.drain_ime(|target, event| callback(event, target));
 
         // Empty activation tokens.
         while let Ok((window_id, serial)) = self.activation_receiver.try_recv() {
@@ -651,10 +657,12 @@ impl ActiveEventLoop {
 
     pub fn listen_device_events(&self, allowed: DeviceEvents) {
         self.device_events.set(allowed);
+        self.update_listen_device_events(self.focused.get());
     }
 
     /// Update the device event based on window focus.
     pub fn update_listen_device_events(&self, focus: bool) {
+        self.focused.set(focus);
         let device_events = self.device_events.get() == DeviceEvents::Always
             || (focus && self.device_events.get() == DeviceEvents::WhenFocused);
 
@@ -813,6 +821,9 @@ impl Drop for Window {
 /// Generic sum error type for X11 errors.
 #[derive(Debug)]
 pub enum X11Error {
+    /// The server rejected a CRTC configuration.
+    ModeChangeRejected,
+
     /// An error from the Xlib library.
     Xlib(XError),
 
@@ -850,6 +861,7 @@ pub enum X11Error {
 impl fmt::Display for X11Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            X11Error::ModeChangeRejected => write!(f, "RandR rejected the display mode"),
             X11Error::Xlib(e) => write!(f, "Xlib error: {e}"),
             X11Error::Connect(e) => write!(f, "X11 connection error: {e}"),
             X11Error::Connection(e) => write!(f, "X11 connection error: {e}"),
@@ -922,7 +934,7 @@ impl From<ime::ImeContextCreationError> for X11Error {
     fn from(value: ime::ImeContextCreationError) -> Self {
         match value {
             ime::ImeContextCreationError::XError(e) => e.into(),
-            ime::ImeContextCreationError::Null => Self::UnexpectedNull("XOpenIM"),
+            ime::ImeContextCreationError::Null => Self::UnexpectedNull("XCreateIC"),
         }
     }
 }

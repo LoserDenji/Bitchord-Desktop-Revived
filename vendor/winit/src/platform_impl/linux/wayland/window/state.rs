@@ -309,38 +309,18 @@ impl WindowState {
 
         let stateless = Self::is_stateless(&configure);
 
-        let (mut new_size, constrain) = if let Some(frame) = self.frame.as_mut() {
-            // Configure the window states.
+        let fallback = if stateless { self.stateless_size } else { self.size };
+        let (width, height) = configure.new_size;
+        let constrain = width.is_none() || height.is_none();
+        let (w, h) = if let Some(frame) = self.frame.as_mut() {
             frame.update_state(configure.state);
-
-            match configure.new_size {
-                (Some(width), Some(height)) => {
-                    let (width, height) = frame.subtract_borders(width, height);
-                    let width = width.map(|w| w.get()).unwrap_or(1);
-                    let height = height.map(|h| h.get()).unwrap_or(1);
-                    ((width, height).into(), false)
-                },
-                (..) if stateless => (self.stateless_size, true),
-                _ => (self.size, true),
-            }
-        } else {
-            match configure.new_size {
-                (Some(width), Some(height)) => ((width.get(), height.get()).into(), false),
-                _ if stateless => (self.stateless_size, true),
-                _ => (self.size, true),
-            }
-        };
-
-        // Apply configure bounds only when compositor let the user decide what size to pick.
-        if constrain {
-            let bounds = self.inner_size_bounds(&configure);
-            new_size.width =
-                bounds.0.map(|bound_w| new_size.width.min(bound_w.get())).unwrap_or(new_size.width);
-            new_size.height = bounds
-                .1
-                .map(|bound_h| new_size.height.min(bound_h.get()))
-                .unwrap_or(new_size.height);
-        }
+            frame.subtract_borders(width.unwrap_or(std::num::NonZeroU32::MIN), height.unwrap_or(std::num::NonZeroU32::MIN))
+        } else { (width, height) };
+        let bounds = self.inner_size_bounds(&configure);
+        let mut new_size: LogicalSize<u32> = (
+            width.map_or_else(|| bounds.0.map_or(fallback.width, |b| fallback.width.min(b.get())), |_| w.map_or(1, |v| v.get())),
+            height.map_or_else(|| bounds.1.map_or(fallback.height, |b| fallback.height.min(b.get())), |_| h.map_or(1, |v| v.get())),
+        ).into();
 
         // Apply size increments.
         //
@@ -374,7 +354,8 @@ impl WindowState {
                 let height = self.min_inner_size.height
                     + (delta_height / increments.height) * increments.height;
 
-                new_size = (width, height).into();
+                if configure.new_size.0.is_none() || configure.is_resizing() { new_size.width = width.min(new_size.width); }
+                if configure.new_size.1.is_none() || configure.is_resizing() { new_size.height = height.min(new_size.height); }
             }
         }
 
@@ -544,13 +525,7 @@ impl WindowState {
         }
 
         self.resizable = resizable;
-        if resizable {
-            // Restore min/max sizes of the window.
-            self.reload_min_max_hints();
-        } else {
-            self.set_min_inner_size(Some(self.size));
-            self.set_max_inner_size(Some(self.size));
-        }
+        self.reload_min_max_hints();
 
         // Reload the state on the frame as well.
         if let Some(frame) = self.frame.as_mut() {
@@ -765,7 +740,7 @@ impl WindowState {
 
     /// Set the resize increments of the window.
     pub fn set_resize_increments(&mut self, increments: Option<LogicalSize<u32>>) {
-        self.resize_increments = increments;
+        self.resize_increments = increments.map(|size| LogicalSize::new(size.width.max(1), size.height.max(1)));
         // NOTE: We don't update the window size here, because it will be done on the next resize
         // or configure event.
     }
@@ -818,6 +793,8 @@ impl WindowState {
         size.width = size.width.max(MIN_WINDOW_SIZE.width);
         size.height = size.height.max(MIN_WINDOW_SIZE.height);
 
+        self.min_inner_size = size;
+        let size = if self.resizable { size } else { self.size };
         // Add the borders.
         let size = self
             .frame
@@ -825,12 +802,13 @@ impl WindowState {
             .map(|frame| frame.add_borders(size.width, size.height).into())
             .unwrap_or(size);
 
-        self.min_inner_size = size;
         self.window.set_min_size(Some(size.into()));
     }
 
     /// Set maximum inner window size.
     pub fn set_max_inner_size(&mut self, size: Option<LogicalSize<u32>>) {
+        self.max_inner_size = size;
+        let size = if self.resizable { size } else { Some(self.size) };
         let size = size.map(|size| {
             self.frame
                 .as_ref()
@@ -838,7 +816,6 @@ impl WindowState {
                 .unwrap_or(size)
         });
 
-        self.max_inner_size = size;
         self.window.set_max_size(size.map(Into::into));
     }
 

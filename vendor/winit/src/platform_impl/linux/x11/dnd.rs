@@ -47,11 +47,13 @@ pub struct Dnd {
     pub source_window: Option<xproto::Window>,
     // Populated by SelectionNotify event handler (triggered by XdndPosition event handler)
     pub result: Option<Result<Vec<PathBuf>, DndDataParseError>>,
+    pub request: Option<(xproto::Window, xproto::Timestamp)>,
+    pub drop_pending: bool,
 }
 
 impl Dnd {
     pub fn new(xconn: Arc<XConnection>) -> Result<Self, X11Error> {
-        Ok(Dnd { xconn, version: None, type_list: None, source_window: None, result: None })
+        Ok(Dnd { xconn, version: None, type_list: None, source_window: None, result: None, request: None, drop_pending: false })
     }
 
     pub fn reset(&mut self) {
@@ -59,6 +61,8 @@ impl Dnd {
         self.type_list = None;
         self.source_window = None;
         self.result = None;
+        self.request = None;
+        self.drop_pending = false;
     }
 
     pub unsafe fn send_status(
@@ -146,12 +150,12 @@ impl Dnd {
     pub fn parse_data(&self, data: &mut [c_uchar]) -> Result<Vec<PathBuf>, DndDataParseError> {
         if !data.is_empty() {
             let mut path_list = Vec::new();
-            let decoded = percent_decode(data).decode_utf8()?.into_owned();
-            for uri in decoded.split("\r\n").filter(|u| !u.is_empty()) {
+            let records = std::str::from_utf8(data)?;
+            for uri in records.lines().filter(|u| !u.is_empty() && !u.starts_with('#')) {
                 // The format is specified as protocol://host/path
                 // However, it's typically simply protocol:///path
-                let path_str = if uri.starts_with("file://") {
-                    let path_str = uri.replace("file://", "");
+                let path_str = if let Some(path) = uri.strip_prefix("file://") {
+                    let path_str = percent_decode(path.as_bytes()).decode_utf8()?.into_owned();
                     if !path_str.starts_with('/') {
                         // A hostname is specified
                         // Supporting this case is beyond the scope of my mental health
@@ -166,6 +170,7 @@ impl Dnd {
                 let path = Path::new(&path_str).canonicalize()?;
                 path_list.push(path);
             }
+            if path_list.is_empty() { return Err(DndDataParseError::EmptyData); }
             Ok(path_list)
         } else {
             Err(DndDataParseError::EmptyData)

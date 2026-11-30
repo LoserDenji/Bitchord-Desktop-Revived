@@ -3,7 +3,7 @@
 //! X11 activation handling.
 //!
 //! X11 has a "startup notification" specification similar to Wayland's, see this URL:
-//! <https://specifications.freedesktop.org/startup-notification-spec/startup-notification-latest.txt>
+//! <https://specifications.freedesktop.org/startup-notification/latest/>
 
 use super::atoms::*;
 use super::{VoidCookie, X11Error, XConnection};
@@ -61,7 +61,7 @@ impl XConnection {
                 xproto::PropMode::REPLACE,
                 window,
                 atoms[_NET_STARTUP_ID],
-                xproto::AtomEnum::STRING,
+                atoms[UTF8_STRING],
                 8,
                 startup_id.len().try_into().unwrap(),
                 startup_id.as_bytes(),
@@ -145,18 +145,13 @@ fn quote_string(s: &str, target: &mut Vec<u8>) {
     // Add the opening quote.
     target.push(b'"');
 
-    // Iterate over the string split by literal quotes.
-    s.as_bytes().split(|&b| b == b'"').for_each(|part| {
-        // Add the part.
-        target.extend_from_slice(part);
-
-        // Escape the quote.
-        target.push(b'\\');
-        target.push(b'"');
-    });
-
-    // Un-escape the last quote.
-    target.remove(target.len() - 2);
+    for &byte in s.as_bytes() {
+        if matches!(byte, b'\\' | b'"') {
+            target.push(b'\\');
+        }
+        target.push(byte);
+    }
+    target.push(b'"');
 }
 
 /// Push a `Display` implementation to the buffer.
