@@ -1378,6 +1378,7 @@ fn from_lrclib(hits: &[Value], dur_ms: i32) -> Vec<Lyrics> {
     let Some(best) = hits
         .iter()
         .filter(|h| h["instrumental"] != true && off(h) <= 3000)
+        .filter(|h| text(h, "syncedLyrics").is_some() || text(h, "plainLyrics").is_some())
         .min_by_key(|h| (text(h, "syncedLyrics").is_none(), off(h)))
     else {
         return vec![];
@@ -2435,6 +2436,12 @@ mod tests {
         let out = insert_instrumentals(vec![line(1000, 20_000), line(2000, 1000)], 60_000);
         let gap = out.last().unwrap();
         assert!(gap.instrumental && gap.start == 21_000 && gap.dur == 39_000, "{out:?}");
+    }
+
+    #[test]
+    fn lrclib_skips_a_closer_result_without_text() {
+        let hits = [serde_json::json!({"duration": 180.0}), serde_json::json!({"duration": 181.0, "plainLyrics": "words"})];
+        assert_eq!(from_lrclib(&hits, 180_000).len(), 1);
     }
 
     #[test]

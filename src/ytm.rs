@@ -509,7 +509,14 @@ fn song_title(title: &str) -> String {
         "officiel", "full", "song", "with",
     ];
     const TRAILING: &[&str] = &["official music video", "official lyric video", "official video", "official audio", "official visualizer", "music video", "lyric video", "lyrical video", "video song", "full video"];
-    let mut t = title.split(" | ").next().unwrap_or(title).to_owned();
+    let mut parts = title.split(" | ");
+    let mut t = parts.next().unwrap_or(title).to_owned();
+    for part in parts {
+        if !words(part).split_whitespace().all(|w| VIDEO_WORDS.contains(&w)) {
+            t.push_str(" | ");
+            t.push_str(part);
+        }
+    }
     // Bracketed parts only about the video ("(Remix Official Video)" says more: it stays).
     let mut out = String::new();
     let mut rest = t.as_str();
@@ -3347,6 +3354,7 @@ mod tests {
         assert_eq!(song_title("Together Forever (2022 Remaster)"), "Together Forever (2022 Remaster)");
         // Nothing left once the markings are off: keep the title.
         assert_eq!(song_title("Official Video"), "Official Video");
+        assert_eq!(song_title("Song | Live in Rio | Official Video"), "Song | Live in Rio");
         assert_eq!(song_title("Ça Plane Pour Moi (Clip Officiel)"), "Ça Plane Pour Moi");
     }
 
