@@ -452,6 +452,12 @@ pub fn speed() -> f32 {
     SPEED * f32::from_bits(MOTION.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// How long a UI transition written as 1 second runs: [`speed`], so nothing at all
+/// with Reduce motion on.
+pub fn motion() -> f32 {
+    speed()
+}
+
 /// Animate toward `target` (eased), keyed by `id`. Requests repaints while moving.
 pub fn anim(ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, target: f32, secs: f32) -> f32 {
     ctx.animate_value_with_time(egui::Id::unique(id), target, secs * speed())

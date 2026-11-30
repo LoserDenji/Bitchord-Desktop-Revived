@@ -19,7 +19,11 @@ pub(super) struct Glow {
 
 pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
     use crate::preset::BgMode;
+    const SWIPE_KEY: &str = "now-playing";
     let t = theme::anim_bool_timed(ctx, "np-open", app.np_open && app.current().is_some(), 0.42);
+    if t < 1.0 {
+        super::bar_swipe::reset(ctx, SWIPE_KEY);
+    }
     if t <= 0.001 {
         // Closed: nothing to decode for. It picks up from the music's place when opened.
         if app.video.take().is_some() {
@@ -42,7 +46,7 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
         .fixed_pos(rect.min)
         .show(ctx, |ui| {
             // Swallow input so the page underneath doesn't react.
-            ui.allocate_rect(rect, Sense::click_and_drag());
+            let sheet_id = ui.allocate_rect(rect, Sense::click_and_drag()).id;
             if let Some(video) = &video_only {
                 video_fullscreen(app, ui, rect, video, now);
                 return;
@@ -98,6 +102,11 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
             }
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(32.0, 20.0))));
             body(app, &mut child, now);
+            // A finger swiping down it closes it, as on the bar; not one dragging the
+            // lyrics, the seek line or the window. After `body`, so those drags are known.
+            if t >= 1.0 {
+                super::bar_swipe::swipe(app, ctx, rect, SWIPE_KEY, Some(sheet_id));
+            }
         });
 }
 
