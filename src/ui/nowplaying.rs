@@ -19,7 +19,11 @@ pub(super) struct Glow {
 
 pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
     use crate::preset::BgMode;
+    const SWIPE_KEY: &str = "now-playing";
     let t = theme::anim_bool_timed(ctx, "np-open", app.np_open && app.current().is_some(), 0.42);
+    if t < 1.0 {
+        super::bar_swipe::reset(ctx, SWIPE_KEY);
+    }
     if t <= 0.001 {
         // Closed: nothing to decode for. It picks up from the music's place when opened.
         if app.video.take().is_some() {
@@ -101,7 +105,7 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
             // A finger swiping down it closes it, as on the bar; not one dragging the
             // lyrics, the seek line or the window. After `body`, so those drags are known.
             if t >= 1.0 {
-                super::bar_swipe::swipe(app, ctx, rect, "now-playing", Some(sheet_id));
+                super::bar_swipe::swipe(app, ctx, rect, SWIPE_KEY, Some(sheet_id));
             }
         });
 }

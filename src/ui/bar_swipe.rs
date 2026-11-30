@@ -65,11 +65,19 @@ impl Swipe {
     }
 }
 
+fn swipe_id(key: &str) -> egui::Id {
+    egui::Id::unique(("swipe", key))
+}
+
+pub(super) fn reset(ctx: &egui::Context, key: &str) {
+    ctx.data_mut(|d| d.remove::<Swipe>(swipe_id(key)));
+}
+
 /// Swipes over `area` this frame: one up opens Now playing, one down closes it. `key`
 /// keeps each area's finger apart. A drag something there took for itself isn't a swipe,
 /// except one taken by `under`, what only swallows input beneath (Now playing's sheet).
 pub(super) fn swipe(app: &mut App, ctx: &egui::Context, area: Rect, key: &str, under: Option<egui::Id>) {
-    let id = egui::Id::unique(("swipe", key));
+    let id = swipe_id(key);
     let (events, now) = ctx.input(|i| (i.events.clone(), i.time));
     let dragging = ctx.dragged_id().is_some_and(|d| Some(d) != under);
     if !events.iter().any(|e| matches!(e, Event::Touch { .. })) && ctx.data(|d| d.get_temp::<Swipe>(id)).is_none_or(|s| s.start.is_none()) {
