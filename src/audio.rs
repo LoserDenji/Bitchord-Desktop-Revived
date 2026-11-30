@@ -595,6 +595,8 @@ impl<S: rodio::Source> Iterator for Meter<S> {
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(gate) = self.gate.take() {
             if gate.prev_failed.load(Ordering::Acquire) || self.status.hushed.load(Ordering::Acquire) || self.status.stop_at_end.load(Ordering::Relaxed)
+                || self.status.wanted_gen.load(Ordering::Acquire) != gate.after
+                || self.status.staged_gen.load(Ordering::Acquire) != gate.generation
                 || gate.phase.compare_exchange(STAGED, STARTED, Ordering::AcqRel, Ordering::Acquire).is_err()
             {
                 self.aborted = true;
@@ -969,6 +971,7 @@ const STARTED: u8 = 1;
 const CANCELLED: u8 = 2;
 
 struct GaplessGate {
+    after: u64,
     generation: u64,
     phase: Arc<AtomicU8>,
     prev_failed: Arc<AtomicBool>,
@@ -1487,7 +1490,7 @@ fn run(
                 let gain = norm_gain(&status, Some(&s));
                 let (next_fade_out, next_norm) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(gain.to_bits())));
                 let phase = Arc::new(AtomicU8::new(STAGED));
-                let gate = GaplessGate { generation, phase: phase.clone(), prev_failed, tx: tx.clone() };
+                let gate = GaplessGate { after, generation, phase: phase.clone(), prev_failed, tx: tx.clone() };
                 let pending = PendingSource::new(Meter::new(*next_tempo, status.clone(), 0, next_fade_out.clone(), false, s.tempo.clone()).with_norm(next_norm.clone()).with_gate(gate));
                 let source = pending.slot.clone();
                 player.append(pending);
@@ -1961,6 +1964,8 @@ mod tests {
         let player = Player::connect_new(&mixer);
         player.set_volume(1.0);
         let status = Arc::new(AudioStatus::default());
+        status.wanted_gen.store(1, Ordering::Release);
+        status.staged_gen.store(2, Ordering::Release);
         let (tx, rx) = unbounded();
         let phase = Arc::new(AtomicU8::new(STAGED));
         let first = rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap(), vec![1.0; 128]);
@@ -1970,7 +1975,7 @@ mod tests {
             Meter::new(second, status.clone(), 0, Arc::new(AtomicU32::new(0)), false, Default::default())
                 .with_norm(Arc::new(AtomicU32::new(0.25f32.to_bits())))
                 .with_gate(GaplessGate {
-                    generation: 2,
+                    after: 1, generation: 2,
                     phase: phase.clone(),
                     prev_failed: Arc::new(AtomicBool::new(false)),
                     tx,
@@ -1992,22 +1997,29 @@ mod tests {
     #[test]
     fn cancelled_or_failed_gapless_track_plays_nothing() {
         use std::num::NonZero;
-        for (cancel, fail) in [(true, false), (false, true)] {
+        for (cancel, fail, slept) in [(true, false, false), (false, true, false), (false, false, true)] {
             let (mixer, mut source) = rodio::mixer::mixer(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap());
             let player = Player::connect_new(&mixer);
             player.set_volume(1.0);
             let status = Arc::new(AudioStatus::default());
+            status.wanted_gen.store(1, Ordering::Release);
+            status.staged_gen.store(2, Ordering::Release);
             let (tx, rx) = unbounded();
             let phase = Arc::new(AtomicU8::new(if cancel { CANCELLED } else { STAGED }));
             let first = rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap(), vec![0.8; 64]);
             let second = rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(48_000).unwrap(), vec![0.4; 64]);
             player.append(Meter::new(first, status.clone(), 0, Arc::new(AtomicU32::new(0)), false, Default::default()));
             player.append(Meter::new(second, status.clone(), 0, Arc::new(AtomicU32::new(0)), false, Default::default()).with_gate(GaplessGate {
-                generation: 2,
+                after: 1, generation: 2,
                 phase: phase.clone(),
                 prev_failed: Arc::new(AtomicBool::new(fail)),
                 tx,
             }));
+            if slept {
+                // The UI consumed End of song during an outro, before the audio command queue drained.
+                status.wanted_gen.store(3, Ordering::Release);
+                status.staged_gen.store(0, Ordering::Release);
+            }
             player.play();
             let out: Vec<f32> = source.by_ref().take(128).collect();
             assert!(out[..64].iter().all(|&s| (s - 0.8).abs() < 1e-5));
