@@ -925,6 +925,7 @@ impl UnownedWindow {
             let new_inner_size = *inner_size.lock().unwrap();
             drop(inner_size);
 
+            self.update_fixed_size_hints_after_dpi(new_inner_size);
             if new_inner_size != old_inner_size {
                 let (new_width, new_height) = new_inner_size.into();
                 self.request_inner_size_physical(new_width, new_height);
@@ -1395,24 +1396,27 @@ impl UnownedWindow {
 
         self.update_normal_hints(|normal_hints| {
             let dpi_adjuster = |size: Size| cast_size_to_hint(size, new_scale_factor);
-            let (min_size, max_size) =
-                if shared_state.is_resizable || util::wm_name_is_one_of(&["Xfwm4"]) {
-                    (shared_state.min_inner_size.map(dpi_adjuster), shared_state.max_inner_size.map(dpi_adjuster))
-                } else {
-                    let fixed_size = Some(cast_physical_size_to_hint(PhysicalSize::new(new_width, new_height)));
-                    (fixed_size, fixed_size)
-                };
-            let resize_increments = shared_state.resize_increments.map(dpi_adjuster);
-            let base_size = shared_state.base_size.map(dpi_adjuster);
-
-            normal_hints.max_size = max_size;
-            normal_hints.min_size = min_size;
-            normal_hints.size_increment = resize_increments;
-            normal_hints.base_size = base_size;
+            if shared_state.is_resizable || util::wm_name_is_one_of(&["Xfwm4"]) {
+                normal_hints.min_size = shared_state.min_inner_size.map(dpi_adjuster);
+                normal_hints.max_size = shared_state.max_inner_size.map(dpi_adjuster);
+            }
+            normal_hints.size_increment = shared_state.resize_increments.map(dpi_adjuster);
+            normal_hints.base_size = shared_state.base_size.map(dpi_adjuster);
         })
         .expect("Failed to update normal hints");
 
         (new_width, new_height)
+    }
+
+    pub(super) fn update_fixed_size_hints_after_dpi(&self, size: PhysicalSize<u32>) {
+        if !self.is_resizable() && !util::wm_name_is_one_of(&["Xfwm4"]) {
+            let size = Some(cast_physical_size_to_hint(size));
+            self.update_normal_hints(|hints| {
+                hints.min_size = size;
+                hints.max_size = size;
+            })
+            .expect("Failed to update fixed size hints");
+        }
     }
 
     pub fn set_resizable(&self, resizable: bool) {

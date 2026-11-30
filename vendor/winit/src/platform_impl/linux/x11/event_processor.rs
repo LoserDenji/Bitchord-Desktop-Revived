@@ -747,6 +747,7 @@ impl EventProcessor {
                 let new_inner_size = *inner_size.lock().unwrap();
                 drop(inner_size);
 
+                window.update_fixed_size_hints_after_dpi(new_inner_size);
                 if new_inner_size != old_inner_size {
                     window.request_inner_size_physical(new_inner_size.width, new_inner_size.height);
                     window.shared_state_lock().dpi_adjusted = Some(new_inner_size.into());

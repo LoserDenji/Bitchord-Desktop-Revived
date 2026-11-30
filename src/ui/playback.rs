@@ -228,7 +228,7 @@ impl App {
         let at = shifted(self.audio.status.position(), found.offset_ms);
         self.playing_as = Some(PlayingAs { generation: self.generation, listed, song: found.video });
         if self.playing() || self.buffering {
-            self.start_current(at, false, true);
+            self.start_current(at, false, true, false);
         } else {
             self.resume_at = Some(at);
         }
@@ -413,12 +413,17 @@ impl App {
             Some(_) if self.jam.active() => self.set_sleep(None),
             Some(Sleep::At(at)) if at <= std::time::Instant::now() => {
                 self.sleep = None;
-                self.sleep_blocked_radio_generation = Some(self.generation);
+                self.sleep_blocked_generation = Some(self.generation);
                 // The audio thread's pause doesn't hold back a song still loading: it would
                 // start once it came. Call it off, to wait where it was for Play.
                 if self.buffering {
                     let at = self.audio.status.position();
+                    // Retire the decoder, but keep the selected upload's timeline.
+                    let keep_version = self.playing_as().is_some();
                     self.generation = self.alloc_generation();
+                    if let Some(version) = self.playing_as.as_mut().filter(|_| keep_version) {
+                        version.generation = self.generation;
+                    }
                     self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
                     self.audio.send(AudioCmd::Stop);
                     self.seek_drag = None;
@@ -515,7 +520,7 @@ impl App {
     /// Start the current track, opened directly at `at` so nothing plays from 0:00 first.
     /// `report`: a new play for the account's history (not picking up last session's song).
     pub(super) fn play_current_at(&mut self, at: Duration, report: bool) {
-        self.start_current(at, report, false);
+        self.start_current(at, report, false, false);
     }
 
     /// Whether a video is what's on show for `t`: lyrics are timed to its song, so they
@@ -528,14 +533,14 @@ impl App {
     pub(super) fn play_song_version(&mut self) {
         let at = self.audio.status.position();
         if self.playing() || self.buffering {
-            self.start_current(at, false, true);
+            self.start_current(at, false, true, false);
         } else {
             self.resume_at = Some(at);
             self.resume_as_song = true;
         }
     }
 
-    fn start_current(&mut self, at: Duration, report: bool, as_song: bool) {
+    fn start_current(&mut self, at: Duration, report: bool, as_song: bool, resume_held: bool) {
         let as_song = std::mem::take(&mut self.resume_as_song) || as_song;
         let Some(track) = self.current().cloned() else { return };
         // A natural Automix handoff keeps the outgoing song on screen until the next one
@@ -544,9 +549,9 @@ impl App {
         if !mixing {
             self.mix_from = None;
         }
-        // Picking up mid-song (a resume, a download that broke off): the position is the
-        // song version's when one was playing, so that goes on; a music video stays one.
-        let carried = if at.is_zero() { None } else { self.playing_as().cloned() };
+        // A held play keeps its selected upload even if buffering stopped at 0:00.
+        // A mid-song restart uses the upload whose timeline the position refers to.
+        let carried = if !at.is_zero() || (resume_held && !as_song) { self.playing_as().cloned() } else { None };
         self.queue.started();
         self.clear_staged();
         self.resume_at = None;
@@ -978,10 +983,13 @@ impl App {
             // Last session's song, already counted when it started then (unless it was
             // another device's).
             let report = std::mem::take(&mut self.resume_counts);
-            self.play_current_at(at, report);
+            self.start_current(at, report, false, true);
             return;
         }
         let playing = self.playing();
+        if !playing && self.sleep_blocked_generation == Some(self.generation) {
+            self.sleep_blocked_generation = None;
+        }
         // The media controls catch up in `logic` once the player has switched.
         self.audio.send(if playing { AudioCmd::Pause } else { AudioCmd::Resume });
     }

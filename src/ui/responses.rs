@@ -12,12 +12,18 @@ use crate::ytm::HomePage;
 
 use super::{Action, App, Dialog, HomeRows, HomeState, LibTab, MixFrom, Page, PlayingAs, Sleep, dev_var, shuffle};
 
+fn timed_sleep_blocks_advance(
+    generation: u64, sleep_blocked: Option<u64>, sleep: Option<Sleep>, now: std::time::Instant,
+) -> bool {
+    sleep_blocked == Some(generation) || matches!(sleep, Some(Sleep::At(at)) if at <= now)
+}
+
 fn radio_can_continue(
     finished: Option<u64>, generation: u64, held_or_busy: bool,
     sleep_blocked: Option<u64>, sleep: Option<Sleep>, now: std::time::Instant,
 ) -> bool {
-    finished == Some(generation) && !held_or_busy && sleep_blocked != Some(generation)
-        && !matches!(sleep, Some(Sleep::At(at)) if at <= now)
+    finished == Some(generation) && !held_or_busy
+        && !timed_sleep_blocks_advance(generation, sleep_blocked, sleep, now)
 }
 
 #[cfg(test)]
@@ -31,6 +37,15 @@ mod radio_tests {
         assert!(!radio_can_continue(Some(4), 5, false, None, None, now));
         assert!(!radio_can_continue(Some(4), 4, true, None, None, now));
         assert!(radio_can_continue(Some(4), 4, false, None, Some(Sleep::At(now + Duration::from_secs(1))), now));
+    }
+
+    #[test]
+    fn timed_sleep_blocks_finish_before_and_after_timer_cleanup() {
+        let now = std::time::Instant::now();
+        assert!(timed_sleep_blocks_advance(4, None, Some(Sleep::At(now)), now));
+        assert!(timed_sleep_blocks_advance(4, Some(4), None, now));
+        assert!(!timed_sleep_blocks_advance(5, Some(4), None, now));
+        assert!(!timed_sleep_blocks_advance(4, None, Some(Sleep::SongEnd), now));
     }
 
     #[test]
@@ -92,7 +107,9 @@ impl App {
                 AudioEvent::Finished { generation } if generation == self.generation => {
                     // The queue keeps the last song selected even when its stream has ended.
                     self.finished_generation = Some(generation);
-                    if !self.jam.follows() {
+                    if !self.jam.follows()
+                        && !timed_sleep_blocks_advance(generation, self.sleep_blocked_generation, self.sleep, std::time::Instant::now())
+                    {
                         if self.sleep == Some(Sleep::SongEnd) {
                             self.sleep_at_song_end();
                         } else if self.repeats_one() {
@@ -106,7 +123,10 @@ impl App {
                 // Crossfade into the next song, or into the song again on Repeat one; the
                 // end of the queue waits for the end. With the sleep timer set to the
                 // song's end, it plays out instead (`Finished`).
-                AudioEvent::Ending { generation } if generation == self.generation && !self.jam.follows() && self.sleep != Some(Sleep::SongEnd) => {
+                AudioEvent::Ending { generation } if generation == self.generation
+                    && !self.jam.follows() && self.sleep != Some(Sleep::SongEnd)
+                    && !timed_sleep_blocks_advance(generation, self.sleep_blocked_generation, self.sleep, std::time::Instant::now()) =>
+                {
                     // Automix: the next song eases in under this one, which keeps the
                     // player until the blend has given the next song the louder half
                     // (see `MixFrom`).
@@ -565,7 +585,7 @@ impl App {
                 }
                 let exhausted = radio_can_continue(self.finished_generation, self.generation,
                     self.resume_at.is_some() || self.buffering || self.playing(),
-                    self.sleep_blocked_radio_generation, self.sleep, std::time::Instant::now());
+                    self.sleep_blocked_generation, self.sleep, std::time::Instant::now());
                 if self.queue.extend_radio(&seed, tracks, exhausted) {
                     // The track ended while radio was loading: continue now.
                     self.next();
