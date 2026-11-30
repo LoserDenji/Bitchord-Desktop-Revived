@@ -11,7 +11,7 @@ use crate::lyrics::Lyrics;
 use crate::model::Track;
 
 use super::queue::QueueFill;
-use super::{App, MixFrom, PlayingAs, Repeat, Session, Watched, lyric_prefs};
+use super::{App, MixFrom, PlayingAs, Repeat, Session, Sleep, Watched, lyric_prefs};
 
 /// Where in the blend the two songs trade places: the outgoing one holds its level for
 /// the first 30% (see `audio::mix_handoff`) and the curves are mirrors, so the next song
@@ -358,14 +358,67 @@ impl App {
         self.queue_source = None;
         self.listened_at = q.watched_at;
         self.audio.send(AudioCmd::Stop);
+        self.hold_at_start(&track);
+        self.toast(format!("Picked up \"{}\" from your other device. Press play to carry on.", track.title));
+    }
+
+    /// `track` (the current one) waits at its start, paused, without loading audio: Play
+    /// starts it as a new play.
+    fn hold_at_start(&mut self, track: &Track) {
         self.audio.status.duration_ms.store(track.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
         self.audio.status.position_ms.store(0, Ordering::Relaxed);
         self.resume_at = Some(Duration::ZERO);
         self.resume_counts = true;
         self.request_art();
-        self.show_in_media(&track);
+        self.show_in_media(track);
         self.backend.request(Req::Lyrics(track.clone()));
-        self.toast(format!("Picked up \"{}\" from your other device. Press play to carry on.", track.title));
+    }
+
+    /// Set the sleep timer, or call it off with `None`.
+    pub(super) fn set_sleep(&mut self, sleep: Option<Sleep>) {
+        self.sleep = sleep;
+        self.audio.status.stop_at_end.store(sleep == Some(Sleep::SongEnd), Ordering::Relaxed);
+        self.audio.send(AudioCmd::SleepAt(match sleep {
+            Some(Sleep::At(at)) => Some(at),
+            _ => None,
+        }));
+    }
+
+    /// Every frame: a timer that has gone off is over (the audio thread paused), and a jam
+    /// calls it off, since pausing would pause everyone in it.
+    pub(super) fn sync_sleep(&mut self) {
+        match self.sleep {
+            Some(_) if self.jam.active() => self.set_sleep(None),
+            Some(Sleep::At(at)) if at <= std::time::Instant::now() => {
+                self.sleep = None;
+                // The audio thread's pause doesn't hold back a song still loading: it would
+                // start once it came. Call it off, to wait where it was for Play.
+                if self.buffering {
+                    let at = self.audio.status.position();
+                    self.generation += 1;
+                    self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+                    self.audio.send(AudioCmd::Stop);
+                    self.seek_drag = None;
+                    self.resume_counts = at.is_zero();
+                    self.hold_interrupted_track(at);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The song ran out with the sleep timer set to its end: the next song waits at its
+    /// start, paused (on Repeat one, or at the end of the queue, this one does).
+    pub(super) fn sleep_at_song_end(&mut self) {
+        self.set_sleep(None);
+        // At the end of what has come of a playlist still loading, `advance` marks the queue
+        // to play on when the rest arrives: not while asleep, so this song waits instead.
+        if !self.repeats_one() && !self.queue.advance() {
+            self.queue.started();
+        }
+        self.playing_as = None;
+        let Some(track) = self.current().cloned() else { return };
+        self.hold_at_start(&track);
     }
 
     pub(super) fn session_json(&self) -> Option<String> {

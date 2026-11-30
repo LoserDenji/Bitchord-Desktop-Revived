@@ -848,6 +848,8 @@ pub struct App {
     pending_mix: Option<MixFrom>,
     /// The song an Automix handoff came from, shown until the next one is louder.
     mix_from: Option<MixFrom>,
+    /// The sleep timer, when it's set (not saved).
+    sleep: Option<Sleep>,
     /// SponsorBlock segments for a video, and when one was last skipped.
     segments: Option<(String, Vec<crate::sponsorblock::Segment>)>,
     segment_skipped: f64,
@@ -1443,6 +1445,7 @@ impl App {
             handoff: false,
             pending_mix: None,
             mix_from: None,
+            sleep: None,
             crossfade_secs: get("crossfade_secs").and_then(|v| v.parse().ok()).unwrap_or(5).clamp(1, CROSSFADE_MAX),
             eq_on: get("eq").is_some_and(|v| v == "1"),
             eq_gains: get("eq_gains").and_then(|v| parse_gains(&v)).unwrap_or_default(),
@@ -2128,6 +2131,7 @@ impl eframe::App for App {
         self.clip_shown = false;
         self.sync_look();
         self.pump(ctx, now);
+        self.sync_sleep();
         // A sorted playlist that loads again in a while, for its new order.
         if let Some(t) = self.sorting.values().filter_map(lists::SortWait::due).reduce(f64::min) {
             ctx.request_repaint_after(Duration::from_secs_f64((t - now).max(0.0)));
@@ -2868,6 +2872,14 @@ struct AccountCache {
     name: Option<String>,
     avatar: Option<String>,
     playlists: Vec<Card>,
+}
+
+/// When the sleep timer pauses: at a moment (the audio thread pauses then, see
+/// `AudioCmd::SleepAt`), or once the song playing ends, holding the next one at its start.
+#[derive(Clone, Copy, PartialEq)]
+enum Sleep {
+    At(std::time::Instant),
+    SongEnd,
 }
 
 /// What's saved between launches so the player picks up where it left off.

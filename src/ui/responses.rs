@@ -10,7 +10,7 @@ use crate::backend::{Req, Resp};
 use crate::model::{Card, ShelfKind, Target, Track};
 use crate::ytm::HomePage;
 
-use super::{Action, App, Dialog, HomeRows, HomeState, LibTab, MixFrom, Page, PlayingAs, dev_var, shuffle};
+use super::{Action, App, Dialog, HomeRows, HomeState, LibTab, MixFrom, Page, PlayingAs, Sleep, dev_var, shuffle};
 
 impl App {
     pub(super) fn pump(&mut self, ctx: &egui::Context, now: f64) {
@@ -64,7 +64,9 @@ impl App {
                     // The queue keeps the last song selected even when its stream has ended.
                     self.discord_finished = Some(generation);
                     if !self.jam.follows() {
-                        if self.repeats_one() {
+                        if self.sleep == Some(Sleep::SongEnd) {
+                            self.sleep_at_song_end();
+                        } else if self.repeats_one() {
                             self.play_current();
                         } else {
                             self.next();
@@ -73,8 +75,9 @@ impl App {
                 }
                 AudioEvent::Finished { .. } => {}
                 // Crossfade into the next song, or into the song again on Repeat one; the
-                // end of the queue waits for the end.
-                AudioEvent::Ending { generation } if generation == self.generation && !self.jam.follows() => {
+                // end of the queue waits for the end. With the sleep timer set to the
+                // song's end, it plays out instead (`Finished`).
+                AudioEvent::Ending { generation } if generation == self.generation && !self.jam.follows() && self.sleep != Some(Sleep::SongEnd) => {
                     // Automix: the next song eases in under this one, which keeps the
                     // player until the blend has given the next song the louder half
                     // (see `MixFrom`).
