@@ -1018,7 +1018,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool) {
     let pad = 16.0;
     let run_w = if narrow { 112.0 } else { 184.0 };
     // The speed button, when shown, takes a slot of its own at the right end.
-    let right_w = if app.tempo_on { 165.0 } else { 132.0 };
+    let right_w = if app.tempo_on { 198.0 } else { 165.0 };
     let run_l = cap.left() + pad;
     let right_l = cap.right() - pad - right_w;
     let lcd_l = run_l + run_w + 8.0;
@@ -1242,15 +1242,15 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool) {
         widgets::time_toggle(ui, hit, at, g, [theme::with_alpha(theme::text_dim(), time_focus), theme::text()], &mut app.time_left);
     }
 
-    // Right: favourite, lyrics, up next, speed, volume. Hovering the volume slides a
-    // slider over the other three, as in the reference.
+    // Right: favourite, lyrics, up next, output, speed, volume. Hovering the volume
+    // slides a slider over the others, as in the reference.
     let vol = app.audio.volume();
     let rslot = |i: usize| right_l + 21.0 + i as f32 * 33.0;
-    // With the speed button on, the volume moves a slot along and the speed takes its
-    // place, as in the reference's own order.
-    let vol_at = if app.tempo_on { 4 } else { 3 };
+    // With the speed button on, it slots in beside the output button and the volume
+    // moves a slot along, as in the reference's own order.
+    let vol_at = if app.tempo_on { 5 } else { 4 };
     let vol_r = Rect::from_center_size(pos2(rslot(vol_at), cy), Vec2::splat(28.0));
-    let slider = Rect::from_min_size(pos2(vol_r.left() - 103.0, cy - 10.0), vec2(96.0, 20.0));
+    let slider = Rect::from_min_size(pos2(vol_r.left() - 136.0, cy - 10.0), vec2(129.0, 20.0));
     let open_id = ui.scope_id().with("bar-vol");
     let was = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
     // Pointer position, not `rect_contains_pointer`: the window's own title-bar layers
@@ -1309,6 +1309,14 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool) {
         if r.clicked() {
             app.toggle_queue();
         }
+        // Where the music plays: lit while that's an AirPlay speaker.
+        let on_airplay = app.output_device.as_ref().is_some_and(|(id, _)| id.starts_with(crate::airplay::PREFIX));
+        let r = rbtn(ui, 3, "output", "Output device");
+        let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.15);
+        // Found on the network in the background, so read afresh each frame.
+        let speakers = crate::airplay::speakers();
+        glyphs::draw(ui, r.rect.center(), 18.0, glyphs::MONITOR_SPEAKER, if on_airplay { accent } else { ink(h) });
+        super::pages::output_device_menu(app, &r, 300.0, &speakers);
     } else {
         volume_slider(app, ui, slider, "bar");
     }
@@ -1329,7 +1337,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool) {
     // The speed button, when the setting is on: the speed it's at, lit (with the dot
     // under it) when it isn't 1×. Clicking opens a small card with its slider.
     if app.tempo_on {
-        let resp = rbtn(ui, 3, "tempo", "Playback speed");
+        let resp = rbtn(ui, 4, "tempo", "Playback speed");
         tempo_button(app, ui, resp, accent, cap.bottom());
     }
 

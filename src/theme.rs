@@ -522,6 +522,9 @@ pub mod icon {
     pub const VOLUME_X: char = '\u{e1ac}';
     pub const HEART: char = '\u{e0f2}';
     pub const LIST_MUSIC: char = '\u{e2e0}';
+    /// Lucide 0.460's, added to the subset (the font's own codepoint): an AirPlay
+    /// speaker's mark in the output-device menu. The bar's button is the PNG glyph.
+    pub const AIRPLAY: char = '\u{e039}';
     pub const MIC_VOCAL: char = '\u{e349}';
     pub const X: char = '\u{e1b2}';
     pub const HISTORY: char = '\u{e1f5}';

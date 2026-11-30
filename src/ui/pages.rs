@@ -2388,7 +2388,7 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             toggle(ui, &mut app.play_songs, "Play songs, not music videos");
         });
         divider(ui);
-        setting_row(ui, "Output device", Some("Where the music plays. A picked device that isn't connected leaves it to the system's default until it's back."), |ui| {
+        setting_row(ui, "Output device", Some("Where the music plays: this computer's speakers or headphones, or an AirPlay speaker on your network (with Settings › Network › Allow local network scan on). A picked device that isn't connected leaves it to the system's default until it's back."), |ui| {
             output_device_picker(app, ui);
         });
         divider(ui);
@@ -3873,6 +3873,13 @@ fn network(app: &mut App, ui: &mut Ui) {
         }
     });
     divider(ui);
+    let label = "Allow local network scan";
+    setting_row(ui, label, Some("Look for AirPlay speakers on your network, so the music can play on them. Your firewall may ask once to let the app through."), |ui| {
+        if toggle(ui, &mut app.local_network, label).changed() {
+            app.set_local_network();
+        }
+    });
+    divider(ui);
     let same = |a: &Setting, b: &Setting| std::mem::discriminant(a) == std::mem::discriminant(b);
     let mut pick = None;
     setting_row(ui, "Proxy", Some("Send everything BitChord fetches through a proxy: songs, lyrics, sign-in and Listen together."), |ui| {
@@ -4047,36 +4054,69 @@ fn font_picker(ui: &mut Ui) -> Option<String> {
     picked.filter(|p| *p != current)
 }
 
+/// A device's name in the list, AirPlay speakers marked as such.
+fn device_label(id: &str, name: &str) -> String {
+    if id.starts_with(crate::airplay::PREFIX) { format!("{name} (AirPlay)") } else { name.to_owned() }
+}
+
 fn output_device_picker(app: &mut App, ui: &mut Ui) {
+    // Found on the network in the background, so read afresh each frame.
+    let speakers = crate::airplay::speakers();
     let default_label = super::system_device_label();
     let current = match &app.output_device {
         None => default_label.to_owned(),
-        Some((id, name)) => match app.output_devices.iter().find(|d| d.id == *id) {
-            Some(d) => d.name.clone(),
-            None if app.output_devices.is_empty() => name.clone(),
-            None => format!("{name} (not connected)"),
+        Some((id, name)) => match app.output_devices.iter().map(|d| (&d.id, &d.name)).chain(speakers.iter().map(|s| (&s.id, &s.name))).find(|(d, _)| *d == id) {
+            Some((_, n)) => device_label(id, n),
+            None if app.output_devices.is_empty() => device_label(id, name),
+            None => format!("{} (not connected)", device_label(id, name)),
         },
     };
     let btn = dropdown_button(ui, &current, 210.0, "Output device");
+    output_device_menu(app, &btn, 340.0, &speakers);
+}
+
+/// The output devices to pick from: sound cards, then AirPlay speakers with its mark.
+/// For Settings › Output device and the player bar's button.
+pub(super) fn output_device_menu(app: &mut App, btn: &egui::Response, width: f32, speakers: &[crate::airplay::Speaker]) {
     // Listed when opened, so a device that just connected shows up.
     if btn.clicked() || app.output_devices.is_empty() {
         app.output_devices = crate::audio::output_devices();
     }
+    if btn.clicked() {
+        crate::airplay::discover();
+    }
     let mut pick: Option<Option<(String, String)>> = None;
-    egui::Popup::menu(&btn).show(|ui| {
-        ui.set_width(340.0);
+    egui::Popup::menu(btn).show(|ui| {
+        // Speakers turn up as they answer.
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        ui.set_width(width);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
             ui.add_space(4.0);
+            let default_label = super::system_device_label();
             if option_row(ui, default_label, app.output_device.is_none()).clicked() {
                 pick = Some(None);
                 ui.close();
             }
-            for d in &app.output_devices {
-                if option_row(ui, &d.name, app.output_device.as_ref().is_some_and(|(id, _)| *id == d.id)).clicked() {
-                    pick = Some(Some((d.id.clone(), d.name.clone())));
+            let cards = app.output_devices.iter().map(|d| (&d.id, &d.name, None));
+            let devices = cards.chain(speakers.iter().map(|s| (&s.id, &s.name, Some(theme::icon::AIRPLAY))));
+            for (id, name, mark) in devices {
+                if option_row_marked(ui, name, mark, app.output_device.as_ref().is_some_and(|(cur, _)| cur == id)).clicked() {
+                    pick = Some(Some((id.clone(), name.clone())));
                     ui.close();
                 }
+            }
+            // AirPlay speakers need the network looked over, which the firewall may ask
+            // about: only once it's asked for. The menu stays open for them to turn up.
+            if !app.local_network {
+                if option_row_marked(ui, "Allow local network scan", Some(theme::icon::AIRPLAY), false).clicked() {
+                    app.local_network = true;
+                    app.set_local_network();
+                }
+            } else if speakers.is_empty() {
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+                widgets::icon_at(ui, pos2(r.left() + 20.0, r.center().y), theme::icon::AIRPLAY, 15.0, theme::text_faint());
+                widgets::text_at(ui, pos2(r.left() + 38.0, r.center().y - 8.0), "Looking for AirPlay speakers…", theme::regular(13.0), theme::text_faint(), r.width() - 50.0);
             }
             ui.add_space(4.0);
         });
@@ -4116,6 +4156,11 @@ pub(super) fn dropdown_button(ui: &mut Ui, value: &str, width: f32, name: &str) 
 
 /// A dropdown option: hover glass, and a check on the chosen one.
 pub(super) fn option_row(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
+    option_row_marked(ui, label, None, selected)
+}
+
+/// An option with an icon before it (an AirPlay speaker's).
+fn option_row_marked(ui: &mut Ui, label: &str, mark: Option<char>, selected: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
     let resp = widgets::named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
@@ -4123,7 +4168,12 @@ pub(super) fn option_row(ui: &mut Ui, label: &str, selected: bool) -> egui::Resp
         ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * selected as u8 as f32 + 0.08 * h));
     }
     let font = if selected { theme::semibold(14.0) } else { theme::regular(14.0) };
-    widgets::text_at(ui, pos2(rect.left() + 12.0, rect.center().y - 9.0), label, font, theme::text(), rect.width() - 44.0);
+    let mut x = rect.left() + 12.0;
+    if let Some(m) = mark {
+        widgets::icon_at(ui, pos2(x + 8.0, rect.center().y), m, 15.0, theme::text_dim());
+        x += 26.0;
+    }
+    widgets::text_at(ui, pos2(x, rect.center().y - 9.0), label, font, theme::text(), rect.right() - 32.0 - x);
     if selected {
         widgets::icon_at(ui, pos2(rect.right() - 16.0, rect.center().y), theme::icon::CHECK, 15.0, theme::text());
     }
