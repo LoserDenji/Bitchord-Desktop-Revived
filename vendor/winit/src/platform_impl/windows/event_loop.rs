@@ -8,7 +8,7 @@ use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle, RawHandle};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -118,11 +118,19 @@ pub(crate) struct UserEventPlaceholder;
 // backend implementation. it should be considered transitional
 // and should be refactored and cleaned up eventually, I hope.
 
+pub(crate) struct OleGuard;
+
+impl Drop for OleGuard {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::System::Ole::OleUninitialize() };
+    }
+}
+
 pub(crate) struct WindowData {
     pub window_state: Arc<Mutex<WindowState>>,
     pub event_loop_runner: EventLoopRunnerShared<UserEventPlaceholder>,
     pub key_event_builder: KeyEventBuilder,
-    pub _file_drop_handler: Option<FileDropHandler>,
+    pub _file_drop_handler: Option<(FileDropHandler, OleGuard)>,
     pub userdata_removed: Cell<bool>,
     pub recurse_depth: Cell<u32>,
 }
@@ -913,7 +921,6 @@ pub(crate) static TASKBAR_CREATED: LazyMessageId = LazyMessageId::new("TaskbarCr
 // ytm-rs: true while inside Windows' modal size/move loop (WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE).
 // Assumes one winit window per process. Suppresses raw mouse motion events that would
 // otherwise ask egui/eframe to repaint on every mouse poll during a move or resize.
-static IN_SIZE_MOVE: AtomicBool = AtomicBool::new(false);
 
 // ytm-rs: Win32 timer ID driving periodic ~30 fps repaints while inside the modal size/move
 // loop when the app has animations/video pending, so picture-in-picture video, lyrics and
@@ -1219,15 +1226,17 @@ unsafe fn public_window_callback_inner(
                 // `WM_PAINT` to ~30 fps so GPU swaps don't throttle DWM's modal move loop
                 // while video, lyrics and the progress bar keep updating.
                 state.size_move.enter();
-                IN_SIZE_MOVE.store(true, Ordering::Relaxed);
             }
-            unsafe {
+            let timer = unsafe {
                 SetTimer(
                     window,
                     MOVE_PAINT_TIMER_ID,
                     super::window_state::SizeMoveState::MOVE_PAINT_INTERVAL.as_millis() as u32,
                     None,
-                );
+                )
+            };
+            if timer == 0 {
+                userdata.window_state_lock().set_window_flags_in_place(|f| f.remove(WindowFlags::MARKER_IN_SIZE_MOVE));
             }
             result = ProcResult::Value(0);
         },
@@ -1242,7 +1251,6 @@ unsafe fn public_window_callback_inner(
                 }
 
                 state.set_window_flags_in_place(|f| f.remove(WindowFlags::MARKER_IN_SIZE_MOVE));
-                IN_SIZE_MOVE.store(false, Ordering::Relaxed);
                 state.size_move.exit()
             };
 
@@ -1331,7 +1339,6 @@ unsafe fn public_window_callback_inner(
             if userdata.window_state_lock().window_flags().contains(WindowFlags::MARKER_IN_SIZE_MOVE)
             {
                 unsafe { KillTimer(window, MOVE_PAINT_TIMER_ID) };
-                IN_SIZE_MOVE.store(false, Ordering::Relaxed);
             }
             unsafe { RevokeDragDrop(window) };
             userdata.send_event(Event::WindowEvent {
@@ -1352,6 +1359,7 @@ unsafe fn public_window_callback_inner(
                 let mut state = userdata.window_state_lock();
                 let in_size_move = state.window_flags().contains(WindowFlags::MARKER_IN_SIZE_MOVE);
                 if state.size_move.should_defer_paint(in_size_move) {
+                    if state.redraw_requested { state.size_move.deferred_redraw = true; }
                     state.redraw_requested = false;
                     true
                 } else {
@@ -2700,9 +2708,7 @@ unsafe fn handle_raw_input(userdata: &ThreadMsgTargetData, data: RAWINPUT) {
     if data.header.dwType == RIM_TYPEMOUSE {
         let mouse = unsafe { data.data.mouse };
 
-        if util::has_flag(mouse.usFlags as u32, MOUSE_MOVE_RELATIVE)
-            && !IN_SIZE_MOVE.load(Ordering::Relaxed)
-        {
+        if util::has_flag(mouse.usFlags as u32, MOUSE_MOVE_RELATIVE) {
             let x = mouse.lLastX as f64;
             let y = mouse.lLastY as f64;
 

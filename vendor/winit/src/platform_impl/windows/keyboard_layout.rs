@@ -451,35 +451,18 @@ impl LayoutCache {
     ) -> ToUnicodeResult {
         unsafe {
             let mut label_wide = [0u16; 8];
-            let mut wide_len = ToUnicodeEx(
+            let wide_len = ToUnicodeEx(
                 vkey,
                 scancode,
                 (&key_state[0]) as *const _,
                 (&mut label_wide[0]) as *mut _,
                 label_wide.len() as i32,
-                0,
+                4,
                 locale_id as HKL,
             );
             if wide_len < 0 {
-                // If it's dead, we run `ToUnicode` again to consume the dead-key
-                wide_len = ToUnicodeEx(
-                    vkey,
-                    scancode,
-                    (&key_state[0]) as *const _,
-                    (&mut label_wide[0]) as *mut _,
-                    label_wide.len() as i32,
-                    0,
-                    locale_id as HKL,
-                );
-                if wide_len > 0 {
-                    let os_string = OsString::from_wide(&label_wide[0..wide_len as usize]);
-                    if let Ok(label_str) = os_string.into_string() {
-                        if let Some(ch) = label_str.chars().next() {
-                            return ToUnicodeResult::Dead(Some(ch));
-                        }
-                    }
-                }
-                return ToUnicodeResult::Dead(None);
+                let accent = char::decode_utf16(label_wide.iter().copied()).next().and_then(Result::ok).filter(|c| *c != '\0');
+                return ToUnicodeResult::Dead(accent);
             }
             if wide_len > 0 {
                 let os_string = OsString::from_wide(&label_wide[0..wide_len as usize]);

@@ -73,8 +73,7 @@ impl Default for KeyEventBuilder {
 }
 impl KeyEventBuilder {
     /// Call this function for every window message.
-    /// Returns Some() if this window message completes a KeyEvent.
-    /// Returns None otherwise.
+    /// Returns the key events completed by this message, possibly none.
     pub(crate) fn process_message(
         &self,
         hwnd: HWND,
@@ -673,9 +672,9 @@ fn ex_scancode_from_lparam(lparam: LPARAM) -> ExScancode {
 /// See also: get_async_kbd_state
 fn get_kbd_state() -> [u8; 256] {
     unsafe {
-        let mut kbd_state: MaybeUninit<[u8; 256]> = MaybeUninit::uninit();
-        GetKeyboardState(kbd_state.as_mut_ptr() as *mut u8);
-        kbd_state.assume_init()
+        let mut state = [0; 256];
+        if GetKeyboardState(state.as_mut_ptr()) == 0 { return [0; 256]; }
+        state
     }
 }
 

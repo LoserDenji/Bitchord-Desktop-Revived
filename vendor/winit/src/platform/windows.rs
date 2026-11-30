@@ -202,24 +202,24 @@ pub trait EventLoopBuilderExtWindows {
     /// # Example
     ///
     /// ```
-    /// # use windows_sys::Win32::UI::WindowsAndMessaging::{ACCEL, CreateAcceleratorTableW, TranslateAcceleratorW, DispatchMessageW, TranslateMessage, MSG};
-    /// use winit::event_loop::EventLoopBuilder;
-    /// #[cfg(target_os = "windows")]
+    /// use windows_sys::Win32::UI::WindowsAndMessaging::{
+    ///     ACCEL, CreateAcceleratorTableW, DestroyAcceleratorTable, TranslateAcceleratorW, MSG,
+    /// };
+    /// use winit::event_loop::EventLoop;
     /// use winit::platform::windows::EventLoopBuilderExtWindows;
     ///
-    /// let mut builder = EventLoopBuilder::new();
-    /// #[cfg(target_os = "windows")]
-    /// builder.with_msg_hook(|msg|{
+    /// struct Table(isize);
+    /// impl Drop for Table {
+    ///     fn drop(&mut self) { unsafe { DestroyAcceleratorTable(self.0); } }
+    /// }
+    /// let entry = ACCEL { fVirt: 0, key: b'a' as u16, cmd: 1 };
+    /// let table = Table(unsafe { CreateAcceleratorTableW(&entry, 1) });
+    /// assert_ne!(table.0, 0);
+    /// let mut builder = EventLoop::<()>::builder();
+    /// builder.with_msg_hook(move |msg| {
+    ///     let table = &table;
     ///     let msg = msg as *const MSG;
-    /// #   let accels: Vec<ACCEL> = Vec::new();
-    ///     let translated = unsafe {
-    ///         TranslateAcceleratorW(
-    ///             (*msg).hwnd,
-    ///             CreateAcceleratorTableW(accels.as_ptr() as _, 1),
-    ///             msg,
-    ///         ) == 1
-    ///     };
-    ///     translated
+    ///     unsafe { TranslateAcceleratorW((*msg).hwnd, table.0, msg) != 0 }
     /// });
     /// ```
     fn with_msg_hook<F>(&mut self, callback: F) -> &mut Self

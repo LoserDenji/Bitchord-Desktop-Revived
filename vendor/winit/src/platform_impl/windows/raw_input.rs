@@ -47,9 +47,7 @@ pub fn get_raw_input_device_list() -> Option<Vec<RAWINPUTDEVICELIST>> {
         return None;
     }
 
-    debug_assert_eq!(num_devices, num_stored);
-
-    unsafe { buffer.set_len(num_devices as _) };
+    unsafe { buffer.set_len(num_stored as _) };
 
     Some(buffer)
 }

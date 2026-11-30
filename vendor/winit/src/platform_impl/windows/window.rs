@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::{io, panic, ptr};
 
 use windows_sys::Win32::Foundation::{
-    HWND, LPARAM, OLE_E_WRONGCOMPOBJ, POINT, POINTS, RECT, RPC_E_CHANGED_MODE, S_OK, WPARAM,
+    HWND, LPARAM, POINT, RECT, S_OK, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DwmEnableBlurBehindWindow, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
@@ -17,8 +17,8 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     ChangeDisplaySettingsExW, ClientToScreen, CreateRectRgn, DeleteObject, InvalidateRgn,
-    RedrawWindow, CDS_FULLSCREEN, DISP_CHANGE_BADFLAGS, DISP_CHANGE_BADMODE, DISP_CHANGE_BADPARAM,
-    DISP_CHANGE_FAILED, DISP_CHANGE_SUCCESSFUL, RDW_INTERNALPAINT,
+    RedrawWindow, CDS_FULLSCREEN,
+    DISP_CHANGE_SUCCESSFUL, RDW_INTERNALPAINT,
 };
 use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
@@ -508,14 +508,14 @@ impl Window {
                 unsafe { GetCursorPos(&mut pos) };
                 pos
             };
-            let points = POINTS { x: points.x as i16, y: points.y as i16 };
+            let coords = (points.x as u16 as u32) | (u32::from(points.y as u16) << 16);
 
             // ReleaseCapture needs to execute on the main thread
             unsafe { ReleaseCapture() };
 
-            unsafe {
-                PostMessageW(window, WM_NCLBUTTONDOWN, wparam, &points as *const _ as LPARAM)
-            };
+            if unsafe { PostMessageW(window, WM_NCLBUTTONDOWN, wparam, coords as LPARAM) } == 0 {
+                window_state.lock().unwrap().dragging = false;
+            }
         });
     }
 
@@ -651,10 +651,8 @@ impl Window {
         let window = self.window;
         let window_state = Arc::clone(&self.window_state);
 
-        let is_minimized = util::is_minimized(self.hwnd());
-
         self.thread_executor.execute_in_thread(move || {
-            let _ = &window;
+            let is_minimized = util::is_minimized(window);
             WindowState::set_window_flags_in_place(&mut window_state.lock().unwrap(), |f| {
                 f.set(WindowFlags::MINIMIZED, is_minimized)
             });
@@ -722,10 +720,14 @@ impl Window {
             let _ = &window;
             // Change video mode if we're transitioning to or from exclusive
             // fullscreen
+            let rollback = || {
+                let mut state = window_state.lock().unwrap();
+                if state.fullscreen == fullscreen { state.fullscreen.clone_from(&old_fullscreen); }
+            };
             match (&old_fullscreen, &fullscreen) {
                 (_, Some(Fullscreen::Exclusive(video_mode))) => {
                     let monitor = video_mode.monitor();
-                    let monitor_info = monitor::get_monitor_info(monitor.hmonitor()).unwrap();
+                    let Ok(monitor_info) = monitor::get_monitor_info(monitor.hmonitor()) else { rollback(); return };
 
                     let res = unsafe {
                         ChangeDisplaySettingsExW(
@@ -737,11 +739,7 @@ impl Window {
                         )
                     };
 
-                    debug_assert!(res != DISP_CHANGE_BADFLAGS);
-                    debug_assert!(res != DISP_CHANGE_BADMODE);
-                    debug_assert!(res != DISP_CHANGE_BADPARAM);
-                    debug_assert!(res != DISP_CHANGE_FAILED);
-                    assert_eq!(res, DISP_CHANGE_SUCCESSFUL);
+                    if res != DISP_CHANGE_SUCCESSFUL { warn!("Display mode change failed: {res}"); rollback(); return; }
                 },
                 (Some(Fullscreen::Exclusive(_)), _) => {
                     let res = unsafe {
@@ -754,11 +752,7 @@ impl Window {
                         )
                     };
 
-                    debug_assert!(res != DISP_CHANGE_BADFLAGS);
-                    debug_assert!(res != DISP_CHANGE_BADMODE);
-                    debug_assert!(res != DISP_CHANGE_BADPARAM);
-                    debug_assert!(res != DISP_CHANGE_FAILED);
-                    assert_eq!(res, DISP_CHANGE_SUCCESSFUL);
+                    if res != DISP_CHANGE_SUCCESSFUL { warn!("Display mode change failed: {res}"); rollback(); return; }
                 },
                 _ => (),
             }
@@ -801,13 +795,15 @@ impl Window {
             match &fullscreen {
                 Some(fullscreen) => {
                     // Save window bounds before entering fullscreen
-                    let placement = unsafe {
-                        let mut placement = mem::zeroed();
-                        GetWindowPlacement(window, &mut placement);
-                        placement
-                    };
-
-                    window_state.lock().unwrap().saved_window = Some(SavedWindow { placement });
+                    let mut state = window_state.lock().unwrap();
+                    if state.saved_window.is_none() {
+                        let mut placement: windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT = unsafe { mem::zeroed() };
+                        placement.length = mem::size_of_val(&placement) as u32;
+                        if unsafe { GetWindowPlacement(window, &mut placement) } != 0 {
+                            state.saved_window = Some(SavedWindow { placement });
+                        }
+                    }
+                    drop(state);
 
                     let monitor = match &fullscreen {
                         Fullscreen::Exclusive(video_mode) => video_mode.monitor(),
@@ -1027,12 +1023,13 @@ impl Window {
 
     #[inline]
     pub fn set_content_protected(&self, protected: bool) {
-        unsafe {
+        let ok = unsafe {
             SetWindowDisplayAffinity(
                 self.hwnd(),
                 if protected { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE },
             )
         };
+        if ok == 0 { warn!("SetWindowDisplayAffinity failed: {}", std::io::Error::last_os_error()); }
     }
 
     #[inline]
@@ -1166,33 +1163,31 @@ impl InitData<'_> {
     unsafe fn create_window_data(&self, win: &Window) -> event_loop::WindowData {
         let file_drop_handler = if self.attributes.platform_specific.drag_and_drop {
             let ole_init_result = unsafe { OleInitialize(ptr::null_mut()) };
-            // It is ok if the initialize result is `S_FALSE` because it might happen that
-            // multiple windows are created on the same thread.
-            if ole_init_result == OLE_E_WRONGCOMPOBJ {
-                panic!("OleInitialize failed! Result was: `OLE_E_WRONGCOMPOBJ`");
-            } else if ole_init_result == RPC_E_CHANGED_MODE {
-                panic!(
-                    "OleInitialize failed! Result was: `RPC_E_CHANGED_MODE`. Make sure other \
-                     crates are not using multithreaded COM library on the same thread or disable \
-                     drag and drop support."
+            if ole_init_result < 0 {
+                warn!("OLE initialization failed: {ole_init_result:#x}; file drops unavailable");
+                None
+            } else {
+                let guard = event_loop::OleGuard;
+                let file_drop_runner = self.event_loop.runner_shared.clone();
+                let file_drop_handler = FileDropHandler::new(
+                    win.window,
+                    Box::new(move |event| {
+                        if let Ok(e) = event.map_nonuser_event() {
+                            file_drop_runner.send_event(e)
+                        }
+                    }),
                 );
+
+                let handler_interface_ptr =
+                    unsafe { &mut (*file_drop_handler.data).interface as *mut _ as *mut c_void };
+
+                if unsafe { RegisterDragDrop(win.window, handler_interface_ptr) } == S_OK {
+                    Some((file_drop_handler, guard))
+                } else {
+                    warn!("Could not register the file drop target");
+                    None
+                }
             }
-
-            let file_drop_runner = self.event_loop.runner_shared.clone();
-            let file_drop_handler = FileDropHandler::new(
-                win.window,
-                Box::new(move |event| {
-                    if let Ok(e) = event.map_nonuser_event() {
-                        file_drop_runner.send_event(e)
-                    }
-                }),
-            );
-
-            let handler_interface_ptr =
-                unsafe { &mut (*file_drop_handler.data).interface as *mut _ as *mut c_void };
-
-            assert_eq!(unsafe { RegisterDragDrop(win.window, handler_interface_ptr) }, S_OK);
-            Some(file_drop_handler)
         } else {
             None
         };
@@ -1429,7 +1424,7 @@ unsafe fn register_window_class(class_name: &[u16]) {
     unsafe { RegisterClassExW(&class) };
 }
 
-struct ComInitialized(#[allow(dead_code)] *mut ());
+struct ComInitialized;
 impl Drop for ComInitialized {
     fn drop(&mut self) {
         unsafe { CoUninitialize() };
@@ -1437,10 +1432,9 @@ impl Drop for ComInitialized {
 }
 
 thread_local! {
-    static COM_INITIALIZED: ComInitialized = {
+    static COM_INITIALIZED: Option<ComInitialized> = {
         unsafe {
-            CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
-            ComInitialized(ptr::null_mut())
+            (CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) >= 0).then(|| ComInitialized)
         }
     };
 
