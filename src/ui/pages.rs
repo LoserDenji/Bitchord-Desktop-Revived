@@ -4119,8 +4119,6 @@ pub(super) fn output_device_menu(app: &mut App, btn: &egui::Response, width: f32
     // bar draws this every frame, and listing asks the system each time.
     if btn.clicked() {
         app.output_devices = crate::audio::output_devices();
-    }
-    if btn.clicked() {
         crate::airplay::discover();
     }
     let mut pick: Option<Option<(String, String)>> = None;
@@ -4330,16 +4328,10 @@ fn setting_row_shown(ui: &mut Ui, title: &str, desc: Option<&str>, control_w: f3
     let fade = if ui.is_enabled() { 1.0 } else { 0.45 };
     let top = rect.center().y - text_h / 2.0;
     let title_pos = pos2(rect.left(), top);
-    ui.painter().galley(title_pos, title_g.clone(), theme::with_alpha(theme::text(), fade));
-    if fade >= 0.06 {
-        widgets::tip_if_elided(ui, Rect::from_min_size(title_pos, title_g.size()), &title_g, title);
-    }
+    widgets::galley_tipped(ui, title_pos, title_g.clone(), theme::with_alpha(theme::text(), fade), title);
     if let (Some(d), Some(g)) = (desc, desc_g) {
         let desc_pos = pos2(rect.left(), top + title_g.size().y + 3.0);
-        ui.painter().galley(desc_pos, g.clone(), theme::with_alpha(theme::text_dim(), fade));
-        if fade >= 0.06 {
-            widgets::tip_if_elided(ui, Rect::from_min_size(desc_pos, g.size()), &g, d);
-        }
+        widgets::galley_tipped(ui, desc_pos, g, theme::with_alpha(theme::text_dim(), fade), d);
     }
     let ctl = Rect::from_min_max(pos2(rect.left() + text_w + 20.0, rect.top()), rect.max);
     let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(ctl).layout(egui::Layout::right_to_left(egui::Align::Center)));

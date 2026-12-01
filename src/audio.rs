@@ -262,6 +262,13 @@ impl AudioStatus {
         self.sampled_at.store(now_ms(), Ordering::Relaxed);
     }
 
+    /// The position back to what the device has played of `pos` (its buffer not yet heard).
+    fn set_heard(&self, pos: Duration) -> Duration {
+        let heard = pos.saturating_sub(self.latency());
+        self.set_position(heard.as_millis() as u64);
+        heard
+    }
+
     /// The players are pausing outright: they come back up from silence.
     fn silence(&self) {
         self.faded.store(1f32.to_bits(), Ordering::Relaxed);
@@ -1932,9 +1939,7 @@ fn run(
                 pause_at = None;
                 player.pause();
                 fading.iter().for_each(|f| f.player.pause());
-                let heard = song_pos(&song_ms).saturating_sub(status.latency());
-                held_position = Some(heard);
-                status.set_position(heard.as_millis() as u64);
+                held_position = Some(status.set_heard(song_pos(&song_ms)));
                 status.playing.store(false, Ordering::Relaxed);
                 wake();
             }
@@ -2265,9 +2270,7 @@ fn run(
             // playing again goes back to what it last played.
             if output.airplay.is_some() && !output.pauses() && current != 0 {
                 output.flush();
-                let heard = song_pos(&song_ms).saturating_sub(status.latency());
-                status.set_position(heard.as_millis() as u64);
-                rewind = Some(heard);
+                rewind = Some(status.set_heard(song_pos(&song_ms)));
             }
         }
         if let Some(notice) = output.notice.take() {
