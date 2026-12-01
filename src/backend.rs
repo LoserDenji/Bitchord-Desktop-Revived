@@ -2101,6 +2101,8 @@ impl Backend {
             return Ok(());
         }
         let mut video_id = song.as_ref().map_or(listed, |s| s.id.as_str()).to_owned();
+        // Skipped to while lined up for gapless (its prefetch went into that): play from it.
+        let staged = self.staged.lock().unwrap().take_if(|(_, id, s)| *id == video_id && self.stream_usable(s)).map(|(_, _, s)| s);
         self.clear_staged();
         // A reverted song must not replay its buffered hi-res copy: it re-resolves to YouTube.
         let reverted = self.reverted.lock().unwrap().contains(&video_id);
@@ -2124,6 +2126,16 @@ impl Backend {
                     None
                 }
             }
+        };
+        // The staged stream, for the same song and only if nothing fresher came in.
+        let ready = match (ready, staged) {
+            (Some((r, d)), Some(st)) => {
+                if !Arc::ptr_eq(&r, &st) {
+                    self.cancel_if_not_current(&st);
+                }
+                Some((r, d))
+            }
+            (r, st) => r.or(st.map(|s| (s, None))),
         };
         let (shared, deferred_addons) = match ready {
             Some(s) => {
@@ -2302,7 +2314,9 @@ impl Backend {
             // and a failed stage leaves the normal play path to open the stream afresh.
             slot.as_ref().is_some_and(|(id, (s, _))| *id == video_id && self.stream_usable(s)).then(|| slot.take().map(|(_, (s, _))| s)).flatten()
         }
-        .or_else(|| self.current.lock().unwrap().as_ref().filter(|(id, s)| *id == video_id && s.is_complete()).map(|(_, s)| s.clone()));
+        .or_else(|| self.current.lock().unwrap().as_ref().filter(|(id, s)| *id == video_id && s.is_complete()).map(|(_, s)| s.clone()))
+        // Staged before a pause or seek near the end let it go: the same stream again.
+        .or_else(|| self.staged.lock().unwrap().as_ref().filter(|(_, id, s)| *id == video_id && self.stream_usable(s)).map(|(_, _, s)| s.clone()));
         let meta = song.clone().or_else(|| song_of.cloned()).or_else(|| track.cloned());
         let shared = match buffered {
             Some(s) => s,

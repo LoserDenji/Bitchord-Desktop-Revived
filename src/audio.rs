@@ -1619,11 +1619,13 @@ fn run(
     let mut song_ms = Arc::new(AtomicU64::new(0));
     let song_pos = |ms: &AtomicU64| Duration::from_millis(ms.load(Ordering::Relaxed));
     let tempo = |decoder, from, ms: &Arc<AtomicU64>| tempo::Tempo::new(decoder, status.speed.clone(), from, ms.clone());
-    // Cancels any staged or queued gapless track and resets staging state. With `discard`
+    // Drops any staged or queued gapless track and resets staging state. With `discard`
     // true (the player itself is being cleared, replaced, or ran out), drops a queued entry
     // even if it just started; with `discard` false (ClearNext, Pause, Seek, DeviceLost),
     // keeps an already-started entry so its pending `GaplessStarted` message still promotes it.
-    let clear_queued = |queued: &mut Option<Queued>, prepare_sent: &mut bool, cur_shared: Option<&Arc<Shared>>, discard: bool| -> bool {
+    // Its download goes on: the backend still holds it, to play from when that song is
+    // skipped to or staged again, and cancels it once it's moot.
+    let clear_queued = |queued: &mut Option<Queued>, prepare_sent: &mut bool, discard: bool| -> bool {
         status.staged_gen.store(0, Ordering::Release);
         *prepare_sent = false;
         let Some(q) = queued.as_ref() else { return false };
@@ -1632,9 +1634,6 @@ fn run(
         }
         let q = queued.take().unwrap();
         q.source.lock().unwrap().take();
-        if cur_shared.is_none_or(|c| !Arc::ptr_eq(c, &q.shared)) {
-            q.shared.cancel();
-        }
         true
     };
     // Whether the playing decoder can seek in place (it indexed the whole file).
@@ -1683,7 +1682,7 @@ fn run(
                     let _ = events.send(AudioEvent::Error("No audio output device".into()));
                     wake();
                 }
-                clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), true);
+                clear_queued(&mut queued, &mut prepare_sent, true);
                 clear(&mut player, &output);
                 // A song asked for while paused plays. What was fading out under the paused
                 // one goes, rather than come back up.
@@ -1780,7 +1779,7 @@ fn run(
                 queued = Some(Queued { source, generation, shared: s, fallback_duration_ms, fade_out: next_fade_out, song_ms: next_song_ms, norm: next_norm, phase, metadata });
             }
             Ok(AudioCmd::ClearNext) => {
-                if clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), false) {
+                if clear_queued(&mut queued, &mut prepare_sent, false) {
                     log::debug!("audio: cleared queued gapless track");
                 }
             }
@@ -1840,7 +1839,7 @@ fn run(
                 fading.clear();
                 // Silence before the seek isn't silence after it (a hidden track's start).
                 quiet_from = None;
-                clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), true);
+                clear_queued(&mut queued, &mut prepare_sent, true);
                 clear(&mut player, &output);
                 fade_out = Arc::new(AtomicU32::new(0));
                 let analysis = shared.as_ref().expect("a current generation has a stream").tempo.clone();
@@ -1863,7 +1862,7 @@ fn run(
                     s.cancel();
                     continue;
                 }
-                clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), false);
+                clear_queued(&mut queued, &mut prepare_sent, false);
                 if queued.is_some() {
                     s.cancel();
                     continue;
@@ -1926,7 +1925,7 @@ fn run(
                 log::debug!("audio: pause at {:?}, the speaker pausing itself", song_pos(&song_ms));
                 // As any pause: the next song chained behind for gapless doesn't start, nor
                 // is it staged again until playing resumes (`hushed`).
-                clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), false);
+                clear_queued(&mut queued, &mut prepare_sent, false);
                 status.hushed.store(true, Ordering::Relaxed);
                 output.airplay.as_ref().inspect(|a| a.pause());
                 held = true;
@@ -1943,7 +1942,7 @@ fn run(
                 log::debug!("audio: pause at {:?}", song_pos(&song_ms));
                 // Cancel any unstarted or in-flight gapless track so pausing near the end
                 // can't start the next song; resuming re-stages it if still near the end.
-                clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), false);
+                clear_queued(&mut queued, &mut prepare_sent, false);
                 // Fade out first; the players pause once it's done (below). Another pause
                 // meanwhile (the media controls' and the window's) doesn't put that off.
                 // With the fade off, it's over in a few ms.
@@ -1966,7 +1965,7 @@ fn run(
                     && fading.iter().all(|f| f.player.empty()) =>
             {
                 // Cancel any staged gapless track before handing the old player over to fade out.
-                clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), true);
+                clear_queued(&mut queued, &mut prepare_sent, true);
                 // Keeps playing at full volume until the next song starts (see `Start`).
                 // In real time, at the speed it's playing.
                 let left = length.map(|d| d.saturating_sub(song_pos(&song_ms)).div_f32(status.speed()));
@@ -1979,7 +1978,7 @@ fn run(
                 status.set_position(0);
             }
             Ok(cmd @ (AudioCmd::Stop | AudioCmd::Handoff)) => {
-                clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), true);
+                clear_queued(&mut queued, &mut prepare_sent, true);
                 // Cut short (a skip, or stop), not a song that ended: a speaker's buffer of
                 // it goes too. One that ended keeps it, the end of the song still to be heard.
                 if (current != 0 && !player.empty()) || fading.iter().any(|f| !f.player.empty()) {
@@ -2094,7 +2093,7 @@ fn run(
                 }
                 // Silence before the seek isn't silence after it (a hidden track's start).
                 quiet_from = None;
-                clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), false);
+                clear_queued(&mut queued, &mut prepare_sent, false);
                 // Seeking ends a crossfade: the new song alone from here.
                 for f in &fading {
                     f.out.store(QUICK_FADE_MS, Ordering::Relaxed);
@@ -2170,7 +2169,7 @@ fn run(
                 // unplugging headphones does, rather than carry on out of the speakers.
                 if output.device != was && !player.is_paused() && (current != 0 || !fading.is_empty()) {
                     log::info!("audio: output device gone, pausing");
-                    clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), false);
+                    clear_queued(&mut queued, &mut prepare_sent, false);
                     status.hushed.store(true, Ordering::Relaxed);
                     status.silence();
                     pause_at = None;
@@ -2395,7 +2394,7 @@ fn run(
             // Paused just before the end, the song's over only once it's played again:
             // the next one mustn't start playing.
             if player.empty() && !status.hushed.load(Ordering::Relaxed) {
-                clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), true);
+                clear_queued(&mut queued, &mut prepare_sent, true);
                 // A failed download ends the decoder early: that's not the song ending.
                 let event = match shared.as_ref().and_then(|s| s.failure()) {
                     Some(failure) => AudioEvent::Interrupted { generation: current, at: song_pos(&song_ms), failure },
