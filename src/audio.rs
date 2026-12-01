@@ -1060,6 +1060,16 @@ fn bar_gain(status: &AudioStatus, output: &Output) -> f32 {
     if slider.logarithmic { slider.app.powi(3) } else { slider.app }
 }
 
+/// A resume can open another output before the loop's usual slider handoff runs.
+fn resume_players(output: &mut Output, status: &AudioStatus, player: &Player, fading: &[Fading]) {
+    output.sync_slider(status);
+    let gain = bar_gain(status, output);
+    for p in std::iter::once(player).chain(fading.iter().map(|f| &f.player)) {
+        p.set_volume(gain);
+        p.play();
+    }
+}
+
 /// Automix counts its mix in bars of four beats: eight bars normally, sixteen on a song
 /// long enough to hold them, and never more than 32 — nor longer than this, or than a
 /// third of the song.
@@ -1333,6 +1343,17 @@ impl Output {
                 false
             }
         }
+    }
+
+    /// The slider follows the installed speaker; the app's own level stays separate.
+    fn sync_slider(&mut self, status: &AudioStatus) -> bool {
+        let active = self.airplay.as_ref().map(|_| self.generation);
+        let mut slider = status.volume.lock().unwrap();
+        if active == slider.speaker.map(|(generation, _)| generation) {
+            return false;
+        }
+        slider.speaker = active.map(|generation| (generation, self.speaker_level.take().unwrap_or(slider.app)));
+        true
     }
 
     /// Opens the picked device, or the default one. False if there's none to open.
@@ -1641,8 +1662,6 @@ fn run(
     let mut held = false;
     // Last heard on the old timeline. A successful paused seek supersedes it.
     let mut held_position = None;
-    // Whether the volume was the speaker's, last time round: it changes hands with the output.
-    let mut slider_speaker = None;
     'commands: loop {
         // Poll while playing so the position stays fresh and the end is noticed; idle otherwise.
         let timeout = if (current != 0 || !fading.is_empty()) && !player.is_paused() { Duration::from_millis(100) } else { Duration::from_secs(3600) };
@@ -1828,7 +1847,7 @@ fn run(
                 song_ms = Arc::new(AtomicU64::new(0));
                 player.append(Meter::new(tempo(decoder, at, &song_ms), status.clone(), 0, fade_out.clone(), false, analysis).with_norm(norm.clone()));
                 if !paused {
-                    player.play();
+                    resume_players(&mut output, &status, &player, &fading);
                 }
                 held_position = None;
                 rewind = None;
@@ -2023,12 +2042,12 @@ fn run(
                         status.hushed.store(false, Ordering::Relaxed);
                         pause_at = None;
                         status.playing.store(true, Ordering::Relaxed);
-                        wake();
                         let Some(pos) = rewind else {
-                            player.play();
-                            fading.iter().for_each(|f| f.player.play());
+                            resume_players(&mut output, &status, &player, &fading);
+                            wake();
                             break 'seek;
                         };
+                        wake();
                         // Keep the last-heard point until a decoder actually lands.
                         player.pause();
                         fading.iter().for_each(|f| f.player.pause());
@@ -2047,12 +2066,9 @@ fn run(
                         recovering_rewind = false;
                         (pos, None)
                     }
-                    AudioCmd::SeekFailed { generation, seek, mut event } => {
+                    AudioCmd::SeekFailed { generation, seek, event } => {
                         if generation != current || seek != seek_seq {
                             continue 'commands;
-                        }
-                        if let (Some(pos), AudioEvent::Interrupted { at, .. }) = (rewind, &mut event) {
-                            *at = pos;
                         }
                         let interrupted = matches!(event, AudioEvent::Interrupted { .. });
                         let _ = events.send(event);
@@ -2065,8 +2081,7 @@ fn run(
                         } else {
                             output.seek_hold(false);
                             if std::mem::take(&mut resume_after_seek) && !status.hushed.load(Ordering::Relaxed) {
-                                player.play();
-                                fading.iter().for_each(|f| f.player.play());
+                                resume_players(&mut output, &status, &player, &fading);
                             }
                             break 'seek;
                         }
@@ -2095,8 +2110,7 @@ fn run(
                 if in_place && output.sink.is_some() && !output.seeking && player.try_seek(pos).is_ok() {
                     rewind = None;
                     if std::mem::take(&mut resume_after_seek) && !status.hushed.load(Ordering::Relaxed) {
-                        player.play();
-                        fading.iter().for_each(|f| f.player.play());
+                        resume_players(&mut output, &status, &player, &fading);
                     }
                     log::debug!("audio: seek to {pos:?} in place");
                     status.set_position(pos.as_millis() as u64);
@@ -2279,15 +2293,7 @@ fn run(
                 rewind = held_position.take();
             }
         }
-        // The volume's the speaker's while one plays, and the players' otherwise. The slider
-        // shows the speaker's own level meanwhile, the app's kept aside, and back after.
-        let active = output.airplay.as_ref().map(|_| output.generation);
-        if active != slider_speaker {
-            slider_speaker = active;
-            {
-                let mut slider = status.volume.lock().unwrap();
-                slider.speaker = active.map(|generation| (generation, output.speaker_level.take().unwrap_or(slider.app)));
-            }
+        if output.sync_slider(&status) {
             // Normalization is each song's `Meter`'s, not the players'.
             let v = bar_gain(&status, &output);
             player.set_volume(v);
@@ -2993,6 +2999,31 @@ mod tests {
         assert_eq!(slider.level(), 0.4);
         assert!(slider.edit(0.6, Some(2), false, Some(2)));
         assert_eq!(slider.level(), 0.6);
+    }
+
+    #[test]
+    fn resuming_on_local_output_restores_app_gain_before_playing() {
+        let (mut output, _) = Output::new(None);
+        let status = AudioStatus::default();
+        *status.volume.lock().unwrap() = VolumeSlider { app: 0.5, speaker: Some((1, 0.9)), logarithmic: true };
+
+        let player = Player::connect_new(&output.mixer);
+        let old = Player::connect_new(&output.mixer);
+        for p in [&player, &old] {
+            p.set_volume(1.0);
+            p.pause();
+        }
+        let fading = [Fading {
+            player: old, song_ms: Default::default(), shared: None, norm: Default::default(),
+            out: Default::default(), waiting: None, natural: false,
+        }];
+
+        resume_players(&mut output, &status, &player, &fading);
+        assert!(status.volume.lock().unwrap().speaker.is_none());
+        for p in [&player, &fading[0].player] {
+            assert_eq!(p.volume(), 0.125);
+            assert!(!p.is_paused());
+        }
     }
 
     #[test]
