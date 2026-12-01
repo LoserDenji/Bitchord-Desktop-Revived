@@ -155,7 +155,7 @@ pub enum Req {
     LikeMany { video_ids: Vec<String>, like: bool },
     CreatePlaylist { title: String, video_ids: Vec<String> },
     EditPlaylist { id: String, title: String, description: String, privacy: Option<String> },
-    AddToPlaylist { playlist_id: String, video_ids: Vec<String> },
+    AddToPlaylist { playlist_id: String, tracks: Vec<Track>, duplicates: ytm::Duplicates },
     /// `(videoId, setVideoId)` entries to take out of the playlist.
     RemoveFromPlaylist { playlist_id: String, items: Vec<(String, String)> },
     DeletePlaylist(String),
@@ -482,6 +482,8 @@ pub enum Resp {
     Subscribed { channel_id: String, on: bool, ok: bool },
     PlaylistCreated { id: String, songs: usize },
     PlaylistChanged { id: String, message: &'static str },
+    /// None of `tracks` went in: some are in the playlist already ([`ytm::Duplicates::Ask`]).
+    AlreadyInPlaylist { id: String, tracks: Vec<Track> },
     /// A playlist wasn't deleted, though it's left the library here already.
     DeleteFailed { error: String },
     Collaboration(ytm::Collaboration),
@@ -1610,9 +1612,13 @@ impl Backend {
                     ytm::edit_playlist(api, &id, &title, &description, privacy.as_deref()).await?;
                     Resp::PlaylistChanged { id, message: "Playlist updated" }
                 }
-                Req::AddToPlaylist { playlist_id, video_ids } => {
-                    ytm::add_videos(api, &playlist_id, &video_ids).await?;
-                    Resp::PlaylistChanged { id: playlist_id, message: "Added to playlist" }
+                Req::AddToPlaylist { playlist_id, tracks, duplicates } => {
+                    let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+                    match ytm::add_videos(api, &playlist_id, &video_ids, duplicates).await {
+                        Ok(true) => Resp::PlaylistChanged { id: playlist_id, message: "Added to playlist" },
+                        Ok(false) => Resp::AlreadyInPlaylist { id: playlist_id, tracks },
+                        Err(e) => return Err(e.context("Adding to the playlist failed")),
+                    }
                 }
                 Req::RemoveFromPlaylist { playlist_id, items } => {
                     ytm::remove_videos(api, &playlist_id, &items).await?;

@@ -650,6 +650,7 @@ impl App {
                 self.go(Page::Playlist(id));
             }
             Resp::PlaylistChanged { id, message } => self.on_playlist_changed(id, message),
+            Resp::AlreadyInPlaylist { id, tracks } => self.already_in_playlist(id, tracks),
             Resp::DeleteFailed { error } => {
                 // It's still there: the library lists it again.
                 self.request_library();
@@ -1082,6 +1083,10 @@ impl App {
     /// Signed in or out: what belonged to the last account goes, and the new one's home,
     /// library and likes load.
     fn on_logged_in(&mut self, v: bool, now: f64) {
+        // A question about adding to a playlist was the last account's: it isn't asked as this one.
+        if matches!(self.dialog, Some(Dialog::ConfirmAddDuplicates { .. })) {
+            self.dialog = None;
+        }
         // The listening is the account's own: what was listened to as the last one (or
         // signed out) stays that scope's, and the new scope's store takes over — fresh
         // for an account's first sign-in here, so its own history and likes seed the
