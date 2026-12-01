@@ -285,6 +285,24 @@ pub fn song_for(video_id: &str) -> Option<Track> {
         .and_then(|e| e.song.clone())
 }
 
+/// The file `id` plays from: its own, or its song version's when it's a music video.
+fn file_of(id: &str) -> Option<PathBuf> {
+    let st = STATE.read().unwrap();
+    // A file that's gone isn't played from, so it isn't read either. Only the song
+    // versions' files are looked at, not every download's.
+    let there = |e: &&Entry| e.path.is_file();
+    let stands_for = |e: &Entry| e.stands_for.as_deref() == Some(id) || e.videos.iter().any(|v| v == id);
+    st.index.get(id).filter(there).or_else(|| st.index.values().find(|e| stands_for(e) && e.path.is_file())).map(|e| e.path.clone())
+}
+
+/// The cover tagged in `id`'s downloaded file (see `file_of`), for the background's
+/// colours when the art can't be fetched, as offline. Reads the file: disk work.
+pub fn cover(id: &str) -> Option<Vec<u8>> {
+    let path = file_of(id)?;
+    let tag = mp4ameta::Tag::read_from_path(&path).inspect_err(|e| log::debug!("no cover from {}: {e}", path.display())).ok()?;
+    tag.artwork().map(|img| img.data.to_vec())
+}
+
 /// The downloaded song `song_id` is the song version of the music video `video_id` too.
 /// Writes the index: disk work.
 pub fn link_video(song_id: &str, video_id: &str) {
@@ -479,6 +497,14 @@ mod tests {
             assert!(e.song.is_some());
         }
         assert_eq!(song_for("vc").map(|t| t.id), Some("a".to_owned()));
+
+        // The file a music video plays from: its own when it has one, else its song
+        // version's — and none, once that file is gone.
+        assert_eq!(file_of("vc"), Some(a.clone()));
+        assert_eq!(file_of("a"), Some(a.clone()));
+        std::fs::remove_file(&a).unwrap();
+        assert_eq!(file_of("vc"), None, "a file that's gone isn't played from");
+        std::fs::write(&a, b"not mp4").unwrap();
 
         // Written to disk with every change, read back whole.
         let written: HashMap<String, Entry> = serde_json::from_slice(&std::fs::read(dir.join("downloads.json")).unwrap()).unwrap();
