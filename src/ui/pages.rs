@@ -878,7 +878,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     let tracks: Vec<&Track> = r.tracks.iter().filter(|t| rows.shows(t)).collect();
     let videos: Vec<&Track> = r.videos.iter().filter(|t| rows.shows(t)).collect();
     let episodes: Vec<&Track> = r.episodes.iter().filter(|t| rows.shows(t)).collect();
-    if tracks.is_empty() && videos.is_empty() && r.artists.is_empty() && r.albums.is_empty() && r.playlists.is_empty() && r.podcasts.is_empty() && episodes.is_empty() {
+    if tracks.is_empty() && videos.is_empty() && r.artists.is_empty() && r.albums.is_empty() && r.playlists.is_empty() && r.community.is_empty() && r.podcasts.is_empty() && episodes.is_empty() {
         ui.add_space(18.0);
         ui.label(RichText::new("No results").font(theme::bold(20.0)).color(theme::text()));
         return;
@@ -954,6 +954,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         row_drag::carry(ui, drag, ids("more"));
     }
     card_row(ui, "s-pl", "Playlists", &r.playlists, acts);
+    card_row(ui, "s-community", "Community playlists", &r.community, acts);
     card_row(ui, "s-podcasts", "Podcasts", &r.podcasts, acts);
     if !episodes.is_empty() {
         ui.add_space(26.0);
@@ -3734,6 +3735,36 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
         setting_row(ui, "Close to tray", Some("Clicking × hides the window and keeps the music playing. The tray icon is always up: left-click brings the window back, and its menu has the transport buttons, Launch at login and Quit. If the icon never shows up, launching BitChord again brings the window back; --no-tray starts a session without an icon, where × quits for real. On Linux, clicking the song in the system's media controls brings it back too, and Ctrl+Q quits."), |ui| {
             toggle(ui, &mut app.close_to_tray, "Close to tray");
         });
+        // A Wayland window can only be minimized, and can't bring itself back: from the
+        // next start the app opens an X11 window instead while this is on.
+        if app.close_to_tray && crate::wayland_window() {
+            divider(ui);
+            let mut restart = false;
+            setting_row(ui, "Restart to apply", Some("On Wayland the window can only hide in the tray and come back after a restart. Until then × minimizes it."), |ui| {
+                restart = pill(ui, "Restart now", None, true).clicked();
+            });
+            if restart {
+                app.restart(ui.ctx());
+            }
+        }
+        // winit can't keep a Wayland window above others; an X11 one (XWayland) can.
+        if crate::wayland_session() {
+            divider(ui);
+            setting_row(ui, "Keep on top on Wayland", Some("Wayland doesn't let apps keep their window above others, so the app opens through XWayland instead. Touchpad scrolling doesn't coast there, and text can look softer with fractional scaling."), |ui| {
+                toggle(ui, &mut app.mini_x11, "Keep on top on Wayland");
+            });
+            // The window type follows from the next start (Close to tray's row covers it on).
+            if app.mini_x11 == crate::wayland_window() && !app.close_to_tray {
+                divider(ui);
+                let mut restart = false;
+                setting_row(ui, "Restart to apply", Some("The window changes from the next start."), |ui| {
+                    restart = pill(ui, "Restart now", None, true).clicked();
+                });
+                if restart {
+                    app.restart(ui.ctx());
+                }
+            }
+        }
         if let Some(e) = &app.tray_error {
             ui.label(RichText::new(e).font(theme::regular(12.5)).color(theme::RED));
             ui.add_space(8.0);
@@ -4084,11 +4115,10 @@ fn output_device_picker(app: &mut App, ui: &mut Ui) {
 /// The output devices to pick from: sound cards, then AirPlay speakers with its mark.
 /// For Settings › Output device and the player bar's button.
 pub(super) fn output_device_menu(app: &mut App, btn: &egui::Response, width: f32, speakers: &[crate::airplay::Speaker]) {
-    // Listed when opened, so a device that just connected shows up.
-    if btn.clicked() || app.output_devices.is_empty() {
-        app.output_devices = crate::audio::output_devices();
-    }
+    // Listed when opened, so a device that just connected shows up. Only then: the player
+    // bar draws this every frame, and listing asks the system each time.
     if btn.clicked() {
+        app.output_devices = crate::audio::output_devices();
         crate::airplay::discover();
     }
     let mut pick: Option<Option<(String, String)>> = None;
@@ -4298,16 +4328,10 @@ fn setting_row_shown(ui: &mut Ui, title: &str, desc: Option<&str>, control_w: f3
     let fade = if ui.is_enabled() { 1.0 } else { 0.45 };
     let top = rect.center().y - text_h / 2.0;
     let title_pos = pos2(rect.left(), top);
-    ui.painter().galley(title_pos, title_g.clone(), theme::with_alpha(theme::text(), fade));
-    if fade >= 0.06 {
-        widgets::tip_if_elided(ui, Rect::from_min_size(title_pos, title_g.size()), &title_g, title);
-    }
+    widgets::galley_tipped(ui, title_pos, title_g.clone(), theme::with_alpha(theme::text(), fade), title);
     if let (Some(d), Some(g)) = (desc, desc_g) {
         let desc_pos = pos2(rect.left(), top + title_g.size().y + 3.0);
-        ui.painter().galley(desc_pos, g.clone(), theme::with_alpha(theme::text_dim(), fade));
-        if fade >= 0.06 {
-            widgets::tip_if_elided(ui, Rect::from_min_size(desc_pos, g.size()), &g, d);
-        }
+        widgets::galley_tipped(ui, desc_pos, g, theme::with_alpha(theme::text_dim(), fade), d);
     }
     let ctl = Rect::from_min_max(pos2(rect.left() + text_w + 20.0, rect.top()), rect.max);
     let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(ctl).layout(egui::Layout::right_to_left(egui::Align::Center)));

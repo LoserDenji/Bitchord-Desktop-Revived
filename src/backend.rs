@@ -256,6 +256,8 @@ pub struct SearchResults {
     pub albums: Vec<Card>,
     pub artists: Vec<Card>,
     pub playlists: Vec<Card>,
+    /// Playlists made by YouTube Music's listeners.
+    pub community: Vec<Card>,
     /// Podcast shows and episodes, when podcasts are shown.
     pub podcasts: Vec<Card>,
     pub episodes: Vec<Track>,
@@ -826,8 +828,23 @@ pub fn is_downloaded(t: &Track) -> bool {
 
 /// A video id and its stream buffer.
 type StreamSlot = Arc<std::sync::Mutex<Option<(String, Arc<Shared>)>>>;
-/// A staged gapless track: generation, video id, and stream buffer.
-type StagedSlot = Arc<std::sync::Mutex<Option<(u64, String, Arc<Shared>)>>>;
+struct StagedTrack {
+    generation: u64,
+    video_id: String,
+    shared: Arc<Shared>,
+    // Keep the download and its head window alive even if audio drops its queued decoder.
+    reader: stream::StreamReader,
+    backup_revision: u64,
+}
+
+impl StagedTrack {
+    fn new(generation: u64, video_id: String, shared: Arc<Shared>, backup_revision: u64) -> Self {
+        let reader = stream::StreamReader::new(shared.clone());
+        Self { generation, video_id, shared, reader, backup_revision }
+    }
+}
+
+type StagedSlot = Arc<std::sync::Mutex<Option<StagedTrack>>>;
 type SongCell = Arc<tokio::sync::OnceCell<Option<Track>>>;
 
 /// A music video's stream opened while its song was looked up. Left unused, it stops.
@@ -1827,12 +1844,13 @@ impl Backend {
             let (shows, episodes) = tokio::join!(ytm::search_cards(api, &query, ytm::Filter::Podcasts, me), ytm::search_episodes(api, &query, me));
             (shows.unwrap_or_default(), episodes.unwrap_or_default())
         };
-        let (t, v, al, ar, pl, (podcasts, episodes)) = tokio::join!(
+        let (t, v, al, ar, pl, cm, (podcasts, episodes)) = tokio::join!(
             ytm::search_songs(api, &query, me),
             ytm::search_videos(api, &query, me),
             ytm::search_cards(api, &query, ytm::Filter::Albums, me),
             ytm::search_cards(api, &query, ytm::Filter::Artists, me),
             ytm::search_cards(api, &query, ytm::Filter::Playlists, me),
+            ytm::search_cards(api, &query, ytm::Filter::Community, me),
             podcasts,
         );
         Ok(Resp::Search(SearchResults {
@@ -1842,6 +1860,8 @@ impl Backend {
             albums: al.unwrap_or_default(),
             artists: ar.unwrap_or_default(),
             playlists: pl.unwrap_or_default(),
+            // Only playlists, should the reply carry another kind of shelf too.
+            community: cm.unwrap_or_default().into_iter().filter(|c| matches!(c.target, Target::Playlist(_))).collect(),
             podcasts,
             episodes,
             query,
@@ -1852,7 +1872,7 @@ impl Backend {
     /// songs apart from videos, and the pages it found by kind.
     fn search_in(found: ytm::ScopedResults, query: String, scope: ytm::Scope) -> SearchResults {
         let (videos, tracks) = found.tracks.into_iter().partition(|t| t.video);
-        let mut r = SearchResults { query, scope, tracks, videos, albums: Vec::new(), artists: Vec::new(), playlists: Vec::new(), podcasts: Vec::new(), episodes: found.episodes };
+        let mut r = SearchResults { query, scope, tracks, videos, albums: Vec::new(), artists: Vec::new(), playlists: Vec::new(), community: Vec::new(), podcasts: Vec::new(), episodes: found.episodes };
         for c in found.cards {
             match &c.target {
                 Target::Artist(_) => r.artists.push(c),
@@ -2101,9 +2121,17 @@ impl Backend {
             return Ok(());
         }
         let mut video_id = song.as_ref().map_or(listed, |s| s.id.as_str()).to_owned();
-        self.clear_staged();
         // A reverted song must not replay its buffered hi-res copy: it re-resolves to YouTube.
         let reverted = self.reverted.lock().unwrap().contains(&video_id);
+        // Skipped to while lined up for gapless (its prefetch went into that): play from it.
+        let staged = self.staged.lock().unwrap().take();
+        let staged = staged.filter(|s| {
+            if !reverted && self.staged_usable(s, &video_id) {
+                return true;
+            }
+            self.cancel_if_not_current(&s.shared);
+            false
+        });
         let replay = self.current.lock().unwrap().take().filter(|(id, s)| !reverted && *id == video_id && s.is_complete()).map(|(_, s)| s);
         let ready = {
             let mut prefetched = self.prefetched.lock().unwrap();
@@ -2124,6 +2152,16 @@ impl Backend {
                     None
                 }
             }
+        };
+        // The staged stream, for the same song and only if nothing fresher came in.
+        let (ready, staged_reader) = match (ready, staged) {
+            (Some((r, d)), Some(st)) if !Arc::ptr_eq(&r, &st.shared) => {
+                self.cancel_if_not_current(&st.shared);
+                (Some((r, d)), None)
+            }
+            (Some(r), st) => (Some(r), st.map(|s| s.reader)),
+            (None, Some(st)) => (Some((st.shared, None)), Some(st.reader)),
+            (None, None) => (None, None),
         };
         let (shared, deferred_addons) = match ready {
             Some(s) => {
@@ -2195,6 +2233,8 @@ impl Backend {
         self.rt.spawn(async move {
             let mut shared2 = shared;
             let mut decoded = playback_decoder(shared2.clone(), at).await;
+            // The new decoder has taken over as a reader; dropping the staged reader is safe.
+            drop(staged_reader);
             if decoded.is_err()
                 && fallback.is_none()
                 && audio.status.wanted_gen.load(Ordering::Relaxed) == generation
@@ -2268,13 +2308,17 @@ impl Backend {
     }
 
     fn stream_usable(&self, s: &Arc<Shared>) -> bool {
-        s.error().is_none() && !(self.visionos_hls.load(Ordering::Relaxed) && s.segments.is_none() && !s.is_complete())
+        !s.is_stopped() && !(self.visionos_hls.load(Ordering::Relaxed) && s.segments.is_none() && !s.is_complete())
+    }
+
+    fn staged_usable(&self, s: &StagedTrack, video_id: &str) -> bool {
+        s.video_id == video_id && s.backup_revision == self.backup_stream_revision.load(Ordering::Relaxed) && self.stream_usable(&s.shared)
     }
 
     fn cancel_if_not_current(&self, s: &Arc<Shared>) {
         let staged = self.staged.lock().unwrap();
         let current = self.current.lock().unwrap();
-        if staged.as_ref().is_none_or(|(_, _, c)| !Arc::ptr_eq(c, s))
+        if staged.as_ref().is_none_or(|c| !Arc::ptr_eq(&c.shared, s))
             && current.as_ref().is_none_or(|(_, c)| !Arc::ptr_eq(c, s)) {
             s.cancel();
         }
@@ -2290,6 +2334,7 @@ impl Backend {
         if !still_staged() {
             return Ok(());
         }
+        let backup_revision = self.backup_stream_revision.load(Ordering::Relaxed);
         let mut song = self.song_version(listed, song_of, PREFETCH_SONG_WAIT).await;
         if !still_staged() {
             return Ok(());
@@ -2302,7 +2347,9 @@ impl Backend {
             // and a failed stage leaves the normal play path to open the stream afresh.
             slot.as_ref().is_some_and(|(id, (s, _))| *id == video_id && self.stream_usable(s)).then(|| slot.take().map(|(_, (s, _))| s)).flatten()
         }
-        .or_else(|| self.current.lock().unwrap().as_ref().filter(|(id, s)| *id == video_id && s.is_complete()).map(|(_, s)| s.clone()));
+        .or_else(|| self.current.lock().unwrap().as_ref().filter(|(id, s)| *id == video_id && s.is_complete()).map(|(_, s)| s.clone()))
+        // Staged before a pause or seek near the end let it go: the same stream again.
+        .or_else(|| self.staged.lock().unwrap().as_ref().filter(|s| self.staged_usable(s, &video_id)).map(|s| s.shared.clone()));
         let meta = song.clone().or_else(|| song_of.cloned()).or_else(|| track.cloned());
         let shared = match buffered {
             Some(s) => s,
@@ -2325,12 +2372,12 @@ impl Backend {
             if !still_staged() {
                 return Ok(());
             }
-            slot.replace((generation, video_id, shared.clone()))
+            slot.replace(StagedTrack::new(generation, video_id, shared.clone(), backup_revision))
         };
-        if let Some((_, _, old)) = old
-            && !Arc::ptr_eq(&old, &shared)
+        if let Some(old) = old
+            && !Arc::ptr_eq(&old.shared, &shared)
         {
-            self.cancel_if_not_current(&old);
+            self.cancel_if_not_current(&old.shared);
         }
         let (this, shared2) = (self.clone(), shared.clone());
         tokio::task::spawn_blocking(move || {
@@ -2339,12 +2386,11 @@ impl Backend {
                     && this.audio.status.staged_gen.load(Ordering::Acquire) == generation
             };
             let drop_if_stale = || {
-                let mut slot = this.staged.lock().unwrap();
-                if slot.as_ref().is_some_and(|(g, _, _)| *g == generation) {
-                    slot.take();
+                // A skip or newer stage may already own this stream.
+                let old = this.staged.lock().unwrap().take_if(|s| s.generation == generation);
+                if let Some(old) = old {
+                    this.cancel_if_not_current(&old.shared);
                 }
-                drop(slot);
-                this.cancel_if_not_current(&shared2);
             };
             match stream::decoder(shared, false) {
                 Ok(decoder) => {
@@ -2381,20 +2427,12 @@ impl Backend {
     fn gapless_started(&self, video_id: String, generation: u64) {
         {
             let mut slot = self.staged.lock().unwrap();
-            if slot.as_ref().is_some_and(|(g, _, _)| *g == generation) {
-                let (_, id, s) = slot.take().unwrap();
-                *self.current.lock().unwrap() = Some((id, s));
+            if let Some(staged) = slot.take_if(|s| s.generation == generation) {
+                *self.current.lock().unwrap() = Some((staged.video_id, staged.shared));
             }
         }
         if !crate::local::is_local(&video_id) && self.is_logged_in() && reports_plays() {
             self.spawn_report_play(video_id, generation);
-        }
-    }
-
-    fn clear_staged(&self) {
-        let previous = self.staged.lock().unwrap().take();
-        if let Some((_, _, old)) = previous {
-            self.cancel_if_not_current(&old);
         }
     }
 
@@ -3222,7 +3260,7 @@ impl Backend {
             drop(prefetched);
             self.audio.status.staged_gen.store(0, Ordering::Release);
             self.audio.send(AudioCmd::ClearNext);
-            // The audio gate owns cancellation. Keep the record for a racing promotion.
+            // The revision prevents reuse; keep the record for a racing promotion.
         }
     }
 
@@ -3895,6 +3933,27 @@ pub fn art_url(t: &Track) -> Option<String> {
 /// local song's cover file (see `local.rs`).
 pub fn art_uri(t: &Track) -> Option<String> {
     model::pick(&t.thumbs, 120).map(|u| sized(u, 544))
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::*;
+
+    #[test]
+    fn staged_download_survives_decoder_drop_and_handoff() {
+        let shared = Shared::new(16, 0, None, stream::Format::Pcm { rate: 48_000, channels: 2 }, None, false);
+        let staged = StagedTrack::new(2, "next".into(), shared.clone(), 0);
+        let queued = stream::decoder(shared.clone(), false).unwrap();
+        drop(queued);
+        assert!(shared.filling(), "clearing the queued decoder must leave the download active");
+
+        let playing = stream::decoder(staged.shared, false).unwrap();
+        drop(staged.reader);
+        assert!(shared.filling(), "the playback decoder now keeps the download active");
+
+        drop(playing);
+        assert!(shared.is_stopped(), "the download stops when its last reader goes away");
+    }
 }
 
 #[cfg(test)]

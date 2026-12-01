@@ -1002,6 +1002,9 @@ pub struct App {
     // window
     /// Clicking × hides the window to the tray instead of quitting.
     close_to_tray: bool,
+    /// Linux, Wayland session: an X11 window from the next start, so the mini player can
+    /// stay above other windows.
+    mini_x11: bool,
     /// Launch at login, read from the OS once at startup and written through
     /// `crate::autostart` (the OS keeps the truth; see `autostart.rs`).
     launch_at_login: bool,
@@ -1356,6 +1359,7 @@ impl App {
             updater: None,
             storage: Default::default(),
             close_to_tray: !no_tray && get("close_to_tray").is_none_or(|v| v == "1"),
+            mini_x11: get("mini_x11").is_some_and(|v| v == "1"),
             launch_at_login: crate::autostart::enabled(),
             wgpu_renderer,
             app_icon,
@@ -2689,6 +2693,7 @@ impl eframe::App for App {
             self.good_window = Some(w);
         }
         storage.set_string("close_to_tray", b(self.close_to_tray));
+        storage.set_string("mini_x11", b(self.mini_x11));
         storage.set_string("song_notifications", b(self.song_notifications));
         storage.set_string("sidebar_collapsed", b(self.sidebar_collapsed));
         // The sidebar's playlist order, completed with any playlist that appeared since
