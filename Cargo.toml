@@ -150,6 +150,8 @@ winresource = "0.1.31"
 # refresh rate without freezing video: see the ytm-rs notes in
 # vendor/winit/src/platform_impl/linux/x11/window.rs and
 # vendor/winit/src/platform_impl/windows/event_loop.rs.
+# The X11 backend also requests saved window positions explicitly on KWin so the
+# full window's size doesn't constrain where the mini player can go.
 [patch.crates-io]
 souvlaki = { path = "vendor/souvlaki" }
 winit = { path = "vendor/winit" }
