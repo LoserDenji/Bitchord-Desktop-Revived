@@ -3746,6 +3746,24 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
                 app.restart(ui.ctx());
             }
         }
+        // winit can't keep a Wayland window above others; an X11 one (XWayland) can.
+        if crate::wayland_session() {
+            divider(ui);
+            setting_row(ui, "Keep on top on Wayland", Some("Wayland doesn't let apps keep their window above others, so the app opens through XWayland instead. Touchpad scrolling doesn't coast there, and text can look softer with fractional scaling."), |ui| {
+                toggle(ui, &mut app.mini_x11, "Keep on top on Wayland");
+            });
+            // The window type follows from the next start (Close to tray's row covers it on).
+            if app.mini_x11 == crate::wayland_window() && !app.close_to_tray {
+                divider(ui);
+                let mut restart = false;
+                setting_row(ui, "Restart to apply", Some("The window changes from the next start."), |ui| {
+                    restart = pill(ui, "Restart now", None, true).clicked();
+                });
+                if restart {
+                    app.restart(ui.ctx());
+                }
+            }
+        }
         if let Some(e) = &app.tray_error {
             ui.label(RichText::new(e).font(theme::regular(12.5)).color(theme::RED));
             ui.add_space(8.0);
