@@ -1454,7 +1454,11 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     // handoff's first half is still the outgoing song's tail, which lines up with it.
     let pos = match app.mix_hold() {
         Some(h) => app.mix_hold_pos(h) as f64 - app.audio.status.latency().as_secs_f64(),
-        None => app.audio.status.position_smooth().as_secs_f64() - app.audio.status.latency().as_secs_f64(),
+        None => {
+            let pos = app.audio.status.position_smooth().as_secs_f64();
+            // A paused position already reflects the last heard audio or a seek target.
+            if playing { pos - app.audio.status.latency().as_secs_f64() } else { pos }
+        }
     };
     let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
     let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word);

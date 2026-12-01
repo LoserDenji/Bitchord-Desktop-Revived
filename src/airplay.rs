@@ -654,7 +654,14 @@ impl Classic {
                     Ctl::Volume(v) => volume = Some(v),
                     // Classic AirPlay can't: the engine flushes instead.
                     Ctl::Pause | Ctl::Resume => {}
-                    Ctl::SeekHold(hold) => seeking = hold,
+                    Ctl::SeekHold(hold) => {
+                        if seeking && !hold {
+                            // Time spent holding isn't a backlog of packets to send.
+                            start = Instant::now();
+                            sent = 0;
+                        }
+                        seeking = hold;
+                    }
                 }
             }
             if failed {
@@ -1147,6 +1154,36 @@ mod tests {
         let p = &packets[3][12..];
         let sample = ((u32::from(p[2]) & 1) << 15 | u32::from(p[3]) << 7 | u32::from(p[4]) >> 1) as u16 as i16;
         assert!((sample - i16::MAX / 2).abs() < 64, "{sample}");
+
+        // A failed seek releases the hold without flushing. The packet clock should
+        // pick up there, rather than sending the entire hold's worth in a burst.
+        stream.seek_hold(true);
+        stream.set_volume(0.5);
+        assert_eq!(methods.recv_timeout(Duration::from_secs(2)).unwrap(), "SET_PARAMETER");
+        let mut last = (seq(&packets[3]), time(&packets[3]));
+        audio.set_nonblocking(true).unwrap();
+        while audio.recv_from(&mut buf).is_ok() {
+            if buf[1] & 0x7f == 0x60 {
+                last = (seq(&buf), time(&buf));
+            }
+        }
+        audio.set_nonblocking(false).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let resumed = Instant::now();
+        stream.seek_hold(false);
+        for _ in 0..8 {
+            loop {
+                let _ = audio.recv_from(&mut buf).unwrap();
+                if buf[1] & 0x7f == 0x60 {
+                    break;
+                }
+            }
+            assert_eq!(buf[1], 0x60);
+            assert_eq!(seq(&buf), last.0.wrapping_add(1));
+            assert_eq!(time(&buf), last.1.wrapping_add(FRAMES as u32));
+            last = (seq(&buf), time(&buf));
+        }
+        assert!(resumed.elapsed() >= Duration::from_millis(30), "packets rushed after the hold");
 
         stream.seek_hold(true);
         stream.flush();

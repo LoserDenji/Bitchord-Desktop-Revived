@@ -57,7 +57,8 @@ pub enum AudioCmd {
     /// Seek to where `pos` will have moved on to by the time the seek lands (`pos` was
     /// current at `at`): following someone else's playback (listen together).
     SeekLive { pos: Duration, at: std::time::Instant },
-    Volume(f32),
+    Volume { value: f32, speaker: Option<u64>, logarithmic: bool },
+    LogVolume(bool),
     /// The output device failed (unplugged, headphones disconnected): sent by the
     /// device's error callback so the audio thread reopens one.
     DeviceLost(u64),
@@ -114,11 +115,8 @@ pub struct AudioStatus {
     started_gen: AtomicU64,
     /// The length its stream gave, 0 when it gave none (`duration_ms` then keeps the UI's).
     stream_ms: AtomicU64,
-    /// f32 bits
-    volume: AtomicU32,
-    /// The app's own volume, kept aside while an AirPlay speaker's is on the slider: its
-    /// f32 bits with bit 32 set, 0 when there's none (see `kept`).
-    kept_volume: AtomicU64,
+    /// The level and owner must change together when the slider switches outputs.
+    volume: std::sync::Mutex<VolumeSlider>,
     /// The `Normalize` level songs are brought to.
     normalize: AtomicU8,
     /// The limiter's on, for songs normalization turns up.
@@ -129,8 +127,6 @@ pub struct AudioStatus {
     /// Current normalization gain being applied by the active `Meter` (f32 bits; 0 = unset),
     /// so a gapless next track glides smoothly from the previous song's gain instead of stepping.
     active_norm: AtomicU32,
-    /// The volume slider follows loudness (cubic) rather than amplitude.
-    log_volume: AtomicBool,
     /// Smoothed output loudness 0..1 (f32 bits), for audio-reactive visuals.
     level: AtomicU32,
     /// How far the output device runs behind the position (its buffer), in ms.
@@ -255,16 +251,6 @@ impl AudioStatus {
     pub fn latency(&self) -> Duration {
         // On the song's clock: more of the song at a faster speed.
         Duration::from_millis(self.latency_ms.load(Ordering::Relaxed) as u64).mul_f32(self.speed())
-    }
-
-    /// The app's own volume while a speaker's is on the slider.
-    fn kept(&self) -> Option<f32> {
-        let v = self.kept_volume.load(Ordering::Relaxed);
-        (v != 0).then(|| f32::from_bits(v as u32))
-    }
-
-    fn keep(&self, v: Option<f32>) {
-        self.kept_volume.store(v.map_or(0, |v| 1 << 32 | u64::from(v.to_bits())), Ordering::Relaxed);
     }
 
     pub fn level(&self) -> f32 {
@@ -750,6 +736,46 @@ impl<S: rodio::Source> rodio::Source for Meter<S> {
     }
 }
 
+#[derive(Default)]
+struct VolumeSlider {
+    app: f32,
+    speaker: Option<(u64, f32)>,
+    logarithmic: bool,
+}
+
+impl VolumeSlider {
+    fn level(&self) -> f32 {
+        self.speaker.map_or(self.app, |(_, level)| level)
+    }
+
+    fn edit(&mut self, value: f32, speaker: Option<u64>, logarithmic: bool, active_speaker: Option<u64>) -> bool {
+        if let Some(target) = speaker {
+            if let Some((generation, level)) = &mut self.speaker
+                && *generation == target && active_speaker == Some(target)
+            {
+                *level = value;
+                return true;
+            }
+        } else {
+            self.app = Self::convert(value, logarithmic, self.logarithmic);
+        }
+        false
+    }
+
+    fn set_curve(&mut self, on: bool) {
+        self.app = Self::convert(self.app, self.logarithmic, on);
+        self.logarithmic = on;
+    }
+
+    fn convert(value: f32, from: bool, to: bool) -> f32 {
+        match (from, to) {
+            (true, false) => value.powi(3),
+            (false, true) => value.cbrt(),
+            _ => value,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AudioHandle {
     tx: Sender<AudioCmd>,
@@ -762,12 +788,12 @@ impl AudioHandle {
     }
 
     pub fn volume(&self) -> f32 {
-        f32::from_bits(self.status.volume.load(Ordering::Relaxed))
+        self.status.volume.lock().unwrap().level()
     }
 
     /// The app's own volume, to save: not a speaker's, while one's is on the slider.
     pub fn own_volume(&self) -> f32 {
-        self.status.kept().unwrap_or_else(|| self.volume())
+        self.status.volume.lock().unwrap().app
     }
 
     pub fn set_normalize(&self, level: Normalize) {
@@ -784,15 +810,7 @@ impl AudioHandle {
 
     /// Switches the slider's curve, moving it so the music stays as loud as it was.
     pub fn set_log_volume(&self, on: bool) {
-        if self.status.log_volume.swap(on, Ordering::Relaxed) != on {
-            // The app's own level; a speaker's, on the slider meanwhile, isn't on this curve.
-            let moved = |v: f32| if on { v.cbrt() } else { v.powi(3) };
-            match self.status.kept() {
-                Some(v) => self.status.keep(Some(moved(v))),
-                None => self.status.volume.store(moved(self.volume()).to_bits(), Ordering::Relaxed),
-            }
-        }
-        self.send(AudioCmd::Refresh);
+        self.send(AudioCmd::LogVolume(on));
     }
 
     pub fn set_crossfade(&self, secs: u32) {
@@ -843,8 +861,8 @@ impl AudioHandle {
     }
 
     pub fn set_volume(&self, v: f32) {
-        self.status.volume.store(v.to_bits(), Ordering::Relaxed);
-        self.send(AudioCmd::Volume(v));
+        let slider = self.status.volume.lock().unwrap();
+        self.send(AudioCmd::Volume { value: v, speaker: slider.speaker.map(|(generation, _)| generation), logarithmic: slider.logarithmic });
     }
 }
 
@@ -1036,8 +1054,10 @@ const HANDOFF_WAIT: Duration = Duration::from_secs(3);
 
 /// The players' share of the volume: the slider's, or nothing (full) while an AirPlay
 /// speaker plays, the slider then setting the speaker's own volume, which it changes at once.
-fn bar_gain(status: &AudioStatus, output: &Output, v: f32) -> f32 {
-    if output.airplay.is_some() { 1.0 } else { slider_gain(status, v) }
+fn bar_gain(status: &AudioStatus, output: &Output) -> f32 {
+    if output.airplay.is_some() { return 1.0; }
+    let slider = status.volume.lock().unwrap();
+    if slider.logarithmic { slider.app.powi(3) } else { slider.app }
 }
 
 /// Automix counts its mix in bars of four beats: eight bars normally, sixteen on a song
@@ -1066,13 +1086,6 @@ fn mix_ms(status: &AudioStatus, length: Option<Duration>) -> u32 {
     let ms = ms.clamp(AUTOMIX_MIN_MS, AUTOMIX_MAX_MS);
     // A short song saves room for its own mix: a third of it at most.
     length.map_or(ms, |d| ms.min((d.as_millis() as u32 / 3).max(QUICK_FADE_MS)))
-}
-
-/// Gain for a volume slider position. Ears hear amplitude roughly logarithmically,
-/// so on a linear slider nearly all the change is in its bottom few pixels; the cubic
-/// curve (PulseAudio's) spreads it out: half way is -18 dB.
-fn slider_gain(status: &AudioStatus, v: f32) -> f32 {
-    if status.log_volume.load(Ordering::Relaxed) { v.powi(3) } else { v }
 }
 
 /// The level volume normalization brings songs to.
@@ -1535,14 +1548,13 @@ const DEVICE_CHECK: Duration = Duration::from_secs(1);
 pub fn spawn(volume: f32, log_volume: bool, device: Option<String>, events: Sender<AudioEvent>, wake: impl Fn() + Send + 'static) -> AudioHandle {
     let (tx, rx) = unbounded();
     let status = Arc::new(AudioStatus::default());
-    status.volume.store(volume.to_bits(), Ordering::Relaxed);
-    status.log_volume.store(log_volume, Ordering::Relaxed);
+    *status.volume.lock().unwrap() = VolumeSlider { app: volume, speaker: None, logarithmic: log_volume };
     let st = status.clone();
     std::thread::Builder::new()
         .name("audio".into())
         .spawn({
             let tx = tx.clone();
-            move || run(rx, tx, st, volume, device, events, wake)
+            move || run(rx, tx, st, device, events, wake)
         })
         .expect("spawn audio thread");
     AudioHandle { tx, status }
@@ -1552,7 +1564,6 @@ fn run(
     rx: Receiver<AudioCmd>,
     tx: Sender<AudioCmd>,
     status: Arc<AudioStatus>,
-    volume: f32,
     device: Option<String>,
     events: Sender<AudioEvent>,
     wake: impl Fn(),
@@ -1565,7 +1576,7 @@ fn run(
         wake();
     }
     let mut player = Player::connect_new(&output.mixer);
-    player.set_volume(slider_gain(&status, volume));
+    player.set_volume(bar_gain(&status, &output));
     // The playing source's fade-out and normalization controls (see `Meter`).
     let mut fade_out = Arc::new(AtomicU32::new(0));
     let mut norm = Arc::new(AtomicU32::new(1f32.to_bits()));
@@ -1623,12 +1634,15 @@ fn run(
     let mut quiet_from: Option<Duration> = None;
     // Where to carry on from after a pause dropped an AirPlay speaker's buffer.
     let mut rewind: Option<Duration> = None;
+    let mut recovering_rewind = false;
+    // Resume may wait for a decoder while the old one stays paused.
+    let mut resume_after_seek = false;
     // Paused by an AirPlay 2 speaker pausing itself, which holds what it was sent.
     let mut held = false;
     // Last heard on the old timeline. A successful paused seek supersedes it.
     let mut held_position = None;
     // Whether the volume was the speaker's, last time round: it changes hands with the output.
-    let mut on_speaker = false;
+    let mut slider_speaker = None;
     'commands: loop {
         // Poll while playing so the position stays fresh and the end is noticed; idle otherwise.
         let timeout = if (current != 0 || !fading.is_empty()) && !player.is_paused() { Duration::from_millis(100) } else { Duration::from_secs(3600) };
@@ -1659,6 +1673,7 @@ fn run(
                     output.airplay.as_ref().inspect(|a| a.resume());
                 }
                 rewind = None;
+                resume_after_seek = false;
                 held_position = None;
                 if status.hushed.swap(false, Ordering::Relaxed) {
                     fading.clear();
@@ -1666,7 +1681,7 @@ fn run(
                 let gain = norm_gain(&status, Some(&s));
                 show_norm(&status, Some(&s));
                 log::info!("audio: loudness {:?} dB, normalization gain {gain:.3}", s.loudness_db);
-                player.set_volume(bar_gain(&status, &output, f32::from_bits(status.volume.load(Ordering::Relaxed))));
+                player.set_volume(bar_gain(&status, &output));
                 // Fade in only over a song still playing, both over the same length.
                 fading.retain(|f| {
                     if f.player.empty() {
@@ -1800,7 +1815,8 @@ fn run(
                 }
                 log::debug!("audio: seek to {at:?} via new decoder (seekable: {s})");
                 seekable = s;
-                let paused = player.is_paused();
+                let resume = std::mem::take(&mut resume_after_seek) && !status.hushed.load(Ordering::Relaxed);
+                let paused = player.is_paused() && !resume;
                 // The worker stays held through the decoder switch, then drops its old buffer.
                 fading.clear();
                 // Silence before the seek isn't silence after it (a hidden track's start).
@@ -1822,13 +1838,6 @@ fn run(
                 status.set_position(at.as_millis() as u64);
                 status.seek_revision.fetch_add(1, Ordering::Release);
                 wake();
-            }
-            Ok(AudioCmd::SeekFailed { generation, seek, event }) => {
-                if generation == current && seek == seek_seq {
-                    output.seek_hold(false);
-                    let _ = events.send(event);
-                    wake();
-                }
             }
             Ok(AudioCmd::Upgrade { generation, decoder, shared: s, at, seekable: s_seekable }) => {
                 if generation != current || generation != status.wanted_gen.load(Ordering::Relaxed) {
@@ -1863,7 +1872,7 @@ fn run(
                 let gain = norm_gain(&status, Some(&s));
                 show_norm(&status, Some(&s));
                 log::info!("audio: hi-res loudness {:?} dB, normalization gain {gain:.3}", s.loudness_db);
-                player.set_volume(bar_gain(&status, &output, f32::from_bits(status.volume.load(Ordering::Relaxed))));
+                player.set_volume(bar_gain(&status, &output));
                 norm = Arc::new(AtomicU32::new(gain.to_bits()));
                 fade_out = Arc::new(AtomicU32::new(0));
                 let fade_in = if !paused { QUICK_FADE_MS } else { 0 };
@@ -1958,6 +1967,7 @@ fn run(
                     output.flush();
                 }
                 rewind = None;
+                resume_after_seek = false;
                 held_position = None;
                 output.seek_hold(false);
                 if matches!(cmd, AudioCmd::Handoff) {
@@ -1990,7 +2000,7 @@ fn run(
                 status.playing.store(false, Ordering::Relaxed);
                 status.set_position(0);
             }
-            Ok(cmd @ (AudioCmd::Resume | AudioCmd::Seek(_) | AudioCmd::SeekLive { .. })) => 'seek: {
+            Ok(cmd @ (AudioCmd::Resume | AudioCmd::Seek(_) | AudioCmd::SeekLive { .. } | AudioCmd::SeekFailed { .. })) => 'seek: {
                 let (pos, live) = match cmd {
                     AudioCmd::Resume => {
                         log::debug!("audio: resume (generation {current})");
@@ -2005,23 +2015,62 @@ fn run(
                         if std::mem::take(&mut held) {
                             if output.generation == output_generation {
                                 output.airplay.as_ref().inspect(|a| a.resume());
-                            } else if !output.seeking {
+                            } else if held_position.is_some() {
                                 rewind = held_position;
                             }
                         }
                         held_position = None;
                         status.hushed.store(false, Ordering::Relaxed);
                         pause_at = None;
-                        player.play();
-                        fading.iter().for_each(|f| f.player.play());
                         status.playing.store(true, Ordering::Relaxed);
                         wake();
-                        // Apply this to the current song before processing another command.
-                        let Some(pos) = rewind.take().filter(|_| !output.seeking) else { break 'seek };
+                        let Some(pos) = rewind else {
+                            player.play();
+                            fading.iter().for_each(|f| f.player.play());
+                            break 'seek;
+                        };
+                        // Keep the last-heard point until a decoder actually lands.
+                        player.pause();
+                        fading.iter().for_each(|f| f.player.pause());
+                        resume_after_seek = true;
+                        if output.seeking {
+                            break 'seek;
+                        }
+                        recovering_rewind = true;
                         (pos, None)
                     }
-                    AudioCmd::SeekLive { pos, at } => (pos + at.elapsed(), Some((pos, at))),
-                    AudioCmd::Seek(pos) => (pos, None),
+                    AudioCmd::SeekLive { pos, at } => {
+                        recovering_rewind = false;
+                        (pos + at.elapsed(), Some((pos, at)))
+                    }
+                    AudioCmd::Seek(pos) => {
+                        recovering_rewind = false;
+                        (pos, None)
+                    }
+                    AudioCmd::SeekFailed { generation, seek, mut event } => {
+                        if generation != current || seek != seek_seq {
+                            continue 'commands;
+                        }
+                        if let (Some(pos), AudioEvent::Interrupted { at, .. }) = (rewind, &mut event) {
+                            *at = pos;
+                        }
+                        let interrupted = matches!(event, AudioEvent::Interrupted { .. });
+                        let _ = events.send(event);
+                        wake();
+                        if !interrupted && !recovering_rewind && resume_after_seek
+                            && !status.hushed.load(Ordering::Relaxed) && let Some(pos) = rewind
+                        {
+                            recovering_rewind = true;
+                            (pos, None)
+                        } else {
+                            output.seek_hold(false);
+                            if std::mem::take(&mut resume_after_seek) && !status.hushed.load(Ordering::Relaxed) {
+                                player.play();
+                                fading.iter().for_each(|f| f.player.play());
+                            }
+                            break 'seek;
+                        }
+                    }
                     _ => unreachable!(),
                 };
                 seek_seq += 1;
@@ -2036,15 +2085,19 @@ fn run(
                     f.out.store(QUICK_FADE_MS, Ordering::Relaxed);
                 }
                 // A seekable decoder already indexed the (fully downloaded) file. Without a
-                // device to take the seek, a new decoder (below) instead. Likewise for a
+                // local device to take the seek, a new decoder (below) instead. Likewise for a
                 // podcast feed's file not all in memory: its seek reads at the new spot,
                 // which would wait on the download inside the device's callback. A windowed
                 // file's seek reads may hit blocks already dropped behind the reader, which
-                // waits the same way: those rebuild off-thread too.
+                // waits the same way. A speaker can stop pulling while doing network I/O.
+                // Those seeks rebuild off-thread too.
                 let in_place = seekable && shared.as_ref().is_none_or(|s| (!s.feed && !s.windowed()) || s.is_complete());
-                if in_place && output.pulled() && !held && !output.seeking && player.try_seek(pos).is_ok() {
+                if in_place && output.sink.is_some() && !output.seeking && player.try_seek(pos).is_ok() {
                     rewind = None;
-                    output.flush();
+                    if std::mem::take(&mut resume_after_seek) && !status.hushed.load(Ordering::Relaxed) {
+                        player.play();
+                        fading.iter().for_each(|f| f.player.play());
+                    }
                     log::debug!("audio: seek to {pos:?} in place");
                     status.set_position(pos.as_millis() as u64);
                     status.seek_revision.fetch_add(1, Ordering::Release);
@@ -2144,12 +2197,19 @@ fn run(
                     wake();
                 }
             }
-            Ok(cmd @ (AudioCmd::Volume(_) | AudioCmd::Refresh)) => {
-                let v = f32::from_bits(status.volume.load(Ordering::Relaxed));
-                if let (AudioCmd::Volume(v), Some(a)) = (cmd, &output.airplay) {
-                    a.set_volume(v);
+            Ok(cmd @ (AudioCmd::Volume { .. } | AudioCmd::LogVolume(_) | AudioCmd::Refresh)) => {
+                match cmd {
+                    AudioCmd::LogVolume(on) => status.volume.lock().unwrap().set_curve(on),
+                    AudioCmd::Volume { value, speaker, logarithmic } => {
+                        let active = output.airplay.as_ref().map(|_| output.generation);
+                        if status.volume.lock().unwrap().edit(value, speaker, logarithmic, active) {
+                            output.airplay.as_ref().inspect(|a| a.set_volume(value));
+                        }
+                    }
+                    _ => {}
                 }
-                let v = bar_gain(&status, &output, v);
+                let v = bar_gain(&status, &output);
+                wake();
                 player.set_volume(v);
                 norm.store(norm_gain(&status, shared.as_deref()).to_bits(), Ordering::Relaxed);
                 // The level may be what changed.
@@ -2221,19 +2281,15 @@ fn run(
         }
         // The volume's the speaker's while one plays, and the players' otherwise. The slider
         // shows the speaker's own level meanwhile, the app's kept aside, and back after.
-        if output.airplay.is_some() != on_speaker {
-            on_speaker = !on_speaker;
-            if on_speaker {
-                let app_level = f32::from_bits(status.volume.load(Ordering::Relaxed));
-                status.keep(Some(app_level));
-                let initial = output.speaker_level.take().unwrap_or(app_level);
-                status.volume.store(initial.to_bits(), Ordering::Relaxed);
-            } else if let Some(kept) = status.kept() {
-                status.volume.store(kept.to_bits(), Ordering::Relaxed);
-                status.keep(None);
+        let active = output.airplay.as_ref().map(|_| output.generation);
+        if active != slider_speaker {
+            slider_speaker = active;
+            {
+                let mut slider = status.volume.lock().unwrap();
+                slider.speaker = active.map(|generation| (generation, output.speaker_level.take().unwrap_or(slider.app)));
             }
             // Normalization is each song's `Meter`'s, not the players'.
-            let v = bar_gain(&status, &output, f32::from_bits(status.volume.load(Ordering::Relaxed)));
+            let v = bar_gain(&status, &output);
             player.set_volume(v);
             for f in &fading {
                 f.player.set_volume(v);
@@ -2268,7 +2324,7 @@ fn run(
         }
         if current != 0 {
             let pos = song_pos(&song_ms);
-            let reported = if player.is_paused() { rewind.unwrap_or(pos) } else { pos };
+            let reported = if player.is_paused() { held_position.or(rewind).unwrap_or(pos) } else { pos };
             status.set_position(reported.as_millis() as u64);
             // Start the next song early, to crossfade into it. Not for songs barely
             // longer than the fade, nor while a pause fades out (it'd start the next one
@@ -2917,36 +2973,42 @@ mod tests {
     }
 
     #[test]
-    fn the_apps_volume_is_kept_while_a_speakers_is_on_the_slider() {
-        let (tx, _rx) = crossbeam_channel::unbounded();
+    fn a_delayed_volume_edit_follows_the_slider_owner_it_was_sent_for() {
+        let (tx, rx) = unbounded();
         let audio = AudioHandle { tx, status: Arc::new(AudioStatus::default()) };
         audio.set_volume(0.125);
-        assert_eq!(audio.own_volume(), 0.125);
-        // A speaker at 0.9 takes the slider.
-        audio.status.keep(Some(audio.volume()));
-        audio.set_volume(0.9);
-        assert_eq!(audio.own_volume(), 0.125);
-        // The curve changes the app's level, not the speaker's.
-        audio.set_log_volume(true);
-        assert!((audio.own_volume() - 0.5).abs() < 1e-6);
-        assert_eq!(audio.volume(), 0.9);
-        // Muted is a level too.
-        audio.status.keep(Some(0.0));
-        assert_eq!(audio.own_volume(), 0.0);
+        audio.status.volume.lock().unwrap().speaker = Some((1, 0.9));
+        let AudioCmd::Volume { value, speaker, logarithmic } = rx.try_recv().unwrap() else { panic!("expected volume edit") };
+        {
+            let mut slider = audio.status.volume.lock().unwrap();
+            assert!(!slider.edit(value, speaker, logarithmic, Some(1)));
+            assert_eq!(slider.app, 0.125);
+            assert_eq!(slider.level(), 0.9);
+        }
+        audio.set_volume(0.75);
+        audio.status.volume.lock().unwrap().speaker = Some((2, 0.4));
+        let AudioCmd::Volume { value, speaker, logarithmic } = rx.try_recv().unwrap() else { panic!("expected volume edit") };
+        let mut slider = audio.status.volume.lock().unwrap();
+        assert!(!slider.edit(value, speaker, logarithmic, Some(2)));
+        assert_eq!(slider.level(), 0.4);
+        assert!(slider.edit(0.6, Some(2), false, Some(2)));
+        assert_eq!(slider.level(), 0.6);
     }
 
     #[test]
-    fn log_volume_keeps_loudness_when_switched() {
-        let (tx, _rx) = crossbeam_channel::unbounded();
-        let audio = AudioHandle { tx, status: Arc::new(AudioStatus::default()) };
-        audio.set_volume(0.125);
-        audio.set_log_volume(true);
-        assert!((audio.volume() - 0.5).abs() < 1e-6);
-        assert!((slider_gain(&audio.status, audio.volume()) - 0.125).abs() < 1e-6);
-        audio.set_log_volume(true);
-        assert!((audio.volume() - 0.5).abs() < 1e-6);
-        audio.set_log_volume(false);
-        assert!((audio.volume() - 0.125).abs() < 1e-6);
+    fn log_volume_keeps_local_loudness_without_touching_the_speaker() {
+        let mut slider = VolumeSlider { app: 0.125, speaker: Some((1, 0.9)), logarithmic: false };
+        slider.set_curve(true);
+        assert!((slider.app - 0.5).abs() < 1e-6);
+        assert_eq!(slider.level(), 0.9);
+        slider.speaker = None;
+        assert!((slider.level().powi(3) - 0.125).abs() < 1e-6);
+        slider.set_curve(true);
+        assert!((slider.level() - 0.5).abs() < 1e-6);
+        slider.set_curve(false);
+        assert!((slider.level() - 0.125).abs() < 1e-6);
+        slider.edit(0.0, None, true, None);
+        assert_eq!(slider.level(), 0.0);
     }
 
     #[test]
