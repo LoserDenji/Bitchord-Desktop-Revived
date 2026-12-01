@@ -12,6 +12,7 @@ use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::mixer::{Mixer, MixerSource};
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
 
+use crate::airplay;
 use crate::stream::{self, Shared};
 
 pub use crate::stream::TrackDecoder;
@@ -38,6 +39,8 @@ pub enum AudioCmd {
     GaplessStarted(u64),
     /// A decoder positioned at `at`, replacing the current one; only the latest seek's lands.
     Replace { generation: u64, seek: u64, decoder: TrackDecoder, at: Duration, seekable: bool },
+    /// A seek failed before replacing the decoder; release the held output.
+    SeekFailed { generation: u64, seek: u64, event: AudioEvent },
     /// Seamlessly upgrade the current stream to hi-res in place: same generation, same
     /// song, a better copy of it. Sent by the backend once an addon answers after
     /// playback already started from YouTube.
@@ -54,10 +57,11 @@ pub enum AudioCmd {
     /// Seek to where `pos` will have moved on to by the time the seek lands (`pos` was
     /// current at `at`): following someone else's playback (listen together).
     SeekLive { pos: Duration, at: std::time::Instant },
-    Volume(f32),
+    Volume { value: f32, speaker: Option<u64>, logarithmic: bool },
+    LogVolume(bool),
     /// The output device failed (unplugged, headphones disconnected): sent by the
     /// device's error callback so the audio thread reopens one.
-    DeviceLost,
+    DeviceLost(u64),
     /// Play through this device (cpal's id) whenever it's connected; None follows the
     /// system default.
     SetDevice(Option<String>),
@@ -65,6 +69,13 @@ pub enum AudioCmd {
     /// in the UI, which may not draw a frame while the window is in the tray.
     SleepAt(Option<Instant>),
     SleepExpired(u64),
+    /// A setting the players' gain depends on changed (normalization, the slider's curve),
+    /// or something's just to be looked at again (the pause fade): sets it afresh, leaving
+    /// a speaker's own volume alone.
+    Refresh,
+    /// An AirPlay speaker's handshake attempt is done, on a thread of its own
+    /// so the engine stays responsive meanwhile.
+    AirPlay { attempt: u64, name: String, session: anyhow::Result<Box<airplay::Session>> },
 }
 
 pub enum AudioEvent {
@@ -104,8 +115,8 @@ pub struct AudioStatus {
     started_gen: AtomicU64,
     /// The length its stream gave, 0 when it gave none (`duration_ms` then keeps the UI's).
     stream_ms: AtomicU64,
-    /// f32 bits
-    volume: AtomicU32,
+    /// The level and owner must change together when the slider switches outputs.
+    volume: std::sync::Mutex<VolumeSlider>,
     /// The `Normalize` level songs are brought to.
     normalize: AtomicU8,
     /// The limiter's on, for songs normalization turns up.
@@ -116,8 +127,6 @@ pub struct AudioStatus {
     /// Current normalization gain being applied by the active `Meter` (f32 bits; 0 = unset),
     /// so a gapless next track glides smoothly from the previous song's gain instead of stepping.
     active_norm: AtomicU32,
-    /// The volume slider follows loudness (cubic) rather than amplitude.
-    log_volume: AtomicBool,
     /// Smoothed output loudness 0..1 (f32 bits), for audio-reactive visuals.
     level: AtomicU32,
     /// How far the output device runs behind the position (its buffer), in ms.
@@ -727,6 +736,46 @@ impl<S: rodio::Source> rodio::Source for Meter<S> {
     }
 }
 
+#[derive(Default)]
+struct VolumeSlider {
+    app: f32,
+    speaker: Option<(u64, f32)>,
+    logarithmic: bool,
+}
+
+impl VolumeSlider {
+    fn level(&self) -> f32 {
+        self.speaker.map_or(self.app, |(_, level)| level)
+    }
+
+    fn edit(&mut self, value: f32, speaker: Option<u64>, logarithmic: bool, active_speaker: Option<u64>) -> bool {
+        if let Some(target) = speaker {
+            if let Some((generation, level)) = &mut self.speaker
+                && *generation == target && active_speaker == Some(target)
+            {
+                *level = value;
+                return true;
+            }
+        } else {
+            self.app = Self::convert(value, logarithmic, self.logarithmic);
+        }
+        false
+    }
+
+    fn set_curve(&mut self, on: bool) {
+        self.app = Self::convert(self.app, self.logarithmic, on);
+        self.logarithmic = on;
+    }
+
+    fn convert(value: f32, from: bool, to: bool) -> f32 {
+        match (from, to) {
+            (true, false) => value.powi(3),
+            (false, true) => value.cbrt(),
+            _ => value,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AudioHandle {
     tx: Sender<AudioCmd>,
@@ -739,13 +788,18 @@ impl AudioHandle {
     }
 
     pub fn volume(&self) -> f32 {
-        f32::from_bits(self.status.volume.load(Ordering::Relaxed))
+        self.status.volume.lock().unwrap().level()
+    }
+
+    /// The app's own volume, to save: not a speaker's, while one's is on the slider.
+    pub fn own_volume(&self) -> f32 {
+        self.status.volume.lock().unwrap().app
     }
 
     pub fn set_normalize(&self, level: Normalize) {
         self.status.normalize.store(level as u8, Ordering::Relaxed);
         self.status.limit.store(level != Normalize::Off, Ordering::Relaxed);
-        self.send(AudioCmd::Volume(self.volume()));
+        self.send(AudioCmd::Refresh);
     }
 
     /// How far normalization turns the playing song up (positive) or down, in dB; None
@@ -756,11 +810,7 @@ impl AudioHandle {
 
     /// Switches the slider's curve, moving it so the music stays as loud as it was.
     pub fn set_log_volume(&self, on: bool) {
-        if self.status.log_volume.swap(on, Ordering::Relaxed) != on {
-            let v = self.volume();
-            self.status.volume.store(if on { v.cbrt() } else { v.powi(3) }.to_bits(), Ordering::Relaxed);
-        }
-        self.send(AudioCmd::Volume(self.volume()));
+        self.send(AudioCmd::LogVolume(on));
     }
 
     pub fn set_crossfade(&self, secs: u32) {
@@ -782,7 +832,7 @@ impl AudioHandle {
     pub fn set_pause_fade(&self, on: bool) {
         self.status.instant_pause.store(!on, Ordering::Relaxed);
         // Wakes the audio thread: a pause fading out now finishes quickly.
-        self.send(AudioCmd::Volume(self.volume()));
+        self.send(AudioCmd::Refresh);
     }
 
     pub fn set_skip_silence(&self, on: bool) {
@@ -811,8 +861,8 @@ impl AudioHandle {
     }
 
     pub fn set_volume(&self, v: f32) {
-        self.status.volume.store(v.to_bits(), Ordering::Relaxed);
-        self.send(AudioCmd::Volume(v));
+        let slider = self.status.volume.lock().unwrap();
+        self.send(AudioCmd::Volume { value: v, speaker: slider.speaker.map(|(generation, _)| generation), logarithmic: slider.logarithmic });
     }
 }
 
@@ -828,7 +878,7 @@ struct SeekJob {
 
 /// Build a decoder for `j` (it may wait for the download) and hand it to the audio thread.
 /// `pending`: the seek asked for since, if any.
-fn build_seek(mut j: SeekJob, pending: &std::sync::Mutex<Option<SeekJob>>, tx: &Sender<AudioCmd>, events: &Sender<AudioEvent>) {
+fn build_seek(mut j: SeekJob, pending: &std::sync::Mutex<Option<SeekJob>>, tx: &Sender<AudioCmd>) {
     let seekable = !j.pos.is_zero();
     let decoder = stream::decoder(j.shared.clone(), seekable);
     // That may have waited a long time (the download, the index). A seek in the same song
@@ -853,14 +903,13 @@ fn build_seek(mut j: SeekJob, pending: &std::sync::Mutex<Option<SeekJob>>, tx: &
         Ok((decoder, pos)) => {
             let _ = tx.send(AudioCmd::Replace { generation, seek, decoder, at: pos, seekable });
         }
-        Err(e) => match shared.failure() {
-            Some(failure) => {
-                let _ = events.send(AudioEvent::Interrupted { generation, at: pos, failure });
-            }
-            None => {
-                let _ = events.send(AudioEvent::Error(format!("Seek failed: {e}")));
-            }
-        },
+        Err(e) => {
+            let event = match shared.failure() {
+                Some(failure) => AudioEvent::Interrupted { generation, at: pos, failure },
+                None => AudioEvent::Error(format!("Seek failed: {e}")),
+            };
+            let _ = tx.send(AudioCmd::SeekFailed { generation, seek, event });
+        }
     }
 }
 
@@ -1003,6 +1052,24 @@ fn pause_due(pause_at: Option<Instant>, instant: bool, now: Instant) -> Option<I
 /// fades out anyway.
 const HANDOFF_WAIT: Duration = Duration::from_secs(3);
 
+/// The players' share of the volume: the slider's, or nothing (full) while an AirPlay
+/// speaker plays, the slider then setting the speaker's own volume, which it changes at once.
+fn bar_gain(status: &AudioStatus, output: &Output) -> f32 {
+    if output.airplay.is_some() { return 1.0; }
+    let slider = status.volume.lock().unwrap();
+    if slider.logarithmic { slider.app.powi(3) } else { slider.app }
+}
+
+/// A resume can open another output before the loop's usual slider handoff runs.
+fn resume_players(output: &mut Output, status: &AudioStatus, player: &Player, fading: &[Fading]) {
+    output.sync_slider(status);
+    let gain = bar_gain(status, output);
+    for p in std::iter::once(player).chain(fading.iter().map(|f| &f.player)) {
+        p.set_volume(gain);
+        p.play();
+    }
+}
+
 /// Automix counts its mix in bars of four beats: eight bars normally, sixteen on a song
 /// long enough to hold them, and never more than 32 — nor longer than this, or than a
 /// third of the song.
@@ -1029,13 +1096,6 @@ fn mix_ms(status: &AudioStatus, length: Option<Duration>) -> u32 {
     let ms = ms.clamp(AUTOMIX_MIN_MS, AUTOMIX_MAX_MS);
     // A short song saves room for its own mix: a third of it at most.
     length.map_or(ms, |d| ms.min((d.as_millis() as u32 / 3).max(QUICK_FADE_MS)))
-}
-
-/// Gain for a volume slider position. Ears hear amplitude roughly logarithmically,
-/// so on a linear slider nearly all the change is in its bottom few pixels; the cubic
-/// curve (PulseAudio's) spreads it out: half way is -18 dB.
-fn slider_gain(status: &AudioStatus, v: f32) -> f32 {
-    if status.log_volume.load(Ordering::Relaxed) { v.powi(3) } else { v }
 }
 
 /// The level volume normalization brings songs to.
@@ -1117,12 +1177,29 @@ struct Output {
     /// Our mixer's output while no device has it; the device's `Bridge` holds it.
     slot: Arc<std::sync::Mutex<Option<MixerSource>>>,
     sink: Option<MixerDeviceSink>,
-    /// The device in use (cpal's id), to notice the default changing.
+    /// The AirPlay speaker playing, in place of `sink`.
+    airplay: Option<airplay::Stream>,
+    /// The AirPlay speaker being connected to (its id): nothing takes the mixer's samples
+    /// meanwhile, so the music waits for it.
+    connecting: Option<(String, u64)>,
+    attempt: u64,
+    /// A decoder is being built; no speaker should take samples until it lands.
+    seeking: bool,
+    /// Whether to try the picked AirPlay speaker. Off once it failed or hung up, so the
+    /// check for a new device doesn't keep taking it back (from another device playing on
+    /// it); on again when the music's asked for.
+    airplay_retry: bool,
+    /// What went wrong with the AirPlay speaker, for the UI to show.
+    notice: Option<String>,
+    /// The level the speaker playing said it was at, for the slider to take on.
+    speaker_level: Option<f32>,
+    /// The device in use (cpal's id, or the AirPlay speaker's), to notice the default changing.
     device: Option<String>,
     /// The device the user picked; the default stands in while it's not connected.
     preferred: Option<String>,
     /// Set by the device's error callback.
     lost: Arc<AtomicBool>,
+    generation: u64,
     checked: Instant,
 }
 
@@ -1137,26 +1214,187 @@ impl Output {
         let rate = config.as_ref().and_then(|c| std::num::NonZero::new(c.sample_rate())).unwrap_or(std::num::NonZero::new(48_000).unwrap());
         let (mixer, source) = rodio::mixer::mixer(channels, rate);
         let lost = Arc::new(AtomicBool::new(false));
-        (Self { mixer, slot: Arc::new(std::sync::Mutex::new(Some(source))), sink: None, device: None, preferred, lost, checked: Instant::now() }, found)
+        if preferred.as_deref().is_some_and(|p| p.starts_with(airplay::PREFIX)) {
+            airplay::discover();
+        }
+        let output = Self {
+            mixer,
+            slot: Arc::new(std::sync::Mutex::new(Some(source))),
+            sink: None,
+            airplay: None,
+            connecting: None,
+            attempt: 0,
+            seeking: false,
+            airplay_retry: true,
+            notice: None,
+            speaker_level: None,
+            device: None,
+            preferred,
+            lost,
+            generation: 0,
+            checked: Instant::now(),
+        };
+        (output, found)
+    }
+
+    /// Whether a device (or speaker) has the mixer, or a speaker's about to.
+    fn is_open(&self) -> bool {
+        self.pulled() || self.connecting.is_some()
+    }
+
+    /// Whether something's taking the mixer's samples, so what's done to a player happens.
+    fn pulled(&self) -> bool {
+        self.sink.is_some() || self.airplay.is_some()
+    }
+
+    /// Lets go of the device or speaker. A handshake still going is forgotten: its session
+    /// is dropped when it comes.
+    fn close(&mut self) {
+        self.sink = None;
+        self.airplay = None;
+        self.connecting = None;
+        self.retire_reporter();
+    }
+
+    /// Whether the speaker in use pauses itself (AirPlay 2's): see `airplay::Stream::pauses`.
+    fn pauses(&self) -> bool {
+        self.airplay.as_ref().is_some_and(airplay::Stream::pauses)
+    }
+
+    /// Drops what the speaker has buffered, so a pause, seek or new song is heard now
+    /// rather than `airplay::LATENCY` later. A sound card's buffer is too short to matter.
+    fn flush(&self) {
+        if let Some(a) = &self.airplay {
+            a.flush();
+        }
+    }
+
+    fn seek_hold(&mut self, hold: bool) {
+        if self.seeking != hold {
+            self.seeking = hold;
+            if let Some(a) = &self.airplay {
+                a.seek_hold(hold);
+            }
+        }
+    }
+
+    /// The picked AirPlay speaker, if it's on the network and worth trying.
+    fn airplay_target(&self) -> Option<airplay::Speaker> {
+        self.preferred.as_deref().filter(|p| self.airplay_retry && p.starts_with(airplay::PREFIX)).and_then(airplay::find)
+    }
+
+    /// Our mixer's output, back from the device that had it. A stream that failed on its
+    /// own hands it back as its thread exits, which can be just after it reported the error.
+    fn take_source(&self) -> Option<MixerSource> {
+        let waited = Instant::now();
+        loop {
+            if let Some(source) = self.slot.lock().unwrap().take() {
+                return Some(source);
+            }
+            if waited.elapsed() > Duration::from_secs(1) {
+                log::warn!("audio: mixer still held by the old device");
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn retire_reporter(&mut self) {
+        self.generation += 1;
+        self.lost = Arc::new(AtomicBool::new(false));
+    }
+
+    /// Sends `DeviceLost` once, when the device (or speaker) in use goes.
+    fn reporter(&self, tx: Sender<AudioCmd>) -> impl Fn() + Clone + Send + 'static {
+        let lost = self.lost.clone();
+        let generation = self.generation;
+        move || {
+            if !lost.swap(true, Ordering::Relaxed) {
+                let _ = tx.send(AudioCmd::DeviceLost(generation));
+            }
+        }
+    }
+
+    /// The speaker's handshake came back (`AudioCmd::AirPlay`): plays through it, or says
+    /// why not (in `notice`) and returns false, for the sound card to stand in.
+    fn connected(&mut self, name: &str, session: anyhow::Result<Box<airplay::Session>>, tx: Sender<AudioCmd>, status: &AudioStatus) -> bool {
+        let installed = session.and_then(|session| {
+            // The sound card that played meanwhile gives the mixer back.
+            self.sink = None;
+            self.retire_reporter();
+            let source = self.take_source().ok_or_else(|| anyhow::anyhow!("mixer still held by the old device"))?;
+            let bridge = Bridge::new(source, self.slot.clone(), status);
+            let volume = session.volume();
+            let stream = (*session).play(bridge, self.seeking, self.reporter(tx))?;
+            Ok((stream, volume))
+        });
+        match installed {
+            Ok((stream, volume)) => {
+                self.speaker_level = volume;
+                status.latency_ms.store(airplay::LATENCY.as_millis() as u32 + limiter::LOOKAHEAD_MS, Ordering::Relaxed);
+                log::info!("audio: playing on AirPlay speaker {name:?}");
+                self.airplay = Some(stream);
+                true
+            }
+            Err(e) => {
+                log::warn!("audio: AirPlay speaker {name:?}: {e:#}");
+                self.airplay_retry = false;
+                self.notice = Some(format!("Couldn't play on {name}: {}", airplay::describe(&e)));
+                false
+            }
+        }
+    }
+
+    /// The slider follows the installed speaker; the app's own level stays separate.
+    fn sync_slider(&mut self, status: &AudioStatus) -> bool {
+        let active = self.airplay.as_ref().map(|_| self.generation);
+        let mut slider = status.volume.lock().unwrap();
+        if active == slider.speaker.map(|(generation, _)| generation) {
+            return false;
+        }
+        slider.speaker = active.map(|generation| (generation, self.speaker_level.take().unwrap_or(slider.app)));
+        true
     }
 
     /// Opens the picked device, or the default one. False if there's none to open.
     fn open(&mut self, tx: Sender<AudioCmd>, status: &AudioStatus) -> bool {
-        // The old device's stream gives our mixer back when it's dropped.
-        self.sink = None;
-        self.device = None;
         self.checked = Instant::now();
+        // A speaker's handshake takes a while (seconds, for an AirPlay 2 one's clock), so
+        // it goes on elsewhere and comes back as `AudioCmd::AirPlay`. Failing, the sound
+        // card stands in, as for one unplugged.
+        if let Some(speaker) = self.airplay_target() {
+            if self.connecting.as_ref().is_some_and(|(id, _)| id == &speaker.id) {
+                return true;
+            }
+            // A sound card playing goes on till the speaker's ready (`connected`).
+            if self.airplay.take().is_some() {
+                self.retire_reporter();
+            }
+            self.device = Some(speaker.id.clone());
+            self.attempt += 1;
+            let attempt = self.attempt;
+            self.connecting = Some((speaker.id.clone(), attempt));
+            let back = tx.clone();
+            let spawned = std::thread::Builder::new().name("airplay-connect".into()).spawn(move || {
+                let session = airplay::Session::connect(&speaker).map(Box::new);
+                let _ = back.send(AudioCmd::AirPlay { attempt, name: speaker.name, session });
+            });
+            if spawned.is_ok() {
+                return true;
+            }
+            self.connecting = None;
+        }
+        // The old device's stream gives our mixer back when it's dropped.
+        self.close();
+        self.device = None;
+        let report = self.reporter(tx);
         let Some(device) = target(self.preferred.as_deref()) else {
             return false;
         };
         let id = device.id().map(|i| i.to_string()).ok();
-        let lost = self.lost.clone();
-        lost.store(false, Ordering::Relaxed);
         let on_error = move |e: rodio::cpal::StreamError| {
             log::warn!("audio: output device error: {e}");
-            if !lost.swap(true, Ordering::Relaxed) {
-                let _ = tx.send(AudioCmd::DeviceLost);
-            }
+            report();
         };
         let sink = match DeviceSinkBuilder::from_device(device).and_then(|b| b.with_error_callback(on_error).open_sink_or_fallback()) {
             Ok(s) => s,
@@ -1167,26 +1405,10 @@ impl Output {
         };
         // A stream that failed on its own hands the mixer back as its thread exits,
         // which can be just after it reported the error.
-        let waited = Instant::now();
-        let source = loop {
-            if let Some(source) = self.slot.lock().unwrap().take() {
-                break source;
-            }
-            if waited.elapsed() > Duration::from_secs(1) {
-                log::warn!("audio: mixer still held by the old device");
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
+        let Some(source) = self.take_source() else { return false };
         let mut sink = sink;
         sink.log_on_drop(false);
-        let channels = rodio::Source::channels(&source).get();
-        let rate = rodio::Source::sample_rate(&source).get();
-        // Here, after the mixer, so one equalizer covers both songs in a crossfade and
-        // a new song or a seek doesn't restart it.
-        let eq = eq::Eq::new(status.eq.clone(), rate, channels);
-        let limiter = limiter::Limiter::new(status.limit.clone(), rate, channels);
-        sink.mixer().add(Bridge { inner: Some(source), slot: self.slot.clone(), channels, n: 0, eq, limiter });
+        sink.mixer().add(Bridge::new(source, self.slot.clone(), status));
         // The position counts samples handed to the device; it plays them a buffer later
         // (rodio asks for ~50 ms), plus the shared-mode device period (~10 ms) and the
         // limiter's lookahead.
@@ -1206,7 +1428,10 @@ impl Output {
     /// default) differs from the one in use.
     fn default_changed(&mut self) -> bool {
         self.checked = Instant::now();
-        let want = target(self.preferred.as_deref()).and_then(|d| d.id().ok()).map(|i| i.to_string());
+        let want = match self.airplay_target() {
+            Some(speaker) => Some(speaker.id),
+            None => target(self.preferred.as_deref()).and_then(|d| d.id().ok()).map(|i| i.to_string()),
+        };
         want.is_some() && want != self.device
     }
 }
@@ -1289,6 +1514,18 @@ struct Bridge {
     limiter: limiter::Limiter,
 }
 
+impl Bridge {
+    fn new(source: MixerSource, slot: Arc<std::sync::Mutex<Option<MixerSource>>>, status: &AudioStatus) -> Self {
+        // Here, after the mixer, so one equalizer covers both songs in a crossfade and
+        // a new song or a seek doesn't restart it.
+        let channels = rodio::Source::channels(&source).get();
+        let rate = rodio::Source::sample_rate(&source).get();
+        let eq = eq::Eq::new(status.eq.clone(), rate, channels);
+        let limiter = limiter::Limiter::new(status.limit.clone(), rate, channels);
+        Self { inner: Some(source), slot, channels, n: 0, eq, limiter }
+    }
+}
+
 impl Iterator for Bridge {
     type Item = rodio::Sample;
     fn next(&mut self) -> Option<Self::Item> {
@@ -1332,14 +1569,13 @@ const DEVICE_CHECK: Duration = Duration::from_secs(1);
 pub fn spawn(volume: f32, log_volume: bool, device: Option<String>, events: Sender<AudioEvent>, wake: impl Fn() + Send + 'static) -> AudioHandle {
     let (tx, rx) = unbounded();
     let status = Arc::new(AudioStatus::default());
-    status.volume.store(volume.to_bits(), Ordering::Relaxed);
-    status.log_volume.store(log_volume, Ordering::Relaxed);
+    *status.volume.lock().unwrap() = VolumeSlider { app: volume, speaker: None, logarithmic: log_volume };
     let st = status.clone();
     std::thread::Builder::new()
         .name("audio".into())
         .spawn({
             let tx = tx.clone();
-            move || run(rx, tx, st, volume, device, events, wake)
+            move || run(rx, tx, st, device, events, wake)
         })
         .expect("spawn audio thread");
     AudioHandle { tx, status }
@@ -1349,7 +1585,6 @@ fn run(
     rx: Receiver<AudioCmd>,
     tx: Sender<AudioCmd>,
     status: Arc<AudioStatus>,
-    volume: f32,
     device: Option<String>,
     events: Sender<AudioEvent>,
     wake: impl Fn(),
@@ -1362,7 +1597,7 @@ fn run(
         wake();
     }
     let mut player = Player::connect_new(&output.mixer);
-    player.set_volume(slider_gain(&status, volume));
+    player.set_volume(bar_gain(&status, &output));
     // The playing source's fade-out and normalization controls (see `Meter`).
     let mut fade_out = Arc::new(AtomicU32::new(0));
     let mut norm = Arc::new(AtomicU32::new(1f32.to_bits()));
@@ -1418,10 +1653,20 @@ fn run(
     let mut sleep_revision = 0u64;
     // Where the playing song went silent, for `silent_tail`.
     let mut quiet_from: Option<Duration> = None;
-    loop {
+    // Where to carry on from after a pause dropped an AirPlay speaker's buffer.
+    let mut rewind: Option<Duration> = None;
+    let mut recovering_rewind = false;
+    // Resume may wait for a decoder while the old one stays paused.
+    let mut resume_after_seek = false;
+    // Paused by an AirPlay 2 speaker pausing itself, which holds what it was sent.
+    let mut held = false;
+    // Last heard on the old timeline. A successful paused seek supersedes it.
+    let mut held_position = None;
+    'commands: loop {
         // Poll while playing so the position stays fresh and the end is noticed; idle otherwise.
         let timeout = if (current != 0 || !fading.is_empty()) && !player.is_paused() { Duration::from_millis(100) } else { Duration::from_secs(3600) };
         let timeout = [pause_at, sleep_at].into_iter().flatten().fold(timeout, |t, at| t.min(at.saturating_duration_since(Instant::now())));
+        let output_generation = output.generation;
         match rx.recv_timeout(timeout) {
             Ok(AudioCmd::Start { generation, decoder, shared: s, at }) => {
                 if generation != status.wanted_gen.load(Ordering::Relaxed) {
@@ -1429,7 +1674,12 @@ fn run(
                     continue;
                 }
                 log::debug!("audio: start generation {generation}");
-                if (output.sink.is_none() || output.default_changed()) && !output.open(tx.clone(), &status) {
+                // Starting up again after being let go is the listener's doing, not the next
+                // song coming along: a speaker that failed gets another go.
+                if !output.is_open() {
+                    output.airplay_retry = true;
+                }
+                if (!output.is_open() || output.default_changed()) && !output.open(tx.clone(), &status) {
                     let _ = events.send(AudioEvent::Error("No audio output device".into()));
                     wake();
                 }
@@ -1438,13 +1688,19 @@ fn run(
                 // A song asked for while paused plays. What was fading out under the paused
                 // one goes, rather than come back up.
                 pause_at = None;
+                if std::mem::take(&mut held) {
+                    output.airplay.as_ref().inspect(|a| a.resume());
+                }
+                rewind = None;
+                resume_after_seek = false;
+                held_position = None;
                 if status.hushed.swap(false, Ordering::Relaxed) {
                     fading.clear();
                 }
                 let gain = norm_gain(&status, Some(&s));
                 show_norm(&status, Some(&s));
                 log::info!("audio: loudness {:?} dB, normalization gain {gain:.3}", s.loudness_db);
-                player.set_volume(slider_gain(&status, f32::from_bits(status.volume.load(Ordering::Relaxed))));
+                player.set_volume(bar_gain(&status, &output));
                 // Fade in only over a song still playing, both over the same length.
                 fading.retain(|f| {
                     if f.player.empty() {
@@ -1486,6 +1742,7 @@ fn run(
                     old.cancel();
                 }
                 current = generation;
+                output.seek_hold(false);
                 seekable = !at.is_zero();
                 ending_sent = false;
                 status.stream_ms.store(s.duration_ms, Ordering::Relaxed);
@@ -1540,6 +1797,7 @@ fn run(
                         q.shared.cancel();
                     }
                     current = 0;
+                    output.seek_hold(false);
                     continue;
                 }
                 let _ = status.staged_gen.compare_exchange(q.generation, 0, Ordering::AcqRel, Ordering::Relaxed);
@@ -1550,6 +1808,7 @@ fn run(
                     old.cancel();
                 }
                 current = q.generation;
+                output.seek_hold(false);
                 fade_out = q.fade_out;
                 song_ms = q.song_ms;
                 norm = q.norm;
@@ -1575,7 +1834,10 @@ fn run(
                 }
                 log::debug!("audio: seek to {at:?} via new decoder (seekable: {s})");
                 seekable = s;
-                let paused = player.is_paused();
+                let resume = std::mem::take(&mut resume_after_seek) && !status.hushed.load(Ordering::Relaxed);
+                let paused = player.is_paused() && !resume;
+                // The worker stays held through the decoder switch, then drops its old buffer.
+                fading.clear();
                 // Silence before the seek isn't silence after it (a hidden track's start).
                 quiet_from = None;
                 clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), true);
@@ -1585,8 +1847,12 @@ fn run(
                 song_ms = Arc::new(AtomicU64::new(0));
                 player.append(Meter::new(tempo(decoder, at, &song_ms), status.clone(), 0, fade_out.clone(), false, analysis).with_norm(norm.clone()));
                 if !paused {
-                    player.play();
+                    resume_players(&mut output, &status, &player, &fading);
                 }
+                held_position = None;
+                rewind = None;
+                output.flush();
+                output.seek_hold(false);
                 // Paused, nothing else tells the UI (and the system media controls) where it is now.
                 status.set_position(at.as_millis() as u64);
                 status.seek_revision.fetch_add(1, Ordering::Release);
@@ -1603,7 +1869,10 @@ fn run(
                     continue;
                 }
                 log::debug!("audio: upgrade generation {generation} to hi-res stream at {at:?}");
-                if (output.sink.is_none() || output.default_changed()) && !output.open(tx.clone(), &status) {
+                if !output.is_open() {
+                    output.airplay_retry = true;
+                }
+                if (!output.is_open() || output.default_changed()) && !output.open(tx.clone(), &status) {
                     let _ = events.send(AudioEvent::Error("No audio output device".into()));
                     wake();
                 }
@@ -1622,7 +1891,7 @@ fn run(
                 let gain = norm_gain(&status, Some(&s));
                 show_norm(&status, Some(&s));
                 log::info!("audio: hi-res loudness {:?} dB, normalization gain {gain:.3}", s.loudness_db);
-                player.set_volume(slider_gain(&status, f32::from_bits(status.volume.load(Ordering::Relaxed))));
+                player.set_volume(bar_gain(&status, &output));
                 norm = Arc::new(AtomicU32::new(gain.to_bits()));
                 fade_out = Arc::new(AtomicU32::new(0));
                 let fade_in = if !paused { QUICK_FADE_MS } else { 0 };
@@ -1651,6 +1920,25 @@ fn run(
                 status.set_position(at.as_millis() as u64);
             }
             Ok(AudioCmd::SleepExpired(revision)) if sleep_revision != revision => continue,
+            Ok(AudioCmd::Pause) if output.pauses() && !player.is_paused() => {
+                // It stops at once, at what it was playing, and keeps the rest; playing
+                // again picks up there. No fade: what it holds was sent before this.
+                log::debug!("audio: pause at {:?}, the speaker pausing itself", song_pos(&song_ms));
+                // As any pause: the next song chained behind for gapless doesn't start, nor
+                // is it staged again until playing resumes (`hushed`).
+                clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), false);
+                status.hushed.store(true, Ordering::Relaxed);
+                output.airplay.as_ref().inspect(|a| a.pause());
+                held = true;
+                pause_at = None;
+                player.pause();
+                fading.iter().for_each(|f| f.player.pause());
+                let heard = song_pos(&song_ms).saturating_sub(status.latency());
+                held_position = Some(heard);
+                status.set_position(heard.as_millis() as u64);
+                status.playing.store(false, Ordering::Relaxed);
+                wake();
+            }
             Ok(AudioCmd::Pause | AudioCmd::SleepExpired(_)) => {
                 log::debug!("audio: pause at {:?}", song_pos(&song_ms));
                 // Cancel any unstarted or in-flight gapless track so pausing near the end
@@ -1667,22 +1955,6 @@ fn run(
                 status.playing.store(false, Ordering::Relaxed);
                 // So the UI (and the system media controls) see it even when idle.
                 wake();
-            }
-            Ok(AudioCmd::Resume) => {
-                log::debug!("audio: resume (generation {current})");
-                if current != 0 {
-                    // Headphones may have come back (or gone) while paused.
-                    if output.sink.is_none() || output.default_changed() {
-                        output.open(tx.clone(), &status);
-                    }
-                    // Fades back in from where the pause got to (in a few ms with the fade off).
-                    status.hushed.store(false, Ordering::Relaxed);
-                    pause_at = None;
-                    player.play();
-                    fading.iter().for_each(|f| f.player.play());
-                    status.playing.store(true, Ordering::Relaxed);
-                    wake();
-                }
             }
             // One crossfade at a time: skipping again mid-fade cuts over (below) instead
             // of piling a third song on.
@@ -1702,11 +1974,21 @@ fn run(
                 let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
                 fading.push(Fading { player: old, song_ms: song_ms.clone(), shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: Some((Instant::now(), left)), natural: ending_sent });
                 current = 0;
+                output.seek_hold(false);
                 status.playing.store(false, Ordering::Relaxed);
                 status.set_position(0);
             }
             Ok(cmd @ (AudioCmd::Stop | AudioCmd::Handoff)) => {
                 clear_queued(&mut queued, &mut prepare_sent, shared.as_ref(), true);
+                // Cut short (a skip, or stop), not a song that ended: a speaker's buffer of
+                // it goes too. One that ended keeps it, the end of the song still to be heard.
+                if (current != 0 && !player.empty()) || fading.iter().any(|f| !f.player.empty()) {
+                    output.flush();
+                }
+                rewind = None;
+                resume_after_seek = false;
+                held_position = None;
+                output.seek_hold(false);
                 if matches!(cmd, AudioCmd::Handoff) {
                     // Skipping again mid-crossfade: everything playing goes, quickly enough
                     // to sound like a cut but without a click, and the next song comes in
@@ -1737,15 +2019,78 @@ fn run(
                 status.playing.store(false, Ordering::Relaxed);
                 status.set_position(0);
             }
-            Ok(cmd @ (AudioCmd::Seek(_) | AudioCmd::SeekLive { .. })) => {
+            Ok(cmd @ (AudioCmd::Resume | AudioCmd::Seek(_) | AudioCmd::SeekLive { .. } | AudioCmd::SeekFailed { .. })) => 'seek: {
                 let (pos, live) = match cmd {
-                    AudioCmd::SeekLive { pos, at } => (pos + at.elapsed(), Some((pos, at))),
-                    AudioCmd::Seek(pos) => (pos, None),
+                    AudioCmd::Resume => {
+                        log::debug!("audio: resume (generation {current})");
+                        if current == 0 {
+                            continue 'commands;
+                        }
+                        output.airplay_retry = true;
+                        // Headphones may have come back (or gone) while paused.
+                        if !output.is_open() || output.default_changed() {
+                            output.open(tx.clone(), &status);
+                        }
+                        if std::mem::take(&mut held) {
+                            if output.generation == output_generation {
+                                output.airplay.as_ref().inspect(|a| a.resume());
+                            } else if held_position.is_some() {
+                                rewind = held_position;
+                            }
+                        }
+                        held_position = None;
+                        status.hushed.store(false, Ordering::Relaxed);
+                        pause_at = None;
+                        status.playing.store(true, Ordering::Relaxed);
+                        let Some(pos) = rewind else {
+                            resume_players(&mut output, &status, &player, &fading);
+                            wake();
+                            break 'seek;
+                        };
+                        wake();
+                        // Keep the last-heard point until a decoder actually lands.
+                        player.pause();
+                        fading.iter().for_each(|f| f.player.pause());
+                        resume_after_seek = true;
+                        if output.seeking {
+                            break 'seek;
+                        }
+                        recovering_rewind = true;
+                        (pos, None)
+                    }
+                    AudioCmd::SeekLive { pos, at } => {
+                        recovering_rewind = false;
+                        (pos + at.elapsed(), Some((pos, at)))
+                    }
+                    AudioCmd::Seek(pos) => {
+                        recovering_rewind = false;
+                        (pos, None)
+                    }
+                    AudioCmd::SeekFailed { generation, seek, event } => {
+                        if generation != current || seek != seek_seq {
+                            continue 'commands;
+                        }
+                        let interrupted = matches!(event, AudioEvent::Interrupted { .. });
+                        let _ = events.send(event);
+                        wake();
+                        if !interrupted && !recovering_rewind && resume_after_seek
+                            && !status.hushed.load(Ordering::Relaxed) && let Some(pos) = rewind
+                        {
+                            recovering_rewind = true;
+                            (pos, None)
+                        } else {
+                            output.seek_hold(false);
+                            if std::mem::take(&mut resume_after_seek) && !status.hushed.load(Ordering::Relaxed) {
+                                resume_players(&mut output, &status, &player, &fading);
+                            }
+                            break 'seek;
+                        }
+                    }
                     _ => unreachable!(),
                 };
                 seek_seq += 1;
                 if current == 0 {
-                    continue;
+                    continue 'commands;
                 }
                 // Silence before the seek isn't silence after it (a hidden track's start).
                 quiet_from = None;
@@ -1755,34 +2100,40 @@ fn run(
                     f.out.store(QUICK_FADE_MS, Ordering::Relaxed);
                 }
                 // A seekable decoder already indexed the (fully downloaded) file. Without a
-                // device to take the seek, a new decoder (below) instead. Likewise for a
+                // local device to take the seek, a new decoder (below) instead. Likewise for a
                 // podcast feed's file not all in memory: its seek reads at the new spot,
                 // which would wait on the download inside the device's callback. A windowed
                 // file's seek reads may hit blocks already dropped behind the reader, which
-                // waits the same way: those rebuild off-thread too.
+                // waits the same way. A speaker can stop pulling while doing network I/O.
+                // Those seeks rebuild off-thread too.
                 let in_place = seekable && shared.as_ref().is_none_or(|s| (!s.feed && !s.windowed()) || s.is_complete());
-                if in_place && player.try_seek(pos).is_ok() {
+                if in_place && output.sink.is_some() && !output.seeking && player.try_seek(pos).is_ok() {
+                    rewind = None;
+                    if std::mem::take(&mut resume_after_seek) && !status.hushed.load(Ordering::Relaxed) {
+                        resume_players(&mut output, &status, &player, &fading);
+                    }
                     log::debug!("audio: seek to {pos:?} in place");
                     status.set_position(pos.as_millis() as u64);
                     status.seek_revision.fetch_add(1, Ordering::Release);
                     wake();
-                    continue;
+                    continue 'commands;
                 }
                 // The playing decoder was opened non-seekable for a fast start. Build a
                 // seekable one over the same buffer off-thread (it needs every fragment
                 // header, so it may wait for the download) and swap it in. Back to the
                 // start, a fresh non-seekable decoder is enough and opens at once.
                 if let Some(s) = shared.clone() {
+                    output.seek_hold(true);
                     // One builder at a time, always for the latest seek: a burst of seeks
                     // (a jam catching up) mustn't pile up threads waiting on the download.
                     *seek_job.lock().unwrap() = Some(SeekJob { shared: s, pos, live, generation: current, seek: seek_seq });
                     if !seek_busy.swap(true, Ordering::AcqRel) {
-                        let (job, busy, tx, events) = (seek_job.clone(), seek_busy.clone(), tx.clone(), events.clone());
+                        let (job, busy, tx) = (seek_job.clone(), seek_busy.clone(), tx.clone());
                         std::thread::spawn(move || {
                             loop {
                                 let next = job.lock().unwrap().take();
                                 match next {
-                                    Some(j) => build_seek(j, &job, &tx, &events),
+                                    Some(j) => build_seek(j, &job, &tx),
                                     None => {
                                         busy.store(false, Ordering::Release);
                                         // A seek that came in just now finds `busy` already false, or is taken here.
@@ -1798,12 +2149,22 @@ fn run(
             }
             // Failing here is `Start`'s to report.
             Ok(AudioCmd::Warm) => {
-                if output.sink.is_none() {
+                if !output.is_open() {
+                    output.airplay_retry = true;
                     output.open(tx.clone(), &status);
                 }
             }
-            Ok(AudioCmd::DeviceLost) => {
+            Ok(AudioCmd::DeviceLost(generation)) => {
+                if generation != output.generation {
+                    continue;
+                }
                 let was = output.device.clone();
+                // A speaker that hung up (on to another device, or turned off) isn't taken
+                // straight back: playing again tries it.
+                if output.airplay.is_some() {
+                    output.airplay_retry = false;
+                    output.notice = Some("Lost the AirPlay speaker".to_owned());
+                }
                 output.open(tx.clone(), &status);
                 // The device itself went away, not a hiccup on the same one: pause, as
                 // unplugging headphones does, rather than carry on out of the speakers.
@@ -1821,8 +2182,17 @@ fn run(
             }
             Ok(AudioCmd::SetDevice(id)) => {
                 log::info!("audio: output device set to {id:?}");
+                if id.as_deref().is_some_and(|i| i.starts_with(airplay::PREFIX)) {
+                    airplay::discover();
+                }
+                // Cancel the old handshake even if the new choice has no local fallback.
+                if output.preferred != id {
+                    output.connecting = None;
+                }
                 output.preferred = id;
-                if output.default_changed() || output.sink.is_none() {
+                output.airplay_retry = true;
+                // A device let go while idle opens again with the next song.
+                if !output.is_open() || output.default_changed() {
                     output.open(tx.clone(), &status);
                 }
             }
@@ -1830,8 +2200,30 @@ fn run(
                 sleep_revision = sleep_revision.wrapping_add(1);
                 sleep_at = at;
             }
-            Ok(AudioCmd::Volume(v)) => {
-                let v = slider_gain(&status, v);
+            Ok(AudioCmd::AirPlay { attempt, name, session }) => {
+                // Let go of (or another picked) meanwhile: its session goes.
+                if !output.connecting.as_ref().is_some_and(|(_, active)| *active == attempt) {
+                    continue;
+                }
+                output.connecting = None;
+                if !output.connected(&name, session, tx.clone(), &status) && !output.open(tx.clone(), &status) {
+                    let _ = events.send(AudioEvent::Error("No audio output device".into()));
+                    wake();
+                }
+            }
+            Ok(cmd @ (AudioCmd::Volume { .. } | AudioCmd::LogVolume(_) | AudioCmd::Refresh)) => {
+                match cmd {
+                    AudioCmd::LogVolume(on) => status.volume.lock().unwrap().set_curve(on),
+                    AudioCmd::Volume { value, speaker, logarithmic } => {
+                        let active = output.airplay.as_ref().map(|_| output.generation);
+                        if status.volume.lock().unwrap().edit(value, speaker, logarithmic, active) {
+                            output.airplay.as_ref().inspect(|a| a.set_volume(value));
+                        }
+                    }
+                    _ => {}
+                }
+                let v = bar_gain(&status, &output);
+                wake();
                 player.set_volume(v);
                 norm.store(norm_gain(&status, shared.as_deref()).to_bits(), Ordering::Relaxed);
                 // The level may be what changed.
@@ -1858,10 +2250,10 @@ fn run(
         if current != 0 && dev_lost.is_some_and(|lost| song_pos(&song_ms) >= lost) {
             dev_lost = None;
             log::info!("audio: dev hook: output device lost");
-            output.sink = None;
+            output.close();
             output.device = Some("dev-hook-gone".into());
             output.lost.store(true, Ordering::Relaxed);
-            let _ = tx.send(AudioCmd::DeviceLost);
+            let _ = tx.send(AudioCmd::DeviceLost(output.generation));
         }
         // A pause has faded out (the quick way, if the fade was turned off on the way).
         pause_at = pause_due(pause_at, status.instant_pause.load(Ordering::Relaxed), Instant::now());
@@ -1870,6 +2262,18 @@ fn run(
             status.silence();
             player.pause();
             fading.iter().for_each(|f| f.player.pause());
+            // A speaker would otherwise play on for its buffer's length: it stops now, and
+            // playing again goes back to what it last played.
+            if output.airplay.is_some() && !output.pauses() && current != 0 {
+                output.flush();
+                let heard = song_pos(&song_ms).saturating_sub(status.latency());
+                status.set_position(heard.as_millis() as u64);
+                rewind = Some(heard);
+            }
+        }
+        if let Some(notice) = output.notice.take() {
+            let _ = events.send(AudioEvent::Error(notice));
+            wake();
         }
         // Follow the default device while playing (headphones connecting take over).
         // A failed device is `DeviceLost`'s to handle (it decides whether to pause).
@@ -1877,9 +2281,27 @@ fn run(
             && !player.is_paused()
             && output.checked.elapsed() >= DEVICE_CHECK
             && !output.lost.load(Ordering::Relaxed)
-            && (output.sink.is_none() || output.default_changed())
+            && (!output.is_open() || output.default_changed())
         {
             output.open(tx.clone(), &status);
+        }
+        // A speaker that held a pause gone (another device picked): what it held is lost,
+        // so playing again goes back to what it last played.
+        if held && (!output.pauses() || output.generation != output_generation) {
+            held = false;
+            if current != 0 {
+                rewind = held_position.take();
+            }
+        }
+        if output.sync_slider(&status) {
+            // Normalization is each song's `Meter`'s, not the players'.
+            let v = bar_gain(&status, &output);
+            player.set_volume(v);
+            for f in &fading {
+                f.player.set_volume(v);
+            }
+            // The slider may have just become the speaker's own level.
+            wake();
         }
         if !fading.is_empty() {
             if let Some(f) = fading.iter().find(|f| f.natural) {
@@ -1908,7 +2330,8 @@ fn run(
         }
         if current != 0 {
             let pos = song_pos(&song_ms);
-            status.set_position(pos.as_millis() as u64);
+            let reported = if player.is_paused() { held_position.or(rewind).unwrap_or(pos) } else { pos };
+            status.set_position(reported.as_millis() as u64);
             // Start the next song early, to crossfade into it. Not for songs barely
             // longer than the fade, nor while a pause fades out (it'd start the next one
             // playing). (The fade's in real time: more of the song when faster.)
@@ -1980,6 +2403,7 @@ fn run(
                 };
                 let _ = events.send(event);
                 current = 0;
+                output.seek_hold(false);
                 shared = None;
                 status.playing.store(false, Ordering::Relaxed);
                 wake();
@@ -2169,11 +2593,30 @@ mod tests {
     }
 
     #[test]
+    fn a_retired_loss_reporter_cannot_latch_the_new_output() {
+        let (mut output, _) = Output::new(None);
+        let (tx, rx) = unbounded();
+        let old_generation = output.generation;
+        let old = output.reporter(tx.clone());
+        output.retire_reporter();
+        let current = output.reporter(tx);
+        old();
+        old();
+        assert!(!output.lost.load(Ordering::Relaxed));
+        current();
+        current();
+        assert!(output.lost.load(Ordering::Relaxed));
+        assert!(matches!(rx.try_recv(), Ok(AudioCmd::DeviceLost(generation)) if generation == old_generation));
+        assert!(matches!(rx.try_recv(), Ok(AudioCmd::DeviceLost(generation)) if generation == output.generation));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn emptying_the_player_doesnt_wait_on_a_device_let_go() {
         use std::num::NonZero;
         let (mixer, source) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
         // Let go of while paused: nothing pulls the mixer.
-        let output = Output { mixer, slot: Arc::new(std::sync::Mutex::new(Some(source))), sink: None, device: None, preferred: None, lost: Default::default(), checked: Instant::now() };
+        let output = Output { mixer, slot: Arc::new(std::sync::Mutex::new(Some(source))), sink: None, airplay: None, connecting: None, attempt: 0, seeking: false, airplay_retry: true, notice: None, speaker_level: None, device: None, preferred: None, lost: Default::default(), generation: 0, checked: Instant::now() };
         let mut player = Player::connect_new(&output.mixer);
         player.set_volume(0.5);
         player.append(rodio::buffer::SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap(), vec![0.0; 96_000]));
@@ -2191,7 +2634,7 @@ mod tests {
         use std::num::NonZero;
         let (mixer, source) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
         // Playing, through a device that stopped pulling before it reported itself gone.
-        let output = Output { mixer, slot: Arc::new(std::sync::Mutex::new(None)), sink: None, device: None, preferred: None, lost: Default::default(), checked: Instant::now() };
+        let output = Output { mixer, slot: Arc::new(std::sync::Mutex::new(None)), sink: None, airplay: None, connecting: None, attempt: 0, seeking: false, airplay_retry: true, notice: None, speaker_level: None, device: None, preferred: None, lost: Default::default(), generation: 0, checked: Instant::now() };
         let mut player = Player::connect_new(&output.mixer);
         player.set_volume(0.25);
         player.append(rodio::buffer::SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap(), vec![0.5; 96_000]));
@@ -2536,17 +2979,67 @@ mod tests {
     }
 
     #[test]
-    fn log_volume_keeps_loudness_when_switched() {
-        let (tx, _rx) = crossbeam_channel::unbounded();
+    fn a_delayed_volume_edit_follows_the_slider_owner_it_was_sent_for() {
+        let (tx, rx) = unbounded();
         let audio = AudioHandle { tx, status: Arc::new(AudioStatus::default()) };
         audio.set_volume(0.125);
-        audio.set_log_volume(true);
-        assert!((audio.volume() - 0.5).abs() < 1e-6);
-        assert!((slider_gain(&audio.status, audio.volume()) - 0.125).abs() < 1e-6);
-        audio.set_log_volume(true);
-        assert!((audio.volume() - 0.5).abs() < 1e-6);
-        audio.set_log_volume(false);
-        assert!((audio.volume() - 0.125).abs() < 1e-6);
+        audio.status.volume.lock().unwrap().speaker = Some((1, 0.9));
+        let AudioCmd::Volume { value, speaker, logarithmic } = rx.try_recv().unwrap() else { panic!("expected volume edit") };
+        {
+            let mut slider = audio.status.volume.lock().unwrap();
+            assert!(!slider.edit(value, speaker, logarithmic, Some(1)));
+            assert_eq!(slider.app, 0.125);
+            assert_eq!(slider.level(), 0.9);
+        }
+        audio.set_volume(0.75);
+        audio.status.volume.lock().unwrap().speaker = Some((2, 0.4));
+        let AudioCmd::Volume { value, speaker, logarithmic } = rx.try_recv().unwrap() else { panic!("expected volume edit") };
+        let mut slider = audio.status.volume.lock().unwrap();
+        assert!(!slider.edit(value, speaker, logarithmic, Some(2)));
+        assert_eq!(slider.level(), 0.4);
+        assert!(slider.edit(0.6, Some(2), false, Some(2)));
+        assert_eq!(slider.level(), 0.6);
+    }
+
+    #[test]
+    fn resuming_on_local_output_restores_app_gain_before_playing() {
+        let (mut output, _) = Output::new(None);
+        let status = AudioStatus::default();
+        *status.volume.lock().unwrap() = VolumeSlider { app: 0.5, speaker: Some((1, 0.9)), logarithmic: true };
+
+        let player = Player::connect_new(&output.mixer);
+        let old = Player::connect_new(&output.mixer);
+        for p in [&player, &old] {
+            p.set_volume(1.0);
+            p.pause();
+        }
+        let fading = [Fading {
+            player: old, song_ms: Default::default(), shared: None, norm: Default::default(),
+            out: Default::default(), waiting: None, natural: false,
+        }];
+
+        resume_players(&mut output, &status, &player, &fading);
+        assert!(status.volume.lock().unwrap().speaker.is_none());
+        for p in [&player, &fading[0].player] {
+            assert_eq!(p.volume(), 0.125);
+            assert!(!p.is_paused());
+        }
+    }
+
+    #[test]
+    fn log_volume_keeps_local_loudness_without_touching_the_speaker() {
+        let mut slider = VolumeSlider { app: 0.125, speaker: Some((1, 0.9)), logarithmic: false };
+        slider.set_curve(true);
+        assert!((slider.app - 0.5).abs() < 1e-6);
+        assert_eq!(slider.level(), 0.9);
+        slider.speaker = None;
+        assert!((slider.level().powi(3) - 0.125).abs() < 1e-6);
+        slider.set_curve(true);
+        assert!((slider.level() - 0.5).abs() < 1e-6);
+        slider.set_curve(false);
+        assert!((slider.level() - 0.125).abs() < 1e-6);
+        slider.edit(0.0, None, true, None);
+        assert_eq!(slider.level(), 0.0);
     }
 
     #[test]

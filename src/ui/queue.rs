@@ -116,12 +116,13 @@ impl Queue {
     }
 
     /// Take up a queue from elsewhere (last session, another device), at `index`, which
-    /// the caller has checked is one of `tracks`.
-    pub fn adopt(&mut self, tracks: Vec<Track>, index: usize) {
+    /// the caller has checked is one of `tracks`. `unshuffled`: shuffled, the order to
+    /// go back to (see [`Queue::saved_order`]).
+    pub fn adopt(&mut self, tracks: Vec<Track>, index: usize, unshuffled: Option<Vec<Track>>) {
         self.tracks = tracks;
         self.index = Some(index);
         self.fill = None;
-        self.shuffle_original = None;
+        self.shuffle_original = unshuffled;
         self.elsewhere.clear();
         self.drop_explicit();
     }
@@ -446,6 +447,14 @@ impl Queue {
         let from = i.saturating_sub(SAVED_BEFORE);
         let to = (i + SAVED_AFTER).min(self.tracks.len());
         Some((&self.tracks[from..to], i - from))
+    }
+
+    /// Shuffled, the order to go back to of the songs a saved session keeps (`saved`),
+    /// so the queue comes back shuffled and turning shuffle off puts it back in order.
+    pub fn saved_order(&self) -> Option<Vec<Track>> {
+        let (kept, _) = self.saved()?;
+        let ids: std::collections::HashSet<&str> = kept.iter().map(|t| t.id.as_str()).collect();
+        Some(self.shuffle_original.as_ref()?.iter().filter(|t| ids.contains(t.id.as_str())).cloned().collect())
     }
 }
 
@@ -906,5 +915,27 @@ mod tests {
         let (saved, i) = q.saved().unwrap();
         assert_eq!((saved.len(), i), (10, 3));
         assert!(Queue::new(Repeat::Off).saved().is_none());
+    }
+
+    #[test]
+    fn a_saved_session_stays_shuffled() {
+        let songs: Vec<String> = (0..300).map(|i| i.to_string()).collect();
+        let refs: Vec<&str> = songs.iter().map(String::as_str).collect();
+        let mut q = queue(&refs, 0, Repeat::Off);
+        q.shuffle_toggle();
+        let (saved, i) = q.saved().unwrap();
+        let order = q.saved_order().unwrap();
+        // Only the songs it keeps, in the order they had: the tail the shuffle took, from
+        // after the current song on.
+        let mut kept: Vec<&str> = saved.iter().map(|t| t.id.as_str()).collect();
+        kept.sort_by_key(|s| s.parse::<u32>().unwrap());
+        assert_eq!(order.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), kept[1..]);
+
+        let mut back = Queue::new(Repeat::Off);
+        back.adopt(saved.to_vec(), i, Some(order));
+        assert!(back.shuffled());
+        back.shuffle_toggle();
+        assert_eq!(ids(&back), kept);
+        assert!(queue(&refs, 0, Repeat::Off).saved_order().is_none());
     }
 }

@@ -697,7 +697,7 @@ pub fn search_field(app: &mut App, ui: &mut Ui, width: f32) {
     }
     icon_at(ui, pos2(rect.left() + 22.0, rect.center().y), icon::SEARCH, 17.0, theme::text_dim());
     let clearable = !app.search_text.is_empty();
-    let inner = Rect::from_min_max(pos2(rect.left() + 42.0, rect.top() + 4.0), pos2(rect.right() - if clearable { 46.0 } else { 16.0 }, rect.bottom() - 4.0));
+    let inner = Rect::from_min_max(pos2(rect.left() + 42.0, rect.top() + 4.0), pos2(rect.right() - if clearable { 78.0 } else { 46.0 }, rect.bottom() - 4.0));
     // Up and Down walk the suggestions (past either end back to what was typed). Taken
     // before the box sees them, where they'd move the caret. Only bare arrows (Shift
     // selects text), and only suggestions for what's typed now, not ones still being replaced.
@@ -735,9 +735,23 @@ pub fn search_field(app: &mut App, ui: &mut Ui, width: f32) {
         edit.request_focus();
     }
     app.search_focused = edit.has_focus();
+    // Recognize song, at the box's end: in the accent while it listens, and a click stops it.
+    let busy = app.recognize.busy();
+    let b = Rect::from_center_size(pos2(rect.right() - 25.0, rect.center().y), Vec2::splat(30.0));
+    let name = if busy { "Cancel recognize song" } else { "Recognize song" };
+    let resp = named(ui.interact(b, ui.scope_id().with("search-recognize"), Sense::click()), name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+    if h > 0.0 {
+        ui.painter().circle_filled(b.center(), 15.0, theme::glass(0.10 * h));
+    }
+    let fg = if busy { app.accent_color() } else { theme::lerp_color(theme::text_dim(), theme::text(), h) };
+    icon_at(ui, b.center(), icon::HEADPHONES, 16.0, fg);
+    if resp.clicked() {
+        super::recognize::toggle(app);
+    }
     let mut cleared = false;
     if clearable {
-        let x = Rect::from_center_size(pos2(rect.right() - 25.0, rect.center().y), Vec2::splat(30.0));
+        let x = Rect::from_center_size(pos2(rect.right() - 57.0, rect.center().y), Vec2::splat(30.0));
         let resp = named(ui.interact(x, ui.scope_id().with("search-clear"), Sense::click()), "Clear search").on_hover_cursor(egui::CursorIcon::PointingHand);
         let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
         if h > 0.0 {
@@ -971,7 +985,8 @@ fn suggestion_text(ui: &Ui, pos: Pos2, text: &str, typed: &str, width: f32) {
     job.append(rest, 0.0, egui::TextFormat { font_id: theme::regular(15.0), color: theme::text_dim(), ..Default::default() });
     job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(10.0));
     let g = ui.fonts_mut(|f| f.layout_job(job));
-    ui.painter().galley(pos, g, theme::text());
+    ui.painter().galley(pos, g.clone(), theme::text());
+    widgets::tip_if_elided(ui, Rect::from_min_size(pos, g.size()), &g, text);
 }
 
 // ------------------------------------------------------------------ player bar
@@ -1018,7 +1033,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool) {
     let pad = 16.0;
     let run_w = if narrow { 112.0 } else { 184.0 };
     // The speed button, when shown, takes a slot of its own at the right end.
-    let right_w = if app.tempo_on { 165.0 } else { 132.0 };
+    let right_w = if app.tempo_on { 198.0 } else { 165.0 };
     let run_l = cap.left() + pad;
     let right_l = cap.right() - pad - right_w;
     let lcd_l = run_l + run_w + 8.0;
@@ -1202,7 +1217,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool) {
     let fade = 1.0 - 0.7 * time_focus;
     let afade = 1.0 - time_focus;
     let explicit = track.as_ref().is_some_and(|t| t.explicit);
-    let tr = widgets::title_at(ui, pos2(text_l, cy - 15.0), &title, explicit, theme::semibold(13.0), theme::with_alpha(theme::text(), fade), text_w);
+    let (tr, _title_elided) = widgets::title_at_elided(ui, pos2(text_l, cy - 15.0), &title, explicit, theme::semibold(13.0), theme::with_alpha(theme::text(), fade), text_w);
     if let Some(t) = &track {
         let tre = ui.interact(tr, ui.scope_id().with("bar-title"), Sense::click());
         if named(tre, &widgets::song_name(&t.title, t.explicit)).on_hover_text(&t.title).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -1211,18 +1226,23 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool) {
     }
     let mut ax = text_l;
     if afade > 0.01 && let Some(t) = &track {
+        let full_artists = t.artist_line();
         for (i, a) in t.artists.iter().enumerate() {
             let s = if i + 1 < t.artists.len() { format!("{}, ", a.name) } else { a.name.clone() };
-            let r = text_at(ui, pos2(ax, cy + 2.0), &s, theme::regular(11.5), theme::with_alpha(theme::text_dim(), afade), (text_l + text_w - ax).max(10.0));
+            let (r, elided) = widgets::text_at_elided(ui, pos2(ax, cy + 2.0), &s, theme::regular(11.5), theme::with_alpha(theme::text_dim(), afade), (text_l + text_w - ax).max(10.0));
+            let clipped = elided || (i + 1 < t.artists.len() && r.right() > text_l + text_w);
             if let Some(id) = &a.id {
                 let resp = ui.interact(r, ui.scope_id().with(("bar-artist", i)), Sense::click());
                 let resp = named(resp, &a.name).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let resp = if clipped { resp.on_hover_text(&full_artists) } else { resp };
                 if resp.hovered() {
                     ui.painter().hline(r.x_range(), r.bottom(), egui::Stroke::new(1.0, theme::text_dim()));
                 }
                 if resp.clicked() {
                     app.actions.push(Action::Open(Target::Artist(id.clone())));
                 }
+            } else if clipped {
+                ui.interact(r, ui.scope_id().with(("bar-artist-tip", i)), Sense::hover()).on_hover_text(&full_artists);
             }
             ax = r.right();
             if ax > text_l + text_w {
@@ -1242,15 +1262,15 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool) {
         widgets::time_toggle(ui, hit, at, g, [theme::with_alpha(theme::text_dim(), time_focus), theme::text()], &mut app.time_left);
     }
 
-    // Right: favourite, lyrics, up next, speed, volume. Hovering the volume slides a
-    // slider over the other three, as in the reference.
+    // Right: favourite, lyrics, up next, output, speed, volume. Hovering the volume
+    // slides a slider over the others, as in the reference.
     let vol = app.audio.volume();
     let rslot = |i: usize| right_l + 21.0 + i as f32 * 33.0;
-    // With the speed button on, the volume moves a slot along and the speed takes its
-    // place, as in the reference's own order.
-    let vol_at = if app.tempo_on { 4 } else { 3 };
+    // With the speed button on, it slots in beside the output button and the volume
+    // moves a slot along, as in the reference's own order.
+    let vol_at = if app.tempo_on { 5 } else { 4 };
     let vol_r = Rect::from_center_size(pos2(rslot(vol_at), cy), Vec2::splat(28.0));
-    let slider = Rect::from_min_size(pos2(vol_r.left() - 103.0, cy - 10.0), vec2(96.0, 20.0));
+    let slider = Rect::from_min_size(pos2(vol_r.left() - 136.0, cy - 10.0), vec2(129.0, 20.0));
     let open_id = ui.scope_id().with("bar-vol");
     let was = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
     // Pointer position, not `rect_contains_pointer`: the window's own title-bar layers
@@ -1309,6 +1329,14 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool) {
         if r.clicked() {
             app.toggle_queue();
         }
+        // Where the music plays: lit while that's an AirPlay speaker.
+        let on_airplay = app.output_device.as_ref().is_some_and(|(id, _)| id.starts_with(crate::airplay::PREFIX));
+        let r = rbtn(ui, 3, "output", "Output device");
+        let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.15);
+        // Found on the network in the background, so read afresh each frame.
+        let speakers = crate::airplay::speakers();
+        glyphs::draw(ui, r.rect.center(), 18.0, glyphs::MONITOR_SPEAKER, if on_airplay { accent } else { ink(h) });
+        super::pages::output_device_menu(app, &r, 300.0, &speakers);
     } else {
         volume_slider(app, ui, slider, "bar");
     }
@@ -1329,7 +1357,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool) {
     // The speed button, when the setting is on: the speed it's at, lit (with the dot
     // under it) when it isn't 1×. Clicking opens a small card with its slider.
     if app.tempo_on {
-        let resp = rbtn(ui, 3, "tempo", "Playback speed");
+        let resp = rbtn(ui, 4, "tempo", "Playback speed");
         tempo_button(app, ui, resp, accent, cap.bottom());
     }
 
@@ -1568,8 +1596,9 @@ fn playing_from(app: &mut App, ui: &mut Ui) {
     ui.label(egui::RichText::new(format!("Playing from {kind}")).font(theme::regular(12.5)).color(theme::text_dim()));
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
-    let r = text_at(ui, pos2(rect.left(), rect.top() + 1.0), &name, theme::semibold(15.0), theme::text(), w);
+    let (r, elided) = widgets::text_at_elided(ui, pos2(rect.left(), rect.top() + 1.0), &name, theme::semibold(15.0), theme::text(), w);
     let resp = named(ui.interact(r, ui.scope_id().with("playing-from"), Sense::click()), &name).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = if elided { resp.on_hover_text(&name) } else { resp };
     if resp.hovered() {
         ui.painter().hline(r.x_range(), r.bottom(), egui::Stroke::new(1.0, theme::text()));
     }

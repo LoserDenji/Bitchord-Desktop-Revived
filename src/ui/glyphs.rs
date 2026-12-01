@@ -20,6 +20,8 @@ pub const STAR_FILLED: &[u8] = include_bytes!("../../assets/icon/glyphs/star_fil
 pub const LYRICS: &[u8] = include_bytes!("../../assets/icon/glyphs/lyrics.png");
 pub const LYRICS_OFF: &[u8] = include_bytes!("../../assets/icon/glyphs/lyrics_off.png");
 pub const QUEUE: &[u8] = include_bytes!("../../assets/icon/glyphs/queue.png");
+/// Where the music plays: an output-device button, lit on an AirPlay speaker.
+pub const MONITOR_SPEAKER: &[u8] = include_bytes!("../../assets/icon/glyphs/monitor_speaker.png");
 pub const MAXIMIZE_2: &[u8] = include_bytes!("../../assets/icon/glyphs/maximize2.png");
 pub const VOLUME: [&[u8]; 4] = [
     include_bytes!("../../assets/icon/glyphs/volume_0.png"),

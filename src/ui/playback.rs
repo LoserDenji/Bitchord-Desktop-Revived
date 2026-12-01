@@ -322,7 +322,7 @@ impl App {
         if self.hide_explicit && track.explicit {
             return;
         }
-        self.queue.adopt(s.queue, s.index);
+        self.queue.adopt(s.queue, s.index, s.unshuffled);
         let shown = s.playing_as.clone().unwrap_or_else(|| track.clone());
         self.playing_as = s.playing_as.map(|song| PlayingAs { generation: self.generation, listed: track.id.clone(), song });
         let dur = shown.duration.map_or(s.duration_ms, |d| d as u64 * 1000);
@@ -373,7 +373,7 @@ impl App {
             return;
         }
         log::info!("picking up {} from another device ({} in its queue)", track.id, q.tracks.len());
-        self.queue.adopt(q.tracks, q.index);
+        self.queue.adopt(q.tracks, q.index, None);
         // Not a new play: an old song version mustn't come back with its video.
         self.playing_as = None;
         self.queue_source = None;
@@ -469,6 +469,7 @@ impl App {
             duration_ms: self.audio.status.duration_ms.load(Ordering::Relaxed),
             listened_at: if self.playing() { crate::unix_secs() } else { self.listened_at },
             playing_as: self.playing_as().cloned(),
+            unshuffled: self.queue.saved_order(),
         })
         .ok()
     }
@@ -842,6 +843,19 @@ impl App {
     /// were hidden.
     pub(super) fn repeats_one(&self) -> bool {
         self.queue.repeat == Repeat::One && !self.current().is_some_and(|t| self.hide_explicit && t.explicit)
+    }
+
+    /// Applies Settings › Network › Allow local network scan: on, AirPlay speakers are
+    /// looked for; off, they're forgotten, and one playing hands the music back to the
+    /// system's default device.
+    pub(super) fn set_local_network(&mut self) {
+        crate::airplay::set_allowed(self.local_network);
+        if self.local_network {
+            crate::airplay::discover();
+        } else if self.output_device.as_ref().is_some_and(|(id, _)| id.starts_with(crate::airplay::PREFIX)) {
+            self.output_device = None;
+            self.audio.send(crate::audio::AudioCmd::SetDevice(None));
+        }
     }
 
     /// Settings › Playback › Show podcasts: Home and the library are asked for again, with

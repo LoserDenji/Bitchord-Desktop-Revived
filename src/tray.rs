@@ -32,6 +32,7 @@ pub enum Cmd {
     PlayPause,
     Next,
     Prev,
+    Recognize,
     Autostart,
     Quit,
 }
@@ -98,6 +99,7 @@ impl Tray {
                 "play-pause" => push(Cmd::PlayPause, &wake),
                 "next" => push(Cmd::Next, &wake),
                 "previous" => push(Cmd::Prev, &wake),
+                "recognize" => push(Cmd::Recognize, &wake),
                 "autostart" => push(Cmd::Autostart, &wake),
                 "quit" => push(Cmd::Quit, &wake),
                 _ => {}
@@ -220,6 +222,7 @@ impl TrayMenu {
         let previous = MenuItem::with_id("previous", "Previous", false, None);
         let play = MenuItem::with_id("play-pause", if playing { "Pause" } else { "Play" }, false, None);
         let next = MenuItem::with_id("next", "Next", false, None);
+        let recognize = MenuItem::with_id("recognize", "Recognize song", true, None);
         let autostart = CheckMenuItem::with_id("autostart", "Launch at login", true, autostart_on, None);
         let quit = MenuItem::with_id("quit", "Quit BitChord", true, None);
         let menu = Menu::with_items(&[
@@ -230,6 +233,7 @@ impl TrayMenu {
             &previous,
             &play,
             &next,
+            &recognize,
             &PredefinedMenuItem::separator(),
             &autostart,
             &PredefinedMenuItem::separator(),
