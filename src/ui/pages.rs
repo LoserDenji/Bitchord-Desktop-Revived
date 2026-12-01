@@ -4084,8 +4084,9 @@ fn output_device_picker(app: &mut App, ui: &mut Ui) {
 /// The output devices to pick from: sound cards, then AirPlay speakers with its mark.
 /// For Settings › Output device and the player bar's button.
 pub(super) fn output_device_menu(app: &mut App, btn: &egui::Response, width: f32, speakers: &[crate::airplay::Speaker]) {
-    // Listed when opened, so a device that just connected shows up.
-    if btn.clicked() || app.output_devices.is_empty() {
+    // Listed when opened, so a device that just connected shows up. Only then: the player
+    // bar draws this every frame, and listing asks the system each time.
+    if btn.clicked() {
         app.output_devices = crate::audio::output_devices();
     }
     if btn.clicked() {
