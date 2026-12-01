@@ -16,7 +16,7 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
@@ -111,10 +111,15 @@ impl Buffered {
     }
 
     /// Where the speaker is, on its clock: the RTP time it's playing.
-    fn playing(&self) -> Option<u32> {
-        let (_, now) = self.clock.now()?;
+    fn playing(&self, sent: u32) -> Option<u32> {
+        let (identity, now) = self.clock.now()?;
+        if identity != self.identity {
+            return None;
+        }
         let (rtp, at) = self.anchor;
-        Some(rtp.wrapping_add(((now - at).max(0.0) * f64::from(RATE)) as u32))
+        let elapsed = ((now - at).max(0.0) * f64::from(RATE)) as u32;
+        // A pending seek may have let the receiver run out of packets before pausing.
+        Some(rtp.wrapping_add(elapsed.min(sent.wrapping_sub(rtp))))
     }
 
     /// Ties RTP time `rtp` to `LEAD` from now on the speaker's clock, playing.
@@ -148,6 +153,7 @@ impl Buffered {
         let mut nonce: u64 = 0;
         // Paused, where the speaker had got to: nothing's sent till it plays again.
         let mut paused: Option<u32> = None;
+        let mut seeking = false;
         let gone = loop {
             if stop.load(Ordering::Relaxed) {
                 break false;
@@ -176,7 +182,12 @@ impl Buffered {
                     }
                     // Rate 0: it stops where it is, keeping what it holds.
                     Ctl::Pause if paused.is_none() => {
-                        paused = self.playing();
+                        let Some(at) = self.playing(rtp) else {
+                            log::warn!("airplay: lost the speaker's clock timeline");
+                            failed = true;
+                            break;
+                        };
+                        paused = Some(at);
                         let body = Dictionary::from_iter([("rate", 0i64)]);
                         binary(&Value::Dictionary(body)).and_then(|b| self.rtsp.request("SETRATEANCHORTIME", None, &[], Some((PLIST, &b)))).map(drop)
                     }
@@ -185,6 +196,10 @@ impl Buffered {
                         None => Ok(()),
                     },
                     Ctl::Pause => Ok(()),
+                    Ctl::SeekHold(hold) => {
+                        seeking = hold;
+                        Ok(())
+                    }
                     // A drag sends one a frame: only the last is passed on.
                     Ctl::Volume(v) => {
                         volume = Some(v);
@@ -206,15 +221,15 @@ impl Buffered {
             {
                 log::warn!("airplay: the speaker didn't take the volume: {e:#}");
             }
-            if paused.is_some() {
+            if paused.is_some() || seeking {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
 
             // Paced by the speaker's clock, each block going `LATENCY` before it plays, in
             // short sleeps so stopping (and the engine waiting on its mixer) isn't held up.
-            let Some((_, now)) = self.clock.now() else {
-                log::warn!("airplay: lost the speaker's clock");
+            let Some((_, now)) = self.clock.now().filter(|(identity, _)| *identity == self.identity) else {
+                log::warn!("airplay: lost the speaker's clock timeline");
                 break true;
             };
             let plays = self.anchor.1 + f64::from(rtp.wrapping_sub(self.anchor.0)) / f64::from(RATE);
@@ -244,10 +259,11 @@ impl Buffered {
         // Hands the mixer back (its bridge is in `frames`) before the goodbye, which the
         // engine doesn't wait for.
         drop(frames);
+        drop(self.clock);
         if gone {
             lost();
         } else {
-            let _ = self.rtsp.tcp.set_read_timeout(Some(Duration::from_secs(1)));
+            self.rtsp.response_timeout = Duration::from_secs(1);
             if let Some(id) = self.stream_id {
                 let stream = Dictionary::from_iter([("streamID", id), ("type", BUFFERED)]);
                 let streams = Dictionary::from_iter([("streams", Value::Array(vec![stream.into()]))]);
@@ -441,7 +457,34 @@ fn request(plain: &[u8]) -> Option<(String, usize)> {
 /// audio keeps pace with the speaker rather than drifting off this computer's clock.
 struct Clock {
     state: Arc<Mutex<ClockState>>,
+    // Drop in this order: the worker closes its sockets before another handshake binds.
     _worker: Worker,
+    _ports: ClockPorts,
+}
+
+// PTP uses two fixed local ports. Only handshake threads wait for the previous owner.
+static CLOCK_PORTS: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+struct ClockPorts;
+
+impl ClockPorts {
+    fn acquire() -> anyhow::Result<Self> {
+        let (owned, released) = &CLOCK_PORTS;
+        let (mut owned, _) = released.wait_timeout_while(owned.lock().unwrap(), CLOCK_WAIT + TIMEOUT * 4, |owned| *owned).unwrap();
+        if *owned {
+            bail!(Failure::ClockPorts);
+        }
+        *owned = true;
+        Ok(Self)
+    }
+}
+
+impl Drop for ClockPorts {
+    fn drop(&mut self) {
+        let (owned, released) = &CLOCK_PORTS;
+        *owned.lock().unwrap() = false;
+        released.notify_one();
+    }
 }
 
 #[derive(Default)]
@@ -453,6 +496,7 @@ struct ClockState {
 
 impl Clock {
     fn listen(from: IpAddr) -> anyhow::Result<Self> {
+        let ports = ClockPorts::acquire()?;
         let bind = |port| {
             let s = UdpSocket::bind(("0.0.0.0", port)).map_err(|e| anyhow::Error::new(e).context(format!("port {port}")).context(Failure::ClockPorts))?;
             s.set_read_timeout(Some(Duration::from_millis(20)))?;
@@ -475,7 +519,7 @@ impl Clock {
                 }
             }
         })?;
-        Ok(Self { state, _worker: worker })
+        Ok(Self { state, _worker: worker, _ports: ports })
     }
 
     /// Waits for the speaker to say who its clock is and what it reads.

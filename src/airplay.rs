@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
@@ -59,22 +59,30 @@ pub struct Speaker {
 }
 
 static SPEAKERS: LazyLock<Mutex<HashMap<String, Speaker>>> = LazyLock::new(Default::default);
-static BROWSING: AtomicBool = AtomicBool::new(false);
-/// Settings › Network › Allow local network scan. Off, nothing here listens on the network,
-/// so Windows never asks to let the app through its firewall.
-static ALLOWED: AtomicBool = AtomicBool::new(false);
-/// The mDNS listener while it runs, to stop it with the setting.
-static DAEMON: Mutex<Option<mdns_sd::ServiceDaemon>> = Mutex::new(None);
+// Startup and shutdown share the lock so a scheduled worker cannot start an old scan.
+#[derive(Default)]
+struct Discovery {
+    allowed: bool,
+    generation: u64,
+    browsing: bool,
+    daemon: Option<mdns_sd::ServiceDaemon>,
+}
+
+static DISCOVERY: LazyLock<Mutex<Discovery>> = LazyLock::new(Default::default);
 
 /// Allows looking for speakers, or stops looking and forgets the ones found.
 pub fn set_allowed(on: bool) {
-    ALLOWED.store(on, Ordering::Relaxed);
+    let mut discovery = DISCOVERY.lock().unwrap();
+    if discovery.allowed != on {
+        discovery.generation += 1;
+        discovery.allowed = on;
+    }
     if !on {
-        if let Some(d) = DAEMON.lock().unwrap().take() {
+        if let Some(d) = discovery.daemon.take() {
             let _ = d.shutdown();
         }
         SPEAKERS.lock().unwrap().clear();
-        BROWSING.store(false, Ordering::Relaxed);
+        discovery.browsing = false;
     }
 }
 
@@ -82,27 +90,42 @@ pub fn set_allowed(on: bool) {
 /// Only once AirPlay's wanted (the output device list opened, or a speaker picked), and
 /// the local network scan's allowed.
 pub fn discover() {
-    if !ALLOWED.load(Ordering::Relaxed) || BROWSING.swap(true, Ordering::Relaxed) {
+    let mut discovery = DISCOVERY.lock().unwrap();
+    if !discovery.allowed || discovery.browsing {
         return;
     }
-    let spawned = std::thread::Builder::new().name("airplay-mdns".into()).spawn(|| {
-        let daemon = match mdns_sd::ServiceDaemon::new() {
-            Ok(d) => d,
-            Err(e) => {
-                log::warn!("airplay: can't look for speakers: {e}");
-                BROWSING.store(false, Ordering::Relaxed);
+    discovery.browsing = true;
+    let generation = discovery.generation;
+    let spawned = std::thread::Builder::new().name("airplay-mdns".into()).spawn(move || {
+        let events = {
+            let mut discovery = DISCOVERY.lock().unwrap();
+            if !discovery.allowed || discovery.generation != generation {
                 return;
             }
-        };
-        *DAEMON.lock().unwrap() = Some(daemon.clone());
-        let events = match daemon.browse(SERVICE) {
-            Ok(r) => r,
-            Err(e) => {
-                log::warn!("airplay: can't look for speakers: {e}");
-                return;
+            let events = mdns_sd::ServiceDaemon::new().and_then(|daemon| match daemon.browse(SERVICE) {
+                Ok(events) => {
+                    discovery.daemon = Some(daemon);
+                    Ok(events)
+                }
+                Err(e) => {
+                    let _ = daemon.shutdown();
+                    Err(e)
+                }
+            });
+            match events {
+                Ok(events) => events,
+                Err(e) => {
+                    log::warn!("airplay: can't look for speakers: {e}");
+                    discovery.browsing = false;
+                    return;
+                }
             }
         };
         while let Ok(event) = events.recv() {
+            let discovery = DISCOVERY.lock().unwrap();
+            if discovery.generation != generation {
+                break;
+            }
             match event {
                 mdns_sd::ServiceEvent::ServiceResolved(s) => {
                     let instance = mdns_sd::instance_name_unescaped(&s.fullname);
@@ -120,10 +143,6 @@ pub fn discover() {
                             auth_setup: txt("et").is_some_and(|et| et.split(',').any(|v| v.trim() == "4")),
                         });
                     let mut all = SPEAKERS.lock().unwrap();
-                    // Turned off meanwhile: the speakers were just forgotten.
-                    if !ALLOWED.load(Ordering::Relaxed) {
-                        break;
-                    }
                     match found {
                         Some(sp) => {
                             if all.get(&s.fullname) != Some(&sp) {
@@ -143,12 +162,17 @@ pub fn discover() {
                 _ => {}
             }
         }
-        // Already, if the setting went off; otherwise its socket closes here.
-        let _ = daemon.shutdown();
+        let mut discovery = DISCOVERY.lock().unwrap();
+        if discovery.generation == generation {
+            if let Some(daemon) = discovery.daemon.take() {
+                let _ = daemon.shutdown();
+            }
+            discovery.browsing = false;
+        }
     });
     if let Err(e) = spawned {
         log::warn!("airplay: can't look for speakers: {e}");
-        BROWSING.store(false, Ordering::Relaxed);
+        discovery.browsing = false;
     }
 }
 
@@ -295,6 +319,7 @@ impl Response {
 struct Rtsp {
     tcp: TcpStream,
     cseq: u32,
+    response_timeout: Duration,
     url: String,
     session: Option<String>,
     client: String,
@@ -321,6 +346,7 @@ impl Rtsp {
         Ok(Self {
             tcp,
             cseq: 0,
+            response_timeout: TIMEOUT,
             url: format!("rtsp://{local}/{sid}"),
             session: None,
             client: format!("{:016X}", random()),
@@ -391,7 +417,7 @@ impl Rtsp {
     fn volume(&mut self) -> Option<f32> {
         let res = self.request("GET_PARAMETER", None, &[], Some(("text/parameters", b"volume\r\n"))).ok()?;
         let db: f32 = String::from_utf8_lossy(&res.body).trim().strip_prefix("volume:")?.trim().parse().ok()?;
-        Some(level(db))
+        db.is_finite().then(|| level(db))
     }
 
     /// Sets the speaker's own volume, 0 to 1.
@@ -428,8 +454,34 @@ impl Rtsp {
         if let Some((_, body)) = body {
             out.extend_from_slice(body);
         }
-        self.send(&out).with_context(|| method.to_owned())?;
-        let res = self.response().with_context(|| method.to_owned())?;
+        if let Err(e) = self.send(&out) {
+            let _ = self.tcp.shutdown(Shutdown::Both);
+            return Err(e).with_context(|| method.to_owned());
+        }
+        let deadline = Instant::now() + self.response_timeout;
+        let mut discarded = false;
+        let res = loop {
+            match self.response(deadline) {
+                Ok(res) => match res.header("CSeq").and_then(|seq| seq.parse::<u32>().ok()) {
+                    Some(seq) if seq == self.cseq => break res,
+                    // A volume request can time out without ending playback. Consume its
+                    // complete reply before looking for the reply to this request.
+                    Some(seq) if seq < self.cseq => discarded = true,
+                    _ => {
+                        let _ = self.tcp.shutdown(Shutdown::Both);
+                        bail!("{method}: unexpected RTSP CSeq {:?}", res.header("CSeq"));
+                    }
+                },
+                Err(e) => {
+                    // A timeout before any stale reply was discarded can still recover on
+                    // the next request. Keep both the plaintext and encrypted fragments.
+                    if discarded || !e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) {
+                        let _ = self.tcp.shutdown(Shutdown::Both);
+                    }
+                    return Err(e).with_context(|| method.to_owned());
+                }
+            }
+        };
         log::debug!("airplay: {method} {} → {} {:?}", uri.unwrap_or(""), res.status, res.headers);
         match res.status {
             200 => Ok(res),
@@ -440,7 +492,24 @@ impl Rtsp {
         }
     }
 
-    fn response(&mut self) -> anyhow::Result<Response> {
+    fn fill_response(&mut self, deadline: Instant) -> std::io::Result<usize> {
+        loop {
+            self.tcp.set_read_timeout(Some(Self::remaining(deadline)?))?;
+            match self.fill() {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Err(std::io::ErrorKind::TimedOut.into()),
+                result => return result,
+            }
+        }
+    }
+
+    fn remaining(deadline: Instant) -> std::io::Result<Duration> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { Err(std::io::ErrorKind::TimedOut.into()) } else { Ok(left) }
+    }
+
+    fn response(&mut self, deadline: Instant) -> anyhow::Result<Response> {
+        Self::remaining(deadline)?;
         let head_end = loop {
             if let Some(i) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 break i + 4;
@@ -448,7 +517,7 @@ impl Rtsp {
             if self.buf.len() > MAX_MESSAGE {
                 bail!("the speaker's answer is too long");
             }
-            if self.fill()? == 0 {
+            if self.fill_response(deadline)? == 0 {
                 bail!("the speaker hung up");
             }
         };
@@ -466,10 +535,11 @@ impl Rtsp {
             bail!("the speaker's answer is too long");
         }
         while self.buf.len() < head_end + len {
-            if self.fill()? == 0 {
+            if self.fill_response(deadline)? == 0 {
                 bail!("the speaker hung up");
             }
         }
+        Self::remaining(deadline)?;
         res.body = self.buf[head_end..head_end + len].to_vec();
         self.buf.drain(..head_end + len);
         Ok(res)
@@ -554,6 +624,7 @@ impl Classic {
         let mut start = Instant::now();
         let mut sent: u64 = 0;
         let mut checked = Instant::now();
+        let mut seeking = false;
         let mut buf = [0u8; 2048];
         let gone = loop {
             if stop.load(Ordering::Relaxed) {
@@ -575,11 +646,15 @@ impl Classic {
                             failed = true;
                             break;
                         }
+                        history.fill_with(|| (0, Vec::new()));
+                        start = Instant::now();
+                        sent = 0;
                     }
                     // A drag sends one a frame: only the last is passed on.
                     Ctl::Volume(v) => volume = Some(v),
                     // Classic AirPlay can't: the engine flushes instead.
                     Ctl::Pause | Ctl::Resume => {}
+                    Ctl::SeekHold(hold) => seeking = hold,
                 }
             }
             if failed {
@@ -592,6 +667,28 @@ impl Classic {
                     log::warn!("airplay: the speaker didn't take the volume: {e:#}");
                 }
                 let _ = self.rtsp.tcp.set_nonblocking(true);
+            }
+            // The speaker hanging up (another device taking it over, or it turning off).
+            if checked.elapsed() >= Duration::from_secs(1) {
+                checked = Instant::now();
+                match self.rtsp.fill() {
+                    Ok(0) => {
+                        log::info!("airplay: the speaker hung up");
+                        break true;
+                    }
+                    // A late reply may be fragmented; leave it framed for the next request.
+                    Ok(_) if self.rtsp.buf.len() <= MAX_MESSAGE => {}
+                    Ok(_) => break true,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => {
+                        log::info!("airplay: lost the speaker: {e}");
+                        break true;
+                    }
+                }
+            }
+            if seeking {
+                std::thread::sleep(Duration::from_millis(8));
+                continue;
             }
             // Packets the speaker missed.
             while let Ok((n, from)) = self.control.recv_from(&mut buf) {
@@ -625,24 +722,6 @@ impl Classic {
             self.seq = self.seq.wrapping_add(1);
             self.rtptime = self.rtptime.wrapping_add(FRAMES as u32);
             since_sync = since_sync.saturating_add(FRAMES as u32);
-            // The speaker hanging up (another device taking it over, or it turning off).
-            if checked.elapsed() >= Duration::from_secs(1) {
-                checked = Instant::now();
-                match self.rtsp.fill() {
-                    Ok(0) => {
-                        log::info!("airplay: the speaker hung up");
-                        break true;
-                    }
-                    // Nothing's asked of it now, so it's nothing to answer to; read all the
-                    // same, so the encryption keeps count.
-                    Ok(_) => self.rtsp.buf.clear(),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(e) => {
-                        log::info!("airplay: lost the speaker: {e}");
-                        break true;
-                    }
-                }
-            }
             // In real time: the music's own clock is the packets going out.
             sent += 1;
             let due = start + Duration::from_secs_f64(sent as f64 * FRAMES as f64 / RATE as f64);
@@ -662,7 +741,7 @@ impl Classic {
             lost();
         } else {
             let _ = self.rtsp.tcp.set_nonblocking(false);
-            let _ = self.rtsp.tcp.set_read_timeout(Some(Duration::from_secs(1)));
+            self.rtsp.response_timeout = Duration::from_secs(1);
             let _ = self.rtsp.request("TEARDOWN", None, &[], None);
         }
     }
@@ -676,7 +755,8 @@ pub enum Session {
 
 impl Session {
     /// The handshake: blocks for as long as the speaker takes to answer (`TIMEOUT` at most
-    /// for each step, and up to `ap2::CLOCK_WAIT` for an AirPlay 2 speaker's clock).
+    /// for each RTSP response. A buffered session also waits for the local clock ports
+    /// and then for the speaker's clock).
     pub fn connect(speaker: &Speaker) -> anyhow::Result<Self> {
         // AirPlay 2 speakers that play buffered audio take classic AirPlay's handshake too,
         // and then play nothing (Sonos): they get their own.
@@ -696,11 +776,14 @@ impl Session {
 
     /// Streams `source` (any rate and channels: it's made 44.1 kHz stereo) until the
     /// returned `Stream` is dropped. `lost` is called once if the speaker goes away.
-    pub fn play<S>(self, source: S, lost: impl Fn() + Send + 'static) -> anyhow::Result<Stream>
+    pub fn play<S>(self, source: S, seeking: bool, lost: impl Fn() + Send + 'static) -> anyhow::Result<Stream>
     where
         S: rodio::Source + Send + 'static,
     {
         let (ctl, ctls) = unbounded();
+        if seeking {
+            let _ = ctl.send(Ctl::SeekHold(true));
+        }
         let pauses = matches!(self, Self::Buffered(_));
         let worker = Worker::spawn("airplay", move |stop| {
             let frames = frames(source);
@@ -728,6 +811,7 @@ fn frames<S: rodio::Source>(source: S) -> impl Iterator<Item = Vec<u8>> {
 /// What the engine asks of a speaker playing, carried out between packets.
 enum Ctl {
     Flush,
+    SeekHold(bool),
     Pause,
     Resume,
     Volume(f32),
@@ -760,6 +844,11 @@ impl Stream {
     /// a pause needs no flush, and playing again picks up where it stopped.
     pub fn pauses(&self) -> bool {
         self.pauses
+    }
+
+    /// A seek builds a decoder off-thread. Stop feeding packets until it can be installed.
+    pub fn seek_hold(&self, hold: bool) {
+        let _ = self.ctl.send(Ctl::SeekHold(hold));
     }
 
     pub fn pause(&self) {
@@ -892,8 +981,9 @@ mod tests {
     fn nothing_looks_at_the_network_until_its_allowed() {
         set_allowed(false);
         discover();
-        assert!(!BROWSING.load(Ordering::Relaxed));
-        assert!(DAEMON.lock().unwrap().is_none());
+        let discovery = DISCOVERY.lock().unwrap();
+        assert!(!discovery.browsing);
+        assert!(discovery.daemon.is_none());
     }
 
     #[test]
@@ -1034,7 +1124,7 @@ mod tests {
 
         // A 48 kHz mono source, made 44.1 kHz stereo on the way.
         let source = rodio::buffer::SamplesBuffer::new(std::num::NonZero::new(1).unwrap(), std::num::NonZero::new(48_000).unwrap(), vec![0.5; 48_000]);
-        let stream = session.play(source, || panic!("lost")).unwrap();
+        let stream = session.play(source, false, || panic!("lost")).unwrap();
         audio.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut buf = [0u8; 4096];
         let mut packets = Vec::new();
@@ -1058,11 +1148,27 @@ mod tests {
         let sample = ((u32::from(p[2]) & 1) << 15 | u32::from(p[3]) << 7 | u32::from(p[4]) >> 1) as u16 as i16;
         assert!((sample - i16::MAX / 2).abs() < 64, "{sample}");
 
+        stream.seek_hold(true);
         stream.flush();
         let deadline = Instant::now() + Duration::from_secs(2);
         while !methods.try_iter().any(|m| m == "FLUSH") {
             assert!(Instant::now() < deadline, "no FLUSH");
             std::thread::sleep(Duration::from_millis(10));
+        }
+        // Drain packets sent before FLUSH. The worker must send none while the seek is held.
+        audio.set_nonblocking(true).unwrap();
+        while audio.recv_from(&mut buf).is_ok() {}
+        audio.set_nonblocking(false).unwrap();
+        audio.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
+        assert!(matches!(audio.recv_from(&mut buf), Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)));
+        stream.seek_hold(false);
+        audio.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        loop {
+            let _ = audio.recv_from(&mut buf).unwrap();
+            if buf[1] & 0x7f == 0x60 {
+                assert_eq!(buf[1], 0xe0, "the first packet after FLUSH is marked");
+                break;
+            }
         }
         drop(stream);
         assert_eq!(methods.recv_timeout(Duration::from_secs(2)).unwrap(), "TEARDOWN");
@@ -1081,6 +1187,54 @@ mod tests {
         let e = Session::connect(&Speaker { id: String::new(), name: "HomePod".into(), addr, pair: false, buffered: false, auth_setup: false }).err().unwrap();
         assert!(matches!(e.downcast_ref::<Failure>(), Some(Failure::NeedsPairing)), "{e:#}");
         assert_eq!(describe(&e), Failure::NeedsPairing.message());
+    }
+
+    // A loopback peer for exercising the framing and deadline without a real speaker.
+    fn rtsp_peer() -> (Rtsp, TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let speaker = Speaker { id: String::new(), name: "Test".into(), addr: listener.local_addr().unwrap(), pair: false, buffered: false, auth_setup: false };
+        let rtsp = Rtsp::open(&speaker, 1).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        (rtsp, peer)
+    }
+
+    #[test]
+    fn rtsp_ignores_a_stale_reply_and_uses_the_current_reply() {
+        let (mut rtsp, mut peer) = rtsp_peer();
+        rtsp.cseq = 1;
+        peer.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 3\r\n\r\noldRTSP/1.0 200 OK\r\ncseq: 2\r\nContent-Length: 3\r\n\r\nnew").unwrap();
+        let response = rtsp.request("FLUSH", None, &[], None).unwrap();
+        assert_eq!(response.body, b"new");
+    }
+
+    #[test]
+    fn rtsp_closes_when_it_cannot_match_a_reply() {
+        let (mut rtsp, mut peer) = rtsp_peer();
+        peer.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 2\r\n\r\n").unwrap();
+        let error = rtsp.request("FLUSH", None, &[], None).err().unwrap();
+        assert!(error.to_string().contains("unexpected RTSP CSeq"));
+        assert!(rtsp.request("TEARDOWN", None, &[], None).is_err());
+    }
+
+    #[test]
+    fn rtsp_headers_and_body_share_one_deadline() {
+        let (mut rtsp, mut peer) = rtsp_peer();
+        rtsp.response_timeout = Duration::from_millis(450);
+        peer.write_all(b"RTSP/1.0 200 OK\r\n").unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut request = [0; 1024];
+            peer.read(&mut request).unwrap();
+            for bytes in [b"CSeq: 1\r\nContent-Length: 2\r\n\r\n".as_slice(), b"a", b"b"] {
+                std::thread::sleep(Duration::from_millis(180));
+                if peer.write_all(bytes).is_err() {
+                    break;
+                }
+            }
+        });
+        let response = rtsp.request("FLUSH", None, &[], None);
+        writer.join().unwrap();
+        let err = response.err().expect("a whole-response deadline expires before the last byte");
+        assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]
@@ -1126,7 +1280,7 @@ mod tests {
         };
         let session = Session::connect(&speaker).unwrap_or_else(|e| panic!("{e:#}"));
         let tone = rodio::source::SineWave::new(440.0);
-        let stream = session.play(rodio::Source::amplify(tone, 0.3), || panic!("speaker lost")).unwrap();
+        let stream = session.play(rodio::Source::amplify(tone, 0.3), false, || panic!("speaker lost")).unwrap();
         std::thread::sleep(Duration::from_secs(3));
         // An AirPlay 2 speaker pauses itself: a gap of 1.5 s, heard at once.
         stream.pause();
