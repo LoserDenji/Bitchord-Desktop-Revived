@@ -440,7 +440,7 @@ impl MotionView {
                 colours = Some(art);
             }
             match &mut self.tex {
-                Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
+                Some(tex) => nowplaying::overwrite(tex, image),
                 None => self.tex = Some(ctx.load_texture("motion-cover", image, egui::TextureOptions::LINEAR)),
             }
         }
