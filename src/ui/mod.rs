@@ -722,6 +722,8 @@ pub struct App {
 
     // visuals
     art_key: Option<String>,
+    /// `art_key`'s song got no cover: asked again next time, in case it was the network.
+    art_uncovered: bool,
     art_changed: f64,
     /// The animated cover found for each song asked this session, per song id. Filled
     /// by Apple's lookup (ytm-rs's `canvas`, which remembers its answers on disk) or
@@ -1418,6 +1420,7 @@ impl App {
             seek_drag: None,
             seek_wheel: seek_wheel::SeekWheel::default(),
             art_key: None,
+            art_uncovered: false,
             track_art: None,
             clip_art: Default::default(),
             clip_shown: false,

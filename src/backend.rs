@@ -101,8 +101,9 @@ pub enum Req {
     Segments { video_id: String },
     /// Romanization and translation for the lyric lines of one source.
     LyricsExtras { video_id: String, source: String, lines: Vec<String>, lang: Option<String>, target: String },
-    /// Process cover art for the background; `key` is echoed back.
-    Art { key: String, url: String },
+    /// Process cover art for the background; `key` is echoed back. `None`: the song has
+    /// no cover (answered at once, with none).
+    Art { key: String, url: Option<String> },
     /// The animated cover of a song, the way ytm-rs finds it: Apple Music's clip for
     /// its release, with the lookup and its answer cached on disk.
     Canvas { track: Track },
@@ -456,7 +457,9 @@ pub enum Resp {
     Segments { video_id: String, segments: Vec<crate::sponsorblock::Segment> },
     /// Romanization/translation for one source's lines, arriving after them.
     LyricsExtras { video_id: String, source: String, target: String, extras: crate::translate::Extras },
-    Art { key: String, art: Art },
+    /// `None`: there's no cover to take colours from (the song has none, or it couldn't
+    /// be fetched).
+    Art { key: String, art: Option<Art> },
     /// The animated cover found for a song (`None`: Apple has none); the UI hands the
     /// song to Spotify's canvas then.
     CanvasUrl { id: String, url: Option<String> },
@@ -1518,26 +1521,36 @@ impl Backend {
                 }
                 Req::Art { key, url } => {
                     // A local song's cover is a file, not a fetch (see `local.rs`).
-                    let art = if let Some(path) = url.strip_prefix(crate::local::COVER).and_then(|name| crate::local::cover_in(&self.data_dir.join("local-covers"), name)) {
+                    let art = if let Some(path) = url.as_deref().and_then(|url| url.strip_prefix(crate::local::COVER)).and_then(|name| crate::local::cover_in(&self.data_dir.join("local-covers"), name)) {
                         let bytes = tokio::task::spawn_blocking(move || std::fs::read(path)).await??;
-                        tokio::task::spawn_blocking(move || crate::art::process(&bytes)).await??
+                        Some(tokio::task::spawn_blocking(move || crate::art::process(&bytes)).await??)
                     } else {
-                        // The backdrop is a 64 px blur; fetch near that, not the 544 px art.
-                        let url = model::sized(&url, 2 * crate::art::SIZE);
                         let fetched = async {
+                            let Some(url) = url else { return Ok(None) };
+                            // The backdrop is a 64 px blur; fetch near that, not the 544 px art.
+                            let url = model::sized(&url, 2 * crate::art::SIZE);
                             let bytes = self.http().get(&url).send().await?.error_for_status()?.bytes().await?;
-                            tokio::task::spawn_blocking(move || crate::art::process(&bytes)).await?
+                            anyhow::Ok(Some(tokio::task::spawn_blocking(move || crate::art::process(&bytes)).await??))
                         };
                         match fetched.await {
-                            Ok(art) => art,
+                            Ok(art) => Ok(art),
                             // Offline, or what came wasn't an image: a downloaded song still has
                             // its cover, in its file.
                             Err(e) => {
                                 let id = key.clone();
-                                let saved = tokio::task::spawn_blocking(move || crate::downloads::cover(&id)).await?.ok_or(e)?;
-                                tokio::task::spawn_blocking(move || crate::art::process(&saved)).await??
+                                async {
+                                    let saved = tokio::task::spawn_blocking(move || crate::downloads::cover(&id)).await?.ok_or(e)?;
+                                    anyhow::Ok(Some(tokio::task::spawn_blocking(move || crate::art::process(&saved)).await??))
+                                }
+                                .await
                             }
                         }
+                        // Failed, it's answered all the same: without an answer the colours
+                        // would stay the song before's.
+                        .unwrap_or_else(|e| {
+                            log::warn!("{what} failed: {e:#}");
+                            None
+                        })
                     };
                     Resp::Art { key, art }
                 }
