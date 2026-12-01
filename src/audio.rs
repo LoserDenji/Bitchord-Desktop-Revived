@@ -1630,8 +1630,8 @@ fn run(
     // true (the player itself is being cleared, replaced, or ran out), drops a queued entry
     // even if it just started; with `discard` false (ClearNext, Pause, Seek, DeviceLost),
     // keeps an already-started entry so its pending `GaplessStarted` message still promotes it.
-    // Its download goes on: the backend still holds it, to play from when that song is
-    // skipped to or staged again, and cancels it once it's moot.
+    // The backend keeps a reader for the staged buffer, so dropping the decoder
+    // still leaves the stream available for a skip or another stage.
     let clear_queued = |queued: &mut Option<Queued>, prepare_sent: &mut bool, discard: bool| -> bool {
         status.staged_gen.store(0, Ordering::Release);
         *prepare_sent = false;
@@ -1770,9 +1770,7 @@ fn run(
                     .then(|| shared.as_ref().map(|c| c.failed_flag()))
                     .flatten();
                 let Some(prev_failed) = prev_failed else {
-                    if shared.as_ref().is_none_or(|c| !Arc::ptr_eq(c, &s)) {
-                        s.cancel();
-                    }
+                    // Like clear_queued, leave the backend's staged stream reusable.
                     continue;
                 };
                 let gain = norm_gain(&status, Some(&s));
@@ -1798,10 +1796,8 @@ fn run(
                 // If the UI concurrently asked for a different song, don't override it.
                 if status.wanted_gen.compare_exchange(current, q.generation, Ordering::AcqRel, Ordering::Relaxed).is_err() {
                     log::debug!("audio: dropping gapless generation {generation}, wanted_gen moved on");
+                    // The new playback request may be taking this same staged stream.
                     clear(&mut player, &output);
-                    if shared.as_ref().is_none_or(|c| !Arc::ptr_eq(c, &q.shared)) {
-                        q.shared.cancel();
-                    }
                     current = 0;
                     output.seek_hold(false);
                     continue;

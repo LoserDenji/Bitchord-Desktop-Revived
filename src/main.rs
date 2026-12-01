@@ -120,6 +120,7 @@ fn main() -> eframe::Result {
             return Ok(());
         }
     }
+    let x11 = settle_window_system();
     // The single-instance hand-off, before anything slow: the first launch takes the
     // per-user channel and serves it; a later one (the shortcut clicked again, a jam
     // link) finds it taken, hands its message over and exits — or, when the holder
@@ -147,7 +148,9 @@ fn main() -> eframe::Result {
         deeplink::push(code);
     }
     logging::init(&data_dir());
-    settle_window_system();
+    if x11 {
+        log::info!("window: X11 (XWayland), for Close to tray or Keep on top on Wayland");
+    }
     guard_settings(&data_dir());
     if show_requested {
         if claim.busy() {
@@ -373,9 +376,9 @@ fn saved_on(app_ron: &str, key: &str) -> bool {
 
 /// Linux: note what the session is, and pick the window system for this run. Called
 /// first thing, before any thread starts. Dev hook: `YTM_WAYLAND` keeps the Wayland window.
-fn settle_window_system() {
+fn settle_window_system() -> bool {
     if !cfg!(target_os = "linux") {
-        return;
+        return false;
     }
     // A restart starts the new copy with this run's environment, switch included: undo it
     // first, so the new run still knows the session is Wayland and decides afresh.
@@ -394,7 +397,6 @@ fn settle_window_system() {
     let wanted = saved_on(&saved, "close_to_tray") || saved_on(&saved, "mini_x11");
     let x11 = use_x11(wayland, set("DISPLAY"), wanted, set("YTM_WAYLAND"));
     if x11 {
-        log::info!("window: X11 (XWayland), for Close to tray or Keep on top on Wayland");
         // SAFETY: nothing else is running yet (no thread has been started), so nothing
         // reads the environment while it changes. winit picks Wayland whenever
         // WAYLAND_DISPLAY is set; GTK (the tray, the sign-in window) goes by GDK_BACKEND.
@@ -409,6 +411,7 @@ fn settle_window_system() {
         }
     }
     let _ = WAYLAND.set((wayland, wayland && !x11));
+    x11
 }
 
 fn data_dir() -> std::path::PathBuf {
