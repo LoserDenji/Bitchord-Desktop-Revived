@@ -529,7 +529,12 @@ impl App {
                 }
             }
             Resp::Art { key, art } => {
-                if self.mix_hold().is_none() && self.current_id() == Some(key.as_str()) {
+                // An older request's failure doesn't take away a cover already showing.
+                let covered = self.art_key.as_deref() == Some(key.as_str()) && !self.art_uncovered;
+                if self.mix_hold().is_none() && self.current_id() == Some(key.as_str()) && (art.is_some() || !covered) {
+                    self.art_uncovered = art.is_none();
+                    // No cover: the idle backdrop's colours, not the song before's (#356).
+                    let art = art.unwrap_or_else(crate::art::idle);
                     self.track_art = Some(art);
                     self.art_key = Some(key);
                     // An animated cover on screen keeps its own colours.
@@ -650,6 +655,7 @@ impl App {
                 self.go(Page::Playlist(id));
             }
             Resp::PlaylistChanged { id, message } => self.on_playlist_changed(id, message),
+            Resp::AlreadyInPlaylist { id, tracks } => self.already_in_playlist(id, tracks),
             Resp::DeleteFailed { error } => {
                 // It's still there: the library lists it again.
                 self.request_library();
@@ -1082,6 +1088,10 @@ impl App {
     /// Signed in or out: what belonged to the last account goes, and the new one's home,
     /// library and likes load.
     fn on_logged_in(&mut self, v: bool, now: f64) {
+        // A question about adding to a playlist was the last account's: it isn't asked as this one.
+        if matches!(self.dialog, Some(Dialog::ConfirmAddDuplicates { .. })) {
+            self.dialog = None;
+        }
         // The listening is the account's own: what was listened to as the last one (or
         // signed out) stays that scope's, and the new scope's store takes over — fresh
         // for an account's first sign-in here, so its own history and likes seed the

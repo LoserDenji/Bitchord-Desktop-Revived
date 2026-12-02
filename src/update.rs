@@ -691,6 +691,44 @@ fn detached_cmd() -> std::process::Command {
     cmd
 }
 
+/// Start `exe` with `args` once this process has exited: eframe's event loop and GPU
+/// state cannot be reset in this process, so the renderer retry starts fresh. Returns
+/// `true` once the launch is on its way (a spawn failure is logged by `run_detached`).
+pub fn start_after_exit_with_args(exe: &Path, args: &[&str]) -> bool {
+    #[cfg(target_os = "macos")]
+    if let Some(app) = bundle_of(exe) {
+        // Through Launch Services; `-n` starts a new copy while this one is still up.
+        let q = |s: &str| s.replace('\'', r"'\''");
+        let mut script = format!("sleep 2; open -n '{}' --args", q(&app.display().to_string()));
+        for a in args {
+            script.push_str(&format!(" '{}'", q(a)));
+        }
+        run_detached(&script);
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let q = |s: &str| s.replace('\'', r"'\''");
+        let mut script = format!("sleep 2; exec '{}'", q(&exe.display().to_string()));
+        for a in args {
+            script.push_str(&format!(" '{}'", q(a)));
+        }
+        run_detached(&script);
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // Give the old process time to release the single-instance pipe.
+        // `start` needs the window-title argument before a quoted path.
+        let mut script = format!("ping -n 3 127.0.0.1 >NUL & start \"\" \"{}\"", exe.display());
+        for a in args {
+            script.push_str(&format!(" \"{}\"", a.replace('"', "\"\"")));
+        }
+        run_detached(&script);
+        true
+    }
+}
+
 fn run_detached(script: &str) {
     #[cfg(windows)]
     {

@@ -94,6 +94,8 @@ unicode-segmentation = "1.13.3"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+# Paused time: a stalled download's 20 s pass at once in tests.
+tokio = { version = "1.53.2", features = ["test-util"] }
 
 [target.'cfg(windows)'.dependencies]
 tempfile = "3.27.0"

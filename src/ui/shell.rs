@@ -512,7 +512,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     app.actions.push(Action::Like(t, true));
                     app.toast("Added to Liked Music");
                 }
-                Some((playlist_id, t)) => app.backend.request(Req::AddToPlaylist { playlist_id, video_ids: vec![t.id] }),
+                Some((playlist_id, t)) => app.backend.request(Req::AddToPlaylist { playlist_id, tracks: vec![t], duplicates: crate::ytm::Duplicates::Ask }),
                 None => {}
             }
         });

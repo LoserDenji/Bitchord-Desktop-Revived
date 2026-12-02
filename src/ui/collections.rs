@@ -8,9 +8,36 @@ use crate::model::{Card, ShelfKind, Target, Track};
 
 use super::lists::{Arrival, Done, LIBRARY_SONGS, LIKED_MUSIC, Opened, Start};
 use super::queue::QueueFill;
-use super::{App, shuffle};
+use super::{App, Dialog, shuffle};
 
 impl App {
+    /// YouTube Music added none of `tracks`, as some are in the playlist already: the
+    /// listener chooses — add them anyway, skip those, or not.
+    pub(super) fn already_in_playlist(&mut self, playlist_id: String, tracks: Vec<Track>) {
+        // Which ones: one song is that song; of more, the ones the copy kept here lists
+        // (it may be out of date, so none found names none).
+        let duplicates: Vec<String> = match &tracks[..] {
+            [t] => vec![t.title.clone()],
+            _ => self.lists.get(&playlist_id).map(|o| tracks.iter().filter(|t| o.c.tracks.iter().any(|s| s.id == t.id)).map(|t| t.title.clone()).collect()).unwrap_or_default(),
+        };
+        let cards = self.library.as_ref().map(|l| l.playlists.as_slice()).or(self.sidebar_cache.as_deref()).unwrap_or_default();
+        let playlist_title = cards
+            .iter()
+            .find(|c| matches!(&c.target, Target::Playlist(p) if *p == playlist_id))
+            .map(|c| c.title.clone())
+            .or_else(|| self.lists.get(&playlist_id).map(|o| o.c.title.clone()))
+            .unwrap_or_default();
+        // Another dialog opened meanwhile stays; the answer is a toast instead.
+        match self.dialog {
+            None => self.dialog = Some(Dialog::ConfirmAddDuplicates { playlist_id, playlist_title, tracks, duplicates }),
+            Some(_) => self.toast(if tracks.len() == 1 {
+                format!("Not added: it's already in “{playlist_title}”")
+            } else {
+                "Nothing added: some of these songs are already in the playlist".to_owned()
+            }),
+        }
+    }
+
     /// What the queue was started from, while the song playing is one of it: what kind
     /// of thing it is ("playlist", "album", "artist"), its name, and where it opens.
     pub(super) fn playing_from(&self) -> Option<(&'static str, String, Target)> {

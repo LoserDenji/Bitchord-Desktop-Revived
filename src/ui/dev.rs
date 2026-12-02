@@ -170,7 +170,7 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
             // A touchpad flick, as Wayland sends it: points, with a phase each.
             Step::Swipe(phase, n) => raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -*n), phase: *phase, modifiers: egui::Modifiers::NONE, source: egui::MouseWheelSource::Unknown }),
             Step::Shot(name) => {
-                let path = std::path::Path::new(dev_var("YTM_SCRIPT_DIR").unwrap_or(".")).join(format!("{name}.png"));
+                let path = std::path::Path::new(dev_var("YTM_SCRIPT_DIR").unwrap_or(".")).join(shot_file(name));
                 ctx.request_screenshot(move |img| {
                     let [w, h] = img.size;
                     let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
@@ -192,6 +192,11 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
             std::thread::sleep(Duration::from_millis(30));
         });
     }
+}
+
+/// `YTM_SCRIPT`'s `s:<name>`, as a file: `.png` added unless it's there already (#362).
+fn shot_file(name: &str) -> String {
+    if name.ends_with(".png") { name.to_owned() } else { format!("{name}.png") }
 }
 
 /// A `YTM_*` dev hook, read once: several are checked every frame.
