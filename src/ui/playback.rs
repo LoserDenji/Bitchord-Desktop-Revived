@@ -312,6 +312,7 @@ impl App {
             return;
         }
         self.drop_pending_play();
+        self.picked = true;
         self.play_current();
     }
 
@@ -389,6 +390,8 @@ impl App {
             return;
         }
         log::info!("picking up {} from another device ({} in its queue)", track.id, q.tracks.len());
+        self.note_where_left();
+        self.left_from = None;
         self.queue.adopt(q.tracks, q.index, None);
         // Not a new play: an old song version mustn't come back with its video.
         self.playing_as = None;
@@ -575,7 +578,15 @@ impl App {
 
     fn start_current(&mut self, at: Duration, report: bool, as_song: bool, resume_held: bool) {
         let as_song = std::mem::take(&mut self.resume_as_song) || as_song;
+        let picked = std::mem::take(&mut self.picked) && std::env::var_os("YTM_SMOKE").is_none();
+        self.note_where_left();
+        // Noted again once it's playing: one that fails to start has got nowhere.
+        self.left_from = None;
         let Some(track) = self.current().cloned() else { return };
+        // A long track picked again picks up where it was left (not in a party, which plays
+        // at the host's position). Come to by Next, the queue or radio, it starts over.
+        let resumed = (picked && at.is_zero() && report && !as_song && !self.jam.active()).then(|| self.resume.at(&track.id)).flatten();
+        let at = resumed.unwrap_or(at);
         // A natural Automix handoff keeps the outgoing song on screen until the next one
         // is louder (see `MixFrom`); any other play switches at once.
         let mixing = self.pending_mix.is_some();
@@ -621,6 +632,29 @@ impl App {
             m.start(at);
         }
         self.top_up();
+        if let Some(at) = resumed {
+            self.toast(format!("Picking up where you left off, at {}", super::fmt_time(at.as_secs() as u32)));
+        }
+    }
+
+    /// Where the track playing was left, for a long one to pick up from there next time.
+    /// Not while it's still loading, which hasn't got anywhere yet, nor in someone else's
+    /// party, which plays at the host's position.
+    pub(super) fn note_where_left(&mut self) {
+        let Some(id) = self.left_from.clone() else { return };
+        let at = self.audio.status.position().as_secs() as u32;
+        let duration = (self.audio.status.duration_ms.load(Ordering::Relaxed) / 1000) as u32;
+        if self.buffering || duration == 0 || self.jam.follows() {
+            return;
+        }
+        self.resume.note(&id, at, duration);
+    }
+
+    /// The track playing played to its end: it starts from the top next time.
+    pub(super) fn left_at_end(&mut self) {
+        if let Some(id) = self.left_from.take() {
+            self.resume.forget(&id);
+        }
     }
 
     /// The playing track's title, artist and length for the system's media controls,
@@ -791,6 +825,7 @@ impl App {
             // to `generation` by itself (`wanted_gen == generation`). Catch up as if the
             // previous song had finished so UI and engine stay on the same generation.
             if self.audio.status.wanted_gen.load(Ordering::Relaxed) == generation {
+                self.left_at_end();
                 let before = self.generation;
                 if !self.jam.follows() {
                     if self.repeats_one() {
@@ -806,10 +841,14 @@ impl App {
             return;
         };
         if !staged.repeat_one && !self.queue.advance() {
+            self.note_where_left();
+            self.left_from = None;
             self.stop_untracked_gapless();
             return;
         }
         self.queue.started();
+        self.left_at_end();
+        self.left_from = self.current().map(|t| t.id.clone());
         self.generation = generation;
         self.recoveries = 0;
         self.skip_streak = 0;

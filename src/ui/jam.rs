@@ -219,6 +219,9 @@ pub fn join(app: &mut App, code: &str) {
         return;
     }
     leave(app);
+    // A guest plays at the host's position: where the track playing here was left is noted now.
+    app.note_where_left();
+    app.left_from = None;
     fresh(app, false);
     let (name, server, ids) = (my_name(app), app.jam_server.clone(), ids(app));
     app.jam.conn = Some(Jam::start(&app.backend, false, code, name, server, ids));

@@ -109,6 +109,7 @@ impl App {
                     // The queue keeps the last song selected even when its stream has ended.
                     self.finished_generation = Some(generation);
                     if !self.jam.follows() {
+                        self.left_at_end();
                         if timed_sleep_blocks_advance(generation, self.sleep_blocked_generation, self.sleep, std::time::Instant::now()) {
                             self.hold_finished_for_sleep();
                         } else if self.sleep == Some(Sleep::SongEnd) {
@@ -207,6 +208,10 @@ impl App {
                     }
                 }
             }
+        }
+        // Playing here (not at a party host's position): where it's left is noted.
+        if self.left_from.is_none() && !self.jam.follows() && self.audio.status.started(self.generation) {
+            self.left_from = self.current().map(|t| t.id.clone());
         }
         if self.buffering && self.audio.status.started(self.generation) {
             self.buffering = false;
