@@ -35,6 +35,7 @@ ln -s ../lib/bitchord/bitchord "$pkg/usr/bin/bitchord"
 install -Dm644 "$root/linux/bitchord.desktop" "$pkg/usr/share/applications/bitchord.desktop"
 install -Dm644 "$root/assets/icon/icon.png" "$pkg/usr/share/icons/hicolor/256x256/apps/bitchord.png"
 install -Dm644 "$root/LICENSE" "$pkg/usr/share/doc/bitchord/copyright"
+install -Dm644 "$root/linux/LICENSE-openssl.txt" "$pkg/usr/share/doc/bitchord/LICENSE-openssl.txt"
 chmod 644 "$pkg/usr/lib/bitchord/deb.txt"
 
 # The libraries it links, at the versions it was built against. The tray's

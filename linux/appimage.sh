@@ -28,6 +28,7 @@ app=$work/bitchord.AppDir
 
 install -Dm755 "$bin" "$app/usr/lib/bitchord/bitchord"
 install -Dm644 "$root/LICENSE" "$app/usr/share/licenses/bitchord/LICENSE"
+install -Dm644 "$root/linux/LICENSE-openssl.txt" "$app/usr/share/licenses/bitchord/LICENSE-openssl.txt"
 {
     echo "The AppImage runtime in front of this image is type2-runtime $APPIMAGE_RUNTIME_TAG. It statically"
     echo "links libfuse (LGPL-2.1); its source, patches and build scripts are at"
