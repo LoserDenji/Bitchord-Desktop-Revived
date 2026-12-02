@@ -1110,7 +1110,16 @@ impl View {
             }
             let timed = timed_words(&b.words);
             Some(match timed.clone().next() {
-                None => b.height * ((scroll_time - b.start) / b.dur.max(0.001)).clamp(0.0, 1.0) as f32,
+                None => {
+                    // The block also includes padding and decorations. Stop at the last
+                    // foreground row's origin, before row_top adds half a row.
+                    let last_row = b.words.iter().filter(|w| !w.bg)
+                        .map(|w| w.pos.y + (w.h - line_h) * 0.5)
+                        .max_by(f32::total_cmp)
+                        .unwrap_or(cfg.padding);
+                    let progress = ((scroll_time - b.start) / b.dur.max(0.001)).clamp(0.0, 1.0) as f32;
+                    (b.height * progress).min(last_row)
+                }
                 Some(first) if compact => timed_row(&b.words, scroll_time).unwrap_or(first.pos.y),
                 Some(_) => timed.filter(|w| w.start <= scroll_time).map(|w| w.pos.y).fold(0.0, f32::max),
             })
@@ -3148,6 +3157,43 @@ mod tests {
             draw(&mut view, next_start + 0.01);
             assert!(view.scroll_top > start, "the view must follow the next row");
             assert!((0.0..=rect.height()).contains(&(pad_top + next_center - view.scroll_top)));
+        }
+    }
+
+    #[test]
+    fn compact_line_synced_lyrics_keep_the_last_wrapped_row_visible() {
+        let style = LyricStyle::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(140.0, 52.0));
+        for (soft, follow, single) in [(false, true, true), (true, false, true), (true, false, false)] {
+            let ctx = shot_ctx();
+            let mut lines = vec![Line {
+                start: 1000,
+                dur: 12000,
+                text: "sunlight starlight moonlight twilight daylight".into(),
+                ..Default::default()
+            }];
+            if !single {
+                lines.push(Line { start: 15000, dur: 3000, text: "Next line".into(), ..Default::default() });
+            }
+            let lyrics = Lyrics { lines, sync: Sync::Line, provider: crate::lyrics::Provider::BLyricsRich, language: None, songwriters: vec![], unison: None };
+            let mut view = View::default();
+            for t in [1.2, 5.0, 9.0, 12.9] {
+                let now = t + 100.0;
+                let input = egui::RawInput { time: Some(now), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let f = Frame { lyrics: &lyrics, key: 1, roman: vec![], trans: vec![], t: t - LINE_OFFSET, playing: true, now, rect, style: &style, accent: Color32::RED, centered: false, own: Own { size: Some(24.0), padding: Some(0.0), anchor: Some(0.5), follow, ..Own::default() }, glow_boost: 0.0, light: false, soft };
+                    view.show(ui, f);
+                });
+                out.textures_delta.clear();
+            }
+            let layout = view.layout.as_ref().unwrap();
+            let last_row = layout.blocks[0].words.iter().filter(|w| !w.bg)
+                .map(|w| w.pos.y + w.h / 2.0)
+                .max_by(f32::total_cmp)
+                .unwrap();
+            assert!(last_row > rect.height(), "fixture must wrap past the viewport");
+            let y = layout.pad_top + last_row - view.scroll_top;
+            assert!((y - rect.height() / 2.0).abs() < 1.0, "last row should stay centered (soft={soft}, single={single}, y={y})");
         }
     }
 
