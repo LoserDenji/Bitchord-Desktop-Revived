@@ -225,7 +225,7 @@ fn card_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &mut Vec<A
         return;
     }
     let g = arrive::group(ui, id);
-    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, None, None, widgets::shelf_overflows(ui, id)));
+    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, None, None, Some(widgets::shelf_arrows(ui, id, false))));
     let nudge = r as i32 - l as i32;
     let tile = feed_tile(ui, true);
     h_scroll(ui, id, nudge, cards.len(), tile, 20.0, |ui| {
@@ -243,7 +243,7 @@ fn video_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &mut Vec<
         return;
     }
     let g = arrive::group(ui, id);
-    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, None, None, widgets::shelf_overflows(ui, id)));
+    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, None, None, Some(widgets::shelf_arrows(ui, id, false))));
     let nudge = r as i32 - l as i32;
     // four across a wide window, the frames keeping the phone card's proportions;
     // on a narrower one, fewer and wider rather than a frame cut off at the edge
@@ -268,7 +268,7 @@ fn card_row_all(ui: &mut Ui, id: &str, title: &str, cards: &[Card], all: bool, a
         return;
     }
     let g = arrive::group(ui, id);
-    let (l, r, show_all) = arrive::item(ui, g, 0, 10.0, |ui| widgets::shelf_header_ext(ui, title, None, None, widgets::shelf_overflows(ui, id), all));
+    let (l, r, show_all) = arrive::item(ui, g, 0, 10.0, |ui| widgets::shelf_header_ext(ui, title, None, None, Some(widgets::shelf_arrows(ui, id, false)), all));
     if show_all {
         acts.push(open());
     }
@@ -283,11 +283,12 @@ fn card_row_all(ui: &mut Ui, id: &str, title: &str, cards: &[Card], all: bool, a
 }
 
 /// Songs laid out in columns of `rows`, scrolling sideways (Quick picks). Clicking a
-/// song starts its radio. Returns whether the arrows reached the end.
+/// song starts its radio. Returns whether the arrows reached the end, where there can be
+/// `more` to bring in.
 #[allow(clippy::too_many_arguments)]
-fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, strap: Option<&str>, tracks: &[Track], rows: usize) -> bool {
+fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, strap: Option<&str>, tracks: &[Track], rows: usize, more: bool) -> bool {
     let g = arrive::group(ui, id);
-    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, strap, None, widgets::shelf_overflows(ui, id)));
+    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, strap, None, Some(widgets::shelf_arrows(ui, id, more))));
     let nudge = r as i32 - l as i32;
     let col_w = feed_tile(ui, false);
     let tracks: Vec<&Track> = tracks.iter().filter(|t| rows_ctx.shows(t)).collect();
@@ -584,7 +585,7 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
                 }
                 let (strap, thumb) = if s.title == "Listen again" { (None, None) } else { (s.strapline.as_deref(), s.strap_thumb.as_deref()) };
                 let g = arrive::group(ui, &id);
-                let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, &s.title, strap, thumb, widgets::shelf_overflows(ui, &id)));
+                let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, &s.title, strap, thumb, Some(widgets::shelf_arrows(ui, &id, false))));
                 let nudge = r as i32 - l as i32;
                 let tile = feed_tile(ui, true);
                 let acts = &mut app.actions;
@@ -598,8 +599,8 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
                 });
             }
             ShelfKind::Songs { tracks, rows: n } => {
-                let reached_end = song_grid(ui, &rows, &app.liked, &mut app.actions, &id, &s.title, s.strapline.as_deref(), tracks, *n);
-                if s.title == "Quick picks" && reached_end && !h.picks_loading && !h.picks_expanded {
+                let more = s.title == "Quick picks" && !h.picks_loading && !h.picks_expanded;
+                if song_grid(ui, &rows, &app.liked, &mut app.actions, &id, &s.title, s.strapline.as_deref(), tracks, *n, more) && more {
                     more_picks = tracks.last().map(|t| t.id.clone());
                 }
             }
@@ -631,7 +632,7 @@ fn draw_local_row(hr: &HomeRows, which: usize, ui: &mut Ui, rows_ctx: &Rows, lik
         2 => card_row(ui, "local-keep", "Keep listening", &hr.keep, acts),
         _ => {
             if !hr.forgotten.is_empty() {
-                song_grid(ui, rows_ctx, liked, acts, "local-forgotten", "Don't forget these songs", None, &hr.forgotten, 3);
+                song_grid(ui, rows_ctx, liked, acts, "local-forgotten", "Don't forget these songs", None, &hr.forgotten, 3, false);
             }
         }
     }
@@ -641,7 +642,7 @@ fn draw_local_row(hr: &HomeRows, which: usize, ui: &mut Ui, rows_ctx: &Rows, lik
 /// "Most played", each song with its rank in front of it — Mochy's HomeTrackGrid.
 fn ranked_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, tracks: &[Track]) {
     let g = arrive::group(ui, id);
-    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, None, None, widgets::shelf_overflows(ui, id)));
+    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, None, None, Some(widgets::shelf_arrows(ui, id, false))));
     let nudge = r as i32 - l as i32;
     let col_w = feed_tile(ui, false);
     let tracks: Vec<&Track> = tracks.iter().filter(|t| rows_ctx.shows(t)).collect();
@@ -683,7 +684,7 @@ fn reco_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
         crate::recommend::Kind::NewGenre => "Try something new",
     };
     let g = arrive::group(ui, id);
-    let (l, right, show_all) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, &r.title, Some(strap), r.thumb.as_deref(), widgets::shelf_overflows(ui, id), r.endpoint.is_some()));
+    let (l, right, show_all) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, &r.title, Some(strap), r.thumb.as_deref(), Some(widgets::shelf_arrows(ui, id, false)), r.endpoint.is_some()));
     if show_all {
         match r.endpoint.as_ref() {
             Some(crate::recommend::Endpoint::Artist(id)) => acts.push(Action::Go(Page::Artist(id.clone()))),
@@ -744,7 +745,7 @@ fn new(app: &mut App, ui: &mut Ui, now: f64) {
     let Some(e) = &app.explore else { return };
     card_row(ui, "ex-new", if app.logged_in { "New releases for you" } else { "Popular new releases" }, &e.new_albums, &mut app.actions);
     if !e.top.is_empty() {
-        song_grid(ui, &rows, &app.liked, &mut app.actions, "ex-top", "Top songs", None, &e.top, 4);
+        song_grid(ui, &rows, &app.liked, &mut app.actions, "ex-top", "Top songs", None, &e.top, 4, false);
     }
     card_row(ui, "ex-charts", "Charts", &e.charts, &mut app.actions);
     for g in &e.moods {
@@ -755,7 +756,7 @@ fn new(app: &mut App, ui: &mut Ui, now: f64) {
 /// A group of Moods & genres: its categories in as many columns as fit, each opening its page.
 fn mood_grid(ui: &mut Ui, g: &crate::ytm::MoodGroup, acts: &mut Vec<Action>) {
     let arr = arrive::group(ui, ("moods", &g.title));
-    arrive::item(ui, arr, 0, 10.0, |ui| shelf_header(ui, &g.title, None, None, false));
+    arrive::item(ui, arr, 0, 10.0, |ui| shelf_header(ui, &g.title, None, None, None));
     let gap = 14.0;
     let w = ui.available_width();
     let cols = ((w + gap) / (190.0 + gap)).floor().max(1.0);
@@ -809,7 +810,7 @@ fn mood(app: &mut App, ui: &mut Ui, params: &str, now: f64) {
                 }
             }
             ShelfKind::Songs { tracks, rows: n } => {
-                song_grid(ui, &rows, &app.liked, &mut app.actions, &id, &s.title, s.strapline.as_deref(), tracks, *n);
+                song_grid(ui, &rows, &app.liked, &mut app.actions, &id, &s.title, s.strapline.as_deref(), tracks, *n, false);
             }
         }
     }
