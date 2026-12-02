@@ -2485,9 +2485,10 @@ impl eframe::App for App {
             dev_screenshot(&ctx, now);
             return;
         }
-        // The pill draws itself, its card and its shape; nothing else fits around it.
+        // The pill draws itself, its card, its shape and the toast.
         if layout == mini::Layout::Mini && mini::pill_active() {
             mini::pill(self, ui, now);
+            self.draw_backup_prompt(&ctx, true);
             dev_screenshot(&ctx, now);
             return;
         }

@@ -882,8 +882,9 @@ struct CfgKey {
     accent: Color32,
     /// Panel width, window width, text scale, glow boost.
     sizes: [u32; 4],
-    /// A fixed text size, anchor and line padding over the theme's, when the view sets them.
+    /// Typography and layout overrides, when the view sets them.
     fixed_size: Option<u32>,
+    weight: Option<Weight>,
     anchor: Option<u32>,
     line_padding: Option<u32>,
     ink: Option<Color32>,
@@ -994,6 +995,7 @@ impl View {
             accent: f.accent,
             sizes: [rect.width().to_bits(), viewport.to_bits(), f.own.scale.to_bits(), f.glow_boost.to_bits()],
             fixed_size: f.own.size.map(f32::to_bits),
+            weight: f.own.weight,
             anchor: f.own.anchor.map(f32::to_bits),
             line_padding: f.own.padding.map(f32::to_bits),
             ink: f.own.ink,
@@ -1053,6 +1055,9 @@ impl View {
                 st.exit = None;
             }
             animating |= st.exit.is_some();
+            if st.selected && t >= b.start {
+                active_h = b.height;
+            }
         }
 
         // ---- scrolling
@@ -1070,7 +1075,8 @@ impl View {
         } else {
             self.soft_h = 0.0;
         }
-        let scroll_time = t + SCROLL_OFFSET;
+        let compact = f.soft || f.own.follow;
+        let scroll_time = if compact { t } else { t + SCROLL_OFFSET };
         let user = f.now < self.user_until;
         let mut active: Vec<usize> = Vec::new();
         // Leaving reader scrolling (the button, or the timeout) returns to the current line now.
@@ -1102,11 +1108,11 @@ impl View {
             if scroll_time < b.start {
                 return None;
             }
-            let mut timed = b.words.iter().filter(|w| !w.line_synced && !w.bg).peekable();
-            Some(if timed.peek().is_none() {
-                b.height * ((scroll_time - b.start) / b.dur.max(0.001)).clamp(0.0, 1.0) as f32
-            } else {
-                timed.filter(|w| w.start <= scroll_time).map(|w| w.pos.y).fold(0.0, f32::max)
+            let timed = timed_words(&b.words);
+            Some(match timed.clone().next() {
+                None => b.height * ((scroll_time - b.start) / b.dur.max(0.001)).clamp(0.0, 1.0) as f32,
+                Some(first) if compact => timed_row(&b.words, scroll_time).unwrap_or(first.pos.y),
+                Some(_) => timed.filter(|w| w.start <= scroll_time).map(|w| w.pos.y).fold(0.0, f32::max),
             })
         };
         // A line taller than the view would run off the bottom while it's sung: the view
@@ -1117,17 +1123,32 @@ impl View {
         };
         // A one-line window follows the sung row so the active part stays in the middle;
         // the bigger views keep the whole line centred.
-        let follow_line = if f.own.follow { active.iter().copied().rev().find(|&i| layout.blocks[i].start <= scroll_time) } else { None };
+        let compact_line = active.iter().copied().rev().find(|&i| layout.blocks[i].start <= t);
+        let follow_line = if f.own.follow { compact_line } else { None };
+        let card_line = if f.soft && !credits_focused { compact_line } else { None };
+        let pos = |i: usize| layout.pad_top + layout.blocks[i].top;
+        let row_top = |i, y, offset| pos(i) + y + line_h * 0.5 - offset;
+        let row_page = |i: usize, y: f32| {
+            let row = if compact && let Some(first) = timed_words(&layout.blocks[i].words).next() {
+                ((y - first.pos.y) / line_h).round()
+            } else {
+                y / line_h
+            };
+            (i, row as i32)
+        };
         let page = if let Some(i) = follow_line {
-            row_y(i).map(|y| (i, (y / line_h) as i32))
+            row_y(i).map(|y| row_page(i, y))
+        } else if let Some(i) = card_line {
+            // A fitting block is a single page. Track it too so a line seen during
+            // the lead-in is still centered when its singing actually starts.
+            Some(sung_y(i).map_or((i, -1), |y| row_page(i, y)))
         } else {
-            active.last().and_then(|&i| sung_y(i).map(|y| (i, (y / line_h) as i32)))
+            active.last().and_then(|&i| sung_y(i).map(|y| row_page(i, y)))
         };
         if page != self.page {
             self.page = page;
-            new_lyric |= page.is_some();
+            new_lyric |= page.is_some() || f.soft;
         }
-        let pos = |i: usize| layout.pad_top + layout.blocks[i].top;
         let max_scroll = (layout.content_h - view_h).max(0.0);
         // The mini player gives the renderer just the line being sung: put it exactly in
         // the middle, whatever anchor the theme uses for its multi-line view.
@@ -1135,7 +1156,10 @@ impl View {
         if single {
             let b = &layout.blocks[0];
             let centre = layout.pad_top + b.top + b.height / 2.0;
-            self.scroll_top = centre - view_h / 2.0;
+            self.scroll_top = match (f.own.follow, row_y(0)) {
+                (_, Some(y)) if f.own.follow || b.height > view_h => row_top(0, y, view_h / 2.0),
+                _ => centre - view_h / 2.0,
+            };
             self.scroll_set = true;
             self.scrolls.clear();
             self.coast = 0.0;
@@ -1173,10 +1197,12 @@ impl View {
             }
             let top = if let Some(i) = follow_line {
                 // A one-line window: keep the row being sung in the middle as the line rolls on.
-                row_y(i).map_or(centre - offset, |y| pos(i) + y + line_h * 0.5 - offset)
+                row_y(i).map_or(centre - offset, |y| row_top(i, y, offset))
             } else if f.soft && credits_focused && let Some(c) = credits {
                 // The mini player opens its band to the credits once the song is sung: centre them.
                 pos(c) + h(c) / 2.0 - offset
+            } else if let Some(i) = card_line.filter(|&i| h(i) > view_h) {
+                row_top(i, row_y(i).unwrap_or(0.0), offset)
             } else if f.soft || f.own.anchor.is_some() {
                 // The mini player: centre the line being sung even when it is the first or
                 // last one, where the normal view stops at the lyrics' edge.
@@ -1300,7 +1326,7 @@ impl View {
                 }
                 if let Some(c) = &b.unison {
                     let parts = ctx.fonts_mut(|fv| unison_credit(fv, c, font, wrap, b.align)).0;
-                    unison_links(ui, f.key, a, &parts, |p| p + vec2(0.0, y), |p, s| xf.rect(Rect::from_min_size(p, s)).intersect(rect), |g, at, col| paint_galley(&painter, g, at, &xf, col, atlas));
+                    unison_links(ui, f.key, ink, a, &parts, |p| p + vec2(0.0, y), |p, s| xf.rect(Rect::from_min_size(p, s)).intersect(rect), |g, at, col| paint_galley(&painter, g, at, &xf, col, atlas));
                 }
                 continue;
             }
@@ -1308,9 +1334,6 @@ impl View {
             let hovered = pointer.is_some_and(|p| block_rect.contains(p));
             let st = self.states[i];
             let sung_now = st.selected && t >= b.start;
-            if sung_now {
-                active_h = b.height;
-            }
 
             // Whole-line opacity and blur. A theme that styles lines by state (its CSS
             // `.blyrics--active` rules) gets those values and their transitions; the
@@ -1461,7 +1484,7 @@ impl View {
                         // Rendered at the line's scale; snapped so it lands 1:1 on screen pixels.
                         let to = xf.rect(rr);
                         let snapped = (to.min.to_vec2() * ppp).round() / ppp;
-                        painter.image(tex, to.translate(snapped - to.min.to_vec2()), uv, theme::with_alpha(Color32::WHITE, dim * opacity * (1.0 - sharp)));
+                        painter.image(tex, to.translate(snapped - to.min.to_vec2()), uv, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), dim * opacity * (1.0 - sharp)));
                     }
                     animating |= st.exit.is_some();
                 }
@@ -1665,11 +1688,11 @@ fn unison_credit(fonts: &mut FontsView<'_>, c: &UnisonCredit, font: &FontId, wra
 
 /// Unison's credit's parts, hovered and opened, in either renderer: `at` maps a part's
 /// place to where it paints, `rect_of` the same place to the rect it interacts as.
-fn unison_links(ui: &mut egui::Ui, key: u64, a: f32, parts: &[CreditPart], at: impl Fn(Pos2) -> Pos2, rect_of: impl Fn(Pos2, Vec2) -> Rect, paint: impl Fn(&std::sync::Arc<Galley>, Pos2, Color32)) {
-    let color = theme::with_alpha(Color32::WHITE, a);
+fn unison_links(ui: &mut egui::Ui, key: u64, ink: Color32, a: f32, parts: &[CreditPart], at: impl Fn(Pos2) -> Pos2, rect_of: impl Fn(Pos2, Vec2) -> Rect, paint: impl Fn(&std::sync::Arc<Galley>, Pos2, Color32)) {
+    let color = theme::with_alpha(ink, a);
     for (n, (g, p, url)) in parts.iter().enumerate() {
         let pos = at(*p);
-        let dim = theme::with_alpha(Color32::WHITE, a * UNISON_DIM);
+        let dim = theme::with_alpha(ink, a * UNISON_DIM);
         let r = rect_of(pos, g.size());
         let Some(url) = url.as_ref().filter(|_| r.is_positive()) else {
             paint(g, pos, dim);
@@ -1769,18 +1792,19 @@ fn light_paint(
         if let Some((text, font)) = &b.credits {
             let a = if credits_focused { 0.85 } else { 0.2 };
             let a = theme::anim(&ctx, ("lyr-credits", f.key), a, 0.35);
-            let color = theme::with_alpha(Color32::WHITE, a);
+            let ink = cfg.ink.unwrap_or(Color32::WHITE);
+            let color = theme::with_alpha(ink, a);
             let wrap = line_w - cfg.size * 0.5;
             let mut y = content.y + cfg.padding;
             if !text.is_empty() {
-                let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), Color32::WHITE, wrap));
+                let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), ink, wrap));
                 let h = g.size().y;
                 painter.galley_with_override_text_color(pos2(content.x, y), g, color);
                 y += h + credit_gap(text, font);
             }
             if let Some(c) = &b.unison {
                 let parts = ctx.fonts_mut(|fv| unison_credit(fv, c, font, wrap, b.align)).0;
-                unison_links(ui, f.key, a, &parts, |p| pos2(content.x + p.x, y + p.y), Rect::from_min_size, |g, at, col| painter.galley_with_override_text_color(at, g.clone(), col));
+                unison_links(ui, f.key, ink, a, &parts, |p| pos2(content.x + p.x, y + p.y), Rect::from_min_size, |g, at, col| painter.galley_with_override_text_color(at, g.clone(), col));
             }
             continue;
         }
@@ -2370,6 +2394,14 @@ fn lit_gradient(q: &Rect, letter: usize, letters: usize, word: Rect, look: &Word
     }
 }
 
+fn timed_words(words: &[Word]) -> impl Iterator<Item = &Word> + Clone {
+    words.iter().filter(|w| !w.line_synced && !w.bg)
+}
+
+fn timed_row(words: &[Word], t: f64) -> Option<f32> {
+    timed_words(words).filter(|w| w.start <= t).max_by(|a, b| a.start.total_cmp(&b.start)).map(|w| w.pos.y)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_words(
     painter: &egui::Painter,
@@ -2421,19 +2453,16 @@ fn paint_words(
     // cutting.
     const ROW_FADE: f64 = 0.3;
     let active_row = if cfg.active_row && key.2 == 0 && lit.exit.is_none() && lit.fill == Fill::Sweep {
-        words
-            .iter()
-            .filter(|w| !w.line_synced && !w.bg && w.start <= lit.t)
-            .max_by(|a, b| a.start.total_cmp(&b.start))
-            .map(|w| w.pos.y)
+        timed_row(words, lit.t)
     } else {
         None
     };
-    let next_start = active_row
-        .map(|row| {
-            words.iter().filter(|w| !w.line_synced && !w.bg && (w.pos.y - row).abs() <= 0.5).map(|w| w.start).fold(f64::INFINITY, f64::min)
-        })
-        .filter(|start| start.is_finite());
+    let previous_row = active_row.and_then(|row| {
+        timed_words(words).filter(|w| w.pos.y < row - 0.5).map(|w| w.pos.y).max_by(f32::total_cmp)
+    });
+    let next_start = active_row.and_then(|row| {
+        timed_words(words).filter(|w| (w.pos.y - row).abs() <= 0.5).map(|w| w.start).min_by(f64::total_cmp)
+    });
     for (wi, (w, (range, wob))) in words.iter().zip(per_word).enumerate() {
         let look = word_look(w, lit, cfg);
         // The mini player's background vocals stay on the dim layer for the line's whole
@@ -2444,7 +2473,7 @@ fn paint_words(
         } else if cfg.active_row && key.2 == 0 && lit.exit.is_none() && lit.fill == Fill::Sweep && !w.line_synced {
             match active_row {
                 Some(row) if (w.pos.y - row).abs() <= 0.5 => look,
-                Some(row) if w.pos.y < row => {
+                Some(_) if previous_row.is_some_and(|row| (w.pos.y - row).abs() <= 0.5) => {
                     // The row above was active until the next row's first word: fade it down.
                     let p = next_start.map_or(1.0, |start| ((lit.t - start) / ROW_FADE).clamp(0.0, 1.0)) as f32;
                     WordLook { opacity: look.opacity * (1.0 - p), ..look }
@@ -3073,6 +3102,54 @@ pub fn dev_off(what: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_lyrics_follow_wrapped_rows_when_their_words_start() {
+        let mut lines = vec![Line {
+            start: 1000,
+            dur: 12000,
+            text: "sunlight starlight moonlight twilight daylight".into(),
+            parts: ["sunlight ", "starlight ", "moonlight ", "twilight ", "daylight"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| Part { start: 1000 + 2000 * i as i32, dur: 2000, text: text.into(), bg: false })
+                .collect(),
+            ..Default::default()
+        }];
+        let style = LyricStyle::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(140.0, 52.0));
+        for (soft, follow, single) in [(false, true, true), (true, false, true), (true, false, false)] {
+            let ctx = shot_ctx();
+            if !single {
+                lines.push(Line { start: 15000, dur: 3000, text: "Next line".into(), ..Default::default() });
+            }
+            let lyrics = Lyrics { lines: lines.clone(), sync: Sync::Word, provider: crate::lyrics::Provider::BLyricsRich, language: None, songwriters: vec![], unison: None };
+            let mut view = View::default();
+            let draw = |view: &mut View, t: f64| {
+                let now = t + 100.0;
+                let input = egui::RawInput { time: Some(now), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let f = Frame { lyrics: &lyrics, key: 1, roman: vec![], trans: vec![], t: t - RICHSYNC_OFFSET, playing: true, now, rect, style: &style, accent: Color32::RED, centered: false, own: Own { size: Some(24.0), padding: Some(0.0), anchor: Some(0.5), follow, ..Own::default() }, glow_boost: 0.0, light: false, soft };
+                    view.show(ui, f);
+                });
+                out.textures_delta.clear();
+            };
+            draw(&mut view, 1.2);
+            let layout = view.layout.as_ref().unwrap();
+            let block = &layout.blocks[0];
+            assert!(block.height > rect.height());
+            let pad_top = layout.pad_top;
+            let first = block.words.iter().find(|w| !w.bg).unwrap().pos.y;
+            let next = block.words.iter().find(|w| !w.bg && w.pos.y > first + 0.5).unwrap();
+            let (next_start, next_center) = (next.start, next.pos.y + next.h / 2.0);
+            let start = view.scroll_top;
+            draw(&mut view, next_start - SCROLL_OFFSET / 2.0);
+            assert_eq!(view.scroll_top, start, "the sung row must stay in place until the next word starts");
+            draw(&mut view, next_start + 0.01);
+            assert!(view.scroll_top > start, "the view must follow the next row");
+            assert!((0.0..=rect.height()).contains(&(pad_top + next_center - view.scroll_top)));
+        }
+    }
 
     #[test]
     fn slots_are_rewritten_in_place() {

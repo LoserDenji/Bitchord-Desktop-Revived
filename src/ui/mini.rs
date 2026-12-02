@@ -289,10 +289,12 @@ fn card_rect(r: Rect) -> Rect {
     Rect::from_min_size(pos2(r.right() - 1.0 - CARD_SIZE.x, r.top() + 1.0), CARD_SIZE)
 }
 
+type WindowShape = (i32, i32, i32, i32, i32);
+
 /// The window's shape around `rect` (points from the window's corner) with corners of
 /// `radius`: left, top, right, bottom and corner diameter in pixels. A point past the
 /// edge keeps it smooth.
-fn region(rect: Rect, radius: f32, ppp: f32) -> (i32, i32, i32, i32, i32) {
+fn region(rect: Rect, radius: f32, ppp: f32) -> WindowShape {
     let r = rect.expand(1.0);
     let d = ((radius + 1.0) * 2.0 * ppp).ceil() as i32;
     ((r.left() * ppp).floor() as i32, (r.top() * ppp).floor() as i32, (r.right() * ppp).ceil() as i32, (r.bottom() * ppp).ceil() as i32, d)
@@ -528,7 +530,8 @@ pub struct Mini {
     /// The full window's normal place after coming back maximized, until it's restored down.
     restored_max: Option<Place>,
     /// The shape the window was last clipped to, for the pill.
-    shape: Option<(i32, i32, i32, i32, i32)>,
+    shape: Option<WindowShape>,
+    shape_retry: Option<(WindowShape, u8)>,
     /// The pill has grown into its card.
     card: bool,
     /// The card opens upwards from the pill; else downwards. Chosen as it opens.
@@ -591,6 +594,7 @@ impl Mini {
             screens: SYSTEM,
             restored_max: None,
             shape: None,
+            shape_retry: None,
             card: false,
             up: true,
             tall: false,
@@ -655,6 +659,14 @@ impl Mini {
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(target));
     }
 
+    fn set_card_lyric_height(&mut self, ctx: &egui::Context, height: f32) {
+        if (self.lyric_h > 0.0) != (height > 0.0) {
+            // Auto-hide reads the height on the next frame, even when playback is paused.
+            ctx.request_repaint();
+        }
+        self.lyric_h = height;
+    }
+
     pub(super) fn cover_changed(&mut self) {
         self.cover_tex = None;
     }
@@ -665,16 +677,26 @@ impl Mini {
         if self.switch.is_some() {
             return;
         }
-        let shape = Some(region(rect.translate(-ctx.content_rect().min.to_vec2()), radius, ctx.pixels_per_point()));
-        if self.shape != shape {
-            self.shape = shape;
-            crate::fullscreen::set_window_shape(shape);
+        let shape = region(rect.translate(-ctx.content_rect().min.to_vec2()), radius, ctx.pixels_per_point());
+        if self.shape == Some(shape) || crate::fullscreen::set_window_shape(Some(shape)) {
+            self.shape = Some(shape);
+            self.shape_retry = None;
+        } else {
+            let (last, tries) = self.shape_retry.get_or_insert((shape, 0));
+            if *last != shape {
+                (*last, *tries) = (shape, 0);
+            }
+            // The settled shape gets its own retry budget, even after an animated resize.
+            if *tries < 3 {
+                *tries += 1;
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
         }
     }
 
     /// Grow the pill into its card, or back. Opening, the window grows down to the card's
-    /// size (the pill stays at its top); the card opens upwards unless only below has room,
-    /// for which [`Mini::lift`] moves the window up once it's grown.
+    /// size (the pill stays at its top); if it opens upwards, [`Mini::lift`] moves
+    /// the window up once it's grown.
     fn set_card(&mut self, ctx: &egui::Context, on: bool) {
         self.card = on;
         if on {
@@ -697,24 +719,35 @@ impl Mini {
         let ppp = ctx.pixels_per_point();
         let pill_top = (outer.min.y + 1.0) * ppp;
         let fits_up = pill_top - CARD_TRAVEL * ppp >= area.top();
-        let fits_down = pill_top + CARD_SIZE.y * ppp <= area.bottom();
-        fits_up || !fits_down
+        fits_up || !self.fits_down(ctx)
+    }
+
+    fn fits_down(&self, ctx: &egui::Context) -> bool {
+        let outer = ctx.input(|i| i.viewport().outer_rect);
+        let (Some(outer), Some(area)) = (outer, (self.screens.work_area)()) else { return false };
+        let ppp = ctx.pixels_per_point();
+        let top = outer.top() * ppp;
+        top >= area.top() && top + CARD_WINDOW.y * ppp <= area.bottom()
     }
 
     /// Move the window up for the card (the pill now at its bottom), or back down, keeping
     /// the pill where it is on screen.
-    fn lift(&mut self, ctx: &egui::Context, up: bool) {
-        let Some(outer) = ctx.input(|i| i.viewport().outer_rect) else { return };
-        self.lifted = up;
+    fn lift(&mut self, ctx: &egui::Context, up: bool) -> bool {
+        let Some(outer) = ctx.input(|i| i.viewport().outer_rect) else { return false };
         let ppp = ctx.pixels_per_point();
         let travel = travel(ppp) * if up { -1.0 } else { 1.0 };
-        crate::fullscreen::move_window((outer.min.x * ppp).round() as i32, (outer.min.y * ppp + travel).round() as i32);
+        let moved = crate::fullscreen::move_window((outer.min.x * ppp).round() as i32, (outer.min.y * ppp + travel).round() as i32);
+        if moved {
+            self.lifted = up;
+        }
+        moved
     }
 
     /// Back to the pill's size, once the card has shrunk away.
     fn shrink(&mut self, ctx: &egui::Context) {
-        if self.lifted {
-            self.lift(ctx, false);
+        if self.lifted && !self.lift(ctx, false) {
+            // If Windows won't restore the old position, collapse where the window is.
+            self.lifted = false;
         }
         (self.tall, self.grown) = (false, false);
         self.limits(ctx, true);
@@ -944,6 +977,7 @@ impl Mini {
         if pill_now() {
             ctx.send_viewport_cmd(ViewportCommand::Decorations(!to_mini && !titlebar::custom()));
             self.shape = None;
+            self.shape_retry = None;
             crate::fullscreen::set_window_shape(None);
         }
         if to_mini {
@@ -971,7 +1005,7 @@ impl Mini {
                 let p = self.pill_place(p, ctx.pixels_per_point());
                 self.set_place(p);
             }
-            (self.tall, self.lifted, self.grown) = (false, false, false);
+            (self.card, self.tall, self.lifted, self.grown) = (false, false, false, false);
             set_level(ctx, false);
             // Kept until the window has settled: a save meanwhile still writes it.
             match self.full {
@@ -1201,7 +1235,8 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         }
 
         if let Some(t) = &track {
-            // What's heard, like Now playing's menu: a song version standing in for the music video.
+            // Keep the displayed song rateable during a handoff. Otherwise use the
+        // song version if it is standing in for a music video.
             let t = if hold { t.clone() } else { app.playing_track().cloned().unwrap_or_else(|| t.clone()) };
             let liked = app.song_is_liked(&t.id);
             let lpos = pos2(cx - 88.0, cy);
@@ -1316,13 +1351,9 @@ fn shown_track(app: &App) -> Option<crate::model::Track> {
 pub fn pill(app: &mut App, ui: &mut Ui, now: f64) {
     let ctx = ui.ctx().clone();
     let r = ctx.content_rect();
-    if app.mini.card && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    let backup_prompt = app.backup_prompt == super::BackupPrompt::Open && !app.backup_stream;
+    if app.mini.card && !backup_prompt && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.mini.set_card(&ctx, false);
-    }
-    let card_on = app.mini.card;
-    // A seek dragged in the card ends with it; the arrow keys' (`seek_wheel`) goes on.
-    if !card_on && !app.seek_wheel.seeking() {
-        app.seek_drag = None;
     }
     // The card waits for its window: grown, and moved up when it opens upwards.
     let tall = r.height() >= CARD_WINDOW.y - 1.0;
@@ -1337,8 +1368,17 @@ pub fn pill(app: &mut App, ui: &mut Ui, now: f64) {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
-    if card_on && tall && app.mini.up && !app.mini.lifted {
-        app.mini.lift(&ctx, true);
+    if app.mini.card && tall && app.mini.up && !app.mini.lifted && !app.mini.lift(&ctx, true) {
+        if app.mini.fits_down(&ctx) {
+            app.mini.up = false;
+        } else {
+            app.mini.set_card(&ctx, false);
+        }
+    }
+    let card_on = app.mini.card;
+    // A seek dragged in the card ends with it; the arrow keys' (`seek_wheel`) goes on.
+    if !card_on && !app.seek_wheel.seeking() {
+        app.seek_drag = None;
     }
     let ready = app.mini.grown && (app.mini.lifted || !app.mini.up);
     // Back from the full window: no card half-shrunk from when it was left.
@@ -1367,7 +1407,7 @@ pub fn pill(app: &mut App, ui: &mut Ui, now: f64) {
     let extended = app.mini.lyrics && app.mini.pill_extended;
     // Unison's credit opens it too, so the submitter's name fits.
     let credit = app.mini.lyrics && pill_credit(app).is_some();
-    let open = theme::anim_bool(&ctx, "pill-open", active || toast.is_some() || extended || credit, 0.18);
+    let open = theme::anim_bool(&ctx, "pill-open", active || toast.is_some() || extended || credit || backup_prompt, if backup_prompt { 0.0 } else { 0.18 });
     let reveal = theme::anim_bool(&ctx, "pill-buttons", active, 0.18);
     let width = egui::lerp(PILL_REST..=PILL_OPEN, open);
     ctx.data_mut(|d| d.insert_temp(width_id, width));
@@ -1621,14 +1661,14 @@ fn credit_due(app: &App, lyrics: &crate::lyrics::Lyrics, t: f64, off: f64) -> Op
     lyrics.unison.as_ref().filter(|_| lyrics.provider.is_unison())?;
     // The renderer's last sung line, so the card's credits block is the one in focus.
     let last = lyrics.lines.iter().rev().find(|l| !l.instrumental)?;
-    let (start, end) = (f64::from(last.start) / 1000.0, f64::from(last.end()) / 1000.0);
+    let end = f64::from(last.end()) / 1000.0;
     let len = f64::from(song_length(app, app.current()));
     // As the audio engine crossfades: in real time (more of the song when faster), and
     // only for songs longer than twice the fade.
     let speed = f64::from(app.audio.status.speed());
     let fade = if app.crossfade { f64::from(app.crossfade_secs) * speed } else { 0.0 };
     let fade = if len > 2.0 * fade { fade } else { 0.0 };
-    let due = if len > 0.0 { end.min(len - fade - CREDIT_SECS * speed - off).max(start) } else { end };
+    let due = if len > 0.0 { end.min(len - fade - CREDIT_SECS * speed - off) } else { end };
     (t >= due).then_some(end)
 }
 
@@ -1745,15 +1785,15 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
         ui.painter().galley(area.center() - g.size() / 2.0, g, theme::text_dim());
     };
     let Some((id, set)) = app.lyrics.as_ref() else {
-        app.mini.lyric_h = 0.0;
+        app.mini.set_card_lyric_height(ui.ctx(), 0.0);
         return message(ui, "Loading lyrics…");
     };
     let Some(lyrics) = app.lyric_prefs.choose(id, set).and_then(|p| set.get(p)) else {
-        app.mini.lyric_h = 0.0;
+        app.mini.set_card_lyric_height(ui.ctx(), 0.0);
         return message(ui, "No lyrics for this song");
     };
     if lyrics.sync == crate::lyrics::Sync::None {
-        app.mini.lyric_h = 0.0;
+        app.mini.set_card_lyric_height(ui.ctx(), 0.0);
         return message(ui, "These lyrics aren't synced");
     }
     let key = {
@@ -1822,16 +1862,14 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     let mut view = std::mem::take(&mut app.mini.lyric_view);
     let out = view.show(&mut line_ui, frame);
     app.mini.lyric_view = view;
-    if out.active_h > 0.0 {
-        app.mini.lyric_h = out.active_h;
-    }
-    if let Some(s) = out.seek {
+    if let Some(s) = out.seek && app.mix_hold().is_none() {
         // A line clicked in the card seeks like one in Now playing: leave any reader
         // scrolling behind, and put the line's time on the player's clock.
         let at = s + app.lyric_prefs.offset(id, full.provider, full.sync == crate::lyrics::Sync::Word) + app.audio.status.latency().as_secs_f64();
         app.mini.lyric_view.resume();
         app.actions.push(Action::Seek(at.max(0.0) as f32));
     }
+    app.mini.set_card_lyric_height(ui.ctx(), out.active_h);
     if out.animating {
         super::pace::repaint_after(ui.ctx(), Duration::from_millis(16));
     }
@@ -1844,9 +1882,9 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
     let (l, rt, top) = (cr.left() + 18.0, cr.right() - 18.0, cr.top());
     let track = shown_track(app);
     let enabled = track.is_some();
-    let button = |ui: &mut Ui, c: Pos2, glyph: char, size: f32, name: &str, active: bool| -> bool {
+    let button = |ui: &mut Ui, c: Pos2, glyph: char, size: f32, name: &str, active: bool| {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(c, Vec2::splat(size + 16.0))));
-        widgets::icon_button(&mut child, glyph, size, name, active).clicked()
+        widgets::icon_button(&mut child, glyph, size, name, active)
     };
 
     // In lyrics mode the card can be just the lyrics: its top bar and player controls
@@ -1862,7 +1900,13 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
         app.mini.chrome_at = now;
     }
     let lingering = now - app.mini.chrome_at < 0.35;
-    let target = !autohide || hovered || lingering || app.toast.is_some();
+    // The header uses generated widget IDs; retain them for the next frame's focus check.
+    let header_focus = egui::Id::unique("mini-card-header-focus");
+    let focused = ctx.memory(|m| m.focused()).is_some_and(|id| {
+        ["prev", "play", "next", "card", "close"].iter().any(|k| pill_btn(k) == id)
+            || ctx.data(|d| d.get_temp::<Vec<egui::Id>>(header_focus)).is_some_and(|ids| ids.contains(&id))
+    });
+    let target = !autohide || hovered || focused || lingering || app.toast.is_some();
     // One value drives both bars and the lyric area, so they leave and the line recentres
     // as a single motion. Not auto-hiding, it's held fully out.
     let chrome = theme::anim_bool(&ctx, "mini-chrome", target, if wants_autohide { 0.32 } else { 0.0 }).clamp(0.0, 1.0);
@@ -1873,6 +1917,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
         ctx.request_repaint_after(Duration::from_secs_f64(0.35 - (now - app.mini.chrome_at)));
     }
 
+    let mut header_ids = Vec::new();
     if chrome > 0.001 {
         let mut header_ui = ui.new_child(egui::UiBuilder::new().max_rect(cr));
         header_ui.set_clip_rect(cr.intersect(ui.clip_rect()));
@@ -1883,22 +1928,27 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
             header_ui.disable();
         }
         let ui = &mut header_ui;
+        let mut header_button = |ui: &mut Ui, c, glyph, size, name, active| {
+            let resp = button(ui, c, glyph, size, name, active);
+            header_ids.push(resp.id);
+            resp.clicked()
+        };
         // Where it's playing from (its name opens it in the full window); keep on top, the full
         // window and back to the pill beside it.
         let head = top + 30.0 - (1.0 - chrome) * HEADER_H;
-        if button(ui, pos2(rt - 8.0, head), if app.mini.up { icon::CHEVRON_DOWN } else { icon::CHEVRON_UP }, 16.0, "Less", false) {
+        if header_button(ui, pos2(rt - 8.0, head), if app.mini.up { icon::CHEVRON_DOWN } else { icon::CHEVRON_UP }, 16.0, "Less", false) {
             app.mini.set_card(&ctx, false);
         }
-        if button(ui, pos2(rt - 42.0, head), icon::MAXIMIZE_2, 14.0, "Full window (Ctrl+M)", false) {
+        if header_button(ui, pos2(rt - 42.0, head), icon::MAXIMIZE_2, 14.0, "Full window (Ctrl+M)", false) {
             app.actions.push(Action::Mini(false));
         }
         let pinned = app.mini.pinned;
-        if button(ui, pos2(rt - 76.0, head), if pinned { icon::PIN } else { icon::PIN_OFF }, 14.0, if pinned { "Stop keeping on top" } else { "Keep on top" }, pinned) {
+        if header_button(ui, pos2(rt - 76.0, head), if pinned { icon::PIN } else { icon::PIN_OFF }, 14.0, if pinned { "Stop keeping on top" } else { "Keep on top" }, pinned) {
             app.mini.set_pinned(&ctx, !pinned);
         }
         let lyrics = app.mini.lyrics;
         let mic = pos2(rt - 110.0, head);
-        if button(ui, mic, icon::MIC_VOCAL, 14.0, "Lyrics", lyrics) && enabled {
+        if header_button(ui, mic, icon::MIC_VOCAL, 14.0, "Lyrics", lyrics) && enabled {
             app.mini.lyrics = !lyrics;
         }
         let head_w = rt - 134.0 - l;
@@ -1929,6 +1979,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
                     let (nr, elided) = widgets::text_at_elided(ui, pos2(l, head - 1.0), &name, theme::semibold(13.0), theme::text(), head_w);
                     let sense = if live { Sense::click() } else { Sense::hover() };
                     let resp = named(ui.interact(nr, ui.scope_id().with("card-from"), sense), &name);
+                    if live { header_ids.push(resp.id); }
                     let resp = if live { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
                     let resp = if elided { resp.on_hover_text(&name) } else { resp };
                     if resp.hovered() && live {
@@ -1947,6 +1998,8 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
             }
         }
     }
+
+    ctx.data_mut(|d| d.insert_temp(header_focus, header_ids));
 
     if lyrics_mode {
         let bar = Rect::from_min_max(pos2(cr.left() + 7.0, cr.bottom() - 12.0 - 56.0), pos2(cr.right() - 7.0, cr.bottom() - 12.0));
@@ -2033,8 +2086,9 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
         }
     }
     if let Some(t) = &track {
-        // What's heard, like Now playing's menu: a song version standing in for the music video.
-        let t = &app.playing_track().cloned().unwrap_or_else(|| t.clone());
+        // Keep the displayed song rateable during a handoff. Otherwise use the
+        // song version if it is standing in for a music video.
+        let t = if app.mix_hold().is_some() { t } else { app.playing_track().unwrap_or(t) };
         let liked = app.song_is_liked(&t.id);
         let lpos = pos2(rt - 8.0, art.center().y);
         let lresp = ui.interact(Rect::from_center_size(lpos, Vec2::splat(32.0)), ui.scope_id().with(("card-like", &t.id, app.generation)), Sense::click());
@@ -2058,7 +2112,8 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
             super::ratings::unlike_hint(ui, &lresp);
         }
         if gesture.activate {
-            app.actions.push(Action::Like(t.clone(), !liked));
+            let track = t.clone();
+            app.actions.push(Action::Like(track, !liked));
         }
     }
 
@@ -2068,16 +2123,16 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
     let cy = top + 192.0;
     let cx = cr.center().x;
     let spos = pos2(cx - 104.0, cy);
-    if button(ui, spos, icon::SHUFFLE, 16.0, "Shuffle", app.queue.shuffled()) {
+    if button(ui, spos, icon::SHUFFLE, 16.0, "Shuffle", app.queue.shuffled()).clicked() {
         app.shuffle_toggle();
     }
     if app.queue.shuffled() {
         ui.painter().circle_filled(spos + vec2(0.0, 15.0), 2.0, app.accent_color());
     }
-    if button(ui, pos2(cx - 54.0, cy), icon::SKIP_BACK, 20.0, "Previous", false) && enabled {
+    if button(ui, pos2(cx - 54.0, cy), icon::SKIP_BACK, 20.0, "Previous", false).clicked() && enabled {
         app.prev();
     }
-    if button(ui, pos2(cx + 54.0, cy), icon::SKIP_FORWARD, 20.0, "Next", false) && enabled {
+    if button(ui, pos2(cx + 54.0, cy), icon::SKIP_FORWARD, 20.0, "Next", false).clicked() && enabled {
         app.next();
     }
     use super::Repeat;
@@ -2087,7 +2142,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
         Repeat::One => (icon::REPEAT_1, true),
     };
     let rpos = pos2(cx + 104.0, cy);
-    if button(ui, rpos, rep_icon, 16.0, "Repeat", rep_on) {
+    if button(ui, rpos, rep_icon, 16.0, "Repeat", rep_on).clicked() {
         app.queue.repeat = match app.queue.repeat {
             Repeat::Off => Repeat::All,
             Repeat::All => Repeat::One,
@@ -2113,7 +2168,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
     let vy = top + 232.0;
     let vol = app.audio.volume();
     let vglyph = if vol == 0.0 { icon::VOLUME_X } else if vol < 0.5 { icon::VOLUME_1 } else { icon::VOLUME_2 };
-    if button(ui, pos2(l + 6.0, vy), vglyph, 16.0, if vol == 0.0 { "Unmute" } else { "Mute" }, false) {
+    if button(ui, pos2(l + 6.0, vy), vglyph, 16.0, if vol == 0.0 { "Unmute" } else { "Mute" }, false).clicked() {
         toggle_mute(app, ui);
     }
     super::shell::volume_slider(app, ui, Rect::from_min_max(pos2(l + 30.0, vy - 10.0), pos2(rt, vy + 10.0)), "card-vol");
@@ -2133,13 +2188,14 @@ pub(super) fn toggle_mute(app: &mut App, ui: &Ui) {
 
 /// The card's seek bar along `line`, with the time so far and the song's length under it.
 fn card_seek(app: &mut App, ui: &mut Ui, line: Rect, track: Option<&crate::model::Track>) {
+    let held = app.mix_hold().is_some();
     let total = song_length(app, track);
-    let pos = app.seek_drag.unwrap_or(song_progress(app, total)).min(total.max(0.0));
-    let resp = ui.interact(line.expand2(vec2(4.0, 9.0)), ui.scope_id().with("card-seek"), Sense::click_and_drag());
-    let resp = if total > 0.0 { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
-    resp.widget_info(|| egui::WidgetInfo::slider(total > 0.0, pos as f64, "Seek"));
-    app.seek_wheel.hover(&resp);
-    let h = theme::anim_bool(ui.ctx(), "card-seek-h", total > 0.0 && (resp.hovered() || resp.dragged()), 0.15);
+    let pos = app.seek_drag.filter(|_| !held).unwrap_or(song_progress(app, total)).min(total.max(0.0));
+    let resp = ui.interact(line.expand2(vec2(4.0, 9.0)), ui.scope_id().with("card-seek"), if held { Sense::hover() } else { Sense::click_and_drag() });
+    let resp = if total > 0.0 && !held { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+    resp.widget_info(|| egui::WidgetInfo::slider(total > 0.0 && !held, pos as f64, "Seek"));
+    if !held { app.seek_wheel.hover(&resp); }
+    let h = theme::anim_bool(ui.ctx(), "card-seek-h", total > 0.0 && !held && (resp.hovered() || resp.dragged()), 0.15);
     let thick = 4.0 + 2.0 * h;
     let bar = Rect::from_center_size(line.center(), vec2(line.width(), thick));
     ui.painter().rect_filled(bar, thick / 2.0, theme::glass(0.18));
@@ -2165,7 +2221,7 @@ fn card_seek(app: &mut App, ui: &mut Ui, line: Rect, track: Option<&crate::model
         ui.painter().galley(r.min, g, theme::text_faint());
     }
     let at = |p: Pos2| ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0) * total;
-    if total > 0.0
+    if !held && total > 0.0
         && let Some(p) = resp.interact_pointer_pos()
     {
         if resp.dragged() {

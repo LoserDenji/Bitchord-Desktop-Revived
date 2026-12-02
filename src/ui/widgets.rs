@@ -1628,13 +1628,13 @@ fn shelf_page_starts(count: usize, visible: usize) -> Vec<usize> {
     starts
 }
 
-fn shelf_page_target(starts: &[usize], step: f32, from: f32, nudge: i32) -> f32 {
-    let next = if nudge > 0 {
-        starts.iter().copied().find(|&start| start as f32 * step > from + 0.5).unwrap_or(*starts.last().unwrap())
+fn shelf_page_target(starts: &[usize], step: f32, end: f32, from: f32, nudge: i32) -> f32 {
+    let offsets = starts.iter().map(|i| *i as f32 * step);
+    if nudge > 0 {
+        offsets.chain(std::iter::once(end)).find(|&x| x > from + 0.5).unwrap_or(end)
     } else {
-        starts.iter().copied().rev().find(|&start| (start as f32 * step) < from - 0.5).unwrap_or(starts[0])
-    };
-    next as f32 * step
+        offsets.chain(std::iter::once(end)).rev().find(|&x| x < from - 0.5).unwrap_or(0.0)
+    }
 }
 
 fn shelf_arrows_id(id: &str) -> egui::Id {
@@ -1672,14 +1672,16 @@ pub fn h_scroll<R>(ui: &mut Ui, id: &str, nudge: i32, count: usize, item_width: 
     // Give the last page enough trailing room to land exactly on its first item.
     let content_width = (last_start as f32 * step + viewport).max(count as f32 * step - gap);
     let max_scroll = (content_width - viewport).max(0.0);
+    // An oversized card has a reachable tail beyond the last aligned card start.
+    let end = if item_width > viewport { max_scroll } else { last_start as f32 * step };
     let mut reached_end = false;
     // Where the arrows send it, and apart from that where a flick coasts to: the arrows
     // page on from where it is now, not from where a flick would have stopped.
     let mut target: Option<f32> = ui.ctx().data(|d| d.get_temp(target_id));
     let mut coast: Option<f32> = ui.ctx().data(|d| d.get_temp(coast_id));
     if nudge != 0 {
-        let t = shelf_page_target(&starts, step, target.unwrap_or(current), nudge);
-        reached_end = nudge > 0 && count > visible && (t - last_start as f32 * step).abs() < 0.5;
+        let t = shelf_page_target(&starts, step, end, target.unwrap_or(current), nudge);
+        reached_end = nudge > 0 && end > 0.5 && (t - end).abs() < 0.5;
         // Snap the animator to the real position, then glide to the target.
         ui.ctx().animate_value_with_time(anim_id, current, 0.0);
         (target, coast) = (Some(t), None);
@@ -1743,7 +1745,7 @@ pub fn h_scroll<R>(ui: &mut Ui, id: &str, nudge: i32, count: usize, item_width: 
     });
     // For the header's next frame: it's drawn before the shelf.
     let at = target.unwrap_or(out.state.clamped_offset().x);
-    let goes = |nudge| shelf_page_target(&starts, step, at, nudge);
+    let goes = |nudge| shelf_page_target(&starts, step, end, at, nudge);
     let arrows = (goes(-1) < at - 0.5, goes(1) > at + 0.5);
     let was = ui.ctx().data_mut(|d| std::mem::replace(d.get_temp_mut_or_default(shelf_arrows_id(id)), arrows));
     if was != arrows || out.inner_rect.width() != viewport {
@@ -1990,10 +1992,10 @@ mod shelf_scroll_tests {
         assert_eq!(pages, [0, 5, 9]);
         let mut target = 0.0;
         for direction in [1, 1, -1] {
-            target = shelf_page_target(&pages, 198.0, target, direction);
+            target = shelf_page_target(&pages, 198.0, 9.0 * 198.0, target, direction);
         }
         assert_eq!(target, 5.0 * 198.0);
-        assert_eq!(shelf_page_target(&pages, 198.0, 0.0, -1), 0.0);
+        assert_eq!(shelf_page_target(&pages, 198.0, 9.0 * 198.0, 0.0, -1), 0.0);
     }
 
     #[test]
@@ -2002,7 +2004,7 @@ mod shelf_scroll_tests {
         assert_eq!(shelf_page_starts(3, 3), [0]);
         assert_eq!(shelf_page_starts(1, 3), [0]);
         // The old last page is between new page starts after more picks arrive.
-        assert_eq!(shelf_page_target(&shelf_page_starts(11, 3), 436.0, 2.0 * 436.0, 1), 3.0 * 436.0);
+        assert_eq!(shelf_page_target(&shelf_page_starts(11, 3), 436.0, 8.0 * 436.0, 2.0 * 436.0, 1), 3.0 * 436.0);
     }
 }
 
@@ -2291,17 +2293,25 @@ mod shelf_touch_tests {
     }
 
     #[test]
-    fn a_card_wider_than_the_page_dragged_aside_can_be_sent_back() {
+    fn arrows_reveal_the_tail_of_a_single_clipped_card_and_return() {
         let mut p = Page::new(false);
-        (p.count, p.card) = (1, 1000.0);
+        (p.count, p.card) = (1, 400.0);
         p.idle(3);
-        assert_eq!(p.arrows, (false, false));
-        p.drag(LEFT, p.on(0, 600.0), vec2(-150.0, 0.0), 4);
+        assert_eq!(p.arrows, (false, false), "the card fits");
+
+        p.card = 1000.0;
+        p.idle(3);
+        assert_eq!(p.arrows, (false, true), "the card is clipped");
+        p.nudge = 1;
         p.idle(90);
-        assert_eq!(p.arrows, (true, false), "dragged aside");
+        assert_eq!(p.arrows, (true, false), "the trailing edge is visible");
         p.nudge = -1;
         p.idle(90);
-        assert_eq!(p.arrows, (false, false), "sent back");
+        assert_eq!(p.arrows, (false, true), "back to the start");
+
+        p.drag(LEFT, p.on(0, 600.0), vec2(-40.0, 0.0), 12);
+        p.idle(90);
+        assert_eq!(p.arrows, (true, true), "dragged between the destinations");
     }
 
     #[test]
