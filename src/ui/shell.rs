@@ -1580,6 +1580,10 @@ pub fn queue_drawer(app: &mut App, ui: &mut Ui) {
             if app.queue.tracks.len() > usize::from(app.queue.index.is_some()) && icon_button(ui, icon::TRASH_2, 15.0, "Clear queue", false).clicked() {
                 app.actions.push(Action::QueueClear);
             }
+            // Left of Clear queue, signed in: all of it into a new playlist or one of yours.
+            if app.logged_in && !app.queue.tracks.is_empty() && icon_button(ui, icon::LIST_PLUS, 15.0, "Save queue to a playlist", false).clicked() {
+                app.actions.push(Action::AddToPlaylist(app.queue.songs_once()));
+            }
             if icon_button(ui, icon::X, 16.0, "Close queue", false).clicked() {
                 app.queue_open = false;
             }
