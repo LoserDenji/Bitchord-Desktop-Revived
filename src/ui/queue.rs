@@ -115,6 +115,17 @@ impl Queue {
         true
     }
 
+    /// `replace`, with shuffle carrying over as repeat does: on, what follows the song
+    /// picked is shuffled, as the Shuffle button would (#376).
+    pub fn replace_keeping_shuffle(&mut self, tracks: Vec<Track>, start: usize, fill: Option<QueueFill>) -> bool {
+        let shuffled = self.shuffled();
+        let played = self.replace(tracks, start, fill);
+        if played && shuffled {
+            self.shuffle_toggle();
+        }
+        played
+    }
+
     /// Take up a queue from elsewhere (last session, another device), at `index`, which
     /// the caller has checked is one of `tracks`. `unshuffled`: shuffled, the order to
     /// go back to (see [`Queue::saved_order`]).
@@ -867,6 +878,31 @@ mod tests {
         let mut q = queue(&refs[..10], 2, Repeat::Off);
         assert_eq!(q.shuffle_toggle(), Some(true));
         assert!(q.replace(vec![track("x")], 0, None));
+        assert!(!q.shuffled());
+    }
+
+    #[test]
+    fn shuffle_carries_over_to_a_song_picked_from_a_list() {
+        let list: Vec<Track> = ["a", "b", "c", "d", "e", "f"].map(track).into();
+        let mut q = Queue::new(Repeat::Off);
+        // Off: the list in its order, from the song picked.
+        assert!(q.replace_keeping_shuffle(list.clone(), 3, None));
+        assert!(!q.shuffled());
+        assert_eq!((ids(&q), q.index), (vec!["a", "b", "c", "d", "e", "f"], Some(3)));
+        // On: still on; what follows the song picked is shuffled, as the Shuffle button does.
+        q.shuffle_toggle();
+        assert!(q.replace_keeping_shuffle(list.clone(), 3, None));
+        assert!(q.shuffled());
+        assert_eq!((q.index, q.current().unwrap().id.as_str()), (Some(3), "d"));
+        let mut tail = ids(&q)[4..].to_vec();
+        tail.sort();
+        assert_eq!(tail, ["e", "f"]);
+        // Turning it off puts the list back in order, going on from the song playing.
+        q.shuffle_toggle();
+        assert_eq!((ids(&q), q.index), (vec!["a", "b", "c", "d", "e", "f"], Some(3)));
+        // A plain replace (a radio) still turns it off.
+        q.shuffle_toggle();
+        q.replace(vec![track("r")], 0, None);
         assert!(!q.shuffled());
     }
 

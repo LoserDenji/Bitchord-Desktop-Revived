@@ -90,7 +90,7 @@ impl App {
             }
             Action::Open(Target::Song(t)) | Action::Radio(t) => {
                 self.queue_source = None;
-                self.play_list(vec![t.clone()], 0);
+                self.play_for_radio(t.clone());
                 if !self.radio_pending {
                     self.radio_pending = true;
                     // the taste travels with the ask: the song itself plays whatever it
