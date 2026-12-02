@@ -27,7 +27,7 @@ use egui::epaint::text::FontsView;
 use egui::layers::ShapeIdx;
 use egui::{Color32, ColorImage, FontId, Galley, Mesh, Pos2, Rect, Shape, TextureHandle, TextureId, TextureOptions, Vec2, pos2, vec2};
 
-use crate::lyrics::{Line, Lyrics, Part, Sync};
+use crate::lyrics::{Line, Lyrics, Part, Sync, UnisonCredit};
 use crate::preset::{BlurScope, Fill, LyricStyle, ThemeCss, Weight};
 use crate::theme;
 
@@ -354,6 +354,8 @@ struct Block {
     decos: Vec<Deco>,
     /// Songwriter credits text.
     credits: Option<(String, FontId)>,
+    /// Unison's credit, under the songwriters: its terms ask every app for it.
+    unison: Option<UnisonCredit>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -639,6 +641,7 @@ fn build_block(fonts: &mut FontsView<'_>, cfg: &Cfg, l: &Line, index: usize, wid
         groups: vec![],
         decos: vec![],
         credits: None,
+        unison: None,
     };
     if l.instrumental {
         block.height = cfg.padding * 2.0 + line_h;
@@ -1154,9 +1157,20 @@ impl View {
                 let a = if credits_focused { 0.85 } else { 0.2 };
                 let a = theme::anim(&ctx, ("lyr-credits", f.key), a, 0.35);
                 let o = transform_origin(block_rect, b.align, content.x);
-                let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), Color32::WHITE, line_w - cfg.size * 0.5));
                 let xf = Xf { origin: o, scale: cfg.scale, content };
-                paint_galley(&painter, &g, pos2(0.0, cfg.padding), &xf, theme::with_alpha(Color32::WHITE, a), atlas);
+                let color = theme::with_alpha(Color32::WHITE, a);
+                let wrap = line_w - cfg.size * 0.5;
+                let mut y = cfg.padding;
+                if !text.is_empty() {
+                    let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), Color32::WHITE, wrap));
+                    let h = g.size().y;
+                    paint_galley(&painter, &g, pos2(0.0, y), &xf, color, atlas);
+                    y += h + credit_gap(text, font);
+                }
+                if let Some(c) = &b.unison {
+                    let parts = ctx.fonts_mut(|fv| unison_credit(fv, c, font, wrap, b.align)).0;
+                    unison_links(ui, f.key, a, &parts, |p| p + vec2(0.0, y), |p, s| xf.rect(Rect::from_min_size(p, s)).intersect(rect), |g, at, col| paint_galley(&painter, g, at, &xf, col, atlas));
+                }
                 continue;
             }
             let li = b.line.unwrap();
@@ -1378,23 +1392,33 @@ impl View {
                 })
                 .collect()
         });
-        if !lyrics.songwriters.is_empty() {
+        if !lyrics.songwriters.is_empty() || f.lyrics.unison.is_some() {
             let names = &lyrics.songwriters;
-            let text = if names.len() > 1 { format!("Written by {} & {}", names[..names.len() - 1].join(", "), names[names.len() - 1]) } else { format!("Written by {}", names[0]) };
+            let text = match names.len() {
+                0 => String::new(),
+                1 => format!("Written by {}", names[0]),
+                n => format!("Written by {} & {}", names[..n - 1].join(", "), names[n - 1]),
+            };
             let font = theme::regular((cfg.size * 0.4).max(12.0));
-            let h = ui.ctx().fonts_mut(|fv| fv.layout(text.clone(), font.clone(), Color32::WHITE, width - cfg.size * 0.5).size().y);
+            let wrap = width - cfg.size * 0.5;
+            let align = if cfg.centered { Align::Center } else { Align::Left };
+            let h = ui.ctx().fonts_mut(|fv| {
+                let writers = if text.is_empty() { 0.0 } else { fv.layout(text.clone(), font.clone(), Color32::WHITE, wrap).size().y };
+                writers + f.lyrics.unison.as_ref().map_or(0.0, |c| credit_gap(&text, &font) + unison_credit(fv, c, &font, wrap, align).1)
+            });
             blocks.push(Block {
                 line: None,
                 start: 0.0,
                 dur: 0.0,
                 instrumental: false,
-                align: if cfg.centered { Align::Center } else { Align::Left },
+                align,
                 top: 0.0,
                 height: h + cfg.padding * 2.0,
                 words: vec![],
                 groups: vec![],
                 decos: vec![],
                 credits: Some((text, font)),
+                unison: f.lyrics.unison.clone(),
             });
         }
         let mut y = 0.0;
@@ -1436,6 +1460,84 @@ impl View {
 }
 
 // -------------------------------------------------------------- light renderer
+
+/// Space between the songwriters and Unison's credit under them.
+fn credit_gap(writers: &str, font: &FontId) -> f32 {
+    if writers.is_empty() { 0.0 } else { font.size * 0.4 }
+}
+
+/// Unison's credit, a footnote to the songwriters: smaller and lighter than them.
+fn unison_font(writers: &FontId) -> FontId {
+    theme::regular((writers.size * 0.7).max(11.0))
+}
+
+/// How much dimmer Unison's credit is than the songwriters, till a link in it is hovered.
+const UNISON_DIM: f32 = 0.6;
+
+/// Unison's credit in its parts, each with its link: "Lyrics from Unison", linked to the
+/// song's page there, and who submitted them, linked to theirs. What every view of it shows.
+pub fn unison_parts(c: &UnisonCredit) -> Vec<(String, Option<String>)> {
+    let mut parts = vec![("Lyrics from Unison".to_owned(), Some(c.song_url()))];
+    if let Some((name, key)) = &c.submitter {
+        parts.push((" · ".to_owned(), None));
+        parts.push((format!("submitted by {name}"), Some(UnisonCredit::submitter_url(key))));
+    }
+    parts
+}
+
+/// A piece of Unison's credit: its galley, place and link.
+type CreditPart = (std::sync::Arc<Galley>, Pos2, Option<String>);
+
+/// Unison's credit, its parts laid out within `wrap` (one row when they fit, else a row
+/// each), set to `align` as the songwriters' block: each with its place and link, and the
+/// height.
+fn unison_credit(fonts: &mut FontsView<'_>, c: &UnisonCredit, font: &FontId, wrap: f32, align: Align) -> (Vec<CreditPart>, f32) {
+    let font = unison_font(font);
+    let parts: Vec<_> = unison_parts(c).into_iter().map(|(t, url)| (fonts.layout(t, font.clone(), Color32::WHITE, wrap), url)).collect();
+    let rows = if parts.iter().map(|(g, _)| g.size().x).sum::<f32>() <= wrap { vec![parts] } else { parts.into_iter().filter(|(_, url)| url.is_some()).map(|p| vec![p]).collect() };
+    let (mut out, mut y) = (Vec::new(), 0.0);
+    for row in rows {
+        let w: f32 = row.iter().map(|(g, _)| g.size().x).sum();
+        let mut x = match align {
+            Align::Left => 0.0,
+            Align::Center => (wrap - w).max(0.0) * 0.5,
+            Align::Right => (wrap - w).max(0.0),
+        };
+        let h = row.iter().map(|(g, _)| g.size().y).fold(0.0, f32::max);
+        for (g, url) in row {
+            let gw = g.size().x;
+            out.push((g, pos2(x, y), url));
+            x += gw;
+        }
+        y += h;
+    }
+    (out, y)
+}
+
+/// Unison's credit's parts, hovered and opened, in either renderer: `at` maps a part's
+/// place to where it paints, `rect_of` the same place to the rect it interacts as.
+fn unison_links(ui: &mut egui::Ui, key: u64, a: f32, parts: &[CreditPart], at: impl Fn(Pos2) -> Pos2, rect_of: impl Fn(Pos2, Vec2) -> Rect, paint: impl Fn(&std::sync::Arc<Galley>, Pos2, Color32)) {
+    let color = theme::with_alpha(Color32::WHITE, a);
+    for (n, (g, p, url)) in parts.iter().enumerate() {
+        let pos = at(*p);
+        let dim = theme::with_alpha(Color32::WHITE, a * UNISON_DIM);
+        let r = rect_of(pos, g.size());
+        let Some(url) = url.as_ref().filter(|_| r.is_positive()) else {
+            paint(g, pos, dim);
+            continue;
+        };
+        let resp = ui.interact(r, ui.scope_id().with(("lyr-unison", key, n)), egui::Sense::click());
+        // Announced as the link it is.
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, g.text()));
+        paint(g, pos, if resp.hovered() { color } else { dim });
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
+    }
+}
 
 /// The light renderer's sweep over one word: the full renderer's per-glyph gradient as
 /// at most three clipped draws of the same galley — solid up to the edge, then the ramp
@@ -1518,8 +1620,19 @@ fn light_paint(
         if let Some((text, font)) = &b.credits {
             let a = if credits_focused { 0.85 } else { 0.2 };
             let a = theme::anim(&ctx, ("lyr-credits", f.key), a, 0.35);
-            let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), Color32::WHITE, line_w - cfg.size * 0.5));
-            painter.galley_with_override_text_color(content + vec2(0.0, cfg.padding), g, theme::with_alpha(Color32::WHITE, a));
+            let color = theme::with_alpha(Color32::WHITE, a);
+            let wrap = line_w - cfg.size * 0.5;
+            let mut y = content.y + cfg.padding;
+            if !text.is_empty() {
+                let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), Color32::WHITE, wrap));
+                let h = g.size().y;
+                painter.galley_with_override_text_color(pos2(content.x, y), g, color);
+                y += h + credit_gap(text, font);
+            }
+            if let Some(c) = &b.unison {
+                let parts = ctx.fonts_mut(|fv| unison_credit(fv, c, font, wrap, b.align)).0;
+                unison_links(ui, f.key, a, &parts, |p| pos2(content.x + p.x, y + p.y), Rect::from_min_size, |g, at, col| painter.galley_with_override_text_color(at, g.clone(), col));
+            }
             continue;
         }
         let li = b.line.unwrap();
@@ -2868,7 +2981,7 @@ mod tests {
         use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
         let ctx = shot_ctx();
         let lines: Vec<Line> = (0..30).map(|i| Line { start: i * 4000, dur: 3900, text: format!("line {i}"), ..Default::default() }).collect();
-        let lyrics = Lyrics { lines, sync: Sync::Line, provider: crate::lyrics::Provider::BLyricsRich, language: None, songwriters: vec![] };
+        let lyrics = Lyrics { lines, sync: Sync::Line, provider: crate::lyrics::Provider::BLyricsRich, language: None, songwriters: vec![], unison: None };
         let style: &'static crate::preset::LyricStyle = Box::leak(Box::new(crate::preset::LyricStyle::default()));
         let mut view = View::default();
         let mut now = 100.0;
@@ -3156,7 +3269,7 @@ mod tests {
                 ..Default::default()
             })
             .collect::<Vec<_>>();
-        let lyrics = Lyrics { lines, sync: Sync::Word, provider: crate::lyrics::Provider::LrclibSynced, language: None, songwriters: vec![] };
+        let lyrics = Lyrics { lines, sync: Sync::Word, provider: crate::lyrics::Provider::LrclibSynced, language: None, songwriters: vec![], unison: None };
         let mut style = crate::preset::LyricStyle::default();
         style.blur = 2.0; // the lines ahead get a picture; the sweep stays sharp
         let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 400.0));
