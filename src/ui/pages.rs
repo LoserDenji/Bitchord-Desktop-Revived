@@ -1382,6 +1382,21 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let Some(a) = &app.artist else { return };
     let top: Vec<Track> = a.top.iter().filter(|t| rows.shows(t)).cloned().collect();
     let top = &top;
+    // Videos stand in for Top songs on a channel with none shown (a user channel, a cover
+    // artist), whose page would be empty without them; an artist's page has its songs.
+    let videos: Vec<Card> = if top.is_empty() {
+        a.videos.iter().filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t))).cloned().collect()
+    } else {
+        Vec::new()
+    };
+    let header_tracks: Vec<Track> = if !top.is_empty() {
+        top.clone()
+    } else {
+        videos.iter().filter_map(|c| match &c.target {
+            Target::Song(t) => Some(t.clone()),
+            _ => None,
+        }).collect()
+    };
     // The hero, full-bleed at the header aspect the artist pages use (about 1.93:1),
     // fading into the page at the bottom. YouTube's banner draws it — out to the
     // window's own edges: no gutter against the sidebar, none above or right.
@@ -1449,9 +1464,9 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     if presp.clicked() {
         if active.is_some() {
             acts.push(Action::TogglePlay);
-        } else if !top.is_empty() {
+        } else if !header_tracks.is_empty() {
             // All of it from the top.
-            acts.push(Action::Play(top.to_vec(), 0));
+            acts.push(Action::Play(header_tracks.clone(), 0));
         }
     }
     let srect = Rect::from_center_size(pos2(cx - gap, cy), Vec2::splat(side_r * 2.0));
@@ -1463,8 +1478,8 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         ui.painter().circle_filled(sr.center(), sr.width() / 2.0 + 1.5 * sh, theme::glass(0.1 * sh));
     }
     widgets::icon_at(ui, sr.center(), icon::SHUFFLE, 17.0, ink);
-    if sresp.clicked() && !top.is_empty() {
-        let mut t = top.clone();
+    if sresp.clicked() && !header_tracks.is_empty() {
+        let mut t = header_tracks.clone();
         super::shuffle(&mut t);
         acts.push(Action::Play(t, 0));
     }
@@ -1519,7 +1534,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     // The radio, pinned to the image's bottom-right edge where the website keeps its
     // corner button. The About card stacks above it, ending short of it.
     let mut radio_top = None;
-    if let Some(first) = top.first() {
+    if let Some(first) = header_tracks.first() {
         let text = ui.painter().layout_no_wrap("Radio".to_owned(), theme::semibold(14.0), Color32::PLACEHOLDER);
         let rw = text.size().x + 24.0 + 36.0;
         let rect = Rect::from_min_size(pos2(bleed.right() - PAGE_INSET as f32 - rw, bleed.bottom() - 24.0 - 38.0), vec2(rw, 38.0));
@@ -1610,6 +1625,9 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     // artist's full discography for that kind of release.
     card_row_all(ui, "a-albums", "Albums", &a.albums, a.albums_more.is_some(), acts, || Action::Go(Page::ArtistShelf { artist: id.to_owned(), title: "Albums".to_owned() }));
     card_row_all(ui, "a-singles", "Singles", &a.singles, a.singles_more.is_some(), acts, || Action::Go(Page::ArtistShelf { artist: id.to_owned(), title: super::SINGLES_SHELF.to_owned() }));
+    if !videos.is_empty() {
+        card_row(ui, "a-videos", "Videos", &videos, acts);
+    }
     // Their songs you've saved, less those hidden as explicit.
     let library: Vec<Card> = a.library.iter().filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t))).cloned().collect();
     if !library.is_empty() {

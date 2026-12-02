@@ -1495,7 +1495,9 @@ impl Backend {
                     for page in pages.iter().flatten() {
                         let mut live: Vec<Card> = Vec::new();
                         let mut videos: Vec<Card> = Vec::new();
-                        let mut pool = page.videos.clone();
+                        // Only what plays as one: `page.videos` also holds song cards
+                        // (a user channel's covers), which these rows aren't for.
+                        let mut pool: Vec<Card> = page.videos.iter().filter(|c| matches!(&c.target, Target::Song(t) if t.has_video())).cloned().collect();
                         crate::recommend::Rng::new().shuffle(&mut pool);
                         for c in pool.into_iter().take(6) {
                             if c.title.to_lowercase().contains("live") {

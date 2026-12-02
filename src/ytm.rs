@@ -1058,9 +1058,9 @@ fn parse_artist(v: &Value, id: &str) -> Option<ArtistPage> {
                 }
                 Target::Playlist(_) => page.playlists.push(card),
                 Target::Artist(_) => page.similar.push(card),
-                // a video or live performance: a song card that plays as one
-                Target::Song(ref t) if t.has_video() => page.videos.push(card),
-                Target::Song(_) => {}
+                // A video shelf's song cards — covers on user channels are songs (ATV) —
+                // stand in for Top songs on a page without any.
+                Target::Song(_) => page.videos.push(card),
             }
         }
         // An empty shelf is dropped later; its More survives, since a discography can
@@ -3355,7 +3355,9 @@ mod tests {
         assert_eq!(ids, ["aaaaaaaaaaa", "bbbbbbbbbbb"]);
         assert_eq!(page.library[0].title, "Moral of the Story");
         assert_eq!(page.library[0].links.first().and_then(|l| l.id.as_deref()), Some("UCa"));
-        // Other song shelves (Videos) stay out of it.
+        // Video shelves land in `videos`, leaving library/albums/playlists/similar separate.
+        assert_eq!(page.videos.len(), 1);
+        assert_eq!(page.videos[0].title, "A video");
         assert!(page.albums.is_empty() && page.playlists.is_empty() && page.similar.is_empty());
         // Signed out there's no such shelf.
         let mut out = v.clone();
