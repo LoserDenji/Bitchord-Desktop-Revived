@@ -711,15 +711,16 @@ pub fn start_after_exit_with_args(exe: &Path, args: &[&str]) -> bool {
         let q = |s: &str| s.replace('\'', r"'\''");
         let mut script = format!("sleep 2; exec '{}'", q(&exe.display().to_string()));
         for a in args {
-            script.push_str(&format!(" {}", q(a)));
+            script.push_str(&format!(" '{}'", q(a)));
         }
         run_detached(&script);
         return true;
     }
     #[cfg(windows)]
     {
+        // Give the old process time to release the single-instance pipe.
         // `start` needs the window-title argument before a quoted path.
-        let mut script = format!("start \"\" \"{}\"", exe.display());
+        let mut script = format!("ping -n 3 127.0.0.1 >NUL & start \"\" \"{}\"", exe.display());
         for a in args {
             script.push_str(&format!(" \"{}\"", a.replace('"', "\"\"")));
         }

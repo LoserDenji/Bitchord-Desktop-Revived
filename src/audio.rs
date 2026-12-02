@@ -1506,11 +1506,9 @@ pub fn output_devices(picked: Option<&str>) -> Vec<OutputDevice> {
     offered(all, picked)
 }
 
-/// What of `all` to offer, by name. Linux's ALSA lists each output many ways (#337): its
-/// card's default, front, the surround layouts, S/PDIF, plughw and hw, all under the
-/// output's one name; and plugins that aren't outputs at all. Each output is offered
-/// once, the way that plays best, and plugins and sound servers not at all: they play on
-/// the system's default output, which settings offer already.
+/// What of `all` to offer, sorted by name. ALSA aliases with the same endpoint key are
+/// offered the way that plays best. Keep entries whose IDs can't be matched, and omit
+/// plugins and sound servers: they play on the system's default output.
 fn offered(all: Vec<OutputDevice>, picked: Option<&str>) -> Vec<OutputDevice> {
     // Ranked, the picked one first of all: what's picked is shown as listed.
     let mut out: Vec<(u8, OutputDevice)> = Vec::new();
@@ -1520,10 +1518,8 @@ fn offered(all: Vec<OutputDevice>, picked: Option<&str>) -> Vec<OutputDevice> {
             Some(rank) => rank + 1,
             None => continue,
         };
-        // Only ALSA lists one output several ways. Elsewhere, two with one name (two of the
-        // same headset on a Mac) are two outputs.
-        let alsa = d.id.starts_with("alsa:");
-        match out.iter_mut().find(|(_, o)| alsa && o.name == d.name) {
+        let endpoint = alsa_endpoint(&d.id);
+        match out.iter_mut().find(|(_, o)| endpoint.is_some() && alsa_endpoint(&o.id) == endpoint) {
             Some(best) if rank < best.0 => *best = (rank, d),
             Some(_) => {}
             None => out.push((rank, d)),
@@ -1532,6 +1528,25 @@ fn offered(all: Vec<OutputDevice>, picked: Option<&str>) -> Vec<OutputDevice> {
     let mut out: Vec<OutputDevice> = out.into_iter().map(|(_, d)| d).collect();
     out.sort_by_key(|a| a.name.to_lowercase());
     out
+}
+
+fn alsa_endpoint(id: &str) -> Option<(&str, u32, &str)> {
+    let (kind, args) = id.strip_prefix("alsa:")?.split_once(':')?;
+    let field = |prefix| args.split(',').find_map(|arg| arg.strip_prefix(prefix));
+    let card = field("CARD=").filter(|card| !card.is_empty())?;
+    let dev = match field("DEV=") {
+        Some(dev) => dev.parse().ok()?,
+        None if kind == "sysdefault" => 0,
+        None => return None,
+    };
+    // HDMI and S/PDIF use profile-local device numbers. DEV=0 can be a
+    // different jack from hw's DEV=0, even on the same card.
+    let family = match kind {
+        "sysdefault" | "front" | "plughw" | "hw" => "pcm",
+        kind if kind.starts_with("surround") => "pcm",
+        kind => kind,
+    };
+    Some((card, dev, family))
 }
 
 /// How well an output listed by ALSA (`alsa:<pcm>`) plays, lower better; `None`: not offered.
@@ -2502,8 +2517,12 @@ mod tests {
     #[test]
     fn alsa_offers_each_output_once() {
         let offered = offered(alsa_listing(), None);
-        // By name: "HD-Audio …" before "HDA …".
-        assert_eq!(ids(&offered), ["alsa:sysdefault:CARD=Generic", "alsa:iec958:CARD=Generic,DEV=0", "alsa:hdmi:CARD=HDMI,DEV=1", "alsa:hdmi:CARD=HDMI,DEV=0"]);
+        // The named and numeric card IDs can't be matched from the strings alone.
+        assert_eq!(ids(&offered), [
+            "alsa:sysdefault:CARD=Generic", "alsa:plughw:CARD=2,DEV=0",
+            "alsa:iec958:CARD=Generic,DEV=0", "alsa:plughw:CARD=2,DEV=1",
+            "alsa:hdmi:CARD=HDMI,DEV=1", "alsa:hdmi:CARD=HDMI,DEV=0", "alsa:plughw:CARD=1,DEV=3",
+        ]);
         assert_eq!(offered[0].name, "HD-Audio Generic, ALC897 Analog");
     }
 
@@ -2514,8 +2533,24 @@ mod tests {
         for picked in ["alsa:hw:CARD=2,DEV=0", "alsa:pipewire"] {
             let offered = offered(alsa_listing(), Some(picked));
             assert!(ids(&offered).contains(&picked), "{picked}");
-            assert_eq!(offered.len(), if picked.contains("pipewire") { 5 } else { 4 }, "{picked}");
+            assert_eq!(offered.len(), if picked.contains("pipewire") { 8 } else { 7 }, "{picked}");
+            assert!(!picked.contains("hw:") || !ids(&offered).contains(&"alsa:plughw:CARD=2,DEV=0"));
         }
+    }
+
+    #[test]
+    fn identical_alsa_names_do_not_hide_other_cards_or_devices() {
+        let all = ["hw:CARD=Dac,DEV=0", "plughw:DEV=0,CARD=Dac", "sysdefault:CARD=Dac",
+            "plughw:CARD=Dac_1,DEV=0", "plughw:CARD=Dac,DEV=1"]
+            .into_iter()
+            .map(|pcm| OutputDevice { id: format!("alsa:{pcm}"), name: "USB Audio".into() })
+            .collect::<Vec<_>>();
+        assert_eq!(ids(&offered(all.clone(), None)), [
+            "alsa:sysdefault:CARD=Dac", "alsa:plughw:CARD=Dac_1,DEV=0", "alsa:plughw:CARD=Dac,DEV=1",
+        ]);
+        assert_eq!(ids(&offered(all, Some("alsa:hw:CARD=Dac,DEV=0"))), [
+            "alsa:hw:CARD=Dac,DEV=0", "alsa:plughw:CARD=Dac_1,DEV=0", "alsa:plughw:CARD=Dac,DEV=1",
+        ]);
     }
 
     #[test]

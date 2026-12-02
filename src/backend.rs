@@ -534,6 +534,7 @@ impl Resp {
                 | Resp::SongRating { .. }
                 | Resp::LikeProgress { .. }
                 | Resp::LikedMany { .. }
+                | Resp::AlreadyInPlaylist { .. }
                 | Resp::Artist(_)
                 | Resp::Subscribed { .. }
         )
