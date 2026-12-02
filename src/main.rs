@@ -27,6 +27,7 @@ mod jam;
 mod innertube;
 mod jsc;
 mod lastfm;
+mod link;
 mod listening;
 mod local;
 mod logging;

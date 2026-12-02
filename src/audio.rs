@@ -1055,6 +1055,49 @@ fn pause_due(pause_at: Option<Instant>, instant: bool, now: Instant) -> Option<I
     }
 }
 
+/// How long before the sleep timer pauses the music starts turning down, so it fades
+/// away instead of stopping in the middle of a bar.
+const SLEEP_FADE: Duration = Duration::from_secs(60);
+
+/// The sleep timer's minutes, running in the audio thread.
+#[derive(Clone, Copy, Debug)]
+struct SleepTimer {
+    at: Instant,
+    /// `SLEEP_FADE`, or what's left when set if that's less, so a short timer starts loud.
+    fade: Duration,
+}
+
+impl SleepTimer {
+    fn new(at: Instant, now: Instant) -> Self {
+        Self { at, fade: SLEEP_FADE.min(at.saturating_duration_since(now)) }
+    }
+
+    /// The players' share of the volume at `now`: full until the fade, then down to nothing
+    /// when it pauses. Cubic, like the logarithmic slider, so it sounds like an even fade and
+    /// doesn't stay loud for most of it.
+    fn gain(&self, now: Instant) -> f32 {
+        let left = self.at.saturating_duration_since(now);
+        if left >= self.fade {
+            return 1.0;
+        }
+        (left.as_secs_f32() / self.fade.as_secs_f32()).powi(3)
+    }
+}
+
+/// What the sleep timer leaves of the volume. `hush` is set once the timer has gone off,
+/// until the players have paused, so the music doesn't come back up during the pause's own
+/// fade; after that, playing again is at full volume.
+fn sleep_gain(sleep: Option<SleepTimer>, hush: bool, paused: bool, now: Instant) -> f32 {
+    match sleep {
+        Some(t) => t.gain(now),
+        None if hush && !paused => 0.0,
+        None => 1.0,
+    }
+}
+
+/// How long the volume takes to come all the way back up when the timer is called off.
+const SLEEP_RISE: Duration = Duration::from_millis(300);
+
 /// How long a song keeps playing at full volume for the next one to load before it
 /// fades out anyway.
 const HANDOFF_WAIT: Duration = Duration::from_secs(3);
@@ -1068,9 +1111,9 @@ fn bar_gain(status: &AudioStatus, output: &Output) -> f32 {
 }
 
 /// A resume can open another output before the loop's usual slider handoff runs.
-fn resume_players(output: &mut Output, status: &AudioStatus, player: &Player, fading: &[Fading]) {
+fn resume_players(output: &mut Output, status: &AudioStatus, player: &Player, fading: &[Fading], sleep_vol: f32) {
     output.sync_slider(status);
-    let gain = bar_gain(status, output);
+    let gain = bar_gain(status, output) * sleep_vol;
     for p in std::iter::once(player).chain(fading.iter().map(|f| &f.player)) {
         p.set_volume(gain);
         p.play();
@@ -1506,15 +1549,21 @@ pub fn output_devices(picked: Option<&str>) -> Vec<OutputDevice> {
     offered(all, picked)
 }
 
-/// What of `all` to offer, sorted by name. ALSA aliases with the same endpoint key are
-/// offered the way that plays best. Keep entries whose IDs can't be matched, and omit
-/// plugins and sound servers: they play on the system's default output.
+/// What of `all` to offer, by name. Linux's ALSA lists each output many ways (#337): its
+/// card's default, front, the surround layouts, S/PDIF, plughw and hw, all under the
+/// output's one name; and plugins that aren't outputs at all. Each output is offered
+/// once, the way that plays best, and plugins not at all. A sound server (PipeWire, else
+/// PulseAudio) is offered only where ALSA's default isn't it already: there the default
+/// plays on a card directly, and the server is the only way to its other outputs, such
+/// as Bluetooth headphones (#397).
 fn offered(all: Vec<OutputDevice>, picked: Option<&str>) -> Vec<OutputDevice> {
+    let server = sound_server(&all);
     // Ranked, the picked one first of all: what's picked is shown as listed.
     let mut out: Vec<(u8, OutputDevice)> = Vec::new();
     for d in all {
         let rank = match alsa_rank(&d.id) {
             _ if picked == Some(d.id.as_str()) => 0,
+            _ if server == Some(d.id.as_str()) => 1,
             Some(rank) => rank + 1,
             None => continue,
         };
@@ -1528,6 +1577,18 @@ fn offered(all: Vec<OutputDevice>, picked: Option<&str>) -> Vec<OutputDevice> {
     let mut out: Vec<OutputDevice> = out.into_iter().map(|(_, d)| d).collect();
     out.sort_by_key(|a| a.name.to_lowercase());
     out
+}
+
+/// The sound server ALSA lists (`alsa:pipewire`, else `alsa:pulse`), when its default
+/// output isn't that server: ALSA says what its default is in the default's name ("Default
+/// ALSA Output (currently PipeWire Media Server)").
+fn sound_server(all: &[OutputDevice]) -> Option<&'static str> {
+    let default = all.iter().find(|d| d.id == "alsa:default").map(|d| d.name.to_lowercase()).unwrap_or_default();
+    [("alsa:pipewire", "pipewire"), ("alsa:pulse", "pulse")]
+        .into_iter()
+        .find(|(id, _)| all.iter().any(|d| d.id == *id))
+        .filter(|(_, named)| !default.contains(named))
+        .map(|(id, _)| id)
 }
 
 fn alsa_endpoint(id: &str) -> Option<(&str, u32, &str)> {
@@ -1720,8 +1781,12 @@ fn run(
     let mut dev_lost = std::env::var("YTM_DEVICE_LOST").ok().and_then(|v| v.parse::<f32>().ok()).map(Duration::from_secs_f32);
     // When a pause fading out really pauses the players.
     let mut pause_at: Option<Instant> = None;
-    // When the sleep timer pauses.
-    let mut sleep_at: Option<Instant> = None;
+    // The sleep timer, whether it has just gone off (see `sleep_gain`), and what it leaves
+    // of the volume now.
+    let mut sleep: Option<SleepTimer> = None;
+    let mut sleep_hush = false;
+    let mut sleep_vol = 1.0f32;
+    let mut sleep_rise: Option<Instant> = None;
     let mut sleep_revision = 0u64;
     // Where the playing song went silent, for `silent_tail`.
     let mut quiet_from: Option<Duration> = None;
@@ -1736,8 +1801,8 @@ fn run(
     let mut held_position = None;
     'commands: loop {
         // Poll while playing so the position stays fresh and the end is noticed; idle otherwise.
-        let timeout = if (current != 0 || !fading.is_empty()) && !player.is_paused() { Duration::from_millis(100) } else { Duration::from_secs(3600) };
-        let timeout = [pause_at, sleep_at].into_iter().flatten().fold(timeout, |t, at| t.min(at.saturating_duration_since(Instant::now())));
+        let timeout = if sleep_rise.is_some() { Duration::from_millis(10) } else if (current != 0 || !fading.is_empty()) && !player.is_paused() { Duration::from_millis(100) } else { Duration::from_secs(3600) };
+        let timeout = [pause_at, sleep.map(|t| t.at)].into_iter().flatten().fold(timeout, |t, at| t.min(at.saturating_duration_since(Instant::now())));
         let output_generation = output.generation;
         match rx.recv_timeout(timeout) {
             Ok(AudioCmd::Start { generation, decoder, shared: s, at }) => {
@@ -1772,7 +1837,17 @@ fn run(
                 let gain = norm_gain(&status, Some(&s));
                 show_norm(&status, Some(&s));
                 log::info!("audio: loudness {:?} dB, normalization gain {gain:.3}", s.loudness_db);
-                player.set_volume(bar_gain(&status, &output));
+                // The timer's fade carries on across songs; one started after it went off
+                // plays at full volume.
+                if sleep_hush && sleep.is_none() {
+                    sleep_vol = 1.0;
+                } else if fading.iter().all(|f| f.player.empty())
+                    && let Some(timer) = sleep
+                {
+                    sleep_vol = sleep_vol.min(timer.gain(Instant::now()));
+                }
+                sleep_hush = false;
+                player.set_volume(bar_gain(&status, &output) * sleep_vol);
                 // Fade in only over a song still playing, both over the same length.
                 fading.retain(|f| {
                     if f.player.empty() {
@@ -1915,7 +1990,7 @@ fn run(
                 song_ms = Arc::new(AtomicU64::new(0));
                 player.append(Meter::new(tempo(decoder, at, &song_ms), status.clone(), 0, fade_out.clone(), false, analysis).with_norm(norm.clone()));
                 if !paused {
-                    resume_players(&mut output, &status, &player, &fading);
+                    resume_players(&mut output, &status, &player, &fading, sleep_vol);
                 }
                 held_position = None;
                 rewind = None;
@@ -1959,7 +2034,7 @@ fn run(
                 let gain = norm_gain(&status, Some(&s));
                 show_norm(&status, Some(&s));
                 log::info!("audio: hi-res loudness {:?} dB, normalization gain {gain:.3}", s.loudness_db);
-                player.set_volume(bar_gain(&status, &output));
+                player.set_volume(bar_gain(&status, &output) * sleep_vol);
                 norm = Arc::new(AtomicU32::new(gain.to_bits()));
                 fade_out = Arc::new(AtomicU32::new(0));
                 let fade_in = if !paused { QUICK_FADE_MS } else { 0 };
@@ -2105,11 +2180,17 @@ fn run(
                             }
                         }
                         held_position = None;
+                        // The sleep pause can still be fading out: resuming after it went
+                        // off is at full volume, a timer still running keeps fading.
+                        if sleep_hush && sleep.is_none() {
+                            sleep_vol = 1.0;
+                        }
+                        sleep_hush = false;
                         status.hushed.store(false, Ordering::Relaxed);
                         pause_at = None;
                         status.playing.store(true, Ordering::Relaxed);
                         let Some(pos) = rewind else {
-                            resume_players(&mut output, &status, &player, &fading);
+                            resume_players(&mut output, &status, &player, &fading, sleep_vol);
                             wake();
                             break 'seek;
                         };
@@ -2147,7 +2228,7 @@ fn run(
                         } else {
                             output.seek_hold(false);
                             if std::mem::take(&mut resume_after_seek) && !status.hushed.load(Ordering::Relaxed) {
-                                resume_players(&mut output, &status, &player, &fading);
+                                resume_players(&mut output, &status, &player, &fading, sleep_vol);
                             }
                             break 'seek;
                         }
@@ -2176,7 +2257,7 @@ fn run(
                 if in_place && output.sink.is_some() && !output.seeking && player.try_seek(pos).is_ok() {
                     rewind = None;
                     if std::mem::take(&mut resume_after_seek) && !status.hushed.load(Ordering::Relaxed) {
-                        resume_players(&mut output, &status, &player, &fading);
+                        resume_players(&mut output, &status, &player, &fading, sleep_vol);
                     }
                     log::debug!("audio: seek to {pos:?} in place");
                     status.set_position(pos.as_millis() as u64);
@@ -2264,7 +2345,11 @@ fn run(
             }
             Ok(AudioCmd::SleepAt(at)) => {
                 sleep_revision = sleep_revision.wrapping_add(1);
-                sleep_at = at;
+                // Cancellation can arrive after the timer hushed playback but before its queued pause.
+                if at.is_none() {
+                    sleep_hush = false;
+                }
+                sleep = at.map(|at| SleepTimer::new(at, Instant::now()));
             }
             Ok(AudioCmd::AirPlay { attempt, name, session }) => {
                 // Let go of (or another picked) meanwhile: its session goes.
@@ -2288,7 +2373,7 @@ fn run(
                     }
                     _ => {}
                 }
-                let v = bar_gain(&status, &output);
+                let v = bar_gain(&status, &output) * sleep_vol;
                 wake();
                 player.set_volume(v);
                 norm.store(norm_gain(&status, shared.as_deref()).to_bits(), Ordering::Relaxed);
@@ -2308,8 +2393,9 @@ fn run(
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
         }
 
-        if sleep_at.is_some_and(|at| at <= Instant::now()) {
-            sleep_at = None;
+        if sleep.is_some_and(|t| t.at <= Instant::now()) {
+            sleep = None;
+            sleep_hush = true;
             log::info!("audio: sleep timer, pausing");
             let _ = tx.send(AudioCmd::SleepExpired(sleep_revision));
         }
@@ -2359,7 +2445,7 @@ fn run(
         }
         if output.sync_slider(&status) {
             // Normalization is each song's `Meter`'s, not the players'.
-            let v = bar_gain(&status, &output);
+            let v = bar_gain(&status, &output) * sleep_vol;
             player.set_volume(v);
             for f in &fading {
                 f.player.set_volume(v);
@@ -2473,6 +2559,28 @@ fn run(
                 wake();
             }
         }
+        // The sleep timer's fade, and the volume back once it's over or called off.
+        let paused = player.is_paused();
+        sleep_hush &= !paused;
+        let now = Instant::now();
+        let target = sleep_gain(sleep, sleep_hush, paused, now);
+        let next = if target > sleep_vol && !paused {
+            let last = sleep_rise.replace(now).unwrap_or(now);
+            (sleep_vol + (now - last).as_secs_f32() / SLEEP_RISE.as_secs_f32()).min(target)
+        } else {
+            target
+        };
+        if next == target {
+            sleep_rise = None;
+        }
+        if next != sleep_vol {
+            sleep_vol = next;
+            let v = bar_gain(&status, &output) * sleep_vol;
+            player.set_volume(v);
+            for f in &fading {
+                f.player.set_volume(v);
+            }
+        }
     }
 }
 
@@ -2512,6 +2620,25 @@ mod tests {
 
     fn ids(list: &[OutputDevice]) -> Vec<&str> {
         list.iter().map(|d| d.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_sound_server_is_offered_where_alsas_default_isnt_it() {
+        // ALSA's default plays on the card itself (PipeWire's plugin there, but not made the
+        // default): ALSA then lists no `default`, only each card's. PipeWire is the only way
+        // to its other outputs, Bluetooth headphones among them (#397).
+        let on_card = |list: Vec<OutputDevice>| list.into_iter().filter(|d| d.id != "alsa:default").collect::<Vec<_>>();
+        let offered_ids = |list| ids(&offered(list, None)).iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let listed = offered_ids(on_card(alsa_listing()));
+        assert!(listed.contains(&"alsa:pipewire".to_owned()) && !listed.contains(&"alsa:pulse".to_owned()), "{listed:?}");
+        // The fork's listing offers seven card outputs (see `alsa_offers_each_output_once`).
+        assert_eq!(listed.len(), 8);
+        // Only PulseAudio: that's offered.
+        let no_pipewire = |list: Vec<OutputDevice>| list.into_iter().filter(|d| d.id != "alsa:pipewire").collect::<Vec<_>>();
+        assert!(offered_ids(on_card(no_pipewire(alsa_listing()))).contains(&"alsa:pulse".to_owned()));
+        // The default is the server already: not offered twice (`alsa_offers_each_output_once`).
+        let pulse_default = no_pipewire(alsa_listing()).into_iter().map(|d| if d.id == "alsa:default" { OutputDevice { name: "Default ALSA Output (currently PulseAudio Sound Server)".into(), ..d } } else { d }).collect();
+        assert!(!offered_ids(pulse_default).contains(&"alsa:pulse".to_owned()));
     }
 
     #[test]
@@ -3163,7 +3290,7 @@ mod tests {
             out: Default::default(), waiting: None, natural: false,
         }];
 
-        resume_players(&mut output, &status, &player, &fading);
+        resume_players(&mut output, &status, &player, &fading, 1.0);
         assert!(status.volume.lock().unwrap().speaker.is_none());
         for p in [&player, &fading[0].player] {
             assert_eq!(p.volume(), 0.125);
@@ -3185,6 +3312,39 @@ mod tests {
         assert!((slider.level() - 0.125).abs() < 1e-6);
         slider.edit(0.0, None, true, None);
         assert_eq!(slider.level(), 0.0);
+    }
+
+    #[test]
+    fn the_sleep_timer_fades_out_over_its_last_minute() {
+        let now = Instant::now();
+        let t = SleepTimer::new(now + Duration::from_secs(15 * 60), now);
+        // Full volume until the last minute.
+        assert_eq!(t.gain(now), 1.0);
+        assert_eq!(t.gain(t.at - SLEEP_FADE), 1.0);
+        // Then down, a little at first and steadily on: half way it's an eighth (-18 dB).
+        let half = t.gain(t.at - SLEEP_FADE / 2);
+        assert!((half - 0.125).abs() < 1e-3, "{half}");
+        assert!(t.gain(t.at - SLEEP_FADE / 4) < half);
+        assert_eq!(t.gain(t.at), 0.0);
+        assert_eq!(t.gain(t.at + Duration::from_secs(1)), 0.0);
+        // A timer shorter than the fade starts at full volume and fades over what it has.
+        let short = SleepTimer::new(now + Duration::from_secs(10), now);
+        assert_eq!(short.gain(now), 1.0);
+        let half = short.gain(now + Duration::from_secs(5));
+        assert!((half - 0.125).abs() < 1e-3, "{half}");
+    }
+
+    #[test]
+    fn after_the_sleep_timer_the_volume_comes_back_once_paused() {
+        let now = Instant::now();
+        // Gone off and pausing: it stays down through the pause's own fade.
+        assert_eq!(sleep_gain(None, true, false, now), 0.0);
+        // Paused, or no timer at all: full volume for the next time it plays.
+        assert_eq!(sleep_gain(None, true, true, now), 1.0);
+        assert_eq!(sleep_gain(None, false, false, now), 1.0);
+        // A running timer decides, paused or not.
+        let t = SleepTimer::new(now + SLEEP_FADE, now);
+        assert!(sleep_gain(Some(t), false, true, now + SLEEP_FADE / 2) < 0.2);
     }
 
     #[test]

@@ -30,6 +30,7 @@ mod presence;
 mod queue;
 mod ratings;
 mod responses;
+mod resume;
 mod row_drag;
 mod seek_wheel;
 mod shell;
@@ -57,6 +58,7 @@ use souvlaki::MediaControlEvent;
 
 use crate::audio::{AudioEvent, AudioHandle};
 use crate::backend::{ArtistPage, Backend, Explore, Library, Req, Resp, SearchResults};
+use crate::link::Link;
 use crate::lyrics::LyricsSet;
 use crate::media::Media;
 use crate::model::{Card, Chip, Shelf, Target, Track};
@@ -149,9 +151,13 @@ fn shelf_title(key: &str) -> String {
 /// User intents collected while drawing; applied after the frame's UI pass.
 pub enum Action {
     Play(Vec<Track>, usize),
+    /// Start the found songs as the whole queue, even if the first is already playing.
+    PlayFound(Vec<Track>),
     PlayCollection(Target, bool),
     /// Click on a card: songs start a radio, everything else opens its page.
     Open(Target),
+    /// A pasted link: a song plays (with true, it goes to the queue's end), the rest opens.
+    OpenLink(Link, bool),
     PlayNext(Track),
     Enqueue(Track),
     Radio(Track),
@@ -509,6 +515,10 @@ pub struct App {
     /// Asked to play (shuffled?) before its songs are here: a playlist's first page, or
     /// an album's or artist's songs (`Req::PlayCollection`).
     play_pending: Option<(Target, bool)>,
+    /// The last link to play or open whose answer (`Req::Link`) isn't here yet.
+    link_pending: Option<Link>,
+    /// The last song link in the search box that was looked up: its song, or why there's none.
+    link_preview: Option<(Link, Result<Track, String>)>,
     bg: Option<Background>,
 
     // navigation
@@ -633,6 +643,14 @@ pub struct App {
     sidebar_cache: Option<Vec<Card>>,
 
     // playback
+    /// Where long tracks (podcast episodes, mixes) were left, to pick up from there.
+    resume: resume::Points,
+    /// The track playing, once it has started, for where it's left to be noted when another starts.
+    left_from: Option<String>,
+    /// The track about to start was picked (clicked, a list played, one jumped to in the
+    /// queue), rather than come to by Next, the queue running on or radio: only then
+    /// does a long one pick up where it was left.
+    picked: bool,
     queue: Queue,
     generation: u64,
     /// Monotonic counter for assigning play and staged-gapless generation numbers without collisions.
@@ -1249,6 +1267,8 @@ impl App {
             queue_source: None,
             played_title: None,
             play_pending: None,
+            link_pending: None,
+            link_preview: None,
             bg,
             page: Page::Home,
             back: Vec::new(),
@@ -1386,6 +1406,9 @@ impl App {
             playlist_order: get("playlist_order").map(|v| v.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()).unwrap_or_default(),
             hidden_playlists: get("hidden_playlists").map(|v| v.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()).unwrap_or_default(),
             pinned: get("pinned_playlists").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
+            resume: get("resume_points").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
+            left_from: None,
+            picked: false,
             coll_search: None,
             update_checked: None,
             // A nightly build stays on nightlies until told otherwise. In a Flatpak,
@@ -1731,12 +1754,8 @@ impl App {
         self.page_changed = changed;
     }
 
-    /// Start the page transition and (re)load the page's data. Every page refreshes on
-    /// each visit (things change outside the app: likes, other devices, new releases),
-    /// showing the cached copy meanwhile.
-    fn page_loaded(&mut self) {
-        self.page_changed = -1.0; // stamped with the frame time on the next pass
-        // The search box holds the query of the search page you're on, and is empty elsewhere.
+    /// The search box holds the query of the search page you're on, and is empty elsewhere.
+    fn reset_search(&mut self) {
         self.search_synced = match &self.page {
             Page::Search(q) => q.clone(),
             _ => String::new(),
@@ -1744,6 +1763,16 @@ impl App {
         self.search_text = self.search_synced.clone();
         self.suggestions = Default::default();
         self.suggest_sel = None;
+    }
+
+    /// Start the page transition and (re)load the page's data. Every page refreshes on
+    /// each visit (things change outside the app: likes, other devices, new releases),
+    /// showing the cached copy meanwhile.
+    fn page_loaded(&mut self) {
+        self.page_changed = -1.0; // stamped with the frame time on the next pass
+        self.reset_search();
+        // A page still looked up from a link isn't the newest place to go any more.
+        self.link_pending.take_if(|l| matches!(l, Link::Resolve(_)));
         // Choosing a transfer match lasts while searching; any other page ends it.
         if !matches!(self.page, Page::Search(_)) {
             self.xfer.picking = None;
@@ -2794,10 +2823,15 @@ impl eframe::App for App {
         storage.set_string("lyric_fx", b(self.lyric_fx));
         storage.set_string("lyric_light", b(self.lyric_light));
         self.keybinds.bindings.save(storage);
-        // Background test runs leave the user's real "last song" alone unless asked.
+        // Background test runs leave the user's real "last song" alone unless asked, and
+        // where long tracks were left.
         let test_run = std::env::var_os("YTM_BACKGROUND").is_some() && std::env::var_os("YTM_SAVE_SESSION").is_none();
         if let Some(s) = self.session_json().filter(|_| !test_run) {
             storage.set_string(SESSION_KEY, s);
+        }
+        if !test_run {
+            self.note_where_left();
+            storage.set_string("resume_points", serde_json::to_string(&self.resume).unwrap_or_default());
         }
     }
 

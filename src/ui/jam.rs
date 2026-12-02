@@ -219,6 +219,9 @@ pub fn join(app: &mut App, code: &str) {
         return;
     }
     leave(app);
+    // A guest plays at the host's position: where the track playing here was left is noted now.
+    app.note_where_left();
+    app.left_from = None;
     fresh(app, false);
     let (name, server, ids) = (my_name(app), app.jam_server.clone(), ids(app));
     app.jam.conn = Some(Jam::start(&app.backend, false, code, name, server, ids));
@@ -809,6 +812,7 @@ pub fn refused(app: &App, a: &Action) -> bool {
         // The song already playing is a pause, and pausing is ours to do here.
         Action::Play(tracks, i) => !tracks.get(*i).is_some_and(|t| app.current_id() == Some(t.id.as_str())),
         Action::PlayCollection(..)
+        | Action::PlayFound(_)
         | Action::PlayNext(_)
         | Action::Enqueue(_)
         | Action::Radio(_)

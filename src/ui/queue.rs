@@ -115,6 +115,17 @@ impl Queue {
         true
     }
 
+    /// `replace`, with shuffle carrying over as repeat does: on, what follows the song
+    /// picked is shuffled, as the Shuffle button would (#376).
+    pub fn replace_keeping_shuffle(&mut self, tracks: Vec<Track>, start: usize, fill: Option<QueueFill>) -> bool {
+        let shuffled = self.shuffled();
+        let played = self.replace(tracks, start, fill);
+        if played && shuffled {
+            self.shuffle_tail(self.index.unwrap() + 1);
+        }
+        played
+    }
+
     /// Take up a queue from elsewhere (last session, another device), at `index`, which
     /// the caller has checked is one of `tracks`. `unshuffled`: shuffled, the order to
     /// go back to (see [`Queue::saved_order`]).
@@ -214,12 +225,16 @@ impl Queue {
         if start >= self.tracks.len() {
             return None;
         }
+        self.shuffle_tail(start);
+        Some(true)
+    }
+
+    fn shuffle_tail(&mut self, start: usize) {
         self.shuffle_original = Some(self.tracks[start..].to_vec());
         super::shuffle(&mut self.tracks[start..]);
         if let Some(fill) = &mut self.fill {
             fill.shuffled = true;
         }
-        Some(true)
     }
 
     /// Restore the tail's original order: the songs still there from it, in it, then any
@@ -441,6 +456,13 @@ impl Queue {
         Some(Filled { ran_out, was_at_end })
     }
 
+    /// Every song in the queue, in its order and each once: what Save queue puts in a
+    /// playlist. Play next and Add to queue can queue a song again, and it'd go in twice.
+    pub fn songs_once(&self) -> Vec<Track> {
+        let mut seen = std::collections::HashSet::new();
+        self.tracks.iter().filter(|t| seen.insert(t.id.as_str())).cloned().collect()
+    }
+
     /// The part of the queue a saved session keeps, and the current song's place in it.
     pub fn saved(&self) -> Option<(&[Track], usize)> {
         let i = self.index?;
@@ -461,6 +483,18 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::{Queue, QueueFill, Repeat, Track};
+
+    #[test]
+    fn save_queue_takes_every_song_once_in_queue_order() {
+        let mut q = queue(&["a", "b", "c"], 1, Repeat::Off);
+        q.play_next(track("c"));
+        q.enqueue(track("a"));
+        q.enqueue(track("d"));
+        assert_eq!(ids(&q), ["a", "b", "c", "c", "a", "d"]);
+        let saved: Vec<String> = q.songs_once().into_iter().map(|t| t.id).collect();
+        assert_eq!(saved, ["a", "b", "c", "d"]);
+        assert!(Queue::new(Repeat::Off).songs_once().is_empty());
+    }
 
     fn track(id: &str) -> Track {
         Track { id: id.into(), title: id.into(), artists: vec![], album: None, duration: None, thumbs: vec![], track_nr: None, plays: None, ..Default::default() }
@@ -849,6 +883,45 @@ mod tests {
         assert_eq!(q.shuffle_toggle(), Some(true));
         assert!(q.replace(vec![track("x")], 0, None));
         assert!(!q.shuffled());
+    }
+
+    #[test]
+    fn shuffle_carries_over_to_a_song_picked_from_a_list() {
+        let list: Vec<Track> = ["a", "b", "c", "d", "e", "f"].map(track).into();
+        let mut q = Queue::new(Repeat::Off);
+        // Off: the list in its order, from the song picked.
+        assert!(q.replace_keeping_shuffle(list.clone(), 3, None));
+        assert!(!q.shuffled());
+        assert_eq!((ids(&q), q.index), (vec!["a", "b", "c", "d", "e", "f"], Some(3)));
+        // On: still on; what follows the song picked is shuffled, as the Shuffle button does.
+        q.shuffle_toggle();
+        assert!(q.replace_keeping_shuffle(list.clone(), 3, None));
+        assert!(q.shuffled());
+        assert_eq!((q.index, q.current().unwrap().id.as_str()), (Some(3), "d"));
+        let mut tail = ids(&q)[4..].to_vec();
+        tail.sort();
+        assert_eq!(tail, ["e", "f"]);
+        // Turning it off puts the list back in order, going on from the song playing.
+        q.shuffle_toggle();
+        assert_eq!((ids(&q), q.index), (vec!["a", "b", "c", "d", "e", "f"], Some(3)));
+        // A plain replace (a radio) still turns it off.
+        q.shuffle_toggle();
+        q.replace(vec![track("r")], 0, None);
+        assert!(!q.shuffled());
+    }
+
+    #[test]
+    fn shuffle_carries_over_when_the_replacement_tail_is_empty() {
+        let mut q = queue(&["a", "b", "c"], 0, Repeat::Off);
+        q.shuffle_toggle();
+        assert!(q.replace_keeping_shuffle(vec![track("x")], 0, None));
+        assert_eq!(q.shuffle_original, Some(Vec::new()));
+
+        assert!(q.replace_keeping_shuffle(vec![track("y"), track("z")], 1, filling("PL1", 7, false)));
+        assert_eq!(q.shuffle_original, Some(Vec::new()));
+        assert!(q.fill.as_ref().unwrap().shuffled);
+        assert_eq!(q.shuffle_toggle(), Some(false));
+        assert!(!q.fill.as_ref().unwrap().shuffled);
     }
 
     #[test]

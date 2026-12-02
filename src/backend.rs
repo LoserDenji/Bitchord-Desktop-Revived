@@ -14,6 +14,7 @@ use tokio::runtime::Runtime;
 
 use crate::art::Art;
 use crate::audio::{AudioCmd, AudioHandle};
+use crate::link::Link;
 use crate::lyrics::{self, LyricsSet};
 use crate::model::{self, Card, Target, Thumb, Track, sized};
 use crate::stream::{self, Shared};
@@ -59,6 +60,8 @@ pub enum Req {
     SearchIn { query: String, scope: ytm::Scope },
     /// Suggestions for a query; `round` comes back with them, so stale ones can be dropped.
     Suggest { query: String, round: u64 },
+    /// What a pasted link (a `Link::Song` or `Link::Resolve`) stands for.
+    Link { link: Link, to: LinkUse },
     /// Remove a past search (its token) from the account's history.
     ForgetSearch(String),
     /// `load` comes back with the album, so an older answer can't replace a newer one.
@@ -213,6 +216,7 @@ impl Req {
             Req::ArtistSignature { .. } => "Artist signature",
             Req::Radio { .. } | Req::AutoRadio { .. } => "Loading radio",
             Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } => "Comments",
+            Req::Link { .. } => "Open link",
             Req::PlayCollection { .. } => "Playback",
             Req::Play { .. } => "Playback",
             Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } => "Prefetch",
@@ -237,6 +241,24 @@ impl Req {
     fn quiet(&self) -> bool {
         matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Canvas { .. } | Req::SpotifyCanvas { .. } | Req::ArtistSignature { .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::SeedTaste | Req::BecauseYouLike { .. } | Req::MoreLike { .. } | Req::GenreRows { .. } | Req::NewFromArtists(_) | Req::DailyDiscover { .. } | Req::AllTimeHits | Req::CommunityPlaylists(_) | Req::ArtistVideos(_) | Req::MusicVideo(_) | Req::AutoRadio { .. } | Req::Lyrics(_) | Req::Segments { .. } | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. })
     }
+}
+
+/// What a link is looked up for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum LinkUse {
+    Open,
+    /// Its song goes to the queue's end.
+    Queue,
+    /// Its song shows under the search box.
+    Preview,
+}
+
+/// What a link turned out to be.
+pub enum LinkTo {
+    Page(Target),
+    Song(Track),
+    /// The song at this place in the album or playlist the link names.
+    InList(Target, Vec<Track>, usize),
 }
 
 pub struct Explore {
@@ -471,6 +493,8 @@ pub enum Resp {
     /// A comments response (`Req::Comments`, `CommentsPage` or `CommentAction`) by its tag;
     /// `None`: it failed.
     CommentsPage { token: String, page: Option<serde_json::Value> },
+    /// What a pasted link stood for, or why it can't be opened.
+    Link { link: Link, to: LinkUse, found: Result<LinkTo, String> },
     /// What was asked to play (a `Req::PlayCollection`), its name, and its songs.
     PlayQueue { target: Target, title: String, tracks: Vec<Track> },
     Liked { video_id: String, like: bool },
@@ -536,6 +560,7 @@ impl Resp {
                 | Resp::LikedMany { .. }
                 | Resp::AlreadyInPlaylist { .. }
                 | Resp::Artist(_)
+                | Resp::Link { .. }
                 | Resp::Subscribed { .. }
         )
     }
@@ -1250,6 +1275,42 @@ impl Backend {
         });
     }
 
+    /// The name of what's asked to play, and its songs.
+    async fn tracks_of(&self, target: &Target, me: bool) -> anyhow::Result<(String, Vec<Track>)> {
+        let api = &*self.api;
+        Ok(match target {
+            Target::Album(id) => ytm::album(api, id).await.map(|c| (c.title, c.tracks))?,
+            Target::Playlist(id) => ytm::playlist(api, id, me, None).await.map(|c| (c.title, c.tracks))?,
+            Target::Artist(id) => ytm::artist(api, id, false).await.map(|a| (a.name, a.top))?,
+            Target::Song(t) => (t.title.clone(), vec![t.clone()]),
+        })
+    }
+
+    async fn follow(&self, link: &Link, to: LinkUse, me: bool) -> anyhow::Result<Option<LinkTo>> {
+        let api = &*self.api;
+        match link {
+            Link::Song { id, list } => {
+                if let Some(list) = list.as_ref().filter(|_| to == LinkUse::Open) {
+                    let target = match crate::link::playlist(list) {
+                        Link::Resolve(url) => ytm::resolve(api, &url).await.ok().flatten(),
+                        Link::Page(target) => Some(target),
+                        _ => None,
+                    };
+                    // A list that's gone or private, or without the song: the song alone.
+                    if let Some(target) = target
+                        && let Ok((_, tracks)) = self.tracks_of(&target, me).await
+                        && let Some(i) = tracks.iter().position(|t| t.id == *id)
+                    {
+                        return Ok(Some(LinkTo::InList(target, tracks, i)));
+                    }
+                }
+                Ok(ytm::song(api, id, me).await?.map(LinkTo::Song))
+            }
+            Link::Resolve(url) => Ok(ytm::resolve(api, url).await?.map(LinkTo::Page)),
+            Link::Page(_) | Link::Jam(_, _) => Ok(None),
+        }
+    }
+
     /// A request answered before this returns (or given up on after a few seconds), its
     /// answer dropped: for the app closing, which can't wait for one.
     pub fn request_now(&self, req: Req) {
@@ -1434,7 +1495,9 @@ impl Backend {
                     for page in pages.iter().flatten() {
                         let mut live: Vec<Card> = Vec::new();
                         let mut videos: Vec<Card> = Vec::new();
-                        let mut pool = page.videos.clone();
+                        // Only what plays as one: `page.videos` also holds song cards
+                        // (a user channel's covers), which these rows aren't for.
+                        let mut pool: Vec<Card> = page.videos.iter().filter(|c| matches!(&c.target, Target::Song(t) if t.has_video())).cloned().collect();
                         crate::recommend::Rng::new().shuffle(&mut pool);
                         for c in pool.into_iter().take(6) {
                             if c.title.to_lowercase().contains("live") {
@@ -1575,14 +1638,20 @@ impl Backend {
                     Resp::ArtistSignature { key, signature }
                 }
                 Req::Radio { seed, song_of, taste } => self.radio(seed, song_of, taste, false).await?,
+                Req::Link { link, to } => {
+                    let found = match self.follow(&link, to, me).await {
+                        Ok(Some(to)) => Ok(to),
+                        Ok(None) => Err("Nothing was found behind that link".to_owned()),
+                        Err(e) => {
+                            log::warn!("Open link failed: {e:#}");
+                            Err(format!("Open link failed: {e}"))
+                        }
+                    };
+                    Resp::Link { link, to, found }
+                }
                 Req::AutoRadio { seed, song_of, taste } => self.radio(seed, song_of, taste, true).await?,
                 Req::PlayCollection { target } => {
-                    let (title, tracks) = match &target {
-                        Target::Album(id) => ytm::album(api, id).await.map(|c| (c.title, c.tracks))?,
-                        Target::Playlist(id) => ytm::playlist(api, id, me, None).await.map(|c| (c.title, c.tracks))?,
-                        Target::Artist(id) => ytm::artist(api, id, false).await.map(|a| (a.name, a.top))?,
-                        Target::Song(t) => (t.title.clone(), vec![t.clone()]),
-                    };
+                    let (title, tracks) = self.tracks_of(&target, me).await?;
                     Resp::PlayQueue { target, title, tracks }
                 }
                 Req::Download { track: t, for_video } => {
@@ -2955,6 +3024,9 @@ impl Backend {
         // install, a new player version: ~5 s or more), play standard quality at once.
         // Without Premium it's never prepared, and standard quality is all there is.
         let solver_ready = self.jsc.ready();
+        // The signed-in web player's own refusal, when it already answered for this song:
+        // it isn't asked again below.
+        let mut web_refused = false;
         if hq && !solver_ready && self.api.account().is_some() && !self.known_not_premium() {
             log::info!("{video_id}: solver not ready yet, standard quality for now");
             self.warm_signed_in();
@@ -2968,8 +3040,12 @@ impl Backend {
             // which saves as a tagged .m4a.
             match self.resolve_from(Source::WebMusic, video_id, if best { stream::Format::Aac } else { stream::Format::Opus }).await {
                 Ok(s) => return Ok((Source::WebMusic, s)),
-                // Not fatal: the usual 128 kbps stream still plays.
-                Err(e) => log::warn!("high quality stream failed for {video_id} ({e:#}); using standard quality"),
+                // Not fatal: the usual 128 kbps stream still plays. The player's own
+                // refusal means it isn't asked again below (web_refused).
+                Err(e) => {
+                    web_refused = e.downcast_ref::<innertube::Refused>().is_some();
+                    log::warn!("high quality stream failed for {video_id} ({e:#}); using standard quality");
+                }
             }
         }
         let opus = if best { stream::Format::Aac } else { stream::Format::Opus };
@@ -2999,7 +3075,7 @@ impl Backend {
                     // Nothing signed in to fall back on: the public player's answer stands.
                     return Err(if restricted { anyhow::anyhow!("sign in to play this song") } else { e });
                 };
-                if self.is_premium(&session).await {
+                if self.is_premium(&session).await && !web_refused {
                     match self.resolve_from(Source::WebMusic, video_id, if best { stream::Format::Aac } else { stream::Format::Opus }).await {
                         Ok(s) => return Ok((Source::WebMusic, s)),
                         Err(e) => log::warn!("web music player failed ({e:#}); using yt-dlp"),
@@ -4051,6 +4127,11 @@ mod resolve_tests {
         assert!(!not_available(&refused("LOGIN_REQUIRED", "Sign in to confirm your age")));
         assert!(needs_account(&refused("LOGIN_REQUIRED", "Sign in to confirm your age")));
         assert!(!needs_account(&refused("ERROR", "This video is not available")));
+        // Blocked where the user is: the signed-in player gets a try too (#373).
+        let region = refused("UNPLAYABLE", "The uploader has not made this video available in your country");
+        assert!(not_available(&region) && !needs_account(&region));
+        let premium = refused("UNPLAYABLE", "This video is only available to Music Premium members");
+        assert!(needs_account(&premium));
         // Only the player's own answer, not an error that reads like one.
         assert!(!not_available(&anyhow::anyhow!("ERROR: This video is not available")));
     }

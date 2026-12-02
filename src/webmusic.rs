@@ -346,10 +346,7 @@ impl Session {
     /// script's signature timestamp, see [`player_body`].
     async fn player(&self, http: &reqwest::Client, video_id: &str, sts: u32) -> anyhow::Result<Value> {
         let resp = self.post(http, "https://music.youtube.com", "player", ("67", VERSION, UA), player_body(video_id, sts)).await?;
-        let status = &resp["playabilityStatus"];
-        if status["status"] != "OK" {
-            anyhow::bail!("{}: {}", status["status"].as_str().unwrap_or("UNPLAYABLE"), status["reason"].as_str().unwrap_or("no reason given"));
-        }
+        check_playability(&resp)?;
         Ok(resp)
     }
 
@@ -431,6 +428,19 @@ fn player_body(video_id: &str, sts: u32) -> Value {
     })
 }
 
+fn check_playability(resp: &Value) -> anyhow::Result<()> {
+    let playability = &resp["playabilityStatus"];
+    let status = playability["status"].as_str().ok_or_else(|| anyhow::anyhow!("web player response has no playability status"))?;
+    if status != "OK" {
+        return Err(crate::innertube::Refused {
+            status: status.to_owned(),
+            reason: playability["reason"].as_str().unwrap_or("no reason given").to_owned(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// The web player's `isExternallyHostedPodcast`: its one progressive format is the
 /// feed's file, without challenges to solve (base.js plays its URL unchanged).
 fn feed_of(resp: &Value) -> anyhow::Result<Option<Feed>> {
@@ -479,6 +489,18 @@ mod tests {
         assert!(feed_of(&song).unwrap().is_none());
         let broken = json!({"videoDetails": {"isExternallyHostedPodcast": true}, "streamingData": {"formats": []}});
         assert!(feed_of(&broken).is_err());
+    }
+
+    #[test]
+    fn only_an_explicit_player_status_can_be_a_refusal() {
+        for resp in [json!({}), json!({"playabilityStatus": {"status": null}})] {
+            let err = check_playability(&resp).unwrap_err();
+            assert!(err.downcast_ref::<crate::innertube::Refused>().is_none());
+        }
+        assert!(check_playability(&json!({"playabilityStatus": {"status": "OK"}})).is_ok());
+        let err = check_playability(&json!({"playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Sign in"}})).unwrap_err();
+        let refusal = err.downcast_ref::<crate::innertube::Refused>().unwrap();
+        assert_eq!((refusal.status.as_str(), refusal.reason.as_str()), ("LOGIN_REQUIRED", "Sign in"));
     }
 
     #[test]

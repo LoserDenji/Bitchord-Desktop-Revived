@@ -1508,6 +1508,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 id.hash(&mut h);
                 lyrics.provider.key().hash(&mut h);
+                lyrics.unison.hash(&mut h);
                 app.theme_id.hash(&mut h);
                 for r in &roman {
                     match r {
@@ -1599,6 +1600,23 @@ fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, lyrics: &Lyrics) {
                 ui.label(egui::RichText::new(&l.text).font(font).color(color));
             }
             ui.add_space(size * 0.25);
+        }
+        if let Some(c) = &lyrics.unison {
+            ui.add_space(14.0);
+            let text = |t: String| egui::RichText::new(t).font(theme::regular(11.5)).color(theme::text_faint());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (part, url) in karaoke::unison_parts(c) {
+                    match url {
+                        Some(url) => {
+                            ui.add(egui::Hyperlink::from_label_and_url(text(part), url));
+                        }
+                        None => {
+                            ui.label(text(part));
+                        }
+                    }
+                }
+            });
         }
         ui.add_space(80.0);
     });
