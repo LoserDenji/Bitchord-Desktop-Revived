@@ -48,8 +48,14 @@ impl App {
         self.remember_search_click(&a);
         match a {
             // Clicking the song that's already playing pauses/resumes it, not restart it.
-            Action::Play(tracks, i) if tracks.get(i).is_some_and(|t| self.current_id() == Some(t.id.as_str())) && self.resume_at.is_none() => {
+            Action::Play(tracks, i) | Action::PlayFound(tracks, i) if tracks.get(i).is_some_and(|t| self.current_id() == Some(t.id.as_str())) && self.resume_at.is_none() => {
                 self.toggle()
+            }
+            // The songs a list was narrowed to: they stay the whole queue, however much
+            // more of the list comes in.
+            Action::PlayFound(tracks, i) => {
+                self.queue_source = None;
+                self.play_list(tracks, i);
             }
             Action::Play(tracks, i) => {
                 // Play buttons and rows live on the page they play from.

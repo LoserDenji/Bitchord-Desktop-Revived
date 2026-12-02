@@ -902,7 +902,18 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         }
         ui.add_space(24.0);
         ui.vertical(|ui| {
-            ui.label(RichText::new("Songs").font(theme::bold(24.0)));
+            ui.horizontal(|ui| {
+                // The pill's height from the start, so the heading is centred beside it.
+                if !pick && !tracks.is_empty() {
+                    ui.set_min_height(38.0);
+                }
+                ui.label(RichText::new("Songs").font(theme::bold(24.0)));
+                // A song played alone starts its radio; this plays the songs found, in order
+                // (these and More songs), as a list does.
+                if !pick && !tracks.is_empty() && widgets::pill(ui, "Play", Some(icon::PLAY), true).clicked() {
+                    acts.push(Action::PlayFound(tracks.iter().map(|&t| t.clone()).collect(), 0));
+                }
+            });
             ui.add_space(8.0);
             let g = arrive::group(ui, "search-songs");
             for (i, t) in tracks.iter().copied().take(4).enumerate() {
