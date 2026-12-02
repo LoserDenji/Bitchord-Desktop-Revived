@@ -134,6 +134,8 @@ struct Cfg {
     weight: Weight,
     size: f32,
     active: Color32,
+    /// A fixed ink for a compact view, over the theme's sung (and unsung) colours.
+    ink: Option<Color32>,
     /// Alpha of dim text on the line being sung.
     inactive_alpha: f32,
     glow: Color32,
@@ -144,6 +146,11 @@ struct Cfg {
     target_ratio: f32,
     centered: bool,
     fill: Fill,
+    /// Only the row being sung can light, filling word by word (the mini player).
+    active_row: bool,
+    /// The mini player's look: neighbor lines are dimmed and softly blurred, still
+    /// readable (`soften_neighbors`).
+    soft: bool,
     wave_crest: f32,
     wave_settle: f32,
     emphasis: f32,
@@ -173,14 +180,25 @@ struct Cfg {
 /// `GLOW_INVISIBLE_ALPHA`: a glow colour this faint renders nothing and is skipped.
 const GLOW_INVISIBLE: f32 = 0.5 / 255.0;
 
+/// The mini player's neighbors: [opacity, blur px] by distance from the line being
+/// sung — light enough that words are still there to read.
+const SOFT_NEIGHBOURS: [[f32; 2]; 4] = [[0.86, 1.1], [0.6, 2.0], [0.38, 3.0], [0.22, 4.0]];
+
 impl Cfg {
-    /// `width`: the lyrics panel; `viewport`: the window (the theme's media queries).
     /// The most a line is scaled up: while sung, or under a theme's hover scale.
     fn max_scale(&self) -> f32 {
         self.active_scale.max(self.css.as_ref().and_then(|c| c.hover_scale).unwrap_or(1.0)).max(1.0)
     }
 
-    fn new(s: &LyricStyle, accent: Color32, width: f32, viewport: f32, centered: bool, scale: f32, glow_boost: f32) -> Self {
+    /// The mini player's neighbors: readable, but softly out of focus. The active line
+    /// is untouched, and the theme's own (often heavier) dimming is replaced here only.
+    fn soften_neighbors(&mut self) {
+        self.soft = true;
+        // The mini player's one-line window keeps the line being sung in the middle.
+        self.target_ratio = 0.5;
+    }
+
+    fn new(s: &LyricStyle, accent: Color32, width: f32, viewport: f32, centered: bool, own: Own, glow_boost: f32) -> Self {
         let css = s.css.clone();
         // Font size and rem: a theme's own `--blyrics-font-size` steps in YouTube Music's
         // 10 px rem; otherwise 48 pt scaled by the preset with the extension's proportions.
@@ -200,11 +218,17 @@ impl Cfg {
             rem *= cap / size;
             size = cap;
         }
+        // A compact view pins its own size, keeping the theme's proportions in rem.
+        if let Some(fixed) = own.size {
+            let fixed = fixed.round().max(1.0);
+            rem *= fixed / size.max(0.001);
+            size = fixed;
+        }
         // The listener's text size goes on top, everything in rem along with it
         // (romanization, translation, spacing), so the theme keeps its proportions.
         // Whole points: every new size fills the font atlas again (it never shrinks),
         // and resizing the window would otherwise make one per pixel of width.
-        let rounded = (size * scale).round().max(1.0);
+        let rounded = (size * own.scale).round().max(1.0);
         rem *= rounded / size;
         size = rounded;
         let glow = s.glow.clamp(0.0, 1.0);
@@ -214,6 +238,7 @@ impl Cfg {
             Some(_) => Weight::Regular,
             None => s.weight,
         };
+        let weight = own.weight.unwrap_or(weight);
         let wave = css.as_ref().and_then(|c| c.letter_wave).unwrap_or([0.05, 0.02, 0.9, 1.11]);
         // The app's own look: a letter rises by the preset's lift and stays there, so
         // the words already sung sit above the line being sung.
@@ -238,16 +263,19 @@ impl Cfg {
             font: theme::effective_font(&s.font),
             weight,
             size,
-            active: crate::preset::paint(&s.sung_color, accent),
+            active: own.ink.unwrap_or_else(|| crate::preset::paint(&s.sung_color, accent)),
+            ink: own.ink,
             inactive_alpha: s.active_alpha,
-            glow: crate::preset::paint(&s.glow_color, accent),
+            glow: own.ink.unwrap_or_else(|| crate::preset::paint(&s.glow_color, accent)),
             glow_rem: if css.is_some() { 0.8 * (1.0 + k) } else { 0.8 * (1.0 + glow + 1.6 * k) },
             scale: 0.95,
             active_scale: s.active_scale.max(1.0),
-            padding: rem * 2.0 * (s.line_gap / 0.6).clamp(0.2, 3.0),
-            target_ratio: s.anchor.clamp(0.1, 0.7),
+            padding: own.padding.unwrap_or(rem * 2.0 * (s.line_gap / 0.6).clamp(0.2, 3.0)),
+            target_ratio: own.anchor.unwrap_or(s.anchor).clamp(0.1, 0.7),
             centered,
             fill: s.fill,
+            active_row: own.active_row,
+            soft: false,
             wave_crest: crest,
             wave_settle: settle,
             emphasis: wave[3],
@@ -816,6 +844,9 @@ pub struct View {
     states: Vec<LineState>,
     scroll_top: f32,
     scroll_set: bool,
+    /// The mini player's height last frame: its chrome slides, so the view's height
+    /// changes under the line being sung and the scroll follows it by half of each change.
+    soft_h: f32,
     scrolls: Vec<ScrollAnim>,
     shifts: Vec<Vec<Shift>>,
     last_scroll: Vec<usize>,
@@ -851,7 +882,14 @@ struct CfgKey {
     accent: Color32,
     /// Panel width, window width, text scale, glow boost.
     sizes: [u32; 4],
+    /// A fixed text size, anchor and line padding over the theme's, when the view sets them.
+    fixed_size: Option<u32>,
+    anchor: Option<u32>,
+    line_padding: Option<u32>,
+    ink: Option<Color32>,
+    active_row: bool,
     centered: bool,
+    soft: bool,
 }
 
 pub struct Frame<'a> {
@@ -869,13 +907,42 @@ pub struct Frame<'a> {
     pub style: &'a LyricStyle,
     pub accent: Color32,
     pub centered: bool,
-    /// The listener's lyrics text size, a multiple of the theme's.
-    pub scale: f32,
+    /// The view's own settings over the theme's (the mini player's compact view).
+    pub own: Own,
     /// The listener's intensive glow strength, 0 when the toggle is off.
     pub glow_boost: f32,
     /// The light renderer (Settings › Appearance): Sonora's lyrics — whole words, a
     /// clipped sweep and one eased scroll, nothing per glyph.
     pub light: bool,
+    /// The mini player's look: neighbor lines are dimmed and softly blurred, still readable.
+    pub soft: bool,
+}
+
+/// A view's own settings over the theme's, for a compact one (the mini player's lyrics).
+#[derive(Clone, Copy)]
+pub struct Own {
+    /// The listener's lyrics text size, a multiple of the theme's.
+    pub scale: f32,
+    pub weight: Option<Weight>,
+    /// A fixed text size in points in place of the theme's, for a compact view.
+    pub size: Option<f32>,
+    /// A fixed anchor for the line being sung (0.5: the middle), in place of the theme's.
+    pub anchor: Option<f32>,
+    /// A fixed line padding in points in place of the theme's (0: lines packed close).
+    pub padding: Option<f32>,
+    /// A fixed ink for a compact view, over the theme's sung and unsung colours.
+    pub ink: Option<Color32>,
+    /// Keep the row containing the latest sung word at the anchor, scrolling the line
+    /// through a one-line window as it is sung (the mini player's compact karaoke).
+    pub follow: bool,
+    /// Light only the row being sung, with its words filling as they are sung.
+    pub active_row: bool,
+}
+
+impl Default for Own {
+    fn default() -> Self {
+        Self { scale: 1.0, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false }
+    }
 }
 
 pub struct Out {
@@ -884,6 +951,8 @@ pub struct Out {
     pub animating: bool,
     /// The reader scrolled away; a "resume" control can bring the view back.
     pub user_scrolling: bool,
+    /// The line being sung's block height, for a one-line mini viewport.
+    pub active_h: f32,
 }
 
 impl View {
@@ -923,13 +992,23 @@ impl View {
         let cfg_key = CfgKey {
             style: std::ptr::from_ref(f.style) as usize,
             accent: f.accent,
-            sizes: [rect.width().to_bits(), viewport.to_bits(), f.scale.to_bits(), f.glow_boost.to_bits()],
+            sizes: [rect.width().to_bits(), viewport.to_bits(), f.own.scale.to_bits(), f.glow_boost.to_bits()],
+            fixed_size: f.own.size.map(f32::to_bits),
+            anchor: f.own.anchor.map(f32::to_bits),
+            line_padding: f.own.padding.map(f32::to_bits),
+            ink: f.own.ink,
+            active_row: f.own.active_row,
             centered: f.centered,
+            soft: f.soft,
         };
         let cfg = match &self.cfg {
             Some((key, font, cfg)) if *key == cfg_key && theme::font_choice_is(font) => cfg.clone(),
             _ => {
-                let cfg = std::sync::Arc::new(Cfg::new(f.style, f.accent, rect.width(), viewport, f.centered, f.scale, f.glow_boost));
+                let mut soft = Cfg::new(f.style, f.accent, rect.width(), viewport, f.centered, f.own, f.glow_boost);
+                if f.soft {
+                    soft.soften_neighbors();
+                }
+                let cfg = std::sync::Arc::new(soft);
                 self.cfg = Some((cfg_key, theme::font_choice(), cfg.clone()));
                 cfg
             }
@@ -952,6 +1031,7 @@ impl View {
         // ---- selection and exits (tickView's per-line loop)
         let early = if f.playing { 2.0 } else { 0.0 };
         let mut animating = false;
+        let mut active_h = 0.0;
         for i in 0..lines_n {
             let b = &layout.blocks[i];
             let next = layout.blocks.get(i + 1).filter(|n| n.line.is_some()).map_or(f64::INFINITY, |n| n.start);
@@ -977,6 +1057,19 @@ impl View {
 
         // ---- scrolling
         let view_h = rect.height();
+        if f.soft {
+            // The line being sung stays at the centre of the view: a height change moves
+            // that centre by half of it, so the scroll moves by the same half.
+            if self.scroll_set && self.soft_h > 0.0 {
+                let d = view_h - self.soft_h;
+                if d.abs() > 0.01 {
+                    self.scroll_top -= d * 0.5;
+                }
+            }
+            self.soft_h = view_h;
+        } else {
+            self.soft_h = 0.0;
+        }
         let scroll_time = t + SCROLL_OFFSET;
         let user = f.now < self.user_until;
         let mut active: Vec<usize> = Vec::new();
@@ -1001,13 +1094,12 @@ impl View {
             self.credits_focused = credits_focused;
             new_lyric = true;
         }
-        // A line taller than the view would run off the bottom while it's sung: how far
-        // down it the singing is (the latest word's row, or for a line-synced line, as far
-        // as its time has gone), so the view pages down with it.
+        // How far down its line the singing is: the latest sung word's row, or for a
+        // line-synced line, as far as its time has gone.
         let line_h = cfg.size * 1.333;
-        let sung_y = |i: usize| -> Option<f32> {
+        let row_y = |i: usize| -> Option<f32> {
             let b = &layout.blocks[i];
-            if b.height <= view_h || scroll_time < b.start {
+            if scroll_time < b.start {
                 return None;
             }
             let mut timed = b.words.iter().filter(|w| !w.line_synced && !w.bg).peekable();
@@ -1017,14 +1109,39 @@ impl View {
                 timed.filter(|w| w.start <= scroll_time).map(|w| w.pos.y).fold(0.0, f32::max)
             })
         };
-        let page = active.last().and_then(|&i| sung_y(i).map(|y| (i, (y / line_h) as i32)));
+        // A line taller than the view would run off the bottom while it's sung: the view
+        // pages down with the singing.
+        let sung_y = |i: usize| -> Option<f32> {
+            let b = &layout.blocks[i];
+            if b.height <= view_h { None } else { row_y(i) }
+        };
+        // A one-line window follows the sung row so the active part stays in the middle;
+        // the bigger views keep the whole line centred.
+        let follow_line = if f.own.follow { active.iter().copied().rev().find(|&i| layout.blocks[i].start <= scroll_time) } else { None };
+        let page = if let Some(i) = follow_line {
+            row_y(i).map(|y| (i, (y / line_h) as i32))
+        } else {
+            active.last().and_then(|&i| sung_y(i).map(|y| (i, (y / line_h) as i32)))
+        };
         if page != self.page {
             self.page = page;
             new_lyric |= page.is_some();
         }
         let pos = |i: usize| layout.pad_top + layout.blocks[i].top;
         let max_scroll = (layout.content_h - view_h).max(0.0);
-        if !user && (new_lyric || !self.scroll_set) && lines_n > 0 {
+        // The mini player gives the renderer just the line being sung: put it exactly in
+        // the middle, whatever anchor the theme uses for its multi-line view.
+        let single = f.soft && lines_n == 1 && !credits_focused;
+        if single {
+            let b = &layout.blocks[0];
+            let centre = layout.pad_top + b.top + b.height / 2.0;
+            self.scroll_top = centre - view_h / 2.0;
+            self.scroll_set = true;
+            self.scrolls.clear();
+            self.coast = 0.0;
+            self.user_until = 0.0;
+            self.last_scroll = active.clone();
+        } else if !user && (new_lyric || !self.scroll_set) && lines_n > 0 {
             if active.is_empty() {
                 active.push(0);
             }
@@ -1054,7 +1171,19 @@ impl View {
             if credits_focused && let (Some(c), Some(ls)) = (credits, last_sung) {
                 top = (pos(c) + h(c) / 2.0 - offset).min(pos(ls));
             }
-            let top = top.clamp(0.0, max_scroll);
+            let top = if let Some(i) = follow_line {
+                // A one-line window: keep the row being sung in the middle as the line rolls on.
+                row_y(i).map_or(centre - offset, |y| pos(i) + y + line_h * 0.5 - offset)
+            } else if f.soft && credits_focused && let Some(c) = credits {
+                // The mini player opens its band to the credits once the song is sung: centre them.
+                pos(c) + h(c) / 2.0 - offset
+            } else if f.soft || f.own.anchor.is_some() {
+                // The mini player: centre the line being sung even when it is the first or
+                // last one, where the normal view stops at the lyrics' edge.
+                centre - offset
+            } else {
+                top.clamp(0.0, max_scroll)
+            };
             if !self.scroll_set {
                 self.scroll_top = top;
                 self.scroll_set = true;
@@ -1071,19 +1200,19 @@ impl View {
 
         // Reader scrolling.
         let hovered = ui.rect_contains_pointer(rect);
-        let mut wheel = if hovered { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+        let mut wheel = if hovered && !single { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
         // A finger drags them too, as egui's scroll areas let it, and a flick coasts on.
         // Under the lines, which take only taps: a tap still jumps to its line.
         // egui finds the press target in the previous pass, before the first touch.
         let drag = ui.interact(rect, ui.scope_id().with("lyr-drag"), egui::Sense::DRAG);
-        if drag.dragged() && ui.input(|i| i.any_touches()) {
+        if !single && drag.dragged() && ui.input(|i| i.any_touches()) {
             wheel += ui.input(|i| i.pointer.delta().y);
             self.coast = 0.0;
         }
-        if drag.drag_stopped() && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::End, .. }))) {
+        if !single && drag.drag_stopped() && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::End, .. }))) {
             self.coast = ui.input(|i| i.pointer.velocity().y).clamp(-6000.0, 6000.0);
         }
-        if self.coast != 0.0 {
+        if !single && self.coast != 0.0 {
             let dt = ui.input(|i| i.stable_dt).min(0.1);
             wheel += self.coast * dt;
             // Slowing to a stop in about a second, like a scroll area's coast.
@@ -1116,7 +1245,7 @@ impl View {
         if f.light {
             let (seek, moving) = light_paint(ui, &f, &cfg, layout, &mut self.states, &mut self.glow, &self.light_scroll, t, active_line, credits_focused, user);
             animating |= moving || self.light_scroll.moving(f.now) || f.playing;
-            return Out { seek, animating, user_scrolling: user };
+            return Out { seek, animating, user_scrolling: user, active_h: 0.0 };
         }
 
         // ---- paint
@@ -1156,13 +1285,15 @@ impl View {
             if let Some((text, font)) = &b.credits {
                 let a = if credits_focused { 0.85 } else { 0.2 };
                 let a = theme::anim(&ctx, ("lyr-credits", f.key), a, 0.35);
+                // The mini player's own ink (black on a light one); white everywhere else.
+                let ink = cfg.ink.unwrap_or(Color32::WHITE);
                 let o = transform_origin(block_rect, b.align, content.x);
                 let xf = Xf { origin: o, scale: cfg.scale, content };
-                let color = theme::with_alpha(Color32::WHITE, a);
+                let color = theme::with_alpha(ink, a);
                 let wrap = line_w - cfg.size * 0.5;
                 let mut y = cfg.padding;
                 if !text.is_empty() {
-                    let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), Color32::WHITE, wrap));
+                    let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), ink, wrap));
                     let h = g.size().y;
                     paint_galley(&painter, &g, pos2(0.0, y), &xf, color, atlas);
                     y += h + credit_gap(text, font);
@@ -1177,11 +1308,24 @@ impl View {
             let hovered = pointer.is_some_and(|p| block_rect.contains(p));
             let st = self.states[i];
             let sung_now = st.selected && t >= b.start;
+            if sung_now {
+                active_h = b.height;
+            }
 
             // Whole-line opacity and blur. A theme that styles lines by state (its CSS
             // `.blyrics--active` rules) gets those values and their transitions; the
             // others get the preset's approximations.
-            let (dim, opacity, blur) = if let Some(css) = &cfg.css {
+            let (dim, opacity, blur) = if cfg.soft {
+                // The mini player's neighbors: readable, but softly out of focus. The
+                // active line is untouched.
+                let rel = active_line.map_or(1, |a| i as isize - a as isize);
+                if sung_now || rel == 0 {
+                    (cfg.inactive_alpha, 1.0, 0.0)
+                } else {
+                    let [op, bl] = SOFT_NEIGHBOURS[rel.unsigned_abs().min(SOFT_NEIGHBOURS.len() - 1)];
+                    (op, 1.0, bl)
+                }
+            } else if let Some(css) = &cfg.css {
                 let on = active.contains(&i) && active_real || st.selected;
                 let target = if hovered || on {
                     (1.0, 0.0)
@@ -1364,13 +1508,18 @@ impl View {
         // the lit text they belong to by inserting at the recorded positions.
         self.glow.finish(&ctx, &painter, glow_work, atlas, ppp);
         fade_edges(&ctx, painter.layer_id(), first_shape, rect, cfg.size);
+        // Once the last line is sung, the credits block is what the one-line mini view
+        // should open to: otherwise the songwriters are clipped.
+        if credits_focused && let Some(c) = credits {
+            active_h = layout.blocks[c].height;
+        }
         // Everything that follows the song's time (the sweep, glows, letter waves, a line's
         // scale-in, the instrumental note) only moves while it plays; paused, the frame is
         // the same until a wall-clock transition (exits, scrolls, fades) or input.
         if f.playing {
             animating = true;
         }
-        Out { seek, animating, user_scrolling: user }
+        Out { seek, animating, user_scrolling: user, active_h }
     }
 
     fn relayout(&mut self, ui: &mut egui::Ui, cfg: &Cfg, f: &Frame, key: u64, rect: Rect) {
@@ -2260,15 +2409,52 @@ fn paint_words(
         word_glyphs(w, lit, cfg, wob, atlas, quads);
         let dim_c = if w.bg { dim * 0.78 } else { dim } * opacity;
         for q in &quads[first..] {
-            push_quad(&mut base, xf.rect(q.rect), q.uv, theme::with_alpha(Color32::WHITE, dim_c), &|_| 1.0, &no_cut);
+            push_quad(&mut base, xf.rect(q.rect), q.uv, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), dim_c), &|_| 1.0, &no_cut);
         }
         per_word.push((first..quads.len(), wob));
     }
     // The dim run, then the highlight run over it (`.blyrics-highlight-run`, z-index 1):
     // each word's drop-shadow, then its lit text.
     painter.add(Shape::mesh(base));
+    // In a compact one-line window only the row being sung may light. Its words still
+    // fill in turn through the normal sweep; the row it leaves fades out instead of
+    // cutting.
+    const ROW_FADE: f64 = 0.3;
+    let active_row = if cfg.active_row && key.2 == 0 && lit.exit.is_none() && lit.fill == Fill::Sweep {
+        words
+            .iter()
+            .filter(|w| !w.line_synced && !w.bg && w.start <= lit.t)
+            .max_by(|a, b| a.start.total_cmp(&b.start))
+            .map(|w| w.pos.y)
+    } else {
+        None
+    };
+    let next_start = active_row
+        .map(|row| {
+            words.iter().filter(|w| !w.line_synced && !w.bg && (w.pos.y - row).abs() <= 0.5).map(|w| w.start).fold(f64::INFINITY, f64::min)
+        })
+        .filter(|start| start.is_finite());
     for (wi, (w, (range, wob))) in words.iter().zip(per_word).enumerate() {
         let look = word_look(w, lit, cfg);
+        // The mini player's background vocals stay on the dim layer for the line's whole
+        // life. Gating only the sung rows left them briefly lit while their line exited,
+        // which showed up as a flash as the row scrolled up.
+        let look = if cfg.active_row && w.bg {
+            WordLook { opacity: 0.0, ..look }
+        } else if cfg.active_row && key.2 == 0 && lit.exit.is_none() && lit.fill == Fill::Sweep && !w.line_synced {
+            match active_row {
+                Some(row) if (w.pos.y - row).abs() <= 0.5 => look,
+                Some(row) if w.pos.y < row => {
+                    // The row above was active until the next row's first word: fade it down.
+                    let p = next_start.map_or(1.0, |start| ((lit.t - start) / ROW_FADE).clamp(0.0, 1.0)) as f32;
+                    WordLook { opacity: look.opacity * (1.0 - p), ..look }
+                }
+                Some(_) => WordLook { opacity: 0.0, ..look },
+                None => look,
+            }
+        } else {
+            look
+        };
         if look.opacity <= 0.0 || look.end <= 0.0 {
             continue;
         }
@@ -2994,7 +3180,7 @@ mod tests {
             let mut seek = None;
             let mut out = ctx.run_ui(input, |ui| {
                 let n = lyrics.lines.len();
-                let f = Frame { lyrics: &lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], t: 0.5, playing: false, now, rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0)), style, accent: Color32::RED, centered: false, scale: 1.0, glow_boost: 0.0, light: false };
+                let f = Frame { lyrics: &lyrics, key: 1, roman: (0..n).map(|_| None).collect(), trans: vec![None; n], t: 0.5, playing: false, now, rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 500.0)), style, accent: Color32::RED, centered: false, own: Own::default(), glow_boost: 0.0, light: false, soft: false };
                 seek = view.show(ui, f).seek;
             });
             out.textures_delta.clear();
@@ -3282,7 +3468,7 @@ mod tests {
                 input.time = Some(now);
                 input
             }, |ui| {
-                let f = Frame { lyrics: &lyrics, key: 7, roman: vec![], trans: vec![], t, playing: true, now, rect, style: &style, accent: Color32::WHITE, centered: false, scale: 1.0, glow_boost: 0.0, light: true };
+                let f = Frame { lyrics: &lyrics, key: 7, roman: vec![], trans: vec![], t, playing: true, now, rect, style: &style, accent: Color32::WHITE, centered: false, own: Own::default(), glow_boost: 0.0, light: true, soft: false };
                 moving = view.show(ui, f).animating;
             });
             // The blurred pictures upload textures; a headless test has no renderer to
