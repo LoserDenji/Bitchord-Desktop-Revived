@@ -2345,6 +2345,10 @@ fn run(
             }
             Ok(AudioCmd::SleepAt(at)) => {
                 sleep_revision = sleep_revision.wrapping_add(1);
+                // Cancellation can arrive after the timer hushed playback but before its queued pause.
+                if at.is_none() {
+                    sleep_hush = false;
+                }
                 sleep = at.map(|at| SleepTimer::new(at, Instant::now()));
             }
             Ok(AudioCmd::AirPlay { attempt, name, session }) => {

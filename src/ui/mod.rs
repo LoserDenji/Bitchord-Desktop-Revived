@@ -151,9 +151,8 @@ fn shelf_title(key: &str) -> String {
 /// User intents collected while drawing; applied after the frame's UI pass.
 pub enum Action {
     Play(Vec<Track>, usize),
-    /// The songs a list was narrowed to: they stay the whole queue, however much more of
-    /// the list comes in.
-    PlayFound(Vec<Track>, usize),
+    /// Start the found songs as the whole queue, even if the first is already playing.
+    PlayFound(Vec<Track>),
     PlayCollection(Target, bool),
     /// Click on a card: songs start a radio, everything else opens its page.
     Open(Target),

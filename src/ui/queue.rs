@@ -121,7 +121,7 @@ impl Queue {
         let shuffled = self.shuffled();
         let played = self.replace(tracks, start, fill);
         if played && shuffled {
-            self.shuffle_toggle();
+            self.shuffle_tail(self.index.unwrap() + 1);
         }
         played
     }
@@ -225,12 +225,16 @@ impl Queue {
         if start >= self.tracks.len() {
             return None;
         }
+        self.shuffle_tail(start);
+        Some(true)
+    }
+
+    fn shuffle_tail(&mut self, start: usize) {
         self.shuffle_original = Some(self.tracks[start..].to_vec());
         super::shuffle(&mut self.tracks[start..]);
         if let Some(fill) = &mut self.fill {
             fill.shuffled = true;
         }
-        Some(true)
     }
 
     /// Restore the tail's original order: the songs still there from it, in it, then any
@@ -904,6 +908,20 @@ mod tests {
         q.shuffle_toggle();
         q.replace(vec![track("r")], 0, None);
         assert!(!q.shuffled());
+    }
+
+    #[test]
+    fn shuffle_carries_over_when_the_replacement_tail_is_empty() {
+        let mut q = queue(&["a", "b", "c"], 0, Repeat::Off);
+        q.shuffle_toggle();
+        assert!(q.replace_keeping_shuffle(vec![track("x")], 0, None));
+        assert_eq!(q.shuffle_original, Some(Vec::new()));
+
+        assert!(q.replace_keeping_shuffle(vec![track("y"), track("z")], 1, filling("PL1", 7, false)));
+        assert_eq!(q.shuffle_original, Some(Vec::new()));
+        assert!(q.fill.as_ref().unwrap().shuffled);
+        assert_eq!(q.shuffle_toggle(), Some(false));
+        assert!(!q.fill.as_ref().unwrap().shuffled);
     }
 
     #[test]

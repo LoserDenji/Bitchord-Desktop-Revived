@@ -1222,13 +1222,17 @@ fn radio_tracks(items: &[(Track, bool)]) -> impl Iterator<Item = &Track> {
     items.iter().filter(move |(_, video)| !songs || !video).map(|(t, _)| t)
 }
 
-/// A song or video by its id alone, as the queue lists it. `None`: there's no such thing.
+/// A song, video or episode by its id alone, as the queue lists it. `None`: there's no such thing.
 pub async fn song(api: &Api, video_id: &str, auth: bool) -> anyhow::Result<Option<Track>> {
     let body = json!({"videoId": video_id, "isAudioOnly": true, "enablePersistentPlaylistPanel": true});
     let v = api.call("next", body, auth).await?;
     let panel = &v["contents"]["singleColumnMusicWatchNextResultsRenderer"]["tabbedRenderer"]["watchNextTabbedResultsRenderer"]["tabs"][0]
         ["tabRenderer"]["content"]["musicQueueRenderer"]["content"]["playlistPanelRenderer"];
-    Ok(panel_page(panel).0.into_iter().map(|(t, _)| t).find(|t| t.id == video_id))
+    Ok(panel_track(panel, video_id))
+}
+
+fn panel_track(panel: &Value, video_id: &str) -> Option<Track> {
+    panel_page(panel).0.into_iter().find_map(|(t, _)| (t.id == video_id).then_some(t))
 }
 
 /// The page a music.youtube.com address stands for: an artist's `@handle`, an album's list.
@@ -2325,7 +2329,7 @@ fn panel_item(r: &Value) -> Option<Track> {
         music_video: music_video(&[&r["navigationEndpoint"]]),
         video: has_video(&[&r["navigationEndpoint"]]),
         explicit: explicit(&r["badges"]),
-        episode: false,
+        episode: video_type(&[&r["navigationEndpoint"]]) == Some("MUSIC_VIDEO_TYPE_PODCAST_EPISODE"),
     })
 }
 
@@ -3588,6 +3592,24 @@ mod tests {
         assert_eq!(tracks.len(), 2, "a wrapped row counts the same as a bare one");
         assert!(tracks.iter().all(|(t, _)| t.id == "aBhrEv5Z7uc"));
         assert!(token.is_none(), "no continuation, no token");
+    }
+
+    #[test]
+    fn the_watch_page_lookup_preserves_podcast_episode_classification() {
+        let item: Value = serde_json::from_str(PANEL_ITEM).unwrap();
+        let mut episode = item["playlistPanelVideoRenderer"].clone();
+        episode["videoId"] = json!("episode");
+        episode["navigationEndpoint"]["watchEndpoint"] = json!({
+            "videoId": "episode",
+            "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_PODCAST_EPISODE"}}
+        });
+        let panel = json!({"contents": [
+            item,
+            {"playlistPanelVideoWrapperRenderer": {"primaryRenderer": {"playlistPanelVideoRenderer": episode}}},
+        ]});
+        assert!(panel_track(&panel, "episode").unwrap().episode);
+        assert!(!panel_track(&panel, "aBhrEv5Z7uc").unwrap().episode);
+        assert!(panel_track(&panel, "missing").is_none());
     }
 
     #[test]

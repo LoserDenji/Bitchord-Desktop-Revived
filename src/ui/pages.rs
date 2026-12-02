@@ -911,7 +911,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
                 // A song played alone starts its radio; this plays the songs found, in order
                 // (these and More songs), as a list does.
                 if !pick && !tracks.is_empty() && widgets::pill(ui, "Play", Some(icon::PLAY), true).clicked() {
-                    acts.push(Action::PlayFound(tracks.iter().map(|&t| t.clone()).collect(), 0));
+                    acts.push(Action::PlayFound(tracks.iter().map(|&t| t.clone()).collect()));
                 }
             });
             ui.add_space(8.0);

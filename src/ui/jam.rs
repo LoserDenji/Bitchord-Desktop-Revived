@@ -812,6 +812,7 @@ pub fn refused(app: &App, a: &Action) -> bool {
         // The song already playing is a pause, and pausing is ours to do here.
         Action::Play(tracks, i) => !tracks.get(*i).is_some_and(|t| app.current_id() == Some(t.id.as_str())),
         Action::PlayCollection(..)
+        | Action::PlayFound(_)
         | Action::PlayNext(_)
         | Action::Enqueue(_)
         | Action::Radio(_)
