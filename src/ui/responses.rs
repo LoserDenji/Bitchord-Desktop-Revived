@@ -535,6 +535,7 @@ impl App {
                     self.art_uncovered = art.is_none();
                     // No cover: the idle backdrop's colours, not the song before's (#356).
                     let art = art.unwrap_or_else(crate::art::idle);
+                    self.mini.cover_changed();
                     self.track_art = Some(art);
                     self.art_key = Some(key);
                     // An animated cover on screen keeps its own colours.

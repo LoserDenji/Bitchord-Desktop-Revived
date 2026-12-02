@@ -2167,6 +2167,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         SettingsTab::General => {
             settings_community(ui);
             settings_window(app, ui);
+            settings_mini(app, ui);
             settings_downloads(ui);
             settings_updates(app, ui);
             settings_section(ui, "Network", None, None, |ui| network(app, ui));
@@ -3730,6 +3731,30 @@ fn settings_community(ui: &mut Ui) {
     });
 }
 
+/// Settings › Mini player.
+fn settings_mini(app: &mut App, ui: &mut Ui) {
+    settings_section(ui, "Mini player", None, None, |ui| {
+        setting_row(ui, "Auto-hide controls", Some("In lyrics mode, the transport fades away leaving only the lyrics; the cover, the seek line and the lyrics button stay. It comes back while you point at the mini player."), |ui| {
+            toggle(ui, &mut app.mini.lyrics_autohide, "Auto-hide controls");
+        });
+        divider(ui);
+        setting_row(ui, "Cover art background", Some("The song's cover art fills the mini player, dimmed behind the lyrics and controls."), |ui| {
+            toggle(ui, &mut app.mini.cover_bg, "Cover art background");
+        });
+        if app.mini.cover_bg {
+            divider(ui);
+            setting_row(ui, "Cover blur", None, |ui| {
+                step_slider(ui, &mut app.mini.cover_blur, (0.0, 10.0, 1.0), Some(0.0), |v| format!("{}", v.round() as u32), "Cover blur");
+            });
+            divider(ui);
+            setting_row(ui, "Cover opacity", None, |ui| {
+                // Fills from the left like a level; a double-click still goes to 100%.
+                step_slider_home(ui, &mut app.mini.cover_opacity, (0.0, 100.0, 1.0), Some(0.0), Some(100.0), |v| format!("{}%", v.round() as u32), "Cover opacity");
+            });
+        }
+    });
+}
+
 /// Settings › Window.
 fn settings_window(app: &mut App, ui: &mut Ui) {
     settings_section(ui, "Window", None, None, |ui| {
@@ -4405,7 +4430,7 @@ fn seconds_slider(ui: &mut Ui, v: &mut u32, range: std::ops::RangeInclusive<u32>
 
 /// A slider over `lo..=hi` in steps of `step`, for a settings row: the value, then the
 /// track between its ends. It fills from `from` (`lo` when none) to the knob.
-fn step_slider(ui: &mut Ui, v: &mut f32, (lo, hi, step): (f32, f32, f32), from: Option<f32>, text: impl Fn(f32) -> String, name: &str) -> egui::Response {
+fn step_slider(ui: &mut Ui, v: &mut f32, range: (f32, f32, f32), from: Option<f32>, text: impl Fn(f32) -> String, name: &str) -> egui::Response {
     let label = |ui: &mut Ui, text: String, w: Option<f32>, font: egui::FontId, color: Color32| {
         let g = widgets::galley(ui, &text, font, color, 60.0);
         let (rect, _) = ui.allocate_exact_size(vec2(w.unwrap_or(g.size().x), 26.0), Sense::hover());
@@ -4413,18 +4438,41 @@ fn step_slider(ui: &mut Ui, v: &mut f32, (lo, hi, step): (f32, f32, f32), from: 
     };
     label(ui, text(*v), Some(40.0), theme::semibold(13.0), theme::text());
     ui.add_space(6.0);
-    label(ui, text(hi), None, theme::regular(12.0), theme::text_dim());
-    let resp = slider_track(ui, v, (lo, hi, step), from, 170.0, name);
-    label(ui, text(lo), None, theme::regular(12.0), theme::text_dim());
+    label(ui, text(range.1), None, theme::regular(12.0), theme::text_dim());
+    let resp = slider_track(ui, v, range, from, 170.0, name);
+    label(ui, text(range.0), None, theme::regular(12.0), theme::text_dim());
+    resp
+}
+
+/// [`step_slider`] with the fill's start and the double-click's home apart.
+fn step_slider_home(ui: &mut Ui, v: &mut f32, range: (f32, f32, f32), fill_from: Option<f32>, home: Option<f32>, text: impl Fn(f32) -> String, name: &str) -> egui::Response {
+    let label = |ui: &mut Ui, text: String, w: Option<f32>, font: egui::FontId, color: Color32| {
+        let g = widgets::galley(ui, &text, font, color, 60.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(w.unwrap_or(g.size().x), 26.0), Sense::hover());
+        ui.painter().galley(pos2(rect.right() - g.size().x, rect.center().y - g.size().y / 2.0), g, color);
+    };
+    label(ui, text(*v), Some(40.0), theme::semibold(13.0), theme::text());
+    ui.add_space(6.0);
+    label(ui, text(range.1), None, theme::regular(12.0), theme::text_dim());
+    let resp = slider_track_home(ui, v, range, fill_from, home, 170.0, name);
+    label(ui, text(range.0), None, theme::regular(12.0), theme::text_dim());
     resp
 }
 
 /// Just the track and knob of a step slider, `width` wide.
-pub(super) fn slider_track(ui: &mut Ui, v: &mut f32, (lo, hi, step): (f32, f32, f32), from: Option<f32>, width: f32, name: &str) -> egui::Response {
+pub(super) fn slider_track(ui: &mut Ui, v: &mut f32, range: (f32, f32, f32), from: Option<f32>, width: f32, name: &str) -> egui::Response {
+    slider_track_home(ui, v, range, from, None, width, name)
+}
+
+/// [`slider_track`] with a double-click's home apart from the fill's start.
+pub(super) fn slider_track_home(ui: &mut Ui, v: &mut f32, (lo, hi, step): (f32, f32, f32), fill_from: Option<f32>, home: Option<f32>, width: f32, name: &str) -> egui::Response {
     let (rect, mut resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click_and_drag());
     let track = Rect::from_center_size(rect.center(), vec2(rect.width() - 16.0, 4.0));
     let old = *v;
-    if let Some(p) = resp.interact_pointer_pos()
+    // Back home on a double-click, as the caller names it.
+    if let Some(home) = home.filter(|_| resp.double_clicked()) {
+        *v = home;
+    } else if let Some(p) = resp.interact_pointer_pos()
         && (resp.dragged() || resp.clicked())
     {
         let t = ((p.x - track.left()) / track.width()).clamp(0.0, 1.0);
@@ -4440,7 +4488,7 @@ pub(super) fn slider_track(ui: &mut Ui, v: &mut f32, (lo, hi, step): (f32, f32, 
     let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
     let x = |v: f32| egui::lerp(track.left()..=track.right(), (v - lo) / (hi - lo));
     let knob = pos2(x(value), track.center().y);
-    let from = x(from.unwrap_or(lo));
+    let from = x(fill_from.unwrap_or(lo));
     ui.painter().rect_filled(track, 2.0, theme::glass(0.15));
     ui.painter().rect_filled(Rect::from_min_max(pos2(from.min(knob.x), track.min.y), pos2(from.max(knob.x), track.max.y)), 2.0, accent);
     ui.painter().circle_filled(knob + vec2(0.0, 1.0), 7.0 + h, theme::shade(0.25));

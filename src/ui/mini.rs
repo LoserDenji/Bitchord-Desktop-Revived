@@ -11,6 +11,10 @@
 //! On Windows the app draws the strip's window buttons itself (see `titlebar`). Elsewhere
 //! the system's frame stays, with its own close button, so the strip leaves its out.
 //! Keeping on top is up to the window manager (Wayland has no way to ask).
+//!
+//! The strip's top right has a lyrics button: its text area then becomes the line being
+//! sung, with the same word-by-word look as Now playing, and the transport fades away
+//! until the strip is pointed at again. The song's cover can be its backdrop.
 
 use std::time::Duration;
 
@@ -37,6 +41,9 @@ const SEEK_BAND: f32 = 14.0;
 const PINNED_BY_DEFAULT: bool = true;
 /// From the work area's corner, the first time.
 const MARGIN: f32 = 16.0;
+/// The songwriters' credit shows at least this long before a song's end (or its
+/// crossfade), even when the last line is timed to the very end.
+const CREDIT_SECS: f64 = 6.0;
 /// Picture in picture: the mini player for a video, when first opened, and as small and
 /// as big as it goes. In between it takes the video's shape (#104).
 const VIDEO_SIZE: Vec2 = vec2(480.0, 270.0);
@@ -348,6 +355,31 @@ pub struct Mini {
     /// The strip is showing.
     on: bool,
     pub pinned: bool,
+    /// The strip's lyrics button is on: its text area is the lyrics.
+    lyrics: bool,
+    /// In lyrics mode, the transport fades away until the strip is pointed at.
+    pub lyrics_autohide: bool,
+    /// The strip shows the song's cover art, dimmed, as its background.
+    pub cover_bg: bool,
+    /// How blurred the strip's cover background is, 0–10 (0: sharp).
+    pub cover_blur: f32,
+    /// How visible the strip's cover background is, in percent.
+    pub cover_opacity: f32,
+    /// The blurred cover texture currently made for the strip's background.
+    cover_tex: Option<(String, egui::TextureHandle)>,
+    /// The strip's lyrics view, kept apart from Now playing's.
+    lyric_view: super::karaoke::View,
+    /// The frame key that view was laid out for, so another song starts afresh.
+    lyric_key: u64,
+    /// The full lyrics the strip shows, for that song and source.
+    lyric_lines: Option<crate::lyrics::Lyrics>,
+    /// The line being sung's block height, for the strip's one-line window.
+    lyric_h: f32,
+    /// The strip has a sung line to show right now.
+    lyric_live: bool,
+    /// When the strip last had the pointer: its transport shows while it does, and a
+    /// moment after it leaves (app time, s).
+    chrome_at: f64,
     /// The strip's last place.
     place: Option<Place>,
     /// Picture in picture's.
@@ -380,6 +412,18 @@ impl Mini {
         Mini {
             on: false,
             pinned: get("mini_pinned").map_or(PINNED_BY_DEFAULT, |v| v == "1"),
+            lyrics: get("mini_lyrics").is_some_and(|v| v == "1"),
+            lyrics_autohide: get("mini_lyrics_autohide").is_none_or(|v| v == "1"),
+            cover_bg: get("mini_cover_bg").is_none_or(|v| v == "1"),
+            cover_blur: get("mini_cover_blur").and_then(|v| v.parse::<f32>().ok()).unwrap_or(3.0).clamp(0.0, 10.0),
+            cover_opacity: get("mini_cover_opacity").and_then(|v| v.parse::<f32>().ok()).unwrap_or(69.0).clamp(0.0, 100.0),
+            cover_tex: None,
+            lyric_view: Default::default(),
+            lyric_key: 0,
+            lyric_lines: None,
+            lyric_h: 0.0,
+            lyric_live: false,
+            chrome_at: f64::NEG_INFINITY,
             place: get("mini_window").and_then(|v| serde_json::from_str(&v).ok()).map(clamp_size),
             video_place: get(VIDEO_KEY).and_then(|v| serde_json::from_str::<Place>(&v).ok()),
             full: None,
@@ -448,8 +492,18 @@ impl Mini {
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(target));
     }
 
+    /// The cover changed: the backdrop texture is stale.
+    pub fn cover_changed(&mut self) {
+        self.cover_tex = None;
+    }
+
     pub fn save(&self, storage: &mut dyn eframe::Storage) {
         storage.set_string("mini_pinned", if self.pinned { "1" } else { "0" }.into());
+        storage.set_string("mini_lyrics", if self.lyrics { "1" } else { "0" }.into());
+        storage.set_string("mini_lyrics_autohide", if self.lyrics_autohide { "1" } else { "0" }.into());
+        storage.set_string("mini_cover_bg", if self.cover_bg { "1" } else { "0" }.into());
+        storage.set_string("mini_cover_blur", self.cover_blur.to_string());
+        storage.set_string("mini_cover_opacity", self.cover_opacity.to_string());
         for (key, place) in [("mini_window", &self.place), (VIDEO_KEY, &self.video_place)] {
             if let Some(p) = place {
                 storage.set_string(key, serde_json::to_string(p).unwrap_or_default());
@@ -759,6 +813,52 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     // An Automix handoff keeps the outgoing song here until the next one is louder.
     let hold = app.mix_hold().is_some();
     let track = if hold { app.shown().cloned() } else { app.current().cloned() };
+
+    // The cover, full-bleed under everything the strip draws: cropped to fill, dimmed the
+    // theme's way so the normal lyrics and controls keep their colours over it. The blur
+    // index blends the sharp cover with the app's blurred cover art.
+    if app.mini.cover_bg {
+        // Use the still cover behind the strip. The blur slider blends two layers at
+        // paint time, so all its positions share the same blurred texture.
+        let covered = app.art_key.as_deref().filter(|id| Some(*id) == app.current_id()).zip(app.track_art.as_ref());
+        match covered {
+            Some((id, art)) if app.mini.cover_tex.as_ref().is_none_or(|(key, _)| key != id) => {
+                let image = egui::ColorImage::from_rgba_unmultiplied([crate::art::SIZE as usize; 2], &art.rgba);
+                let tex = ctx.load_texture("mini-cover-blur", image, egui::TextureOptions::LINEAR);
+                app.mini.cover_tex = Some((id.to_owned(), tex));
+            }
+            None => app.mini.cover_changed(),
+            _ => {}
+        };
+        if app.current().is_some() {
+            let alpha = (app.mini.cover_opacity / 100.0).clamp(0.0, 1.0);
+            let blur = (app.mini.cover_blur / 10.0).clamp(0.0, 1.0);
+            if alpha > 0.001 {
+                let mut art_ui = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                art_ui.set_clip_rect(r.intersect(ui.clip_rect()));
+                if let Some((_, tex)) = &app.mini.cover_tex {
+                    // The 64×64 backdrop art, cropped to the strip's shape like the cover.
+                    let aspect = r.width() / r.height().max(1.0);
+                    let size = if aspect >= 1.0 { vec2(1.0, 1.0 / aspect) } else { vec2(aspect, 1.0) };
+                    let uv = Rect::from_center_size(pos2(0.5, 0.5), size);
+                    egui::Image::from_texture(tex).uv(uv).tint(Color32::WHITE).paint_at(&art_ui, r);
+                }
+                // The sharp cover over it: at blur 0 it covers the blurred layer whole;
+                // higher indices let more of the blur through.
+                let sharp = if app.mini.cover_tex.is_some() { 1.0 - blur } else { 1.0 };
+                if sharp > 0.001 && let Some(t) = &track {
+                    let tint = if theme::light() { Color32::from_gray(224) } else { Color32::from_gray(140) };
+                    widgets::paint_cover_fill(&art_ui, r, &t.thumbs, tint.gamma_multiply(sharp));
+                }
+                let scrim = if theme::light() { theme::with_alpha(Color32::WHITE, 0.5) } else { theme::shade(0.3) };
+                ui.painter().rect_filled(r, theme::thumb_radius() + 1.0, scrim);
+                // Fade the whole backdrop (art and scrim) into the strip's own colour, so
+                // the opacity is the share of the art in the final background.
+                ui.painter().rect_filled(r, theme::thumb_radius() + 1.0, super::shell::base_color(app).gamma_multiply(1.0 - alpha));
+            }
+        }
+    }
+
     let pad = 12.0;
     let art = Rect::from_min_size(r.min + Vec2::splat(pad), Vec2::splat(r.height() - 2.0 * pad - 4.0));
     match &track {
@@ -777,7 +877,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         }
     }
 
-    // Title and artists.
+    // Title and artists, or the line being sung while the lyrics are on.
     let x0 = art.right() + 12.0;
     let x1 = r.right() - 10.0;
     let text_w = (x1 - x0).max(20.0);
@@ -786,15 +886,61 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         None => ("Nothing playing".to_owned(), String::new()),
     };
     let explicit = track.as_ref().is_some_and(|t| t.explicit);
-    let tr = super::widgets::title_at(ui, pos2(x0, art.top() + 1.0), &title, explicit, theme::semibold(14.5), theme::text(), text_w);
-    if let Some(t) = &track {
-        named(ui.interact(tr, ui.scope_id().with("mini-title"), Sense::hover()), &super::widgets::song_name(&t.title, t.explicit)).on_hover_text(&t.title);
+    // The strip's lyric line: opening when the lyrics are on and a line is being sung,
+    // while the title and artists slide up out of it.
+    let lyrics_show = app.mini.lyrics && app.mini.lyric_live;
+    let lyrics_k = theme::anim_bool(&ctx, "mini-lyrics", lyrics_show, 0.22).clamp(0.0, 1.0);
+    let details_k = 1.0 - lyrics_k;
+    if details_k > 0.001 {
+        let mut detail_ui = ui.new_child(egui::UiBuilder::new().max_rect(r));
+        detail_ui.multiply_opacity(details_k);
+        let dy = -lyrics_k * 18.0;
+        let tr = super::widgets::title_at(&detail_ui, pos2(x0, art.top() + 1.0 + dy), &title, explicit, theme::semibold(14.5), theme::text(), text_w);
+        if let Some(t) = &track {
+            named(detail_ui.interact(tr, detail_ui.scope_id().with("mini-title"), Sense::hover()), &super::widgets::song_name(&t.title, t.explicit)).on_hover_text(&t.title);
+        }
+        let ar = text_at(&detail_ui, pos2(x0, art.top() + 22.0 + dy), &artists, theme::regular(12.5), theme::text_dim(), text_w);
+        // The quality glyph follows the artists, centred on their line, when there's room.
+        let bw = super::nowplaying::audio_badge_icon_width(app, true);
+        if bw > 0.0 && ar.right() + 8.0 + bw <= x1 {
+            super::nowplaying::audio_badge_icon(app, &mut detail_ui, pos2(ar.right() + 8.0 + bw / 2.0, ar.center().y), true);
+        }
     }
-    let ar = text_at(ui, pos2(x0, art.top() + 22.0), &artists, theme::regular(12.5), theme::text_dim(), text_w);
-    // The quality glyph follows the artists, centred on their line, when there's room.
-    let bw = super::nowplaying::audio_badge_icon_width(app, true);
-    if bw > 0.0 && ar.right() + 8.0 + bw <= x1 {
-        super::nowplaying::audio_badge_icon(app, ui, pos2(ar.right() + 8.0 + bw / 2.0, ar.center().y), true);
+
+    // In lyrics mode the strip can be mostly lyrics: its transport fades away until the
+    // pointer comes back, and a moment after it leaves.
+    let mut chrome = 1.0;
+    if app.mini.lyrics {
+        let autohide = app.mini.lyrics_autohide && !ctx.input(|i| i.has_touch_screen());
+        // Only while a line is there to keep the strip's company: the lead-in before the
+        // first line keeps the transport.
+        let autohide = autohide && app.mini.lyric_h > 0.0;
+        let hovered = ctx.pointer_hover_pos().is_some_and(|p| r.contains(p));
+        if hovered {
+            app.mini.chrome_at = now;
+        }
+        let lingering = now - app.mini.chrome_at < 0.35;
+        let target = !autohide || hovered || lingering;
+        // One value drives the transport and the lyric area, so they leave and the line
+        // recentres as a single motion. Not auto-hiding, it's held fully out.
+        chrome = theme::anim_bool(&ctx, "mini-chrome", target, if autohide { 0.32 } else { 0.0 }).clamp(0.0, 1.0);
+        // With the transport out of the way, the lyrics open from the line being sung to
+        // the whole text area; hovering closes them again as the transport comes back.
+        let open = if autohide { 1.0 - chrome } else { 0.0 };
+        if autohide && !hovered && lingering {
+            ctx.request_repaint_after(Duration::from_secs_f64(0.35 - (now - app.mini.chrome_at)));
+        }
+        // The lyrics take the room the transport leaves. With it out, equal insets top and
+        // bottom put the line being sung at the strip's own centre.
+        let cy = art.bottom() - 17.0;
+        let area_bottom = egui::lerp((cy - 22.0)..=(art.bottom() - 2.0), open.clamp(0.0, 1.0));
+        let area = Rect::from_min_max(pos2(x0, art.top()), pos2(x1, area_bottom));
+        if lyrics_k > 0.001 || app.mini.lyric_live {
+            let mut lyric_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
+            lyric_ui.set_clip_rect(area.intersect(ui.clip_rect()));
+            lyric_ui.multiply_opacity(lyrics_k);
+            strip_lyrics(app, &mut lyric_ui, area, open, now);
+        }
     }
 
     // Top right: pin, full window, close. They show while the pointer is on the strip (or
@@ -802,10 +948,10 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     let scope = ui.scope_id();
     // By a key, not the label: the pin's changes, and its focus has to stay.
     let btn_id = move |key: &str| scope.with(("mini-btn", key));
-    let focused = ctx.memory(|m| m.focused()).is_some_and(|f| ["close", "full", "pin"].iter().any(|k| btn_id(k) == f));
+    let focused = ctx.memory(|m| m.focused()).is_some_and(|f| ["close", "full", "pin", "lyrics"].iter().any(|k| btn_id(k) == f));
     let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
     let reveal = theme::anim_bool(&ctx, "mini-btns", over || focused, 0.15);
-    let count = if titlebar::custom() { 3.0 } else { 2.0 };
+    let count = if titlebar::custom() { 4.0 } else { 3.0 };
     let backdrop = Rect::from_min_max(pos2(r.right() - 6.0 - 30.0 * count - 2.0, r.top() + 2.0), pos2(r.right() - 2.0, r.top() + 38.0));
     // Opaque, so the title under it fades out instead of showing through.
     let pill = theme::lerp_color(super::shell::base_color(app), if theme::light() { Color32::WHITE } else { Color32::BLACK }, 0.55);
@@ -842,140 +988,283 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     if top_btn(ui, if pinned { icon::PIN } else { icon::PIN_OFF }, "pin", if pinned { "Stop keeping on top" } else { "Keep on top" }, false, pinned) {
         app.mini.set_pinned(&ctx, !pinned);
     }
+    let lyrics = app.mini.lyrics;
+    if top_btn(ui, icon::MIC_VOCAL, "lyrics", "Lyrics", false, lyrics) {
+        app.mini.lyrics = !lyrics;
+    }
 
     // One group, centred under the text: like, previous, play, next, volume. Hovering
-    // the volume slides a volume track over the group, as the player bar's does.
+    // the volume slides a volume track over the group, as the player bar's does. In
+    // lyrics mode the group fades away until the strip is pointed at again.
     let cy = art.bottom() - 17.0;
-    let cx = (x0 + x1) / 2.0;
-    let enabled = track.is_some();
-    let vol = app.audio.volume();
-    let vpos = pos2(cx + 88.0, cy);
-    let vhit = Rect::from_center_size(vpos, Vec2::splat(32.0));
-    let slider = Rect::from_min_max(pos2(cx - 88.0, cy - 10.0), pos2(cx + 58.0, cy + 10.0));
-    let open_id = ui.scope_id().with("mini-vol-open");
-    let was_open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
-    // Pointer position, not `rect_contains_pointer`: layers above the mini player's own
-    // (window chrome, the drag regions) would otherwise hide the pointer from it.
-    let hover = |r: Rect| ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
-    let band = Rect::from_min_max(pos2(slider.left() - 4.0, cy - 14.0), pos2(vhit.right(), cy + 14.0));
-    let open = hover(vhit) || ui.rect_contains_pointer(vhit) || (was_open && (hover(band) || ui.input(|i| i.pointer.any_down())));
-    ui.data_mut(|d| d.insert_temp(open_id, open));
-    if open != was_open {
-        ctx.request_repaint();
-    }
-    let reveal = theme::anim_bool(&ctx, "mini-vol-reveal", open, 0.15);
-    if reveal < 0.5 {
-        // The same glyphs the player bar draws, a size down.
-        let small = |ui: &mut Ui, c: Pos2, key: &str, glyph: &'static [u8], name: &str| -> bool {
-            let b = Rect::from_center_size(c, Vec2::splat(34.0));
-            let resp = ui.interact(b, ui.scope_id().with(("mini-t", key)), Sense::click());
-            let resp = named(resp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-            glyphs::draw(ui, c, 20.0, glyph, theme::lerp_color(theme::text_dim(), theme::text(), h));
-            resp.clicked()
-        };
-        if small(ui, pos2(cx - 44.0, cy), "prev", glyphs::PREVIOUS, "Previous") && enabled {
-            app.prev();
+    if chrome > 0.001 {
+        let mut transport = ui.new_child(egui::UiBuilder::new().max_rect(r));
+        transport.set_clip_rect(r.intersect(ui.clip_rect()));
+        transport.multiply_opacity(chrome);
+        // Faded out, its buttons mustn't take clicks meant for the lyrics.
+        if chrome < 0.5 {
+            transport.visuals_mut().disabled_alpha = 1.0;
+            transport.disable();
         }
-        if small(ui, pos2(cx + 44.0, cy), "next", glyphs::NEXT, "Next") && enabled {
-            app.next();
+        let ui = &mut transport;
+        let cx = (x0 + x1) / 2.0;
+        let enabled = track.is_some();
+        let vol = app.audio.volume();
+        let vpos = pos2(cx + 88.0, cy);
+        let vhit = Rect::from_center_size(vpos, Vec2::splat(32.0));
+        let slider = Rect::from_min_max(pos2(cx - 88.0, cy - 10.0), pos2(cx + 58.0, cy + 10.0));
+        let open_id = ui.scope_id().with("mini-vol-open");
+        let was_open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+        // Pointer position, not `rect_contains_pointer`: layers above the mini player's own
+        // (window chrome, the drag regions) would otherwise hide the pointer from it.
+        let hover = |r: Rect| ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
+        let band = Rect::from_min_max(pos2(slider.left() - 4.0, cy - 14.0), pos2(vhit.right(), cy + 14.0));
+        let open = hover(vhit) || ui.rect_contains_pointer(vhit) || (was_open && (hover(band) || ui.input(|i| i.pointer.any_down())));
+        ui.data_mut(|d| d.insert_temp(open_id, open));
+        if open != was_open {
+            ctx.request_repaint();
         }
-        let playing = app.playing();
-        let pr = Rect::from_center_size(pos2(cx, cy), Vec2::splat(40.0));
-        let presp = named(ui.interact(pr, ui.scope_id().with("mini-play"), Sense::click()), if playing { "Pause" } else { "Play" }).on_hover_cursor(egui::CursorIcon::PointingHand);
-        let ph = theme::anim_bool(&ctx, presp.id.with("h"), presp.hovered(), 0.15);
-        let c = pr.center();
-        let morph = theme::anim_bool(&ctx, "mini-play-morph", playing || app.buffering, 0.18);
-        let fg = theme::lerp_color(theme::text_dim(), theme::text(), 0.55 + 0.45 * ph);
-        if app.buffering {
-            let a = now as f32 * 6.0;
-            let pts = (0..20).map(|i| c + vec2((a + i as f32 * 0.22).cos(), (a + i as f32 * 0.22).sin()) * 7.0).collect();
-            ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(pts, egui::epaint::PathStroke::new(2.0, fg))));
-            ctx.request_repaint_after(Duration::from_millis(33));
+        let reveal = theme::anim_bool(&ctx, "mini-vol-reveal", open, 0.15);
+        if reveal < 0.5 {
+            // The same glyphs the player bar draws, a size down.
+            let small = |ui: &mut Ui, c: Pos2, key: &str, glyph: &'static [u8], name: &str| -> bool {
+                let b = Rect::from_center_size(c, Vec2::splat(34.0));
+                let resp = ui.interact(b, ui.scope_id().with(("mini-t", key)), Sense::click());
+                let resp = named(resp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+                glyphs::draw(ui, c, 20.0, glyph, theme::lerp_color(theme::text_dim(), theme::text(), h));
+                resp.clicked()
+            };
+            if small(ui, pos2(cx - 44.0, cy), "prev", glyphs::PREVIOUS, "Previous") && enabled {
+                app.prev();
+            }
+            if small(ui, pos2(cx + 44.0, cy), "next", glyphs::NEXT, "Next") && enabled {
+                app.next();
+            }
+            let playing = app.playing();
+            let pr = Rect::from_center_size(pos2(cx, cy), Vec2::splat(40.0));
+            let presp = named(ui.interact(pr, ui.scope_id().with("mini-play"), Sense::click()), if playing { "Pause" } else { "Play" }).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let ph = theme::anim_bool(&ctx, presp.id.with("h"), presp.hovered(), 0.15);
+            let c = pr.center();
+            let morph = theme::anim_bool(&ctx, "mini-play-morph", playing || app.buffering, 0.18);
+            let fg = theme::lerp_color(theme::text_dim(), theme::text(), 0.55 + 0.45 * ph);
+            if app.buffering {
+                let a = now as f32 * 6.0;
+                let pts = (0..20).map(|i| c + vec2((a + i as f32 * 0.22).cos(), (a + i as f32 * 0.22).sin()) * 7.0).collect();
+                ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(pts, egui::epaint::PathStroke::new(2.0, fg))));
+                ctx.request_repaint_after(Duration::from_millis(33));
+            } else {
+                if morph < 1.0 {
+                    glyphs::draw(ui, c, 26.0, glyphs::PLAY, theme::with_alpha(fg, 1.0 - morph));
+                }
+                if morph > 0.0 {
+                    glyphs::draw(ui, c, 26.0, glyphs::PAUSE, theme::with_alpha(fg, morph));
+                }
+            }
+            if presp.clicked() && enabled {
+                app.toggle();
+            }
+
+            if let Some(t) = &track {
+                // What's heard, like Now playing's menu: a song version standing in for the music video.
+                let t = if hold { t.clone() } else { app.playing_track().cloned().unwrap_or_else(|| t.clone()) };
+                let liked = app.song_is_liked(&t.id);
+                let lpos = pos2(cx - 88.0, cy);
+                let lresp = ui.interact(Rect::from_center_size(lpos, Vec2::splat(32.0)), ui.scope_id().with("mini-like"), Sense::click());
+                let name = if liked { "Remove like" } else { "Like" };
+                let lresp = named(lresp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let lh = theme::anim_bool(&ctx, lresp.id.with("h"), lresp.hovered(), 0.15);
+                let pop = theme::anim_bool(&ctx, ("liked", &t.id), liked, 0.3);
+                // A liked song keeps a soft disc behind its star, as the player bar's does.
+                let disc = (0.17 * pop + 0.10 * lh).min(0.30);
+                if disc > 0.0 {
+                    ui.painter().circle_filled(lpos, 16.0, theme::glass(disc));
+                }
+                let size = 18.0 * (1.0 + 0.25 * (pop * std::f32::consts::PI).sin());
+                let tint = theme::lerp_color(theme::lerp_color(theme::text_dim(), theme::text(), lh), app.accent_color(), pop);
+                // Held, the star drains and the like goes only once the hold is done (see `ratings`).
+                let gesture = super::ratings::like_gesture(ui, &lresp, (&t.id, app.generation), liked, None);
+                glyphs::draw(ui, lpos, size, glyphs::STAR, tint);
+                if pop > 0.0 {
+                    glyphs::draw(ui, lpos, size, glyphs::STAR_FILLED, theme::with_alpha(app.accent_color(), pop * (1.0 - gesture.progress)));
+                }
+                if gesture.hint {
+                    super::ratings::unlike_hint(ui, &lresp);
+                }
+                if gesture.activate {
+                    app.actions.push(Action::Like(t.clone(), !liked));
+                }
+            }
         } else {
-            if morph < 1.0 {
-                glyphs::draw(ui, c, 26.0, glyphs::PLAY, theme::with_alpha(fg, 1.0 - morph));
+            let track_r = Rect::from_center_size(slider.center(), vec2(slider.width(), 4.0));
+            ui.painter().rect_filled(track_r, 2.0, theme::glass(0.16));
+            let fill = Rect::from_min_size(track_r.min, vec2(track_r.width() * vol, 4.0));
+            ui.painter().rect_filled(fill, 2.0, theme::text());
+            ui.painter().circle_filled(pos2(fill.right(), track_r.center().y), 6.0, theme::text());
+            let sresp = ui.interact(slider.expand2(vec2(0.0, 8.0)), ui.scope_id().with("mini-vol-slider"), Sense::click_and_drag());
+            let sresp = sresp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            sresp.widget_info(|| egui::WidgetInfo::slider(true, vol as f64, "Volume"));
+            if let Some(p) = sresp.interact_pointer_pos()
+                && (sresp.clicked() || sresp.dragged())
+            {
+                app.audio.set_volume(((p.x - track_r.left()) / track_r.width()).clamp(0.0, 1.0));
             }
-            if morph > 0.0 {
-                glyphs::draw(ui, c, 26.0, glyphs::PAUSE, theme::with_alpha(fg, morph));
-            }
-        }
-        if presp.clicked() && enabled {
-            app.toggle();
         }
 
-        if let Some(t) = &track {
-            // What's heard, like Now playing's menu: a song version standing in for the music video.
-            let t = if hold { t.clone() } else { app.playing_track().cloned().unwrap_or_else(|| t.clone()) };
-            let liked = app.song_is_liked(&t.id);
-            let lpos = pos2(cx - 88.0, cy);
-            let lresp = ui.interact(Rect::from_center_size(lpos, Vec2::splat(32.0)), ui.scope_id().with("mini-like"), Sense::click());
-            let name = if liked { "Remove like" } else { "Like" };
-            let lresp = named(lresp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let lh = theme::anim_bool(&ctx, lresp.id.with("h"), lresp.hovered(), 0.15);
-            let pop = theme::anim_bool(&ctx, ("liked", &t.id), liked, 0.3);
-            // A liked song keeps a soft disc behind its star, as the player bar's does.
-            let disc = (0.17 * pop + 0.10 * lh).min(0.30);
-            if disc > 0.0 {
-                ui.painter().circle_filled(lpos, 16.0, theme::glass(disc));
-            }
-            let size = 18.0 * (1.0 + 0.25 * (pop * std::f32::consts::PI).sin());
-            let tint = theme::lerp_color(theme::lerp_color(theme::text_dim(), theme::text(), lh), app.accent_color(), pop);
-            // Held, the star drains and the like goes only once the hold is done (see `ratings`).
-            let gesture = super::ratings::like_gesture(ui, &lresp, (&t.id, app.generation), liked, None);
-            glyphs::draw(ui, lpos, size, glyphs::STAR, tint);
-            if pop > 0.0 {
-                glyphs::draw(ui, lpos, size, glyphs::STAR_FILLED, theme::with_alpha(app.accent_color(), pop * (1.0 - gesture.progress)));
-            }
-            if gesture.hint {
-                super::ratings::unlike_hint(ui, &lresp);
-            }
-            if gesture.activate {
-                app.actions.push(Action::Like(t.clone(), !liked));
+        // Volume: hover slides the track out, click mutes, scroll to change.
+        let vol = app.audio.volume();
+        let vresp = ui.interact(vhit, ui.scope_id().with("mini-vol"), Sense::click());
+        let pct = format!("Volume {}%", (vol * 100.0).round());
+        let vresp = named(vresp, "Mute").on_hover_text(pct).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let vh = theme::anim_bool(&ctx, vresp.id.with("h"), vresp.hovered(), 0.15);
+        ui.painter().circle_filled(vpos, 16.0, theme::glass(0.1 * vh));
+        let vglyph = glyphs::VOLUME[glyphs::volume_step(vol)];
+        glyphs::draw(ui, vpos, 18.0, vglyph, theme::lerp_color(theme::text_dim(), theme::text(), vh));
+        if vresp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
             }
         }
-    } else {
-        let track_r = Rect::from_center_size(slider.center(), vec2(slider.width(), 4.0));
-        ui.painter().rect_filled(track_r, 2.0, theme::glass(0.16));
-        let fill = Rect::from_min_size(track_r.min, vec2(track_r.width() * vol, 4.0));
-        ui.painter().rect_filled(fill, 2.0, theme::text());
-        ui.painter().circle_filled(pos2(fill.right(), track_r.center().y), 6.0, theme::text());
-        let sresp = ui.interact(slider.expand2(vec2(0.0, 8.0)), ui.scope_id().with("mini-vol-slider"), Sense::click_and_drag());
-        let sresp = sresp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        sresp.widget_info(|| egui::WidgetInfo::slider(true, vol as f64, "Volume"));
-        if let Some(p) = sresp.interact_pointer_pos()
-            && (sresp.clicked() || sresp.dragged())
-        {
-            app.audio.set_volume(((p.x - track_r.left()) / track_r.width()).clamp(0.0, 1.0));
-        }
-    }
-
-    // Volume: hover slides the track out, click mutes, scroll to change.
-    let vol = app.audio.volume();
-    let vresp = ui.interact(vhit, ui.scope_id().with("mini-vol"), Sense::click());
-    let pct = format!("Volume {}%", (vol * 100.0).round());
-    let vresp = named(vresp, "Mute").on_hover_text(pct).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let vh = theme::anim_bool(&ctx, vresp.id.with("h"), vresp.hovered(), 0.15);
-    ui.painter().circle_filled(vpos, 16.0, theme::glass(0.1 * vh));
-    let vglyph = glyphs::VOLUME[glyphs::volume_step(vol)];
-    glyphs::draw(ui, vpos, 18.0, vglyph, theme::lerp_color(theme::text_dim(), theme::text(), vh));
-    if vresp.hovered() {
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll != 0.0 {
-            app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
-        }
-    }
-    if vresp.clicked() {
-        let stash = super::shell::unmute_id();
-        if vol > 0.0 {
-            ui.data_mut(|d| d.insert_temp(stash, vol));
-            app.audio.set_volume(0.0);
-        } else {
-            app.audio.set_volume(ui.data(|d| d.get_temp::<f32>(stash)).unwrap_or(0.6));
+        if vresp.clicked() {
+            let stash = super::shell::unmute_id();
+            if vol > 0.0 {
+                ui.data_mut(|d| d.insert_temp(stash, vol));
+                app.audio.set_volume(0.0);
+            } else {
+                app.audio.set_volume(ui.data(|d| d.get_temp::<f32>(stash)).unwrap_or(0.6));
+            }
         }
     }
 
     seek_line(app, ui, r, track.as_ref());
+}
+
+/// The strip's lyrics: the line being sung (and, with the transport hidden, the lines
+/// around it), drawn by the same renderer Now playing uses so its word-by-word sweep
+/// is kept.
+fn strip_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
+    let Some((id, set)) = app.lyrics.as_ref() else {
+        app.mini.lyric_h = 0.0;
+        app.mini.lyric_live = false;
+        return;
+    };
+    let Some(lyrics) = app.lyric_prefs.choose(id, set).and_then(|p| set.get(p)) else {
+        app.mini.lyric_h = 0.0;
+        app.mini.lyric_live = false;
+        return;
+    };
+    if lyrics.sync == crate::lyrics::Sync::None {
+        app.mini.lyric_h = 0.0;
+        app.mini.lyric_live = false;
+        return;
+    }
+    let playing = app.playing();
+    let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.latency().as_secs_f64();
+    let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
+    let off = app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == crate::lyrics::Sync::Word);
+    let t = pos - off;
+    let t_ms = (t * 1000.0) as i32;
+    let has_line = lyrics.lines.iter().any(|l| !l.instrumental && !l.text.trim().is_empty() && l.start <= t_ms);
+    if !has_line {
+        app.mini.lyric_live = false;
+        return;
+    }
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        id.hash(&mut h);
+        lyrics.provider.key().hash(&mut h);
+        app.theme_id.hash(&mut h);
+        app.lyric_prefs.target.hash(&mut h);
+        h.finish()
+    };
+    if app.mini.lyric_key != key || app.mini.lyric_lines.is_none() {
+        app.mini.lyric_key = key;
+        app.mini.lyric_view.reset();
+        app.mini.lyric_h = 0.0;
+        app.mini.lyric_lines = Some(lyrics.clone());
+    }
+    let full = app.mini.lyric_lines.as_ref().expect("the lyrics were cached above");
+    // The songwriters' credit gets its turn before a crossfade can take the song away.
+    let t = credit_due(app, lyrics, t, off).map_or(t, |end| t.max(end + 0.05));
+    // The whole lyrics are fed to the renderer, so its normal scroll runs between lines.
+    // With the transport showing, the band is only the line being sung: the next line
+    // rolls through during the transition, but at rest only the active line is in the
+    // strip. With the transport hidden, the band opens to the whole area and the
+    // neighbours show, fading toward its edges like the normal player.
+    let target_h = if app.mini.lyric_h > 0.0 { (app.mini.lyric_h + 12.0).min(area.height()) } else { 96.0_f32.min(area.height()) };
+    let one_h = ui.ctx().animate_value_with_time(egui::Id::unique(("mini-lyric-band", key)), target_h, 0.2);
+    let band_h = egui::lerp(one_h..=area.height(), open.clamp(0.0, 1.0));
+    let band = Rect::from_center_size(area.center(), vec2(area.width(), band_h));
+    let mut line_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
+    line_ui.set_clip_rect(band.intersect(area));
+    let own = super::karaoke::Own {
+        scale: app.lyric_prefs.text_scale,
+        weight: None,
+        size: None,
+        anchor: None,
+        padding: None,
+        // The strip goes light in light mode: its lyrics go black to stay readable.
+        ink: theme::light().then_some(Color32::BLACK),
+        follow: false,
+        active_row: false,
+    };
+    let frame = super::karaoke::Frame {
+        lyrics: full,
+        key,
+        roman: Vec::new(),
+        trans: Vec::new(),
+        t,
+        playing,
+        now,
+        rect: area,
+        style: &app.look().lyrics,
+        accent: app.accent_color(),
+        centered: true,
+        own,
+        glow_boost: if app.lyric_prefs.glow_boost { app.lyric_prefs.glow_strength } else { 0.0 },
+        light: false,
+        soft: true,
+    };
+    let mut view = std::mem::take(&mut app.mini.lyric_view);
+    let out = view.show(&mut line_ui, frame);
+    app.mini.lyric_view = view;
+    if out.active_h > 0.0 {
+        app.mini.lyric_h = out.active_h;
+    }
+    if let Some(s) = out.seek {
+        // A line clicked in the strip seeks like one in Now playing: leave any reader
+        // scrolling behind, and put the line's time on the player's clock.
+        let at = s + app.lyric_prefs.offset(id, full.provider, full.sync == crate::lyrics::Sync::Word) + app.audio.status.latency().as_secs_f64();
+        app.mini.lyric_view.resume();
+        app.actions.push(Action::Seek(at.max(0.0) as f32));
+    }
+    if out.animating {
+        super::pace::repaint_after(ui.ctx(), Duration::from_millis(16));
+    }
+    app.mini.lyric_live = true;
+}
+
+/// The songwriters' credit asks for its turn under the last line. The strip shows one
+/// line at a time, so it gets its own: after the last sung line, or [`CREDIT_SECS`]
+/// before the song ends or crossfades away if that comes first. Some: it's due, with
+/// the last line's end. `t` is lyric time: the position less the lyrics' offset `off`.
+fn credit_due(app: &App, lyrics: &crate::lyrics::Lyrics, t: f64, off: f64) -> Option<f64> {
+    if lyrics.songwriters.is_empty() {
+        return None;
+    }
+    // The renderer's last sung line, so the credits block is the one in focus.
+    let last = lyrics.lines.iter().rev().find(|l| !l.instrumental)?;
+    let (start, end) = (f64::from(last.start) / 1000.0, f64::from(last.end()) / 1000.0);
+    let len = app.audio.status.duration().map(|d| d.as_secs_f64()).or_else(|| app.current().and_then(|t| t.duration).map(|d| d as f64)).unwrap_or(0.0);
+    // As the audio engine crossfades: in real time (more of the song when faster), and
+    // only for songs longer than twice the fade.
+    let speed = f64::from(app.audio.status.speed());
+    let fade = if app.crossfade { f64::from(app.crossfade_secs) * speed } else { 0.0 };
+    let fade = if len > 2.0 * fade { fade } else { 0.0 };
+    let due = if len > 0.0 { end.min(len - fade - CREDIT_SECS * speed - off).max(start) } else { end };
+    (t >= due).then_some(end)
 }
 
 /// Picture in picture: the video filling the window (its cover for a song that plays
@@ -1232,5 +1521,19 @@ mod tests {
         assert_eq!(m.pinned, PINNED_BY_DEFAULT);
         let m = Mini::load(|k| (k == "mini_pinned").then(|| "0".to_owned()));
         assert!(!m.pinned && m.place.is_none() && !m.active());
+        // The lyrics' auto-hide and the cover background are on unless turned off; the
+        // background starts slightly blurred and mostly visible.
+        let m = Mini::load(|_| None);
+        assert!(m.lyrics_autohide && m.cover_bg && !m.lyrics);
+        assert_eq!((m.cover_blur, m.cover_opacity), (3.0, 69.0));
+        let m = Mini::load(|k| {
+            (k == "mini_lyrics" || k == "mini_lyrics_autohide" || k == "mini_cover_bg").then(|| "1".to_owned()).or_else(|| match k {
+                "mini_cover_blur" => Some("6".to_owned()),
+                "mini_cover_opacity" => Some("45".to_owned()),
+                _ => None,
+            })
+        });
+        assert!(m.lyrics && m.lyrics_autohide && m.cover_bg);
+        assert_eq!((m.cover_blur, m.cover_opacity), (6.0, 45.0));
     }
 }
