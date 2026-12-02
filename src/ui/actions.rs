@@ -405,12 +405,17 @@ impl App {
     /// The song of a link: as from its card, but one that's on and paused goes on too.
     pub(super) fn play_linked(&mut self, t: Track) {
         let hidden = self.hide_explicit && t.explicit;
-        let paused = !hidden && !self.playing() && !self.jam.follows() && [self.current_id(), self.playing_id()].contains(&Some(t.id.as_str()));
+        // An ended or failed track can still be selected, but has no stream to resume.
+        let held = self.resume_at.is_some()
+            || (self.left_from.as_deref().is_some_and(|id| self.current_id() == Some(id)) && self.finished_generation != Some(self.generation));
         self.drop_pending_play();
-        self.apply(Action::Open(Target::Song(t)));
-        if paused {
+        if !hidden && held && !self.buffering && !self.playing() && !self.jam.follows()
+            && [self.current_id(), self.playing_id()].contains(&Some(t.id.as_str()))
+        {
             self.toggle();
+            return;
         }
+        self.apply(Action::Open(Target::Song(t)));
     }
 
     pub(super) fn shortcuts(&mut self, ctx: &egui::Context) {

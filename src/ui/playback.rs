@@ -316,11 +316,12 @@ impl App {
         self.play_current();
     }
 
-    /// Just `t`, for its radio to follow: the radio's order is its own, so shuffle goes off.
+    /// Start the chosen radio seed. The radio's order is its own, so shuffle goes off.
     pub(super) fn play_for_radio(&mut self, t: Track) {
         let played = self.queue.replace(vec![t], 0, None);
         if played {
             self.drop_pending_play();
+            self.picked = true;
             self.play_current();
         }
     }
