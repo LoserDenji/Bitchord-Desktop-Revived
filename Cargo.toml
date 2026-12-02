@@ -111,6 +111,9 @@ gtk = "0.18"
 # The desktop's light or dark style from the settings portal (theme.rs); souvlaki's
 # MPRIS uses it already.
 dbus = "0.9"
+# OpenSSL (for native-tls) built in rather than the system's libssl.so.3, which some
+# distros don't have (#496). Nix builds set OPENSSL_NO_VENDOR to link its own.
+openssl = { version = "0.10", features = ["vendored"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The login Keychain for the sign-ins.
