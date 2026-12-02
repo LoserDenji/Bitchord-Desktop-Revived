@@ -1222,6 +1222,21 @@ fn radio_tracks(items: &[(Track, bool)]) -> impl Iterator<Item = &Track> {
     items.iter().filter(move |(_, video)| !songs || !video).map(|(t, _)| t)
 }
 
+/// A song or video by its id alone, as the queue lists it. `None`: there's no such thing.
+pub async fn song(api: &Api, video_id: &str, auth: bool) -> anyhow::Result<Option<Track>> {
+    let body = json!({"videoId": video_id, "isAudioOnly": true, "enablePersistentPlaylistPanel": true});
+    let v = api.call("next", body, auth).await?;
+    let panel = &v["contents"]["singleColumnMusicWatchNextResultsRenderer"]["tabbedRenderer"]["watchNextTabbedResultsRenderer"]["tabs"][0]
+        ["tabRenderer"]["content"]["musicQueueRenderer"]["content"]["playlistPanelRenderer"];
+    Ok(panel_page(panel).0.into_iter().map(|(t, _)| t).find(|t| t.id == video_id))
+}
+
+/// The page a music.youtube.com address stands for: an artist's `@handle`, an album's list.
+pub async fn resolve(api: &Api, url: &str) -> anyhow::Result<Option<Target>> {
+    let v = api.call("navigation/resolve_url", json!({ "url": url }), false).await?;
+    Ok(v["endpoint"]["browseEndpoint"]["browseId"].as_str().and_then(crate::link::page))
+}
+
 /// The queue YouTube Music keeps for the account across devices: what the phone (or
 /// the web player) last played, the way music.youtube.com picks it up when it opens.
 /// Only Premium accounts have one; others get `None`.
@@ -3215,6 +3230,20 @@ mod tests {
         let a = album(&api, "MPREb_dcYZhAh5urI").await.unwrap();
         println!("{:?}", a.tracks.iter().map(|t| (&t.id, &t.title, t.duration)).collect::<Vec<_>>());
         assert_eq!(a.tracks[0].id, "lYBUbBu4W08", "Never Gonna Give You Up should be the song, not the music video");
+    }
+
+    /// What a song's id, an artist's handle and an album's list stand for, signed out. Run alone:
+    /// `cargo test --bin ytm-rs -- --ignored ytm::tests::links_live --exact`
+    #[tokio::test]
+    #[ignore]
+    async fn links_live() {
+        let api = crate::ytmapi::Api::new(&std::env::temp_dir().join("bitchord-links-test"));
+        assert_eq!(super::song(&api, "lYBUbBu4W08", false).await.unwrap().unwrap().title, "Never Gonna Give You Up");
+        assert_eq!(super::song(&api, "zzzzzzzzzzz", false).await.unwrap(), None);
+        assert_eq!(resolve(&api, "https://music.youtube.com/@RickAstleyYT").await.unwrap(), Some(Target::Artist("UCuAXFkgsw1L7xaCfnd5JJOw".into())));
+        let album = "https://music.youtube.com/playlist?list=OLAK5uy_nmDUsWOMoEcz0SsVqUwir0oxu-k1oUyXE";
+        assert_eq!(resolve(&api, album).await.unwrap(), Some(Target::Album("MPREb_dcYZhAh5urI".into())));
+        assert_eq!(resolve(&api, "https://music.youtube.com/@doesnotexist123456789xyz").await.unwrap(), None);
     }
 
     #[test]
