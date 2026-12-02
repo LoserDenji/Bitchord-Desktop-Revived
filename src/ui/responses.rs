@@ -550,6 +550,8 @@ impl App {
                     let art = art.unwrap_or_else(crate::art::idle);
                     self.track_art = Some(art);
                     self.art_key = Some(key);
+                    // The mini player's card rebuilds its blurred cover from what arrived.
+                    self.mini.cover_changed();
                     // An animated cover on screen keeps its own colours.
                     self.show_cover_colours(now);
                 }

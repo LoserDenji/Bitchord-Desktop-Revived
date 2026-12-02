@@ -189,6 +189,10 @@ fn main() -> eframe::Result {
         viewport = viewport.with_position([-4000.0, 0.0]).with_inner_size([1920.0, 1057.0]).with_active(false).with_taskbar(false);
     }
     let renderer = renderer::init(&data_dir());
+    // The pill's window is see-through around its shape, which only OpenGL's can be.
+    if ui::init_pill(&data_dir(), renderer) {
+        viewport = viewport.with_transparent(true);
+    }
     let options = eframe::NativeOptions {
         viewport,
         renderer: match renderer {

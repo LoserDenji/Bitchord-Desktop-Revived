@@ -2196,6 +2196,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         SettingsTab::General => {
             settings_community(ui);
             settings_window(app, ui);
+            settings_mini(app, ui);
             settings_downloads(ui);
             settings_updates(app, ui);
             settings_section(ui, "Network", None, None, |ui| network(app, ui));
@@ -3344,6 +3345,70 @@ fn about_row(ui: &mut Ui, title: &str, desc: &str, label: &str, url: &str) {
     lui.hyperlink_to(link_g, url);
 }
 
+/// Settings › Mini player.
+fn settings_mini(app: &mut App, ui: &mut Ui) {
+    use super::mini;
+    let dir = app.backend.data_dir().to_owned();
+    let opengl = crate::renderer::active() == crate::renderer::Renderer::OpenGl;
+    let desc = if opengl {
+        "Experimental. A small pill that shows its controls when you point at it."
+    } else {
+        "Experimental. A small pill that shows its controls when you point at it. Needs OpenGL, not Vulkan."
+    };
+    settings_section(ui, "Mini player", None, None, |ui| {
+        ui.add_enabled_ui(opengl, |ui| {
+            setting_row(ui, "Pill mini player", Some(desc), |ui| {
+                let mut on = opengl && mini::pill_saved(&dir);
+                if toggle(ui, &mut on, "Pill mini player").changed()
+                    && let Err(e) = mini::save_pill(&dir, on)
+                {
+                    log::warn!("mini player: couldn't save the style: {e}");
+                }
+            });
+            divider(ui);
+            setting_row(ui, "Auto-hide controls", Some("In lyrics mode, the top bar and player controls slide away, leaving only the lyrics. They come back while you point at the mini player."), |ui| {
+                toggle(ui, &mut app.mini.lyrics_autohide, "Auto-hide controls");
+            });
+            divider(ui);
+            setting_row(ui, "Keep the pill extended in lyrics mode", Some("The mini player stays at its hovered width while lyrics are showing, giving the line more room. Pointing at it still shows the controls."), |ui| {
+                toggle(ui, &mut app.mini.pill_extended, "Keep the pill extended in lyrics mode");
+            });
+            divider(ui);
+            setting_row(ui, "Cover art background", Some("The song's cover art fills the mini player card, dimmed behind the lyrics and controls."), |ui| {
+                toggle(ui, &mut app.mini.cover_bg, "Cover art background");
+            });
+            if app.mini.cover_bg {
+                divider(ui);
+                setting_row(ui, "Cover blur index", None, |ui| {
+                    step_slider(ui, &mut app.mini.cover_blur, (0.0, 10.0, 1.0), Some(0.0), |v| format!("{}", v.round() as u32), "Cover blur index");
+                });
+                divider(ui);
+                setting_row(ui, "Cover opacity", None, |ui| {
+                    // Fills from the left like a level; a double-click still goes to 100%.
+                    step_slider_home(ui, &mut app.mini.cover_opacity, (0.0, 100.0, 1.0), Some(0.0), Some(100.0), |v| format!("{}%", v.round() as u32), "Cover opacity");
+                });
+            }
+        });
+        divider(ui);
+        setting_row(ui, "Keep on top", Some("The mini player stays above other windows."), |ui| {
+            let mut on = app.mini.pinned;
+            if toggle(ui, &mut on, "Keep on top").changed() {
+                app.mini.set_pinned(ui.ctx(), on);
+            }
+        });
+        if opengl && mini::pill_saved(&dir) != mini::pill_active() {
+            divider(ui);
+            let mut restart = false;
+            setting_row(ui, "Restart to apply", Some("The mini player changes style from the next start."), |ui| {
+                restart = pill(ui, "Restart now", None, true).clicked();
+            });
+            if restart {
+                app.restart(ui.ctx());
+            }
+        }
+    });
+}
+
 /// Settings › Downloads.
 fn settings_downloads(ui: &mut Ui) {
     settings_section(ui, "Downloads", None, Some("Download songs from their menu, or whole albums and playlists from their page. They're saved at the best quality your account gets, tagged with their cover art, and play from the file, even offline."), |ui| {
@@ -4434,7 +4499,12 @@ fn seconds_slider(ui: &mut Ui, v: &mut u32, range: std::ops::RangeInclusive<u32>
 
 /// A slider over `lo..=hi` in steps of `step`, for a settings row: the value, then the
 /// track between its ends. It fills from `from` (`lo` when none) to the knob.
-fn step_slider(ui: &mut Ui, v: &mut f32, (lo, hi, step): (f32, f32, f32), from: Option<f32>, text: impl Fn(f32) -> String, name: &str) -> egui::Response {
+fn step_slider(ui: &mut Ui, v: &mut f32, range: (f32, f32, f32), from: Option<f32>, text: impl Fn(f32) -> String, name: &str) -> egui::Response {
+    step_slider_home(ui, v, range, from, None, text, name)
+}
+
+/// [`step_slider`] with the fill's start and the double-click's home apart.
+fn step_slider_home(ui: &mut Ui, v: &mut f32, range: (f32, f32, f32), fill_from: Option<f32>, home: Option<f32>, text: impl Fn(f32) -> String, name: &str) -> egui::Response {
     let label = |ui: &mut Ui, text: String, w: Option<f32>, font: egui::FontId, color: Color32| {
         let g = widgets::galley(ui, &text, font, color, 60.0);
         let (rect, _) = ui.allocate_exact_size(vec2(w.unwrap_or(g.size().x), 26.0), Sense::hover());
@@ -4442,18 +4512,26 @@ fn step_slider(ui: &mut Ui, v: &mut f32, (lo, hi, step): (f32, f32, f32), from: 
     };
     label(ui, text(*v), Some(40.0), theme::semibold(13.0), theme::text());
     ui.add_space(6.0);
-    label(ui, text(hi), None, theme::regular(12.0), theme::text_dim());
-    let resp = slider_track(ui, v, (lo, hi, step), from, 170.0, name);
-    label(ui, text(lo), None, theme::regular(12.0), theme::text_dim());
+    label(ui, text(range.1), None, theme::regular(12.0), theme::text_dim());
+    let resp = slider_track_home(ui, v, range, fill_from, home, 170.0, name);
+    label(ui, text(range.0), None, theme::regular(12.0), theme::text_dim());
     resp
 }
 
 /// Just the track and knob of a step slider, `width` wide.
-pub(super) fn slider_track(ui: &mut Ui, v: &mut f32, (lo, hi, step): (f32, f32, f32), from: Option<f32>, width: f32, name: &str) -> egui::Response {
+pub(super) fn slider_track(ui: &mut Ui, v: &mut f32, range: (f32, f32, f32), from: Option<f32>, width: f32, name: &str) -> egui::Response {
+    slider_track_home(ui, v, range, from, None, width, name)
+}
+
+/// [`slider_track`] with a double-click's home apart from the fill's start.
+fn slider_track_home(ui: &mut Ui, v: &mut f32, (lo, hi, step): (f32, f32, f32), fill_from: Option<f32>, home: Option<f32>, width: f32, name: &str) -> egui::Response {
     let (rect, mut resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click_and_drag());
     let track = Rect::from_center_size(rect.center(), vec2(rect.width() - 16.0, 4.0));
     let old = *v;
-    if let Some(p) = resp.interact_pointer_pos()
+    // Back home on a double-click, as the caller names it.
+    if let Some(home) = home.filter(|_| resp.double_clicked()) {
+        *v = home;
+    } else if let Some(p) = resp.interact_pointer_pos()
         && (resp.dragged() || resp.clicked())
     {
         let t = ((p.x - track.left()) / track.width()).clamp(0.0, 1.0);
@@ -4469,7 +4547,7 @@ pub(super) fn slider_track(ui: &mut Ui, v: &mut f32, (lo, hi, step): (f32, f32, 
     let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
     let x = |v: f32| egui::lerp(track.left()..=track.right(), (v - lo) / (hi - lo));
     let knob = pos2(x(value), track.center().y);
-    let from = x(from.unwrap_or(lo));
+    let from = x(fill_from.unwrap_or(lo));
     ui.painter().rect_filled(track, 2.0, theme::glass(0.15));
     ui.painter().rect_filled(Rect::from_min_max(pos2(from.min(knob.x), track.min.y), pos2(from.max(knob.x), track.max.y)), 2.0, accent);
     ui.painter().circle_filled(knob + vec2(0.0, 1.0), 7.0 + h, theme::shade(0.25));

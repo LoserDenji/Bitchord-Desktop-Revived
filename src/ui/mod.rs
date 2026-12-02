@@ -37,7 +37,7 @@ mod shell;
 mod sorts;
 mod storage;
 mod titlebar;
-pub use mini::set_hwnd as set_mini_hwnd;
+pub use mini::{init_pill, set_hwnd as set_mini_hwnd};
 pub use titlebar::{custom as custom_titlebar, drop_caption, init as init_titlebar, inset as titlebar_inset, set_hwnd as set_titlebar_hwnd};
 #[cfg(target_os = "macos")]
 pub use titlebar::set_view as set_titlebar_view;
@@ -2482,6 +2482,12 @@ impl eframe::App for App {
                 shell::toast(self, &ctx, now);
             }
             self.mini.fade_in(&ctx, now, Color32::BLACK);
+            dev_screenshot(&ctx, now);
+            return;
+        }
+        // The pill draws itself, its card and its shape; nothing else fits around it.
+        if layout == mini::Layout::Mini && mini::pill_active() {
+            mini::pill(self, ui, now);
             dev_screenshot(&ctx, now);
             return;
         }

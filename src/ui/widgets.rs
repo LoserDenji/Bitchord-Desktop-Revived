@@ -1260,6 +1260,22 @@ pub fn play_triangle(ui: &Ui, center: Pos2, r: f32, color: Color32) {
     ui.painter().add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
 }
 
+/// The pause's two bars, `r` from their middle.
+pub fn pause_bars(ui: &Ui, center: Pos2, r: f32, color: Color32) {
+    for dx in [-r * 0.45, r * 0.45] {
+        let bar = Rect::from_center_size(center + vec2(dx, 0.0), vec2(r * 0.42, r * 1.7));
+        ui.painter().rect_filled(bar, 1.5, color);
+    }
+}
+
+/// The keyboard's focus, a ring at a round widget's edge (the card's play button).
+pub fn focus_ring(ui: &Ui, resp: &Response, rect: Rect, radius: f32) {
+    if !resp.has_focus() {
+        return;
+    }
+    ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.5, theme::text()), egui::StrokeKind::Inside);
+}
+
 // ------------------------------------------------------------------ playing bars
 
 /// The playing row's bars: three rounded bars rising and falling at their own slow

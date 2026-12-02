@@ -94,6 +94,11 @@ impl Provider {
         Provider::GeniusPlain,
     ];
 
+    /// Whether Unison's: its lyrics carry the credit Unison asks every app to show.
+    pub fn is_unison(self) -> bool {
+        matches!(self, Provider::UnisonRich | Provider::UnisonWord | Provider::UnisonSynced | Provider::UnisonPlain)
+    }
+
     /// The extension's key for it (also how the order is stored).
     pub fn key(self) -> &'static str {
         match self {
