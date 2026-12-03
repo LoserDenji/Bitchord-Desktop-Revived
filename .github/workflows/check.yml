@@ -29,7 +29,6 @@ jobs:
             libasound2-dev \
             libayatana-appindicator3-dev \
             libdbus-1-dev \
-            libssl-dev \
             pkg-config
 
       - name: Tests

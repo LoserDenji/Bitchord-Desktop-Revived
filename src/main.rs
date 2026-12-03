@@ -68,7 +68,11 @@ use crossbeam_channel::unbounded;
 pub const DEFAULT_SIZE: [f32; 2] = [1200.0, 780.0];
 pub const MIN_SIZE: [f32; 2] = [760.0, 480.0];
 
+static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    update::wait_for_restart_parent();
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--reset-install-profile")) {
         std::process::exit(match vault::reset_install_profile() {
@@ -189,6 +193,10 @@ fn main() -> eframe::Result {
         viewport = viewport.with_position([-4000.0, 0.0]).with_inner_size([1920.0, 1057.0]).with_active(false).with_taskbar(false);
     }
     let renderer = renderer::init(&data_dir());
+    // The pill's window is see-through around its shape, which only OpenGL's can be.
+    if ui::init_pill(&data_dir(), renderer) {
+        viewport = viewport.with_transparent(true);
+    }
     let options = eframe::NativeOptions {
         viewport,
         renderer: match renderer {
@@ -355,14 +363,19 @@ fn main() -> eframe::Result {
                 log::warn!("renderer: OpenGL failed to start ({error}); trying {}", renderer::api_name());
                 // Pass on this launch's arguments, such as a jam link waiting to be joined.
                 let args = renderer::retry_args(std::env::args_os().skip(1));
-                let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                if let Ok(exe) = std::env::current_exe()
-                    && update::start_after_exit_with_args(&exe, &args)
-                {
-                    return Ok(());
+                match update::relaunch(&args) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => log::error!("renderer: could not launch the fallback: {e:#}"),
                 }
             }
             _ => {}
+        }
+    }
+    if run.is_ok() && RESTART.load(std::sync::atomic::Ordering::Relaxed) {
+        log::info!("restarting");
+        if let Err(e) = update::relaunch(&[]) {
+            log::error!("could not restart BitChord: {e:#}");
+            return Err(eframe::Error::AppCreation(e.into()));
         }
     }
     run

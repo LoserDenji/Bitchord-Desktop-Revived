@@ -63,13 +63,34 @@ pub fn set_rounded(radius: Option<f32>) {
     imp::rounded(radius);
 }
 
+/// Clip the window to a rounded region — `left, top, right, bottom` and corner
+/// `diameter`, in pixels from the window's corner; None gives the whole window back.
+/// The pill's window (and its card); nothing where windows have no such shape.
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn set_window_shape(shape: Option<(i32, i32, i32, i32, i32)>) -> bool {
+    #[cfg(windows)]
+    return imp::set_window_shape(shape);
+    #[cfg(not(windows))]
+    true
+}
+
+/// Move the window's corner to `x`, `y` (pixels) now, not after the frame the way
+/// eframe does: with its shape set in the same frame, what's drawn moves with it.
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn move_window(x: i32, y: i32) -> bool {
+    #[cfg(windows)]
+    return imp::move_window(x, y);
+    #[cfg(not(windows))]
+    false
+}
+
 #[cfg(windows)]
 mod imp {
     use std::sync::{Mutex, OnceLock};
 
     use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        CreateRoundRectRgn, DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromRect,
+        CreateRoundRectRgn, DEVMODEW, DeleteObject, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromRect,
         MonitorFromWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, SetWindowRgn,
     };
     use windows::core::PCWSTR;
@@ -99,6 +120,45 @@ mod imp {
     /// don't go through that window surface, so they never did.
     pub fn init(hwnd: usize) {
         let _ = WINDOW.set(hwnd);
+    }
+
+    pub fn set_window_shape(shape: Option<(i32, i32, i32, i32, i32)>) -> bool {
+        let Some(&h) = WINDOW.get() else { return false };
+        if apply_region(HWND(h as *mut _), shape) {
+            // The strip's cached region no longer describes the window.
+            *ROUNDED.lock().unwrap() = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply_region(hwnd: HWND, shape: Option<(i32, i32, i32, i32, i32)>) -> bool {
+        // SAFETY: the app's own window. Windows takes ownership only on success.
+        unsafe {
+            let region = if let Some((left, top, right, bottom, d)) = shape {
+                let region = CreateRoundRectRgn(left, top, right + 1, bottom + 1, d, d);
+                if region.is_invalid() {
+                    return false;
+                }
+                Some(region)
+            } else {
+                None
+            };
+            if SetWindowRgn(hwnd, region, true) != 0 {
+                return true;
+            }
+            if let Some(region) = region {
+                let _ = DeleteObject(region.into());
+            }
+            false
+        }
+    }
+
+    pub fn move_window(x: i32, y: i32) -> bool {
+        let Some(&h) = WINDOW.get() else { return false };
+        // SAFETY: the app's own window.
+        unsafe { SetWindowPos(HWND(h as *mut _), None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) }.is_ok()
     }
 
     pub fn work_area() -> Option<egui::Rect> {
@@ -148,17 +208,8 @@ mod imp {
         if *last == Some((w, ht, r)) {
             return;
         }
-        *last = Some((w, ht, r));
-        // SAFETY: the region is ours, and the system takes it over on success.
-        unsafe {
-            if r == 0 {
-                let _ = SetWindowRgn(hwnd, None, true);
-            } else {
-                let region = CreateRoundRectRgn(0, 0, w + 1, ht + 1, r * 2, r * 2);
-                if !region.is_invalid() {
-                    let _ = SetWindowRgn(hwnd, Some(region), true);
-                }
-            }
+        if apply_region(hwnd, (r != 0).then_some((0, 0, w, ht, r * 2))) {
+            *last = Some((w, ht, r));
         }
     }
 

@@ -225,7 +225,7 @@ fn card_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &mut Vec<A
         return;
     }
     let g = arrive::group(ui, id);
-    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, None, None, widgets::shelf_overflows(ui, id)));
+    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, None, None, Some(widgets::shelf_arrows(ui, id, false))));
     let nudge = r as i32 - l as i32;
     let tile = feed_tile(ui, true);
     h_scroll(ui, id, nudge, cards.len(), tile, 20.0, |ui| {
@@ -243,7 +243,7 @@ fn video_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &mut Vec<
         return;
     }
     let g = arrive::group(ui, id);
-    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, None, None, widgets::shelf_overflows(ui, id)));
+    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, None, None, Some(widgets::shelf_arrows(ui, id, false))));
     let nudge = r as i32 - l as i32;
     // four across a wide window, the frames keeping the phone card's proportions;
     // on a narrower one, fewer and wider rather than a frame cut off at the edge
@@ -268,7 +268,7 @@ fn card_row_all(ui: &mut Ui, id: &str, title: &str, cards: &[Card], all: bool, a
         return;
     }
     let g = arrive::group(ui, id);
-    let (l, r, show_all) = arrive::item(ui, g, 0, 10.0, |ui| widgets::shelf_header_ext(ui, title, None, None, widgets::shelf_overflows(ui, id), all));
+    let (l, r, show_all) = arrive::item(ui, g, 0, 10.0, |ui| widgets::shelf_header_ext(ui, title, None, None, Some(widgets::shelf_arrows(ui, id, false)), all));
     if show_all {
         acts.push(open());
     }
@@ -283,11 +283,12 @@ fn card_row_all(ui: &mut Ui, id: &str, title: &str, cards: &[Card], all: bool, a
 }
 
 /// Songs laid out in columns of `rows`, scrolling sideways (Quick picks). Clicking a
-/// song starts its radio. Returns whether the arrows reached the end.
+/// song starts its radio. Returns whether the arrows reached the end, where there can be
+/// `more` to bring in.
 #[allow(clippy::too_many_arguments)]
-fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, strap: Option<&str>, tracks: &[Track], rows: usize) -> bool {
+fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, strap: Option<&str>, tracks: &[Track], rows: usize, more: bool) -> bool {
     let g = arrive::group(ui, id);
-    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, strap, None, widgets::shelf_overflows(ui, id)));
+    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, strap, None, Some(widgets::shelf_arrows(ui, id, more))));
     let nudge = r as i32 - l as i32;
     let col_w = feed_tile(ui, false);
     let tracks: Vec<&Track> = tracks.iter().filter(|t| rows_ctx.shows(t)).collect();
@@ -584,7 +585,7 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
                 }
                 let (strap, thumb) = if s.title == "Listen again" { (None, None) } else { (s.strapline.as_deref(), s.strap_thumb.as_deref()) };
                 let g = arrive::group(ui, &id);
-                let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, &s.title, strap, thumb, widgets::shelf_overflows(ui, &id)));
+                let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, &s.title, strap, thumb, Some(widgets::shelf_arrows(ui, &id, false))));
                 let nudge = r as i32 - l as i32;
                 let tile = feed_tile(ui, true);
                 let acts = &mut app.actions;
@@ -598,8 +599,8 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
                 });
             }
             ShelfKind::Songs { tracks, rows: n } => {
-                let reached_end = song_grid(ui, &rows, &app.liked, &mut app.actions, &id, &s.title, s.strapline.as_deref(), tracks, *n);
-                if s.title == "Quick picks" && reached_end && !h.picks_loading && !h.picks_expanded {
+                let more = s.title == "Quick picks" && !h.picks_loading && !h.picks_expanded;
+                if song_grid(ui, &rows, &app.liked, &mut app.actions, &id, &s.title, s.strapline.as_deref(), tracks, *n, more) && more {
                     more_picks = tracks.last().map(|t| t.id.clone());
                 }
             }
@@ -631,7 +632,7 @@ fn draw_local_row(hr: &HomeRows, which: usize, ui: &mut Ui, rows_ctx: &Rows, lik
         2 => card_row(ui, "local-keep", "Keep listening", &hr.keep, acts),
         _ => {
             if !hr.forgotten.is_empty() {
-                song_grid(ui, rows_ctx, liked, acts, "local-forgotten", "Don't forget these songs", None, &hr.forgotten, 3);
+                song_grid(ui, rows_ctx, liked, acts, "local-forgotten", "Don't forget these songs", None, &hr.forgotten, 3, false);
             }
         }
     }
@@ -641,7 +642,7 @@ fn draw_local_row(hr: &HomeRows, which: usize, ui: &mut Ui, rows_ctx: &Rows, lik
 /// "Most played", each song with its rank in front of it — Mochy's HomeTrackGrid.
 fn ranked_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, tracks: &[Track]) {
     let g = arrive::group(ui, id);
-    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, None, None, widgets::shelf_overflows(ui, id)));
+    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, None, None, Some(widgets::shelf_arrows(ui, id, false))));
     let nudge = r as i32 - l as i32;
     let col_w = feed_tile(ui, false);
     let tracks: Vec<&Track> = tracks.iter().filter(|t| rows_ctx.shows(t)).collect();
@@ -683,7 +684,7 @@ fn reco_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
         crate::recommend::Kind::NewGenre => "Try something new",
     };
     let g = arrive::group(ui, id);
-    let (l, right, show_all) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, &r.title, Some(strap), r.thumb.as_deref(), widgets::shelf_overflows(ui, id), r.endpoint.is_some()));
+    let (l, right, show_all) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, &r.title, Some(strap), r.thumb.as_deref(), Some(widgets::shelf_arrows(ui, id, false)), r.endpoint.is_some()));
     if show_all {
         match r.endpoint.as_ref() {
             Some(crate::recommend::Endpoint::Artist(id)) => acts.push(Action::Go(Page::Artist(id.clone()))),
@@ -744,7 +745,7 @@ fn new(app: &mut App, ui: &mut Ui, now: f64) {
     let Some(e) = &app.explore else { return };
     card_row(ui, "ex-new", if app.logged_in { "New releases for you" } else { "Popular new releases" }, &e.new_albums, &mut app.actions);
     if !e.top.is_empty() {
-        song_grid(ui, &rows, &app.liked, &mut app.actions, "ex-top", "Top songs", None, &e.top, 4);
+        song_grid(ui, &rows, &app.liked, &mut app.actions, "ex-top", "Top songs", None, &e.top, 4, false);
     }
     card_row(ui, "ex-charts", "Charts", &e.charts, &mut app.actions);
     for g in &e.moods {
@@ -755,7 +756,7 @@ fn new(app: &mut App, ui: &mut Ui, now: f64) {
 /// A group of Moods & genres: its categories in as many columns as fit, each opening its page.
 fn mood_grid(ui: &mut Ui, g: &crate::ytm::MoodGroup, acts: &mut Vec<Action>) {
     let arr = arrive::group(ui, ("moods", &g.title));
-    arrive::item(ui, arr, 0, 10.0, |ui| shelf_header(ui, &g.title, None, None, false));
+    arrive::item(ui, arr, 0, 10.0, |ui| shelf_header(ui, &g.title, None, None, None));
     let gap = 14.0;
     let w = ui.available_width();
     let cols = ((w + gap) / (190.0 + gap)).floor().max(1.0);
@@ -809,7 +810,7 @@ fn mood(app: &mut App, ui: &mut Ui, params: &str, now: f64) {
                 }
             }
             ShelfKind::Songs { tracks, rows: n } => {
-                song_grid(ui, &rows, &app.liked, &mut app.actions, &id, &s.title, s.strapline.as_deref(), tracks, *n);
+                song_grid(ui, &rows, &app.liked, &mut app.actions, &id, &s.title, s.strapline.as_deref(), tracks, *n, false);
             }
         }
     }
@@ -2195,6 +2196,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         SettingsTab::General => {
             settings_community(ui);
             settings_window(app, ui);
+            settings_mini(app, ui);
             settings_downloads(ui);
             settings_updates(app, ui);
             settings_section(ui, "Network", None, None, |ui| network(app, ui));
@@ -3274,7 +3276,8 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
         let status = match app.updater.as_ref().map(|u| u.state()) {
             Some(State::Checking) => "Checking for updates…".to_owned(),
             Some(State::Downloading { percent, .. }) => format!("Downloading… {percent}%"),
-            Some(State::Ready { version, .. }) => format!("{version} is downloaded. It installs when you close the app"),
+            Some(State::Ready { version, .. }) => format!("{version} is downloaded. Select Restart to update to install it"),
+            Some(State::Available { version, appimage_missing: true, .. }) => format!("{version} is out. No AppImage is available for your system."),
             Some(State::Available { version, .. }) => format!("{version} is out"),
             Some(State::Failed(e)) => format!("The check failed: {e}"),
             _ => format!("You're on {}. Checks run at launch and every six hours.", crate::update::current_version()),
@@ -3341,6 +3344,70 @@ fn about_row(ui: &mut Ui, title: &str, desc: &str, label: &str, url: &str) {
     let lrect = Rect::from_min_size(pos2(rect.left(), top + title_h + 3.0 + desc_h + 6.0), vec2(w, link_g.size().y));
     let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(lrect).layout(egui::Layout::top_down(egui::Align::Min)));
     lui.hyperlink_to(link_g, url);
+}
+
+/// Settings › Mini player.
+fn settings_mini(app: &mut App, ui: &mut Ui) {
+    use super::mini;
+    let dir = app.backend.data_dir().to_owned();
+    let opengl = crate::renderer::active() == crate::renderer::Renderer::OpenGl;
+    let desc = if opengl {
+        "Experimental. A small pill that shows its controls when you point at it."
+    } else {
+        "Experimental. A small pill that shows its controls when you point at it. Needs OpenGL, not Vulkan."
+    };
+    settings_section(ui, "Mini player", None, None, |ui| {
+        ui.add_enabled_ui(opengl, |ui| {
+            setting_row(ui, "Pill mini player", Some(desc), |ui| {
+                let mut on = opengl && mini::pill_saved(&dir);
+                if toggle(ui, &mut on, "Pill mini player").changed()
+                    && let Err(e) = mini::save_pill(&dir, on)
+                {
+                    log::warn!("mini player: couldn't save the style: {e}");
+                }
+            });
+            divider(ui);
+            setting_row(ui, "Auto-hide controls", Some("In lyrics mode, the top bar and player controls slide away, leaving only the lyrics. They come back while you point at the mini player."), |ui| {
+                toggle(ui, &mut app.mini.lyrics_autohide, "Auto-hide controls");
+            });
+            divider(ui);
+            setting_row(ui, "Keep the pill extended in lyrics mode", Some("The mini player stays at its hovered width while lyrics are showing, giving the line more room. Pointing at it still shows the controls."), |ui| {
+                toggle(ui, &mut app.mini.pill_extended, "Keep the pill extended in lyrics mode");
+            });
+            divider(ui);
+            setting_row(ui, "Cover art background", Some("The song's cover art fills the mini player card, dimmed behind the lyrics and controls."), |ui| {
+                toggle(ui, &mut app.mini.cover_bg, "Cover art background");
+            });
+            if app.mini.cover_bg {
+                divider(ui);
+                setting_row(ui, "Cover blur index", None, |ui| {
+                    step_slider(ui, &mut app.mini.cover_blur, (0.0, 10.0, 1.0), Some(0.0), |v| format!("{}", v.round() as u32), "Cover blur index");
+                });
+                divider(ui);
+                setting_row(ui, "Cover opacity", None, |ui| {
+                    // Fills from the left like a level; a double-click still goes to 100%.
+                    step_slider_home(ui, &mut app.mini.cover_opacity, (0.0, 100.0, 1.0), Some(0.0), Some(100.0), |v| format!("{}%", v.round() as u32), "Cover opacity");
+                });
+            }
+        });
+        divider(ui);
+        setting_row(ui, "Keep on top", Some("The mini player stays above other windows."), |ui| {
+            let mut on = app.mini.pinned;
+            if toggle(ui, &mut on, "Keep on top").changed() {
+                app.mini.set_pinned(ui.ctx(), on);
+            }
+        });
+        if opengl && mini::pill_saved(&dir) != mini::pill_active() {
+            divider(ui);
+            let mut restart = false;
+            setting_row(ui, "Restart to apply", Some("The mini player changes style from the next start."), |ui| {
+                restart = pill(ui, "Restart now", None, true).clicked();
+            });
+            if restart {
+                app.restart(ui.ctx());
+            }
+        }
+    });
 }
 
 /// Settings › Downloads.
@@ -4433,7 +4500,12 @@ fn seconds_slider(ui: &mut Ui, v: &mut u32, range: std::ops::RangeInclusive<u32>
 
 /// A slider over `lo..=hi` in steps of `step`, for a settings row: the value, then the
 /// track between its ends. It fills from `from` (`lo` when none) to the knob.
-fn step_slider(ui: &mut Ui, v: &mut f32, (lo, hi, step): (f32, f32, f32), from: Option<f32>, text: impl Fn(f32) -> String, name: &str) -> egui::Response {
+fn step_slider(ui: &mut Ui, v: &mut f32, range: (f32, f32, f32), from: Option<f32>, text: impl Fn(f32) -> String, name: &str) -> egui::Response {
+    step_slider_home(ui, v, range, from, None, text, name)
+}
+
+/// [`step_slider`] with the fill's start and the double-click's home apart.
+fn step_slider_home(ui: &mut Ui, v: &mut f32, range: (f32, f32, f32), fill_from: Option<f32>, home: Option<f32>, text: impl Fn(f32) -> String, name: &str) -> egui::Response {
     let label = |ui: &mut Ui, text: String, w: Option<f32>, font: egui::FontId, color: Color32| {
         let g = widgets::galley(ui, &text, font, color, 60.0);
         let (rect, _) = ui.allocate_exact_size(vec2(w.unwrap_or(g.size().x), 26.0), Sense::hover());
@@ -4441,18 +4513,26 @@ fn step_slider(ui: &mut Ui, v: &mut f32, (lo, hi, step): (f32, f32, f32), from: 
     };
     label(ui, text(*v), Some(40.0), theme::semibold(13.0), theme::text());
     ui.add_space(6.0);
-    label(ui, text(hi), None, theme::regular(12.0), theme::text_dim());
-    let resp = slider_track(ui, v, (lo, hi, step), from, 170.0, name);
-    label(ui, text(lo), None, theme::regular(12.0), theme::text_dim());
+    label(ui, text(range.1), None, theme::regular(12.0), theme::text_dim());
+    let resp = slider_track_home(ui, v, range, fill_from, home, 170.0, name);
+    label(ui, text(range.0), None, theme::regular(12.0), theme::text_dim());
     resp
 }
 
 /// Just the track and knob of a step slider, `width` wide.
-pub(super) fn slider_track(ui: &mut Ui, v: &mut f32, (lo, hi, step): (f32, f32, f32), from: Option<f32>, width: f32, name: &str) -> egui::Response {
+pub(super) fn slider_track(ui: &mut Ui, v: &mut f32, range: (f32, f32, f32), from: Option<f32>, width: f32, name: &str) -> egui::Response {
+    slider_track_home(ui, v, range, from, None, width, name)
+}
+
+/// [`slider_track`] with a double-click's home apart from the fill's start.
+fn slider_track_home(ui: &mut Ui, v: &mut f32, (lo, hi, step): (f32, f32, f32), fill_from: Option<f32>, home: Option<f32>, width: f32, name: &str) -> egui::Response {
     let (rect, mut resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click_and_drag());
     let track = Rect::from_center_size(rect.center(), vec2(rect.width() - 16.0, 4.0));
     let old = *v;
-    if let Some(p) = resp.interact_pointer_pos()
+    // Back home on a double-click, as the caller names it.
+    if let Some(home) = home.filter(|_| resp.double_clicked()) {
+        *v = home;
+    } else if let Some(p) = resp.interact_pointer_pos()
         && (resp.dragged() || resp.clicked())
     {
         let t = ((p.x - track.left()) / track.width()).clamp(0.0, 1.0);
@@ -4468,7 +4548,7 @@ pub(super) fn slider_track(ui: &mut Ui, v: &mut f32, (lo, hi, step): (f32, f32, 
     let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
     let x = |v: f32| egui::lerp(track.left()..=track.right(), (v - lo) / (hi - lo));
     let knob = pos2(x(value), track.center().y);
-    let from = x(from.unwrap_or(lo));
+    let from = x(fill_from.unwrap_or(lo));
     ui.painter().rect_filled(track, 2.0, theme::glass(0.15));
     ui.painter().rect_filled(Rect::from_min_max(pos2(from.min(knob.x), track.min.y), pos2(from.max(knob.x), track.max.y)), 2.0, accent);
     ui.painter().circle_filled(knob + vec2(0.0, 1.0), 7.0 + h, theme::shade(0.25));

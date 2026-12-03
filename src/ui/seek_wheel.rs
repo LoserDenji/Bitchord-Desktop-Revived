@@ -57,6 +57,11 @@ impl SeekWheel {
         }
     }
 
+    /// Whether it has a position to show: one it's seeking to, or will.
+    pub(super) fn seeking(&self) -> bool {
+        self.target.is_some()
+    }
+
     /// Takes the wheel events over the seek bar pointed at last frame out of one frame's
     /// `events`, at `time`, the pointer starting at `pointer`, and moves the target from `pos`
     /// within `0..=total`, short of its end (seconds). Ctrl+wheel zoom stays. Returns whether it took any.

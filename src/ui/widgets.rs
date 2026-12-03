@@ -1260,6 +1260,22 @@ pub fn play_triangle(ui: &Ui, center: Pos2, r: f32, color: Color32) {
     ui.painter().add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
 }
 
+/// The pause's two bars, `r` from their middle.
+pub fn pause_bars(ui: &Ui, center: Pos2, r: f32, color: Color32) {
+    for dx in [-r * 0.45, r * 0.45] {
+        let bar = Rect::from_center_size(center + vec2(dx, 0.0), vec2(r * 0.42, r * 1.7));
+        ui.painter().rect_filled(bar, 1.5, color);
+    }
+}
+
+/// The keyboard's focus, a ring at a round widget's edge (the card's play button).
+pub fn focus_ring(ui: &Ui, resp: &Response, rect: Rect, radius: f32) {
+    if !resp.has_focus() {
+        return;
+    }
+    ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.5, theme::text()), egui::StrokeKind::Inside);
+}
+
 // ------------------------------------------------------------------ playing bars
 
 /// The playing row's bars: three rounded bars rising and falling at their own slow
@@ -1516,9 +1532,11 @@ fn checkbox(ui: &Ui, c: Pos2, on: bool) {
     }
 }
 
-/// Section header with optional strapline/avatar and ‹ › scroll arrows.
+/// Section header with optional strapline/avatar and ‹ › scroll arrows, which of them have
+/// somewhere to go ([`shelf_arrows`]). One that doesn't is dimmed, so the other keeps its
+/// place under the pointer; with neither, both are hidden.
 /// Returns (scroll left, scroll right) clicks.
-pub fn shelf_header(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thumb: Option<&str>, arrows: bool) -> (bool, bool) {
+pub fn shelf_header(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thumb: Option<&str>, arrows: Option<(bool, bool)>) -> (bool, bool) {
     let (l, r, _) = shelf_header_ext(ui, title, strap, strap_thumb, arrows, false);
     (l, r)
 }
@@ -1553,7 +1571,7 @@ pub fn heading_link(ui: &mut Ui, title: &str, font: egui::FontId) -> bool {
 
 /// The shelf's header, with the title itself a link where a Show all stands behind it
 /// (the arrow after it, as the website's headings wear). Returns (left, right, show-all clicked).
-pub fn shelf_header_ext(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thumb: Option<&str>, arrows: bool, show_all: bool) -> (bool, bool, bool) {
+pub fn shelf_header_ext(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thumb: Option<&str>, arrows: Option<(bool, bool)>, show_all: bool) -> (bool, bool, bool) {
     let mut res = (false, false, false);
     let arrow_size = 18.0;
     ui.add_space(30.0);
@@ -1565,7 +1583,7 @@ pub fn shelf_header_ext(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thu
             ui.add_space(4.0);
         }
         ui.vertical(|ui| {
-            if show_all && arrows {
+            if show_all && arrows.is_some() {
                 let reserved = 2.0 * (arrow_size + ICON_BUTTON_PADDING + ui.spacing().item_spacing.x);
                 ui.set_max_width((ui.available_width() - reserved).max(0.0));
             }
@@ -1578,24 +1596,20 @@ pub fn shelf_header_ext(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thu
                 ui.label(egui::RichText::new(title).font(theme::semibold(17.5)).color(theme::text()));
             }
         });
-        if arrows {
+        if let Some((left, right)) = arrows {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                res.1 = icon_button(ui, icon::CHEVRON_RIGHT, arrow_size, &format!("Scroll {title} right"), false).clicked();
-                res.0 = icon_button(ui, icon::CHEVRON_LEFT, arrow_size, &format!("Scroll {title} left"), false).clicked();
+                if !left && !right {
+                    // They keep their room, or the page would shift as they come and go.
+                    ui.set_invisible();
+                }
+                let mut arrow = |on, glyph, name: &str| ui.add_enabled_ui(on, |ui| icon_button(ui, glyph, arrow_size, name, false)).inner.clicked();
+                res.1 = arrow(right, icon::CHEVRON_RIGHT, &format!("Scroll {title} right"));
+                res.0 = arrow(left, icon::CHEVRON_LEFT, &format!("Scroll {title} left"));
             });
         }
     });
     ui.add_space(12.0);
     res
-}
-
-/// Whether the shelf's own scroller found more than a page to page through. Read
-/// from its last frame — the header (and its arrows) draws before the scroller
-/// measures — and until it has measured, no arrows: a shelf that fits never
-/// shows them.
-pub fn shelf_overflows(ui: &Ui, id: &str) -> bool {
-    let sid = egui::Id::unique(("hscroll", id));
-    ui.ctx().data(|d| d.get_temp::<bool>(sid.with("more"))).unwrap_or(false)
 }
 
 /// Aligned starts for complete viewport pages, with a full final page.
@@ -1614,13 +1628,24 @@ fn shelf_page_starts(count: usize, visible: usize) -> Vec<usize> {
     starts
 }
 
-fn shelf_page_target(starts: &[usize], step: f32, from: f32, nudge: i32) -> f32 {
-    let next = if nudge > 0 {
-        starts.iter().copied().find(|&start| start as f32 * step > from + 0.5).unwrap_or(*starts.last().unwrap())
+fn shelf_page_target(starts: &[usize], step: f32, end: f32, from: f32, nudge: i32) -> f32 {
+    let offsets = starts.iter().map(|i| *i as f32 * step);
+    if nudge > 0 {
+        offsets.chain(std::iter::once(end)).find(|&x| x > from + 0.5).unwrap_or(end)
     } else {
-        starts.iter().copied().rev().find(|&start| (start as f32 * step) < from - 0.5).unwrap_or(starts[0])
-    };
-    next as f32 * step
+        offsets.chain(std::iter::once(end)).rev().find(|&x| x < from - 0.5).unwrap_or(0.0)
+    }
+}
+
+fn shelf_arrows_id(id: &str) -> egui::Id {
+    egui::Id::unique(("hscroll", id)).with("arrows")
+}
+
+/// Which arrows (left, right) have somewhere to go on the [`h_scroll`] of this `id`, as last
+/// laid out. At its end there can be `more` to bring in, which the right one asks for.
+pub fn shelf_arrows(ui: &Ui, id: &str, more: bool) -> (bool, bool) {
+    let (left, right) = ui.ctx().data(|d| d.get_temp(shelf_arrows_id(id))).unwrap_or_default();
+    (left, right || (more && left))
 }
 
 /// Horizontal scroller that animates between aligned pages of cards or song columns.
@@ -1642,23 +1667,21 @@ pub fn h_scroll<R>(ui: &mut Ui, id: &str, nudge: i32, count: usize, item_width: 
     let viewport = ui.ctx().data(|d| d.get_temp::<f32>(viewport_id)).unwrap_or_else(|| ui.available_width());
     let step = item_width + gap;
     let visible = ((viewport + gap) / step).floor().max(1.0) as usize;
-    // Whether the shelf holds more than a page, so its header's arrows draw only
-    // when they have somewhere to go. The header draws before this measures, so it
-    // reads the last frame's verdict (see `shelf_overflows`).
-    ui.ctx().data_mut(|d| d.insert_temp(sid.with("more"), count > visible));
     let starts = shelf_page_starts(count, visible);
     let last_start = *starts.last().unwrap();
     // Give the last page enough trailing room to land exactly on its first item.
     let content_width = (last_start as f32 * step + viewport).max(count as f32 * step - gap);
     let max_scroll = (content_width - viewport).max(0.0);
+    // An oversized card has a reachable tail beyond the last aligned card start.
+    let end = if item_width > viewport { max_scroll } else { last_start as f32 * step };
     let mut reached_end = false;
     // Where the arrows send it, and apart from that where a flick coasts to: the arrows
     // page on from where it is now, not from where a flick would have stopped.
     let mut target: Option<f32> = ui.ctx().data(|d| d.get_temp(target_id));
     let mut coast: Option<f32> = ui.ctx().data(|d| d.get_temp(coast_id));
     if nudge != 0 {
-        let t = shelf_page_target(&starts, step, target.unwrap_or(current), nudge);
-        reached_end = nudge > 0 && count > visible && (t - last_start as f32 * step).abs() < 0.5;
+        let t = shelf_page_target(&starts, step, end, target.unwrap_or(current), nudge);
+        reached_end = nudge > 0 && end > 0.5 && (t - end).abs() < 0.5;
         // Snap the animator to the real position, then glide to the target.
         ui.ctx().animate_value_with_time(anim_id, current, 0.0);
         (target, coast) = (Some(t), None);
@@ -1720,6 +1743,14 @@ pub fn h_scroll<R>(ui: &mut Ui, id: &str, nudge: i32, count: usize, item_width: 
         // Not `inner_rect`'s height: that's all the room left below, over the next shelves.
         d.insert_temp(size_id, vec2(out.inner_rect.width(), out.content_size.y));
     });
+    // For the header's next frame: it's drawn before the shelf.
+    let at = target.unwrap_or(out.state.clamped_offset().x);
+    let goes = |nudge| shelf_page_target(&starts, step, end, at, nudge);
+    let arrows = (goes(-1) < at - 0.5, goes(1) > at + 0.5);
+    let was = ui.ctx().data_mut(|d| std::mem::replace(d.get_temp_mut_or_default(shelf_arrows_id(id)), arrows));
+    if was != arrows || out.inner_rect.width() != viewport {
+        ui.ctx().request_repaint();
+    }
     (out.inner, reached_end)
 }
 
@@ -1961,10 +1992,10 @@ mod shelf_scroll_tests {
         assert_eq!(pages, [0, 5, 9]);
         let mut target = 0.0;
         for direction in [1, 1, -1] {
-            target = shelf_page_target(&pages, 198.0, target, direction);
+            target = shelf_page_target(&pages, 198.0, 9.0 * 198.0, target, direction);
         }
         assert_eq!(target, 5.0 * 198.0);
-        assert_eq!(shelf_page_target(&pages, 198.0, 0.0, -1), 0.0);
+        assert_eq!(shelf_page_target(&pages, 198.0, 9.0 * 198.0, 0.0, -1), 0.0);
     }
 
     #[test]
@@ -1973,7 +2004,7 @@ mod shelf_scroll_tests {
         assert_eq!(shelf_page_starts(3, 3), [0]);
         assert_eq!(shelf_page_starts(1, 3), [0]);
         // The old last page is between new page starts after more picks arrive.
-        assert_eq!(shelf_page_target(&shelf_page_starts(11, 3), 436.0, 2.0 * 436.0, 1), 3.0 * 436.0);
+        assert_eq!(shelf_page_target(&shelf_page_starts(11, 3), 436.0, 8.0 * 436.0, 2.0 * 436.0, 1), 3.0 * 436.0);
     }
 }
 
@@ -1990,6 +2021,13 @@ mod shelf_touch_tests {
         above: f32,
         /// The arrows' nudge for the top shelf, next frame.
         nudge: i32,
+        /// How many cards the top shelf has, whether more can come in at its end, and where
+        /// its arrows could go as last drawn.
+        count: usize,
+        more: bool,
+        arrows: (bool, bool),
+        /// How wide its cards are.
+        card: f32,
         /// Each shelf's first card, as last drawn, and where it started.
         cards: [Rect; 2],
         start: [Pos2; 2],
@@ -2013,7 +2051,7 @@ mod shelf_touch_tests {
 
     impl Page {
         fn new(touch_screen: bool) -> Self {
-            let mut p = Self { ctx: egui::Context::default(), time: 0.0, above: 100.0, nudge: 0, cards: [Rect::NOTHING; 2], start: [Pos2::ZERO; 2], clicks: 0 };
+            let mut p = Self { ctx: egui::Context::default(), time: 0.0, above: 100.0, nudge: 0, count: 20, more: false, arrows: (false, false), card: 150.0, cards: [Rect::NOTHING; 2], start: [Pos2::ZERO; 2], clicks: 0 };
             if touch_screen {
                 // A touch elsewhere first, so the page knows there's a touch screen.
                 p.frame(vec![touch(TouchPhase::Start, pos2(790.0, 590.0)), touch(TouchPhase::End, pos2(790.0, 590.0))]);
@@ -2027,16 +2065,21 @@ mod shelf_touch_tests {
             let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(self.time), predicted_dt: 1.0 / 60.0, events, ..Default::default() };
             self.time += 1.0 / 60.0;
             let ctx = self.ctx.clone();
-            let (above, nudge) = (self.above, std::mem::take(&mut self.nudge));
+            let (above, nudge, count, more, width) = (self.above, std::mem::take(&mut self.nudge), self.count, self.more, self.card);
+            let mut arrows = (false, false);
             let mut cards = [Rect::NOTHING; 2];
             let mut clicks = 0;
             let mut out = ctx.run_ui(raw, |ui| {
                 egui::ScrollArea::vertical().id_salt("page").auto_shrink(false).show(ui, |ui| {
                     ui.add_space(above);
                     for (s, card) in cards.iter_mut().enumerate() {
-                        super::h_scroll(ui, ["shelf-a", "shelf-b"][s], if s == 0 { nudge } else { 0 }, 20, 150.0, 10.0, |ui| {
-                            for i in 0..20 {
-                                let (r, resp) = ui.allocate_exact_size(vec2(150.0, 150.0), egui::Sense::click());
+                        let (id, nudge, count, width) = if s == 0 { ("shelf-a", nudge, count, width) } else { ("shelf-b", 0, 20, 150.0) };
+                        if s == 0 {
+                            arrows = super::shelf_arrows(ui, id, more);
+                        }
+                        super::h_scroll(ui, id, nudge, count, width, 10.0, |ui| {
+                            for i in 0..count {
+                                let (r, resp) = ui.allocate_exact_size(vec2(width, 150.0), egui::Sense::click());
                                 if i == 0 {
                                     *card = r;
                                 }
@@ -2050,6 +2093,7 @@ mod shelf_touch_tests {
             });
             out.textures_delta.clear();
             self.cards = cards;
+            self.arrows = arrows;
             self.clicks += clicks;
         }
 
@@ -2211,5 +2255,75 @@ mod shelf_touch_tests {
         let to = p.seen().shelf[0];
         // Cards are 160 apart and four or five fit, so the next page is past `from`, within 800.
         assert!(to > from && to - from <= 800.0 && to % 160.0 == 0.0, "from {from} to {to}");
+    }
+
+    #[test]
+    fn arrows_go_only_where_the_shelf_has_more_to_show() {
+        let mut p = Page::new(false);
+        assert_eq!(p.arrows, (false, true), "at the start");
+        p.nudge = 1;
+        p.idle(90);
+        assert_eq!(p.arrows, (true, true), "in the middle");
+        for _ in 0..5 {
+            p.nudge = 1;
+            p.idle(90);
+        }
+        assert_eq!(p.arrows, (true, false), "at the end");
+        // More can come in there.
+        p.more = true;
+        p.idle(1);
+        assert_eq!(p.arrows, (true, true), "at the end, with more to come");
+        // Fewer cards than fit, even left scrolled, and even with more to come.
+        p.count = 3;
+        p.idle(3);
+        assert_eq!(p.arrows, (false, false), "all on show");
+    }
+
+    #[test]
+    fn arrows_know_the_end_as_soon_as_a_click_sends_the_shelf_there() {
+        let mut p = Page::new(false);
+        p.count = 6;
+        p.idle(3);
+        assert_eq!(p.arrows, (false, true));
+        p.nudge = 1;
+        p.idle(2);
+        assert_eq!(p.arrows, (true, false), "gliding to the end");
+        p.idle(90);
+        assert_eq!(p.arrows, (true, false), "there");
+    }
+
+    #[test]
+    fn arrows_reveal_the_tail_of_a_single_clipped_card_and_return() {
+        let mut p = Page::new(false);
+        (p.count, p.card) = (1, 400.0);
+        p.idle(3);
+        assert_eq!(p.arrows, (false, false), "the card fits");
+
+        p.card = 1000.0;
+        p.idle(3);
+        assert_eq!(p.arrows, (false, true), "the card is clipped");
+        p.nudge = 1;
+        p.idle(90);
+        assert_eq!(p.arrows, (true, false), "the trailing edge is visible");
+        p.nudge = -1;
+        p.idle(90);
+        assert_eq!(p.arrows, (false, true), "back to the start");
+
+        p.drag(LEFT, p.on(0, 600.0), vec2(-40.0, 0.0), 12);
+        p.idle(90);
+        assert_eq!(p.arrows, (true, true), "dragged between the destinations");
+    }
+
+    #[test]
+    fn arrows_follow_a_drag() {
+        let mut p = Page::new(false);
+        p.drag(LEFT, p.on(0, 600.0), vec2(-200.0, 0.0), 4);
+        p.idle(90);
+        assert_eq!(p.arrows, (true, true));
+        for _ in 0..3 {
+            p.drag(LEFT, p.on(0, 100.0), vec2(600.0, 0.0), 4);
+            p.idle(90);
+        }
+        assert_eq!(p.arrows, (false, true));
     }
 }

@@ -205,12 +205,18 @@ impl App {
 
         let id = egui::Id::unique("backup-stream-dialog");
         let surface = notes::surface();
-        let surface = if compact { surface.inner_margin(8.0) } else { surface };
+        // The collapsed pill only has room for the message and one row of buttons.
+        let short = compact && ctx.content_rect().height() < 90.0;
+        let surface = if short { surface.inner_margin(5.0) } else if compact { surface.inner_margin(8.0) } else { surface };
         let modal = egui::Modal::new(id).frame(surface).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
             if compact {
                 ui.set_width(310.0_f32.min(ctx.content_rect().width() - 28.0).max(0.0));
-                ui.label(egui::RichText::new("Use the backup stream?").font(theme::bold(15.0)));
-                ui.label("It can resume this song. A sign-in is required.");
+                if short {
+                    ui.label("Backup stream requires sign-in.");
+                } else {
+                    ui.label(egui::RichText::new("Use the backup stream?").font(theme::bold(15.0)));
+                    ui.label("It can resume this song. A sign-in is required.");
+                }
                 return ui.horizontal_wrapped(|ui| {
                     let enable = ui.button("Turn it on").clicked();
                     let open = ui.button("Settings").clicked();

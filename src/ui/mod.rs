@@ -37,7 +37,7 @@ mod shell;
 mod sorts;
 mod storage;
 mod titlebar;
-pub use mini::set_hwnd as set_mini_hwnd;
+pub use mini::{init_pill, set_hwnd as set_mini_hwnd};
 pub use titlebar::{custom as custom_titlebar, drop_caption, init as init_titlebar, inset as titlebar_inset, set_hwnd as set_titlebar_hwnd};
 #[cfg(target_os = "macos")]
 pub use titlebar::set_view as set_titlebar_view;
@@ -998,7 +998,7 @@ pub struct App {
     update_nightly: bool,
     /// When the last automatic update check ran (app time, s).
     update_checked: Option<f64>,
-    update_announced: bool,
+    update_announced: std::collections::HashSet<String>,
     /// The newest .deb version whose "update is out" dialog was shown, so it isn't
     /// re-announced on every check (the sidebar keeps saying so until it's installed).
     update_seen: Option<String>,
@@ -1416,7 +1416,7 @@ impl App {
             update_nightly: get("update_channel")
                 .filter(|_| !crate::update::flatpak())
                 .map_or_else(|| crate::update::is_nightly(&crate::update::build_version()), |v| v == "nightly"),
-            update_announced: false,
+            update_announced: get("update_seen").into_iter().collect(),
             update_seen: get("update_seen"),
             notes_dialog: None,
             // First launch of a newer version than last time: show what changed.
@@ -2485,6 +2485,13 @@ impl eframe::App for App {
             dev_screenshot(&ctx, now);
             return;
         }
+        // The pill draws itself, its card, its shape and the toast.
+        if layout == mini::Layout::Mini && mini::pill_active() {
+            mini::pill(self, ui, now);
+            self.draw_backup_prompt(&ctx, true);
+            dev_screenshot(&ctx, now);
+            return;
+        }
         // The strip's window is cut to the same corner as the artwork it frames; the
         // full window keeps its corners.
         crate::fullscreen::set_rounded((layout == mini::Layout::Mini).then(|| (theme::thumb_radius() + 1.0) * ctx.pixels_per_point()));
@@ -2859,14 +2866,12 @@ impl eframe::App for App {
         // update is `main`'s to take, after `run_native` has torn eframe's storage
         // (and the background thread that writes app.ron) down — here that write
         // would still be on its way, and a backup taken off it could race it.
-        let update_ready = self.updater.as_ref().is_some_and(|u| matches!(u.state(), crate::update::State::Ready { .. }));
         if let Some(u) = &self.updater
             && self.restart_for_update
         {
             u.install(true);
-        }
-        if self.restart_app && !update_ready {
-            relaunch();
+        } else if self.restart_app {
+            crate::RESTART.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -2898,24 +2903,6 @@ fn dedupe_hires<'a>(links: impl Iterator<Item = &'a str>) -> Vec<String> {
 /// The heights offered for music videos. Decoding is on the CPU: 720p is easy, 1080p takes
 /// about three times as much.
 const VIDEO_QUALITIES: [u32; 4] = [1080, 720, 480, 360];
-
-/// Start this exe again once this process has saved and exited.
-fn relaunch() {
-    let Ok(exe) = std::env::current_exe() else { return };
-    log::info!("restarting");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        let script = format!("ping -n 3 127.0.0.1 >NUL & start \"\" \"{}\"", exe.display());
-        let _ = std::process::Command::new("cmd").arg("/C").raw_arg(&script).creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS).spawn();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = std::process::Command::new(exe).spawn();
-    }
-}
 
 /// The last unfiltered Home feed, shown at launch until the new one arrives.
 #[derive(serde::Serialize, serde::Deserialize)]

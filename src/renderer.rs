@@ -24,8 +24,8 @@ pub fn retrying() -> bool {
 
 /// The relaunch's arguments: this launch's own (a jam link to join, say), plus the
 /// retry flag.
-pub fn retry_args(args: impl Iterator<Item = std::ffi::OsString>) -> Vec<String> {
-    let mut out: Vec<String> = args.filter_map(|a| a.into_string().ok()).collect();
+pub fn retry_args(args: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let mut out: Vec<_> = args.collect();
     out.push(RETRY_FLAG.into());
     out
 }

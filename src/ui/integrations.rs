@@ -22,6 +22,46 @@ const SHOW_ASSERTS: u8 = 8;
 /// The Discord sign-in window's outcome, handed over from its thread.
 static LINK_RESULT: std::sync::Mutex<Option<Result<(String, Option<crate::discord_link::User>), String>>> = std::sync::Mutex::new(None);
 
+fn new_update_notice(
+    state: crate::update::State,
+    announced: &mut std::collections::HashSet<String>,
+    last_available: &mut Option<String>,
+) -> Option<String> {
+    use crate::update::State;
+    let (version, key, persist) = match state {
+        State::Ready { version, .. } => (version.clone(), format!("ready:{version}"), false),
+        State::Available { version, appimage_missing, .. } => {
+            let key = if appimage_missing { format!("appimage-missing:{version}") } else { version.clone() };
+            (version, key, true)
+        }
+        _ => return None,
+    };
+    if !announced.insert(key.clone()) { return None }
+    if persist { *last_available = Some(key); }
+    Some(version)
+}
+
+#[cfg(test)]
+mod update_notice_tests {
+    #[test]
+    fn notices_follow_the_release_and_asset_availability() {
+        let mut last = Some("1".to_owned());
+        let mut seen = last.clone().into_iter().collect();
+        let mut notice = |version: &str, missing| super::new_update_notice(
+            crate::update::State::Available { version: version.into(), appimage_missing: missing, url: String::new() },
+            &mut seen, &mut last,
+        ).is_some();
+        assert!(!notice("1", false));
+        assert!(notice("2", true));
+        assert!(!notice("2", true));
+        assert!(notice("2", false));
+        assert!(notice("3", true));
+        assert!(!notice("2", true));
+        assert!(!notice("2", false));
+        assert_eq!(last.as_deref(), Some("appimage-missing:3"));
+    }
+}
+
 impl App {
     pub(super) fn set_discord_enabled(&mut self, enabled: bool) {
         self.discord_enabled = enabled;
@@ -379,18 +419,8 @@ impl App {
             let next = self.update_checked.map_or(8.0, |t| t + 6.0 * 3600.0);
             ctx.request_repaint_after(Duration::from_secs_f64((next - now).max(0.5) + 0.1));
         }
-        match u.state() {
-            State::Ready { version, .. } if !self.update_announced => {
-                self.update_announced = true;
-                self.notes_dialog = Some(notes::NotesDialog { version, ready: true });
-            }
-            // A packaged copy (.deb, Arch, Flatpak): once per version, not every launch (the sidebar keeps saying so).
-            State::Available { version, .. } if !self.update_announced && self.update_seen.as_ref() != Some(&version) => {
-                self.update_announced = true;
-                self.update_seen = Some(version.clone());
-                self.notes_dialog = Some(notes::NotesDialog { version, ready: true });
-            }
-            _ => {}
+        if let Some(version) = new_update_notice(u.state(), &mut self.update_announced, &mut self.update_seen) {
+            self.notes_dialog = Some(notes::NotesDialog { version, ready: true });
         }
     }
 
@@ -412,6 +442,9 @@ impl App {
 
     /// Close the app so the downloaded update installs, then relaunch it.
     pub(super) fn restart_to_update(&mut self, ctx: &egui::Context) {
+        if !self.updater.as_ref().is_some_and(|u| matches!(u.state(), crate::update::State::Ready { .. })) {
+            return;
+        }
         self.restart_for_update = true;
         self.quit(ctx);
     }

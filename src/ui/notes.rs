@@ -1144,10 +1144,10 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
     // For a packaged copy, which can't install it itself: the new package to download,
     // except in a Flatpak, which Flatpak updates.
     let available = app.updater.as_ref().and_then(|u| match u.state() {
-        crate::update::State::Available { version, url } if d.ready && version == d.version => Some(url),
+        crate::update::State::Available { version, url, appimage_missing } if d.ready && version == d.version => Some((url, appimage_missing)),
         _ => None,
     });
-    let deb_url = available.clone().filter(|_| !crate::update::flatpak());
+    let package_link = available.as_ref().filter(|_| !crate::update::flatpak());
     // Only while that version is still the one downloaded: a later check moves the
     // state on (an Available one to Checking), and Restart would then install nothing.
     let ready = app.updater.as_ref().is_some_and(|u| matches!(u.state(), crate::update::State::Ready { version, .. } if d.ready && version == d.version));
@@ -1171,10 +1171,15 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
             ui.add_space(3.0);
             ui.label(egui::RichText::new("by Loserdenji").font(theme::semibold(13.0)).color(accent));
             ui.add_space(3.0);
-            let sub = if available.is_some() {
-                format!("You're on {}. {}", crate::update::current_version(), crate::update::package_step())
+            let sub = if let Some((_, appimage_missing)) = &available {
+                let step = if *appimage_missing {
+                    "This release does not currently include an AppImage for your system."
+                } else {
+                    crate::update::package_step()
+                };
+                format!("You're on {}. {step}", crate::update::current_version())
             } else if ready {
-                format!("You're on {}. It's downloaded and installs when you close the app.", crate::update::current_version())
+                format!("You're on {}. Select Restart to update to install the download.", crate::update::current_version())
             } else if d.version == crate::update::current_version() {
                 "The version you're running.".to_owned()
             } else {
@@ -1205,8 +1210,9 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
         egui::Frame::new().inner_margin(Margin { left: 28, right: 28, top: 16, bottom: 16 }).show(ui, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                if let Some(url) = &deb_url {
-                    if widgets::pill(ui, "Download", None, true).clicked() {
+                if let Some((url, appimage_missing)) = package_link {
+                    let label = if *appimage_missing { "View release" } else { "Download" };
+                    if widgets::pill(ui, label, None, true).clicked() {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                         close = true;
                     }
