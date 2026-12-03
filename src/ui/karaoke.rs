@@ -841,6 +841,10 @@ pub struct View {
     /// The frame (`cumulative_pass_nr`) the view was last drawn in; 0 once its textures
     /// are freed.
     shown_pass: u64,
+    /// Sentinel galley in `epaint`'s galley cache: when `epaint` clears its glyph atlas
+    /// (e.g. >80% full, font change, or eviction while hidden), the cache returns a new
+    /// `Arc` and we know cached `self.layout` UVs point into an old atlas.
+    atlas_probe: Option<Arc<Galley>>,
 }
 
 /// Everything `Cfg::new` reads besides the listener's font, which is kept beside it.
@@ -896,6 +900,7 @@ impl View {
     pub fn release_hidden(&mut self, pass: u64) {
         if self.shown_pass != 0 && self.shown_pass + 1 < pass {
             self.glow = Glow::default();
+            self.atlas_probe = None;
             self.shown_pass = 0;
         }
     }
@@ -934,10 +939,16 @@ impl View {
                 cfg
             }
         };
+        let probe = ctx.fonts_mut(|fv| fv.layout_no_wrap("a".to_owned(), FontId::proportional(10.0), Color32::WHITE));
+        let atlas_stale = self.atlas_probe.as_ref().is_none_or(|p| !Arc::ptr_eq(p, &probe));
+        if atlas_stale {
+            self.glow = Glow::default();
+        }
         let layout_key = hash((f.key, rect.width().round() as i32, cfg.size.to_bits(), cfg.padding.to_bits(), cfg.max_scale().to_bits(), cfg.centered, &cfg.font, cfg.weight as u8, ui.ctx().pixels_per_point().to_bits()));
-        if self.layout.as_ref().is_none_or(|l| l.key != layout_key) {
+        if atlas_stale || self.layout.as_ref().is_none_or(|l| l.key != layout_key) {
             self.relayout(ui, &cfg, &f, layout_key, rect);
         }
+        self.atlas_probe = Some(probe);
         let layout = self.layout.as_ref().unwrap();
         let richsync = layout.richsync;
         // Lines that aren't credits.
