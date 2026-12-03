@@ -65,12 +65,11 @@ pub struct Updater {
 /// What a nightly's version has between the base version and its build number.
 const NIGHTLY: &str = "-nightly.";
 
-/// The version this was built as: a nightly build adds its build number.
+/// The version this was built as: the release workflow's (`YTM_VERSION`), which for a
+/// nightly is the version it leads up to with its build number
+/// (`2.0.3-nightly.20261203` from Cargo.toml's 2.0.2), or Cargo.toml's.
 pub fn build_version() -> String {
-    match option_env!("YTM_NIGHTLY").filter(|n| !n.is_empty()) {
-        Some(n) => format!("{}{NIGHTLY}{n}", env!("CARGO_PKG_VERSION")),
-        None => env!("CARGO_PKG_VERSION").to_owned(),
-    }
+    option_env!("YTM_VERSION").filter(|v| !v.is_empty()).unwrap_or(env!("CARGO_PKG_VERSION")).to_owned()
 }
 
 pub fn current_version() -> String {
@@ -161,15 +160,17 @@ fn bundle_of(exe: &Path) -> Option<&Path> {
     exe.ancestors().nth(3).filter(|a| a.extension().is_some_and(|x| x == "app"))
 }
 
-/// A version as the .deb has it: a nightly (`2.0.2-nightly.20261114`) comes after its
-/// version there too (`2.0.2+nightly.20261114`).
+/// A version as the .deb's file name has it: a nightly (`2.0.3-nightly.20261203`) as
+/// `2.0.3+nightly.20261203`, the name copies before this change look for. Inside,
+/// linux/deb.sh gives the package `2.0.3~nightly.20261203`, which dpkg puts before 2.0.3.
 fn deb_version(version: &str) -> String {
     version.replacen(NIGHTLY, "+nightly.", 1)
 }
 
-/// The Arch package's file, as linux/arch.sh builds it: pkgver can't have a hyphen, so
-/// a nightly (`2.0.2-nightly.20261114`) is `2.0.2.nightly.20261114`, which pacman puts
-/// after its version too.
+/// The Arch package's file, as linux/arch.sh names it: a nightly
+/// (`2.0.3-nightly.20261203`) as `2.0.3.nightly.20261203`, the name copies before this
+/// change look for. Inside, its pkgver is `2.0.3nightly.20261203`, which pacman puts
+/// before 2.0.3.
 fn pacman_package(version: &str, arch: &str) -> String {
     format!("bitchord-{}-1-{arch}.pkg.tar.zst", version.replace('-', "."))
 }
@@ -267,8 +268,12 @@ pub fn clean_portable() {
 }
 
 /// `a` is newer than `b` (dotted numeric versions, a leading "v" ignored). A nightly
-/// (`2.0.2-nightly.20261114`) is built from main after that version's release, so it's
-/// newer than the release and older than the next one.
+/// (`2.0.3-nightly.20261203`) is named after the version it leads up to, so it's older
+/// than that release and newer than any lower version; nightlies of a version go by
+/// build. Nightlies before this were named after the release before them
+/// (`2.0.2-nightly.20261202`, built after 2.0.2), so they count as before it now:
+/// only copies from before this run them, and they go on to the newer names
+/// (`2.0.3-nightly.*` is newer than them by the old order too).
 pub fn newer(a: &str, b: &str) -> bool {
     let nums = |s: &str| s.split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
     let parse = |v: &str| {
@@ -285,7 +290,7 @@ pub fn newer(a: &str, b: &str) -> bool {
     match cmp(&a.0, &b.0) {
         Ordering::Equal => match (a.1, b.1) {
             (Some(x), Some(y)) => cmp(&x, &y).is_gt(),
-            (Some(_), None) => true,
+            (None, Some(_)) => true,
             _ => false,
         },
         o => o.is_gt(),
@@ -919,21 +924,30 @@ mod tests {
 
     #[test]
     fn nightly_order() {
-        // A nightly is newer than its base release, and older than the next one.
-        assert!(newer("v2.0.2-nightly.20261114", "v2.0.2"));
-        assert!(!newer("v2.0.2", "v2.0.2-nightly.20261114"));
-        assert!(newer("v2.0.3", "v2.0.2-nightly.20261114"));
-        assert!(!newer("v2.0.2-nightly.20261114", "v2.0.2-nightly.20261115"));
-        assert!(newer("v2.0.2-nightly.20261115", "v2.0.2-nightly.20261114"));
+        // Before the version it leads up to, after the one before.
+        assert!(newer("v2.0.3-nightly.20261203", "v2.0.2"));
+        assert!(!newer("v2.0.2", "v2.0.3-nightly.20261203"));
+        assert!(newer("v2.0.3", "v2.0.3-nightly.20261203"));
+        assert!(!newer("v2.0.3-nightly.20261203", "v2.0.3"));
+        // By build, then a second build the same day.
+        assert!(newer("v2.0.3-nightly.20261204", "v2.0.3-nightly.20261203"));
+        assert!(newer("v2.0.3-nightly.20261203.2", "v2.0.3-nightly.20261203"));
+        assert!(newer("v2.0.3-nightly.20261204", "v2.0.3-nightly.20261203.2"));
+        // The old naming (after 2.0.2) counts as before 2.0.2 now, and before any newly named one.
+        assert!(newer("v2.0.3-nightly.20261203", "v2.0.2-nightly.20261203"));
+        assert!(newer("v2.0.2", "v2.0.2-nightly.20261203"));
+        // A higher version's nightly is newer, whatever the dates.
+        assert!(newer("v2.1.0-nightly.20261201", "v2.0.3-nightly.20261230"));
+        assert!(newer("v2.1.0-nightly.20261201", "v2.0.3"));
     }
 
     #[test]
     fn package_names() {
         assert_eq!(deb_version("2.0.2"), "2.0.2");
-        assert_eq!(deb_version("2.0.2-nightly.20261114"), "2.0.2+nightly.20261114");
+        assert_eq!(deb_version("2.0.3-nightly.20261203"), "2.0.3+nightly.20261203");
         assert_eq!(pacman_package("2.0.2", "x86_64"), "bitchord-2.0.2-1-x86_64.pkg.tar.zst");
-        assert_eq!(pacman_package("2.0.2-nightly.20261114", "x86_64"), "bitchord-2.0.2.nightly.20261114-1-x86_64.pkg.tar.zst");
-        assert_eq!(pacman_package("2.0.2-nightly.20261114.2", "x86_64"), "bitchord-2.0.2.nightly.20261114.2-1-x86_64.pkg.tar.zst");
+        assert_eq!(pacman_package("2.0.3-nightly.20261203", "x86_64"), "bitchord-2.0.3.nightly.20261203-1-x86_64.pkg.tar.zst");
+        assert_eq!(pacman_package("2.0.3-nightly.20261203.2", "x86_64"), "bitchord-2.0.3.nightly.20261203.2-1-x86_64.pkg.tar.zst");
     }
 
     #[test]
@@ -941,19 +955,19 @@ mod tests {
         use super::{Updater, is_nightly};
         use serde_json::json;
         let r = |tag: &str, pre: bool| json!({ "tag_name": tag, "prerelease": pre, "draft": false });
-        let list = json!([r("test-wayland-tray-1", true), r("v2.0.2-nightly.20261114", true), r("v2.0.2", false), r("v2.0.1", false)]);
+        let list = json!([r("test-wayland-tray-1", true), r("v2.0.3-nightly.20261203", true), r("v2.0.2", false), r("v2.0.1", false)]);
         let tag = |nightly| Updater::pick_release(list.clone(), nightly).unwrap()["tag_name"].as_str().unwrap().to_owned();
         assert_eq!(tag(false), "v2.0.2");
-        assert_eq!(tag(true), "v2.0.2-nightly.20261114");
+        assert_eq!(tag(true), "v2.0.3-nightly.20261203");
         // A stable release after the nightly wins on the nightly channel too.
-        let list = json!([r("v2.0.3", false), r("v2.0.2-nightly.20261114", true)]);
+        let list = json!([r("v2.0.3", false), r("v2.0.3-nightly.20261203", true)]);
         assert_eq!(Updater::pick_release(list, true).unwrap()["tag_name"], "v2.0.3");
         // Back on stable from a nightly: the stable release, though older.
-        assert!(Updater::wanted("v2.0.2", "2.0.2-nightly.20261114", false));
-        assert!(!Updater::wanted("v2.0.2", "2.0.2-nightly.20261114", true));
+        assert!(Updater::wanted("v2.0.2", "2.0.3-nightly.20261203", false));
+        assert!(!Updater::wanted("v2.0.2", "2.0.3-nightly.20261203", true));
         assert!(!Updater::wanted("v2.0.2", "2.0.2", false));
-        assert!(Updater::wanted("v2.0.2-nightly.20261115", "2.0.2-nightly.20261114", true));
-        assert!(is_nightly("2.0.2-nightly.20261114"));
+        assert!(Updater::wanted("v2.0.3-nightly.20261204", "2.0.3-nightly.20261203", true));
+        assert!(is_nightly("2.0.3-nightly.20261203"));
         assert!(!is_nightly("2.0.2"));
     }
 }

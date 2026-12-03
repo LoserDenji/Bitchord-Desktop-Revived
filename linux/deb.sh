@@ -15,9 +15,12 @@ out=$3
 [ -f "$bin" ] && [ -n "$version" ] && [ -n "$out" ] || { echo "usage: $0 <binary> <version> <out dir>"; exit 1; }
 root=$(cd "$(dirname "$0")/.." && pwd)
 
-# A nightly (2.1.0-nightly.20261111) comes after its version, and before the next, as
-# in the app's own updater.
-debver=$(echo "$version" | sed 's/-nightly\./+nightly./')
+# A nightly is named after the version it leads up to (2.0.3-nightly.20261203): `~` puts
+# it before that version and after the one before, as in the app's own updater. The
+# file keeps the name copies before this change look for, with `+` (2.0.3+nightly.20261203):
+# dpkg and apt go by the Version inside.
+debver=$(echo "$version" | sed 's/-nightly\./~nightly./')
+filever=$(echo "$version" | sed 's/-nightly\./+nightly./')
 case $(uname -m) in
     x86_64) arch=amd64 ;;
     aarch64) arch=arm64 ;;
@@ -67,6 +70,6 @@ Description: Native BitChord client
 EOF
 
 mkdir -p "$out"
-deb="$out/bitchord_${debver}_$arch.deb"
+deb="$out/bitchord_${filever}_$arch.deb"
 dpkg-deb --build --root-owner-group "$pkg" "$deb"
 echo "Built $deb"
