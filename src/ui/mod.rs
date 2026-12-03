@@ -40,6 +40,10 @@ mod titlebar;
 pub use mini::set_hwnd as set_mini_hwnd;
 pub use titlebar::{custom as custom_titlebar, drop_caption, init as init_titlebar, inset as titlebar_inset, set_hwnd as set_titlebar_hwnd};
 #[cfg(target_os = "macos")]
+mod macos_menu;
+#[cfg(target_os = "macos")]
+pub use macos_menu::init as init_macos_menu;
+#[cfg(target_os = "macos")]
 pub use titlebar::set_view as set_titlebar_view;
 mod transfer;
 mod recognize;
@@ -2325,6 +2329,8 @@ impl eframe::App for App {
         self.mini.tick(ctx, now);
         recognize::tick(self, ctx);
         self.tray_window(ctx, frame);
+        #[cfg(target_os = "macos")]
+        self.sync_macos_menu(ctx);
         self.window_hidden = self.hidden_to_tray || ctx.input(|i| i.viewport().minimized == Some(true));
         if let Some((slot, result)) = self.discord_artwork.take_import() {
             match result {
