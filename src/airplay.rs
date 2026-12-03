@@ -1271,6 +1271,8 @@ mod tests {
     }
 
     #[test]
+    // A peer that answers in pieces: how much of each read landed isn't what's under test.
+    #[allow(clippy::unused_io_amount)]
     fn rtsp_headers_and_body_share_one_deadline() {
         let (mut rtsp, mut peer) = rtsp_peer();
         rtsp.response_timeout = Duration::from_millis(450);
