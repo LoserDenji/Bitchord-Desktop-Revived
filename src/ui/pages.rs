@@ -1427,9 +1427,9 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     ui.set_clip_rect(Rect::from_min_max(pos2(bleed.left(), screen.top()), pos2(bleed.right(), clip.bottom())));
     if let Some(t) = a.banner.iter().max_by_key(|t| t.width) {
         let img_ratio = if t.height > 0 { t.width as f32 / t.height as f32 } else { 16.0 / 9.0 };
-        // Cover-fit: crop the image's top band to the hero's aspect.
-        let vis_h = (img_ratio / (bleed.width() / bleed.height())).min(1.0);
-        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, vis_h));
+        // Cover-fit: preserve aspect ratio without stretching; wider banners crop
+        // symmetrically at the sides, taller ones keep the top band.
+        let uv = banner_cover_uv(img_ratio, bleed.width() / bleed.height().max(1.0));
         ui.painter().rect_filled(bleed, 0.0, theme::glass(0.07));
         widgets::paint_remote(ui, &t.url, bleed, 0.0, uv, Color32::WHITE);
     } else {
@@ -4566,5 +4566,41 @@ pub(super) fn keycap(ui: &Ui, right: egui::Pos2, key: &str) -> f32 {
     ui.painter().rect_filled(Rect::from_min_max(pos2(rect.left() + 2.0, rect.bottom() - 2.0), pos2(rect.right() - 2.0, rect.bottom())), 2.0, theme::shade(0.25));
     ui.painter().galley(rect.center() - g.size() / 2.0, g, theme::text());
     rect.left()
+}
+
+/// Cover-fit UV rect for an artist banner of aspect `img_ratio` inside a hero of aspect
+/// `box_ratio`: wider banners crop symmetrically from the sides, taller ones keep the top
+/// band so faces aren't cut off.
+fn banner_cover_uv(img_ratio: f32, box_ratio: f32) -> Rect {
+    if img_ratio > box_ratio {
+        let vis_w = (box_ratio / img_ratio).clamp(0.0, 1.0);
+        let pad = (1.0 - vis_w) * 0.5;
+        Rect::from_min_max(pos2(pad, 0.0), pos2(1.0 - pad, 1.0))
+    } else {
+        let vis_h = (img_ratio / box_ratio).clamp(0.0, 1.0);
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, vis_h))
+    }
+}
+
+#[cfg(test)]
+mod banner_tests {
+    use super::banner_cover_uv;
+
+    #[test]
+    fn wider_banner_crops_sides_symmetrically() {
+        // Typical 2560x1066 (2.4:1) YouTube Music artist banner in a 1.6:1 hero box.
+        let uv = banner_cover_uv(2.4, 1.6);
+        assert!((uv.width() - (1.6 / 2.4)).abs() < 1e-5);
+        assert!((uv.height() - 1.0).abs() < 1e-5);
+        assert!((uv.left() - (1.0 - uv.right())).abs() < 1e-5);
+    }
+
+    #[test]
+    fn taller_banner_crops_bottom_keeping_top() {
+        let uv = banner_cover_uv(1.5, 2.0);
+        assert!((uv.width() - 1.0).abs() < 1e-5);
+        assert!((uv.top() - 0.0).abs() < 1e-5);
+        assert!((uv.height() - 0.75).abs() < 1e-5);
+    }
 }
 

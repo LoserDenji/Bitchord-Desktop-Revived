@@ -384,6 +384,8 @@ struct Block {
     credits: Option<(String, FontId)>,
     /// Unison's credit, under the songwriters: its terms ask every app for it.
     unison: Option<UnisonCredit>,
+    /// Generation of `View::atlas_gen` this block's cached word galleys belong to.
+    atlas_gen: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -670,6 +672,7 @@ fn build_block(fonts: &mut FontsView<'_>, cfg: &Cfg, l: &Line, index: usize, wid
         decos: vec![],
         credits: None,
         unison: None,
+        atlas_gen: 0,
     };
     if l.instrumental {
         block.height = cfg.padding * 2.0 + line_h;
@@ -872,6 +875,11 @@ pub struct View {
     /// The frame (`cumulative_pass_nr`) the view was last drawn in; 0 once its textures
     /// are freed.
     shown_pass: u64,
+    /// Sentinel galley in `epaint`'s galley cache: when `epaint` clears its glyph atlas
+    /// (e.g. >80% full, font change, or eviction while hidden), the cache returns a new
+    /// `Arc` and we bump `atlas_gen` so visible blocks refresh their word galleys lazily.
+    atlas_probe: Option<Arc<Galley>>,
+    atlas_gen: u64,
 }
 
 /// Everything `Cfg::new` reads besides the listener's font, which is kept beside it.
@@ -966,6 +974,7 @@ impl View {
     pub fn release_hidden(&mut self, pass: u64) {
         if self.shown_pass != 0 && self.shown_pass + 1 < pass {
             self.glow = Glow::default();
+            self.atlas_probe = None;
             self.shown_pass = 0;
         }
     }
@@ -1015,10 +1024,17 @@ impl View {
                 cfg
             }
         };
+        let probe = ctx.fonts_mut(|fv| fv.layout_no_wrap("a".to_owned(), FontId::proportional(10.0), Color32::WHITE));
+        if self.atlas_probe.as_ref().is_none_or(|p| !Arc::ptr_eq(p, &probe)) {
+            self.atlas_gen = self.atlas_gen.wrapping_add(1);
+            self.glow = Glow::default();
+        }
         let layout_key = hash((f.key, rect.width().round() as i32, cfg.size.to_bits(), cfg.padding.to_bits(), cfg.max_scale().to_bits(), cfg.centered, &cfg.font, cfg.weight as u8, ui.ctx().pixels_per_point().to_bits()));
         if self.layout.as_ref().is_none_or(|l| l.key != layout_key) {
             self.relayout(ui, &cfg, &f, layout_key, rect);
         }
+        self.atlas_probe = Some(probe);
+        let atlas_gen = self.atlas_gen;
         let layout = self.layout.as_ref().unwrap();
         let richsync = layout.richsync;
         // Lines that aren't credits.
@@ -1278,7 +1294,8 @@ impl View {
         // The light renderer (Settings › Appearance › Lyrics renderer): Sonora's way,
         // for older computers — whole words, a clipped sweep, one eased scroll.
         if f.light {
-            let (seek, moving) = light_paint(ui, &f, &cfg, layout, &mut self.states, &mut self.glow, &self.light_scroll, t, active_line, credits_focused, user);
+            let layout = self.layout.as_mut().unwrap();
+            let (seek, moving) = light_paint(ui, &f, &cfg, layout, &mut self.states, &mut self.glow, &self.light_scroll, t, active_line, credits_focused, user, atlas_gen);
             animating |= moving || self.light_scroll.moving(f.now) || f.playing;
             return Out { seek, animating, user_scrolling: user, active_h: 0.0 };
         }
@@ -1286,17 +1303,17 @@ impl View {
         // ---- paint
         let painter = ui.painter_at(rect);
         let first_shape = ctx.graphics(|g| g.get(painter.layer_id()).map_or(ShapeIdx(0), |l| l.next_idx()));
+        let layout = self.layout.as_mut().unwrap();
         let origin_y = rect.top() - self.scroll_top + layout.pad_top;
         let x0 = rect.left() + cfg.pad.0;
         let line_w = rect.width() - cfg.pad.0 - cfg.pad.1;
-        let atlas = ctx.fonts(|fv| fv.font_image_size());
         let ppp = ctx.pixels_per_point();
         let mut seek = None;
         let first_active = active.first().copied().filter(|_| active_real);
         let mut glow_work: Vec<GlowJob> = Vec::new();
         let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
 
-        for (i, b) in layout.blocks.iter().enumerate() {
+        for (i, b) in layout.blocks.iter_mut().enumerate() {
             let mut dy = 0.0;
             for a in &self.scrolls {
                 let rel = i as isize - a.active as isize;
@@ -1314,6 +1331,8 @@ impl View {
             if top > rect.bottom() + 40.0 || top + b.height < rect.top() - 40.0 {
                 continue;
             }
+            refresh_block_galleys(&ctx, b, atlas_gen);
+            let atlas = ctx.fonts(|fv| fv.font_image_size());
             let block_rect = Rect::from_min_size(pos2(x0, top), vec2(line_w, b.height));
             let content = pos2(x0 + cfg.size * 0.25, top);
 
@@ -1538,6 +1557,7 @@ impl View {
         }
         // Glows (drop-shadows of the lit text) were queued while painting; draw them under
         // the lit text they belong to by inserting at the recorded positions.
+        let atlas = ctx.fonts(|fv| fv.font_image_size());
         self.glow.finish(&ctx, &painter, glow_work, atlas, ppp);
         fade_edges(&ctx, painter.layer_id(), first_shape, rect, cfg.size);
         // Once the last line is sung, the credits block is what the one-line mini view
@@ -1600,11 +1620,14 @@ impl View {
                 decos: vec![],
                 credits: Some((text, font)),
                 unison: f.lyrics.unison.clone(),
+                atlas_gen: 0,
             });
         }
         let mut y = 0.0;
+        let atlas_gen = self.atlas_gen;
         for b in &mut blocks {
             b.top = y;
+            b.atlas_gen = atlas_gen;
             y += b.height;
         }
         let view_h = rect.height();
@@ -1632,7 +1655,7 @@ impl View {
             }
         } else {
             let glow = std::mem::take(&mut self.glow);
-            *self = Self { glow, ..Default::default() };
+            *self = Self { glow, atlas_gen, ..Default::default() };
             self.states = vec![LineState::default(); blocks.len()];
             self.shifts = vec![Vec::new(); blocks.len()];
         }
@@ -1763,12 +1786,31 @@ fn light_sweep(painter: &egui::Painter, w: &Word, at: Pos2, look: &WordLook, col
 /// cached picture. Nothing is done per glyph: no letter waves, no wobble, no line
 /// swell, no word glows — a frame costs a fraction of the full renderer's, for much
 /// the same look. A theme's own line rules (its CSS) are the full renderer's to honour.
+fn refresh_block_galleys(ctx: &egui::Context, b: &mut Block, atlas_gen: u64) {
+    if b.atlas_gen == atlas_gen {
+        return;
+    }
+    ctx.fonts_mut(|fonts| {
+        for w in &mut b.words {
+            w.galley = layout_word(fonts, &w.text, &w.font);
+        }
+        for d in &mut b.decos {
+            if let DecoBody::Timed { words, .. } = &mut d.body {
+                for w in words {
+                    w.galley = layout_word(fonts, &w.text, &w.font);
+                }
+            }
+        }
+    });
+    b.atlas_gen = atlas_gen;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn light_paint(
     ui: &mut egui::Ui,
     f: &Frame,
     cfg: &Cfg,
-    layout: &Layout,
+    layout: &mut Layout,
     states: &[LineState],
     glow: &mut Glow,
     scroll: &Trans,
@@ -1776,6 +1818,7 @@ fn light_paint(
     active_line: Option<usize>,
     credits_focused: bool,
     user: bool,
+    atlas_gen: u64,
 ) -> (Option<f64>, bool) {
     let ctx = ui.ctx().clone();
     let rect = f.rect;
@@ -1785,16 +1828,17 @@ fn light_paint(
     let x0 = rect.left() + cfg.pad.0;
     let line_w = rect.width() - cfg.pad.0 - cfg.pad.1;
     let ppp = ctx.pixels_per_point();
-    let atlas = ctx.fonts(|fv| fv.font_image_size());
     let reveal = theme::anim_bool(&ctx, "lyr-reveal", user, 0.3);
     let mut seek = None;
     let mut animating = false;
 
-    for (i, b) in layout.blocks.iter().enumerate() {
+    for (i, b) in layout.blocks.iter_mut().enumerate() {
         let top = origin_y + b.top;
         if top > rect.bottom() + 40.0 || top + b.height < rect.top() - 40.0 {
             continue;
         }
+        refresh_block_galleys(&ctx, b, atlas_gen);
+        let atlas = ctx.fonts(|fv| fv.font_image_size());
         let block_rect = Rect::from_min_size(pos2(x0, top), vec2(line_w, b.height));
         let content = pos2(x0 + cfg.size * 0.25, top);
 
