@@ -1685,6 +1685,11 @@ impl App {
         app.audio.set_pause_fade(app.pause_fade);
         app.audio.set_skip_silence(app.skip_silence);
         app.set_eq();
+        // The saved repeat goes out now, not on the first frame: a widget can ask as soon
+        // as the name appears.
+        if let Some(m) = &mut app.media {
+            m.sync_modes(app.queue.shuffled(), app.queue.repeat);
+        }
         app
     }
 
@@ -2224,6 +2229,7 @@ impl eframe::App for App {
             if let Some(wait) = m.sync_volume(self.audio.volume()) {
                 ctx.request_repaint_after(wait);
             }
+            m.sync_modes(self.queue.shuffled(), self.queue.repeat);
         }
         self.request_lyric_extras();
         // Upload: files from the picker. Files dropped on the window are local music:
