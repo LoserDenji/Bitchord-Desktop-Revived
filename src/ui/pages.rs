@@ -801,7 +801,7 @@ fn mood(app: &mut App, ui: &mut Ui, params: &str, now: f64) {
     page_title(ui, &m.title);
     let rows = Rows::new(app, now);
     for (i, s) in m.shelves.iter().enumerate() {
-        let id = format!("mood-{i}-{}", s.title);
+        let id = format!("{:?}", ("mood", i, &s.title, params));
         match &s.kind {
             ShelfKind::Cards(cards) => {
                 let cards: Vec<Card> = cards.iter().filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t))).cloned().collect();
@@ -876,6 +876,10 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     // Songs here can be dragged onto a playlist in the sidebar, but not into another order.
     let drag = &mut app.row_drag;
     let ids = |section: &str| egui::Id::unique(("search", section));
+    // Each search's shelves scroll on their own: one scrolled for an earlier query
+    // doesn't open scrolled here.
+    let scope = app.search_scope;
+    let shelf = |name: &str| format!("s-{name}-{scope:?}-{q}");
     let tracks: Vec<&Track> = r.tracks.iter().filter(|t| rows.shows(t)).collect();
     let videos: Vec<&Track> = r.videos.iter().filter(|t| rows.shows(t)).collect();
     let episodes: Vec<&Track> = r.episodes.iter().filter(|t| rows.shows(t)).collect();
@@ -931,8 +935,8 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
             row_drag::carry(ui, drag, ids("songs"));
         });
     });
-    card_row(ui, "s-artists", "Artists", &r.artists, acts);
-    card_row(ui, "s-albums", "Albums", &r.albums, acts);
+    card_row(ui, &shelf("artists"), "Artists", &r.artists, acts);
+    card_row(ui, &shelf("albums"), "Albums", &r.albums, acts);
     if !videos.is_empty() && !app.hide_search_videos {
         ui.add_space(26.0);
         ui.label(RichText::new("Videos").font(theme::bold(24.0)));
@@ -965,9 +969,9 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         }
         row_drag::carry(ui, drag, ids("more"));
     }
-    card_row(ui, "s-pl", "Playlists", &r.playlists, acts);
-    card_row(ui, "s-community", "Community playlists", &r.community, acts);
-    card_row(ui, "s-podcasts", "Podcasts", &r.podcasts, acts);
+    card_row(ui, &shelf("pl"), "Playlists", &r.playlists, acts);
+    card_row(ui, &shelf("community"), "Community playlists", &r.community, acts);
+    card_row(ui, &shelf("podcasts"), "Podcasts", &r.podcasts, acts);
     if !episodes.is_empty() {
         ui.add_space(26.0);
         ui.label(RichText::new("Episodes").font(theme::bold(24.0)));
@@ -1635,18 +1639,18 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     }
     // Albums and singles keep their own shelves now, each with its Show all into the
     // artist's full discography for that kind of release.
-    card_row_all(ui, "a-albums", "Albums", &a.albums, a.albums_more.is_some(), acts, || Action::Go(Page::ArtistShelf { artist: id.to_owned(), title: "Albums".to_owned() }));
-    card_row_all(ui, "a-singles", "Singles", &a.singles, a.singles_more.is_some(), acts, || Action::Go(Page::ArtistShelf { artist: id.to_owned(), title: super::SINGLES_SHELF.to_owned() }));
+    card_row_all(ui, &format!("a-albums-{id}"), "Albums", &a.albums, a.albums_more.is_some(), acts, || Action::Go(Page::ArtistShelf { artist: id.to_owned(), title: "Albums".to_owned() }));
+    card_row_all(ui, &format!("a-singles-{id}"), "Singles", &a.singles, a.singles_more.is_some(), acts, || Action::Go(Page::ArtistShelf { artist: id.to_owned(), title: super::SINGLES_SHELF.to_owned() }));
     if !videos.is_empty() {
-        card_row(ui, "a-videos", "Videos", &videos, acts);
+        card_row(ui, &format!("a-videos-{id}"), "Videos", &videos, acts);
     }
     // Their songs you've saved, less those hidden as explicit.
     let library: Vec<Card> = a.library.iter().filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t))).cloned().collect();
     if !library.is_empty() {
-        card_row(ui, "a-lib", "From your library", &library, acts);
+        card_row(ui, &format!("a-lib-{id}"), "From your library", &library, acts);
     }
-    card_row(ui, "a-pl", "Featured on", &a.playlists, acts);
-    card_row(ui, "a-sim", "Fans might also like", &a.similar, acts);
+    card_row(ui, &format!("a-pl-{id}"), "Featured on", &a.playlists, acts);
+    card_row(ui, &format!("a-sim-{id}"), "Fans might also like", &a.similar, acts);
 }
 
 /// An artist shelf with everything on it (a Show all): the artist's releases for one
