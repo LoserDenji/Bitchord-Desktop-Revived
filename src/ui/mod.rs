@@ -2451,6 +2451,8 @@ impl eframe::App for App {
         let np = theme::anim_bool_timed(&ctx, "np-open", self.np_open && self.current().is_some(), 0.42);
         let light = self.light_pages(&ctx) && np < 0.5 && !self.fullscreen;
         theme::set_mode(&ctx, light);
+        #[cfg(target_os = "linux")]
+        theme::sync_window_theme(&ctx, self.light_pages(&ctx));
         if self.chrome_applied.as_deref() != Some(look.id.as_str()) {
             if self.chrome_applied.is_none() {
                 ctx.add_texture_loader(Arc::new(crate::images::Textures::default()));
