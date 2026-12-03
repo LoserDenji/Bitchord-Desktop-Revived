@@ -359,10 +359,7 @@ fn main() -> eframe::Result {
                 log::warn!("renderer: OpenGL failed to start ({error}); trying {}", renderer::api_name());
                 // Pass on this launch's arguments, such as a jam link waiting to be joined.
                 let args = renderer::retry_args(std::env::args_os().skip(1));
-                let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                if let Ok(exe) = std::env::current_exe()
-                    && update::start_after_exit_with_args(&exe, &args)
-                {
+                if update::retry_renderer(&args) {
                     return Ok(());
                 }
             }

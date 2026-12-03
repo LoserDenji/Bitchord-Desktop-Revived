@@ -384,8 +384,15 @@ impl App {
                 self.update_announced = true;
                 self.notes_dialog = Some(notes::NotesDialog { version, ready: true });
             }
+            State::Available { version, appimage_missing: true, .. }
+                if !self.update_announced && self.update_seen.as_ref() != Some(&format!("appimage-missing:{version}")) =>
+            {
+                // An asset uploaded later should still get its normal update notice.
+                self.update_seen = Some(format!("appimage-missing:{version}"));
+                self.notes_dialog = Some(notes::NotesDialog { version, ready: true });
+            }
             // A packaged copy (.deb, Arch, Flatpak): once per version, not every launch (the sidebar keeps saying so).
-            State::Available { version, .. } if !self.update_announced && self.update_seen.as_ref() != Some(&version) => {
+            State::Available { version, appimage_missing: false, .. } if !self.update_announced && self.update_seen.as_ref() != Some(&version) => {
                 self.update_announced = true;
                 self.update_seen = Some(version.clone());
                 self.notes_dialog = Some(notes::NotesDialog { version, ready: true });

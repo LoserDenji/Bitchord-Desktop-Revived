@@ -3277,6 +3277,7 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
             Some(State::Checking) => "Checking for updates…".to_owned(),
             Some(State::Downloading { percent, .. }) => format!("Downloading… {percent}%"),
             Some(State::Ready { version, .. }) => format!("{version} is downloaded. It installs when you close the app"),
+            Some(State::Available { version, appimage_missing: true, .. }) => format!("{version} is out. No AppImage is available for your system."),
             Some(State::Available { version, .. }) => format!("{version} is out"),
             Some(State::Failed(e)) => format!("The check failed: {e}"),
             _ => format!("You're on {}. Checks run at launch and every six hours.", crate::update::current_version()),
