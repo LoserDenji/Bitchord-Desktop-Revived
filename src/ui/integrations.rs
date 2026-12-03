@@ -573,7 +573,9 @@ impl App {
             fullscreen_player: self.fullscreen,
         });
 
-        for cmd in macos_menu::take() {
+        let cmds = macos_menu::take();
+        let any_cmd = !cmds.is_empty();
+        for cmd in cmds {
             let nav_page = |app: &mut Self, page: super::Page| {
                 if app.fullscreen {
                     app.set_fullscreen(ctx, false);
@@ -586,10 +588,14 @@ impl App {
             };
             let nav_settings = |app: &mut Self, tab: super::pages::SettingsTab| {
                 nav_page(app, super::Page::Settings);
+                app.settings_search.clear();
                 app.settings_tab = tab;
             };
             match cmd {
-                Cmd::Settings => nav_page(self, super::Page::Settings),
+                Cmd::Settings => {
+                    nav_page(self, super::Page::Settings);
+                    self.settings_search.clear();
+                }
                 Cmd::SettingsAccount => nav_settings(self, super::pages::SettingsTab::Account),
                 Cmd::SettingsConnections => nav_settings(self, super::pages::SettingsTab::Connections),
                 Cmd::SettingsDiscord => nav_settings(self, super::pages::SettingsTab::Discord),
@@ -753,6 +759,9 @@ impl App {
                     }
                 }
             }
+        }
+        if any_cmd {
+            ctx.request_repaint();
         }
     }
 

@@ -319,7 +319,7 @@ pub fn init(wake: impl Fn() + Send + Sync + 'static) {
     let file_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("File"));
     file_menu.setAutoenablesItems(false);
     let new_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("New"));
-    new_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Playlist\u{2026}"), Cmd::NewPlaylist, ns_string!("n"), None, Some("music.note.list")));
+    new_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Playlist\u{2026}"), Cmd::NewPlaylist, ns_string!(""), None, Some("music.note.list")));
     new_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Listen Together Session"), Cmd::ListenTogether, ns_string!(""), None, Some("person.2")));
     let new_item = std_item(mtm, ns_string!("New"), None, ns_string!(""), None);
     set_symbol(&new_item, "plus");
@@ -328,7 +328,7 @@ pub fn init(wake: impl Fn() + Send + Sync + 'static) {
     file_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Command Palette\u{2026}"), Cmd::CommandPalette, ns_string!(""), None, Some("magnifyingglass")));
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-    file_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Import Local Files\u{2026}"), Cmd::ImportFiles, ns_string!("o"), None, Some("square.and.arrow.down")));
+    file_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Import Local Files\u{2026}"), Cmd::ImportFiles, ns_string!(""), None, Some("square.and.arrow.down")));
     file_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Import Local Folder\u{2026}"), Cmd::ImportFolder, ns_string!(""), None, Some("folder.badge.plus")));
     let upload_music = cmd_item(mtm, target_obj, ns_string!("Upload Music\u{2026}"), Cmd::UploadMusic, ns_string!(""), None, Some("icloud.and.arrow.up"));
     file_menu.addItem(&upload_music);
@@ -366,7 +366,7 @@ pub fn init(wake: impl Fn() + Send + Sync + 'static) {
     edit_menu.addItem(&std_item(mtm, ns_string!("Paste"), Some(sel!(paste:)), ns_string!("v"), None));
     edit_menu.addItem(&std_item(mtm, ns_string!("Select All"), Some(sel!(selectAll:)), ns_string!("a"), None));
     edit_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    edit_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Find\u{2026}"), Cmd::Search, ns_string!("f"), None, Some("magnifyingglass")));
+    edit_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Find\u{2026}"), Cmd::Search, ns_string!(""), None, Some("magnifyingglass")));
     add_submenu(mtm, &menubar, ns_string!("Edit"), &edit_menu);
 
     // 4. Song
@@ -390,11 +390,11 @@ pub fn init(wake: impl Fn() + Send + Sync + 'static) {
     // 5. View
     let view_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("View"));
     view_menu.setAutoenablesItems(false);
-    view_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Home"), Cmd::Home, ns_string!("1"), None, Some("house")));
-    view_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Explore"), Cmd::Explore, ns_string!("2"), None, Some("safari")));
+    view_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Home"), Cmd::Home, ns_string!(""), None, Some("house")));
+    view_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Explore"), Cmd::Explore, ns_string!(""), None, Some("safari")));
 
     let lib_menu = NSMenu::initWithTitle(mtm.alloc(), ns_string!("Library"));
-    lib_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Playlists"), Cmd::LibPlaylists, ns_string!("3"), None, Some("music.note.list")));
+    lib_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Playlists"), Cmd::LibPlaylists, ns_string!(""), None, Some("music.note.list")));
     lib_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Liked Songs"), Cmd::LibLiked, ns_string!(""), None, Some("heart")));
     lib_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Saved Songs"), Cmd::LibSaved, ns_string!(""), None, Some("music.note")));
     lib_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Albums"), Cmd::LibAlbums, ns_string!(""), None, Some("square.stack")));
@@ -406,7 +406,7 @@ pub fn init(wake: impl Fn() + Send + Sync + 'static) {
     lib_item.setSubmenu(Some(&lib_menu));
     view_menu.addItem(&lib_item);
 
-    view_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Downloads"), Cmd::Downloads, ns_string!("4"), None, Some("arrow.down.circle")));
+    view_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Downloads"), Cmd::Downloads, ns_string!(""), None, Some("arrow.down.circle")));
     view_menu.addItem(&NSMenuItem::separatorItem(mtm));
     view_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Back"), Cmd::Back, ns_string!(""), None, Some("chevron.left")));
     view_menu.addItem(&cmd_item(mtm, target_obj, ns_string!("Forward"), Cmd::Forward, ns_string!(""), None, Some("chevron.right")));
