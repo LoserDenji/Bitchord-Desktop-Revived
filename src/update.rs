@@ -1,22 +1,12 @@
 //! Automatic updates from GitHub releases.
 //!
-//! The installed app (Inno Setup, per-user) checks the latest release at startup and
-//! every few hours, downloads a newer installer in the background, and runs it
-//! silently when the app closes, or right away when the user picks "Restart to
-//! update". The portable build (a `portable.txt` beside the exe) downloads the new
-//! portable zip instead and swaps the exe in place as it closes. On Linux, a copy
-//! put in place by `install.sh` (an `install.txt` beside the binary) downloads the new
-//! tarball and renames the new binary over itself as it closes. On macOS, the copy
-//! installed from the disk image downloads the new one and puts the app from it in
-//! place of its own as it closes. A copy from the Linux .deb (a `deb.txt` beside the
-//! binary, in /usr/lib/bitchord) can't replace itself: it only says a new version is
-//! out ([`State::Available`]), and the new .deb installs over it. The Arch package (a
-//! `pacman.txt` there instead) does the same with the new package. The AppImage (an
-//! `appimage.txt` beside the binary inside it) downloads the new AppImage and puts it in
-//! place of the file it was started from (`$APPIMAGE`) as it closes. A Flatpak (which
-//! always has `/.flatpak-info`) only says so too, and is updated through Flatpak. Every
-//! platform has a portable build too (a `portable.txt` marker; inside the app bundle on
-//! macOS), which updates from the portable download. Dev builds never update themselves.
+//! Installed and portable builds download the package for their platform and apply
+//! it only when the user selects "Restart to update". Ordinary quit and restart
+//! leave it pending. Dev builds never update themselves.
+//!
+//! Linux .deb and Arch packages link to the new package, and Flatpak updates
+//! through Flatpak. AppImages link to the new image for manual replacement,
+//! or to the release page if it was published without an image for this system.
 //!
 //! A download is checked against the SHA-256 GitHub's API gives for it before it's
 //! unpacked or run, as is one kept from an earlier check.
@@ -58,14 +48,8 @@ pub enum State {
     Available { version: String, url: String, appimage_missing: bool },
     Downloading { version: String, percent: u8 },
     /// `installer` is the setup exe, or for the portable build the new bitchord.exe.
-    Ready { version: String, installer: PathBuf, appimage: Option<AppImageDownload> },
+    Ready { version: String, installer: PathBuf },
     Failed(String),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct AppImageDownload {
-    digest: String,
-    url: String,
 }
 
 #[derive(Clone)]
@@ -109,9 +93,6 @@ pub fn installed() -> bool {
     if cfg!(target_os = "macos") {
         return bundle_of(&exe).is_some() && portable_dir().is_none();
     }
-    if appimage_replaceable() {
-        return true;
-    }
     let marker = if cfg!(windows) { "unins000.exe" } else { "install.txt" };
     exe.parent().is_some_and(|d| d.join(marker).exists())
 }
@@ -141,32 +122,6 @@ pub fn appimage() -> bool {
     *APPIMAGE.get_or_init(|| cfg!(target_os = "linux") && std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("appimage.txt").exists())).unwrap_or(false))
 }
 
-/// The AppImage file this copy was started from, which an update replaces: the binary
-/// itself sits in the image, mounted read-only while it runs. Its runtime says where it
-/// is in `APPIMAGE`. Without that (started from an unpacked image), or where it can't
-/// replace the file (someone else's, or in a folder it can't write to, such as /opt),
-/// it only says a new version is out, as the .deb does.
-fn appimage_replaceable() -> bool {
-    #[cfg(target_os = "linux")]
-    if let Some(target) = appimage_target() {
-        return target.revalidate().is_ok();
-    }
-    false
-}
-
-#[cfg(target_os = "linux")]
-fn appimage_target() -> Option<&'static appimage::Target> {
-    static TARGET: std::sync::OnceLock<Option<appimage::Target>> = std::sync::OnceLock::new();
-    TARGET.get_or_init(|| {
-        if !appimage() {
-            return None;
-        }
-        appimage::Target::new(std::env::var_os("APPIMAGE")?.into()).map_err(|e| {
-            log::info!("update: AppImage requires a manual update: {e:#}");
-        }).ok()
-    }).as_ref()
-}
-
 /// Whether this copy runs as a Flatpak. Flatpak owns it, so like the .deb it never
 /// replaces itself, and there's no package to download either: Flatpak updates it.
 pub fn flatpak() -> bool {
@@ -182,9 +137,9 @@ fn in_flatpak(info: &Path, pretend: bool) -> bool {
 }
 
 /// Whether a package manager owns this copy (the .deb, the Arch package or a Flatpak),
-/// or it's an AppImage with no file to replace: it only says a new version is out.
+/// or it's an AppImage: it only says a new version is out.
 pub fn packaged() -> bool {
-    flatpak() || deb() || pacman() || (appimage() && !appimage_replaceable())
+    flatpak() || deb() || pacman() || appimage()
 }
 
 /// What to do with the new version, for a copy a package manager owns. A Flatpak
@@ -275,7 +230,7 @@ fn release_asset<'a>(release: &'a serde_json::Value, tag: &str, version: &str, w
         return Ok(ReleaseAsset::Notice(state));
     };
     let url = asset["browser_download_url"].as_str().ok_or_else(|| anyhow::anyhow!("asset has no URL"))?;
-    if notify_only {
+    if supported_image || notify_only {
         log::info!("update: {version} is out");
         return Ok(ReleaseAsset::Notice(State::Available { version: version.to_owned(), url: url.to_owned(), appimage_missing: false }));
     }
@@ -448,6 +403,8 @@ impl Updater {
     }
 
     async fn run(&self, nightly: bool) -> anyhow::Result<State> {
+        #[cfg(target_os = "linux")]
+        appimage::clean_abandoned_parts(&self.dir);
         let http = client()?;
         // Nightlies are prereleases, which the latest release never is: they're in the list.
         let feed = std::env::var("YTM_UPDATE_FEED").unwrap_or_else(|_| if nightly { format!("{ALL_RELEASES}?per_page=30") } else { LATEST.to_owned() });
@@ -472,7 +429,7 @@ impl Updater {
         let portable = portable_dir().is_some();
         let want = asset_name(&version);
         let is_image = appimage() && !pacman();
-        let notify_only = deb() || pacman() || (is_image && !appimage_replaceable());
+        let notify_only = deb() || pacman() || is_image;
         let supported_image = is_image && cfg!(target_arch = "x86_64");
         let (asset, url) = match release_asset(&release, tag, &version, &want, supported_image, notify_only)? {
             ReleaseAsset::Notice(state) => return Ok(state),
@@ -483,34 +440,14 @@ impl Updater {
         let size = asset["size"].as_u64().unwrap_or(0);
         std::fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(&want);
-        let cached_size = if is_image {
-            std::fs::symlink_metadata(&path).ok().filter(|m| m.is_file()).map(|m| m.len())
-        } else {
-            std::fs::metadata(&path).ok().map(|m| m.len())
-        };
+        let cached_size = std::fs::metadata(&path).ok().map(|m| m.len());
         if cached_size != Some(size) || size == 0 {
             log::info!("update: downloading {version} ({size} bytes)");
             self.set(State::Downloading { version: version.clone(), percent: 0 });
             let mut resp = http.get(url).send().await?.error_for_status()?;
             // Stream to a file beside, then rename, so a half-written file is never taken as ready.
-            #[cfg(target_os = "linux")]
-            let image_part = is_image.then(|| tempfile::Builder::new().prefix(".appimage-part-").tempfile_in(&self.dir)).transpose()?;
-            let (part, file) = {
-                #[cfg(target_os = "linux")]
-                if let Some(part) = &image_part {
-                    (part.path().to_owned(), part.reopen()?)
-                } else {
-                    let part = path.with_extension("part");
-                    let file = std::fs::File::create(&part)?;
-                    (part, file)
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    let part = path.with_extension("part");
-                    let file = std::fs::File::create(&part)?;
-                    (part, file)
-                }
-            };
+            let part = path.with_extension("part");
+            let file = std::fs::File::create(&part)?;
             let mut file = std::io::BufWriter::new(file);
             let (mut got, mut shown) = (0u64, 0u8);
             while let Some(chunk) = resp.chunk().await? {
@@ -528,20 +465,10 @@ impl Updater {
                 let _ = std::fs::remove_file(&part);
                 anyhow::bail!("download incomplete ({got} of {size} bytes)");
             }
-            #[cfg(target_os = "linux")]
-            if let Some(image_part) = image_part {
-                image_part.persist(&path)?;
-            } else {
-                std::fs::rename(&part, &path)?;
-            }
-            #[cfg(not(target_os = "linux"))]
             std::fs::rename(&part, &path)?;
         }
         // Against the hash GitHub's API gives for the asset, a download kept from an
         // earlier check too: the right size doesn't say the file is the release's.
-        #[cfg(target_os = "linux")]
-        let got = if is_image { reader_sha256(&mut appimage::open_download(&path)?)? } else { file_sha256(&path)? };
-        #[cfg(not(target_os = "linux"))]
         let got = file_sha256(&path)?;
         if got != sum {
             let _ = std::fs::remove_file(&path);
@@ -560,47 +487,19 @@ impl Updater {
         let ready = if cfg!(target_os = "macos") {
             // The macOS release ships a dmg (installed copies and portable ones alike).
             open_dmg(&path, &unpacked)?
-        } else if is_image {
-            // The AppImage is the whole app, nothing to unpack.
-            path
         } else if portable || cfg!(unix) {
             unzip_exe(&path, &unpacked)?
         } else {
             path
         };
         log::info!("update: {version} ready at {}", ready.display());
-        Ok(State::Ready { version, installer: ready, appimage: is_image.then(|| AppImageDownload { digest: sum, url: url.to_owned() }) })
+        Ok(State::Ready { version, installer: ready })
     }
 
     /// Run the downloaded installer silently once this process has exited, then
     /// (if `relaunch`) start the updated app.
     pub fn install(&self, relaunch: bool) {
-        let State::Ready { version, installer, appimage } = self.state() else { return };
-        if let Some(image) = appimage {
-            #[cfg(target_os = "linux")]
-            {
-                let result = appimage_target().ok_or_else(|| anyhow::anyhow!("no trusted AppImage destination"))
-                    .and_then(|target| {
-                        if std::env::var_os("YTM_UPDATE_DRYRUN").is_some() {
-                            log::info!("update (dry run): {} over {}", installer.display(), target.path.display());
-                            return Ok(());
-                        }
-                        target.replace(&installer, &image.digest)?;
-                        log::info!("update: replaced {}", target.path.display());
-                        if relaunch {
-                            start_after_exit_with_args(&target.path, &[]);
-                        }
-                        Ok(())
-                    });
-                if let Err(e) = result {
-                    log::warn!("update: AppImage update needs manual installation: {e:#}");
-                    self.set(State::Available { version, url: image.url, appimage_missing: false });
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = (version, image);
-            return;
-        }
+        let State::Ready { installer, .. } = self.state() else { return };
         let exe = std::env::current_exe().unwrap_or_default();
         #[cfg(target_os = "macos")]
         if let (Some(new), Some(app)) = (bundle_of(&installer), bundle_of(&exe)) {
@@ -825,59 +724,44 @@ fn detached_cmd() -> std::process::Command {
     cmd
 }
 
-pub fn retry_renderer(args: &[std::ffi::OsString]) -> bool {
-    let target = std::env::current_exe().map_err(anyhow::Error::from).and_then(|exe| {
-        #[cfg(target_os = "linux")]
-        return appimage::retry_target(&exe, appimage(), std::env::var_os("APPIMAGE").map(PathBuf::from), std::env::var_os("APPDIR").map(PathBuf::from));
-        #[cfg(not(target_os = "linux"))]
-        Ok(exe)
-    });
-    match target {
-        Ok(exe) => start_after_exit_with_args(&exe, args),
-        Err(e) => {
-            log::warn!("renderer: couldn't find a launch target for retry: {e:#}");
-            false
-        }
-    }
+/// Relaunch the actual target after eframe has released its storage and event loop.
+pub fn relaunch(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    let exe = appimage::retry_target(&exe, appimage(), std::env::var_os("APPIMAGE").map(PathBuf::from), std::env::var_os("APPDIR").map(PathBuf::from))?;
+    launch(&exe, args)?;
+    Ok(())
 }
 
-/// Start the replacement after this process releases the single-instance lock.
-fn start_after_exit_with_args(exe: &Path, args: &[std::ffi::OsString]) -> bool {
+fn launch(exe: &Path, args: &[std::ffi::OsString]) -> std::io::Result<()> {
+    let mut command = std::process::Command::new(exe);
+    command.args(args);
     #[cfg(unix)]
     {
-        #[cfg(target_os = "macos")]
-        if let Some(app) = bundle_of(exe) {
-            return delayed_unix_launch(Path::new("/bin/sh"), "sleep 2 && exec open -n \"$@\"", &[std::ffi::OsStr::new(""), app.as_os_str(), std::ffi::OsStr::new("--args")], args);
-        }
-        return delayed_unix_launch(Path::new("/bin/sh"), r#"sleep 2 && exec "$@""#, &[std::ffi::OsStr::new(""), exe.as_os_str()], args);
+        use std::os::unix::process::CommandExt;
+        // exec closes the single-instance listener and lock before the new main runs.
+        Err(command.exec())
     }
     #[cfg(windows)]
     {
-        let mut script = format!("ping -n 3 127.0.0.1 >NUL & start \"\" \"{}\"", exe.display());
-        for a in args.iter().filter_map(|a| a.to_str()) {
-            script.push_str(&format!(" \"{}\"", a.replace('"', "\"\"")));
-        }
-        run_detached(&script)
+        command.arg(format!("--wait-for-restart-parent={}", std::process::id())).spawn()?;
+        Ok(())
     }
 }
 
-#[cfg(unix)]
-fn delayed_unix_launch(shell: &Path, script: &str, prefix: &[&std::ffi::OsStr], args: &[std::ffi::OsString]) -> bool {
-    match unix_launcher(shell, script, prefix, args).spawn() {
-        Ok(_) => true,
-        Err(e) => {
-            log::warn!("couldn't start the relaunch helper: {e}");
-            false
+#[cfg(windows)]
+pub fn wait_for_restart_parent() {
+    use windows::Win32::{Foundation::CloseHandle, System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, INFINITE}};
+    let pid = std::env::args_os().skip(1).rev().find_map(|arg| arg.to_str()?.strip_prefix("--wait-for-restart-parent=")?.parse::<u32>().ok());
+    if let Some(pid) = pid.filter(|&pid| pid != std::process::id()) {
+        // A parent that has already exited has also released its named pipe.
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                WaitForSingleObject(handle, INFINITE);
+                let _ = CloseHandle(handle);
+            }
         }
     }
-}
-
-#[cfg(unix)]
-fn unix_launcher(shell: &Path, script: &str, prefix: &[&std::ffi::OsStr], args: &[std::ffi::OsString]) -> std::process::Command {
-    use std::os::unix::process::CommandExt;
-    let mut command = std::process::Command::new(shell);
-    command.arg("-c").arg(script).args(prefix).args(args).process_group(0);
-    command
 }
 
 fn run_detached(script: &str) -> bool {
@@ -944,8 +828,7 @@ mod tests {
                 version: version.into(), url: format!("{RELEASES}/tag/{tag}"), appimage_missing: true,
             });
             match release_asset(&uploaded, tag, version, asset, true, notify_only).unwrap() {
-                ReleaseAsset::Notice(State::Available { url: link, appimage_missing: false, .. }) if notify_only => assert_eq!(link, url),
-                ReleaseAsset::Download { url: link, .. } if !notify_only => assert_eq!(link, url),
+                ReleaseAsset::Notice(State::Available { url: link, appimage_missing: false, .. }) => assert_eq!(link, url),
                 _ => panic!("expected the newly uploaded asset"),
             }
         }
@@ -968,25 +851,30 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn retry_launcher_forwards_arguments_and_reports_spawn_failure() {
-        use std::ffi::{OsStr, OsString};
+        use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
         use std::path::Path;
-        use std::process::Stdio;
 
         let original = [OsString::from("--show"), OsString::from("bitchord://jam/a'b $c"), OsString::from_vec(vec![0xff])];
         let args = crate::renderer::retry_args(original.into_iter());
-        let prefix = [OsStr::new("")];
-        let shell = Path::new("/bin/sh");
-        let output = super::unix_launcher(shell, r#"printf '%s\0' "$@""#, &prefix, &args)
-            .stdout(Stdio::piped()).output().unwrap();
+        const CHILD: &str = "BITCHORD_TEST_EXEC_ARGS";
+        if std::env::var_os(CHILD).is_some() {
+            let mut printf_args = vec![OsString::from("%s\\0")];
+            printf_args.extend(args);
+            panic!("exec failed: {:?}", super::launch(Path::new("/usr/bin/printf"), &printf_args));
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "update::tests::retry_launcher_forwards_arguments_and_reports_spawn_failure", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
         assert!(output.status.success());
         let mut expected = b"--show\0bitchord://jam/a'b $c\0\xff\0".to_vec();
         expected.extend_from_slice(crate::renderer::RETRY_FLAG.as_bytes());
         expected.push(0);
-        assert_eq!(output.stdout, expected);
+        assert!(output.stdout.ends_with(&expected));
 
-        let missing = tempfile::tempdir().unwrap().path().join("missing-shell");
-        assert!(!super::delayed_unix_launch(&missing, "exit 0", &prefix, &args));
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-target");
+        assert_eq!(super::launch(&missing, &args).unwrap_err().kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]

@@ -1,8 +1,7 @@
 #!/bin/sh
 # Build the AppImage: one file holding the app, its menu entry and icon. Like the
 # tarballs it runs on the system's own libraries (GTK, WebKitGTK, ALSA, …), so it needs
-# what they need. Beside the app goes appimage.txt, which has it update by putting the
-# new AppImage in place of the file it was started from.
+# what they need. The appimage.txt marker selects manual AppImage update notices.
 #
 #   linux/appimage.sh <binary> <version> <out dir>
 #
@@ -36,7 +35,7 @@ install -Dm644 "$root/linux/LICENSE-openssl.txt" "$app/usr/share/licenses/bitcho
     echo
     cat "$APPIMAGE_RUNTIME_LICENSE"
 } > "$app/usr/share/licenses/bitchord/runtime.txt"
-echo "Run from the AppImage. This file has bitchord update by replacing the AppImage file it was started from." > "$app/usr/lib/bitchord/appimage.txt"
+echo "This marker tells BitChord to offer the new AppImage for manual download." > "$app/usr/lib/bitchord/appimage.txt"
 # The AppImage starts AppRun; the app beside its marker, wherever the image is mounted.
 cat > "$app/AppRun" <<'EOF'
 #!/bin/sh

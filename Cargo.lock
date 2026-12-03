@@ -561,6 +561,7 @@ dependencies = [
  "keyring",
  "libc",
  "liblzma",
+ "linux-raw-sys 0.12.1",
  "localzone",
  "log",
  "md-5",

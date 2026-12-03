@@ -1179,7 +1179,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
                 };
                 format!("You're on {}. {step}", crate::update::current_version())
             } else if ready {
-                format!("You're on {}. It's downloaded and installs when you close the app.", crate::update::current_version())
+                format!("You're on {}. Select Restart to update to install the download.", crate::update::current_version())
             } else if d.version == crate::update::current_version() {
                 "The version you're running.".to_owned()
             } else {
