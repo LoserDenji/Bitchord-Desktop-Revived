@@ -56,6 +56,9 @@ pub struct Buffered {
 
 impl Buffered {
     pub fn connect(speaker: &Speaker) -> anyhow::Result<Self> {
+        // Before saying anything to the speaker, not halfway through: the ports only one
+        // session at a time has (see `ClockPorts`).
+        let ports = ClockPorts::acquire()?;
         let sid = random() as u32;
         let mut rtsp = Rtsp::open(speaker, sid)?;
         let local = rtsp.tcp.local_addr()?.ip();
@@ -94,7 +97,7 @@ impl Buffered {
 
         // Listening before SETPEERS: the speaker starts on its clock the moment it hears
         // where to send it.
-        let clock = Clock::listen(remote)?;
+        let clock = Clock::listen(remote, ports)?;
         let peers = Value::Array(vec![Value::String(local.to_string())]);
         rtsp.request("SETPEERS", None, &[], Some(("/peer-list-changed", &binary(&peers)?)))?;
         let identity = clock.wait(CLOCK_WAIT)?;
@@ -493,8 +496,7 @@ struct ClockState {
 }
 
 impl Clock {
-    fn listen(from: IpAddr) -> anyhow::Result<Self> {
-        let ports = ClockPorts::acquire()?;
+    fn listen(from: IpAddr, ports: ClockPorts) -> anyhow::Result<Self> {
         let bind = |port| {
             let s = UdpSocket::bind(("0.0.0.0", port)).map_err(|e| anyhow::Error::new(e).context(format!("port {port}")).context(Failure::ClockPorts))?;
             s.set_read_timeout(Some(Duration::from_millis(20)))?;

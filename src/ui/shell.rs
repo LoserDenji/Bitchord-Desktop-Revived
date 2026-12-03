@@ -1396,14 +1396,34 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool) {
         if r.clicked() {
             app.toggle_queue();
         }
-        // Where the music plays: lit while that's an AirPlay speaker.
-        let on_airplay = app.output_device.as_ref().is_some_and(|(id, _)| id.starts_with(crate::airplay::PREFIX));
-        let r = rbtn(ui, 3, "output", "Output device");
+        // Where the music plays: network speakers' kind, its name saying which, lit only while
+        // the music goes (or is on its way) to them. Not found yet, or let go of while nothing
+        // plays, they're only what's picked.
+        use crate::audio::RemoteState;
+        let mut lit = false;
+        let name = match app.destination.kind() {
+            None => "Output device".to_owned(),
+            Some(_) => {
+                let to = super::pages::destination_label(app);
+                match app.audio.remote_state() {
+                    RemoteState::Connecting => {
+                        lit = true;
+                        format!("Connecting to {to}…")
+                    }
+                    RemoteState::Playing => {
+                        lit = true;
+                        format!("Playing on {to}")
+                    }
+                    RemoteState::Failed(_) => format!("Couldn't play on {to}: playing on this computer"),
+                    RemoteState::Idle => format!("Output device: {to}"),
+                }
+            }
+        };
+        let r = rbtn(ui, 3, "output", &name);
         let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.15);
-        // Found on the network in the background, so read afresh each frame.
-        let speakers = crate::airplay::speakers();
-        glyphs::draw(ui, r.rect.center(), 18.0, glyphs::MONITOR_SPEAKER, if on_airplay { accent } else { ink(h) });
-        super::pages::output_device_menu(app, &r, 300.0, &speakers);
+        let glyph = if app.destination.is_remote() { glyphs::AIRPLAY } else { glyphs::MONITOR_SPEAKER };
+        glyphs::draw(ui, r.rect.center(), 18.0, glyph, if lit { accent } else { ink(h) });
+        super::pages::play_on_menu(app, &r, 320.0);
     } else {
         volume_slider(app, ui, slider, "bar");
     }

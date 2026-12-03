@@ -2430,8 +2430,15 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             toggle(ui, &mut app.play_songs, "Play songs, not music videos");
         });
         divider(ui);
-        setting_row(ui, "Output device", Some("Where the music plays: this computer's speakers or headphones, or an AirPlay speaker on your network (with Settings › Network › Allow local network scan on). A picked device that isn't connected leaves it to the system's default until it's back."), |ui| {
-            output_device_picker(app, ui);
+        setting_row(ui, "Play on", Some("Where the music plays: this computer's speakers or headphones, or speakers on your network. A speaker picked shows what it's doing as it connects, and a device that isn't there leaves it to the system's default until it's back."), |ui| {
+            play_on_picker(app, ui);
+        });
+        divider(ui);
+        let label = "Find speakers on your network";
+        setting_row(ui, label, Some("Look for speakers to play on, so Play on can list them. Your firewall may ask to let the app through."), |ui| {
+            if toggle(ui, &mut app.local_network, label).changed() {
+                app.set_local_network();
+            }
         });
         divider(ui);
         setting_row(ui, "Show music videos", Some("Music videos play as moving video, with their own sound and no lyrics. Turned off while songs play in their place, songs have no Song and Video switch in Now playing; music videos keep theirs."), |ui| {
@@ -4010,13 +4017,6 @@ fn network(app: &mut App, ui: &mut Ui) {
         }
     });
     divider(ui);
-    let label = "Allow local network scan";
-    setting_row(ui, label, Some("Look for AirPlay speakers on your network, so the music can play on them. Your firewall may ask once to let the app through."), |ui| {
-        if toggle(ui, &mut app.local_network, label).changed() {
-            app.set_local_network();
-        }
-    });
-    divider(ui);
     let same = |a: &Setting, b: &Setting| std::mem::discriminant(a) == std::mem::discriminant(b);
     let mut pick = None;
     setting_row(ui, "Proxy", Some("Send everything BitChord fetches through a proxy: songs, lyrics, sign-in and Listen together."), |ui| {
@@ -4191,76 +4191,184 @@ fn font_picker(ui: &mut Ui) -> Option<String> {
     picked.filter(|p| *p != current)
 }
 
-/// A device's name in the list, AirPlay speakers marked as such.
-fn device_label(id: &str, name: &str) -> String {
-    if id.starts_with(crate::airplay::PREFIX) { format!("{name} (AirPlay)") } else { name.to_owned() }
-}
-
-fn output_device_picker(app: &mut App, ui: &mut Ui) {
-    // Found on the network in the background, so read afresh each frame.
-    let speakers = crate::airplay::speakers();
-    let default_label = super::system_device_label();
-    let current = match &app.output_device {
-        None => default_label.to_owned(),
-        Some((id, name)) => match app.output_devices.iter().map(|d| (&d.id, &d.name)).chain(speakers.iter().map(|s| (&s.id, &s.name))).find(|(d, _)| *d == id) {
-            Some((_, n)) => device_label(id, n),
-            None if app.output_devices.is_empty() => device_label(id, name),
-            None => format!("{} (not connected)", device_label(id, name)),
+/// Where the music plays, by name: the sound card's or the speakers', saying so if
+/// they're not there. Speakers are found in the background, so this is read afresh.
+pub(super) fn destination_label(app: &App) -> String {
+    use crate::destination::{self, Destination};
+    let missing = |name: &str| format!("{name} (not connected)");
+    match &app.destination {
+        Destination::Local(None) => super::system_device_label().to_owned(),
+        Destination::Local(Some(id)) => match app.output_devices.iter().find(|d| &d.id == id) {
+            Some(d) => d.name.clone(),
+            None if app.output_devices.is_empty() => app.destination_name.clone(),
+            None => missing(&app.destination_name),
         },
-    };
-    let btn = dropdown_button(ui, &current, 210.0, "Output device");
-    output_device_menu(app, &btn, 340.0, &speakers);
+        Destination::Remote { members, .. } => match destination::find_all(members) {
+            Some(found) => found.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", "),
+            None => missing(&app.destination_name),
+        },
+    }
 }
 
-/// The output devices to pick from: sound cards, then AirPlay speakers with its mark.
-/// For Settings › Output device and the player bar's button.
-pub(super) fn output_device_menu(app: &mut App, btn: &egui::Response, width: f32, speakers: &[crate::airplay::Speaker]) {
+fn play_on_picker(app: &mut App, ui: &mut Ui) {
+    let btn = dropdown_button(ui, &destination_label(app), 210.0, "Output device");
+    play_on_menu(app, &btn, 340.0);
+}
+
+/// "Play on", from `btn`: this computer's sound cards, then speakers on the network.
+/// For Settings › Play on and the player bar's button.
+pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
+    use crate::destination::{self, Destination};
     // Listed when opened, so a device that just connected shows up. Only then: the player
     // bar draws this every frame, and listing asks the system each time.
-    if btn.clicked() {
-        app.output_devices = crate::audio::output_devices(app.output_device.as_ref().map(|(id, _)| id.as_str()));
-        crate::airplay::discover();
-    }
-    let mut pick: Option<Option<(String, String)>> = None;
-    egui::Popup::menu(btn).show(|ui| {
-        // Speakers turn up as they answer.
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+    let opened = btn.clicked();
+    // When speakers began to be looked for, to say so for a while: they answer in seconds.
+    let since = egui::Id::unique("play-on-looking");
+    let mut pick: Option<(Destination, String)> = None;
+    // It stays open on a pick, to watch the speaker connect or pick again.
+    let popup = egui::Popup::menu(btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    popup.show(|ui| {
+        if opened {
+            let card = match &app.destination {
+                Destination::Local(id) => id.as_deref(),
+                Destination::Remote { .. } => None,
+            };
+            app.output_devices = crate::audio::output_devices(card);
+            destination::discover();
+            // The time first: reading it inside `data_mut` would wait on the lock it holds.
+            let now = ui.ctx().input(|i| i.time);
+            ui.ctx().data_mut(|d| d.insert_temp(since, now));
+        }
+        // Speakers turn up as they answer, and connect a while after they're picked.
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         ui.set_width(width);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
             ui.add_space(4.0);
-            let default_label = super::system_device_label();
-            if option_row(ui, default_label, app.output_device.is_none()).clicked() {
-                pick = Some(None);
+            super::nowplaying::menu_caption(ui, "On this computer");
+            // The speaker mark: not the bar's PNG glyph (the icon font has no monitor
+            // speaker), its speaker-with-waves instead.
+            let speaker = Some(theme::icon::VOLUME_2);
+            // A sound card plays at once: nothing to watch, so the menu closes as it did.
+            if option_row_marked(ui, super::system_device_label(), speaker, app.destination == Destination::Local(None)).clicked() {
+                pick = Some((Destination::Local(None), String::new()));
                 ui.close();
             }
-            let cards = app.output_devices.iter().map(|d| (&d.id, &d.name, None));
-            let devices = cards.chain(speakers.iter().map(|s| (&s.id, &s.name, Some(theme::icon::AIRPLAY))));
-            for (id, name, mark) in devices {
-                if option_row_marked(ui, name, mark, app.output_device.as_ref().is_some_and(|(cur, _)| cur == id)).clicked() {
-                    pick = Some(Some((id.clone(), name.clone())));
+            for d in &app.output_devices {
+                if option_row_marked(ui, &d.name, speaker, app.destination == Destination::Local(Some(d.id.clone()))).clicked() {
+                    pick = Some((Destination::Local(Some(d.id.clone())), d.name.clone()));
                     ui.close();
                 }
             }
-            // AirPlay speakers need the network looked over, which the firewall may ask
-            // about: only once it's asked for. The menu stays open for them to turn up.
+            super::nowplaying::menu_divider(ui);
+            super::nowplaying::menu_caption(ui, "On your network");
+            // Speakers need the network looked over, which the firewall may ask about:
+            // only once it's asked for. The menu stays open for them to turn up.
             if !app.local_network {
-                if option_row_marked(ui, "Allow local network scan", Some(theme::icon::AIRPLAY), false).clicked() {
+                if hint_row(ui, theme::icon::AIRPLAY, "Find speakers on your network", "Your firewall may ask to let the app through").clicked() {
                     app.local_network = true;
                     app.set_local_network();
+                    let now = ui.input(|i| i.time);
+                    ui.data_mut(|d| d.insert_temp(since, now));
                 }
-            } else if speakers.is_empty() {
+                return;
+            }
+            let found = destination::receivers();
+            let state = app.audio.remote_state();
+            for r in &found {
+                if speaker_row(ui, r, app.destination.has(&r.id), &state).clicked() {
+                    pick = Some((Destination::speaker(r), r.name.clone()));
+                }
+            }
+            // Looking, for a while after it's opened; then nothing, or that there's none.
+            const LOOKING: f64 = 8.0;
+            let now = ui.input(|i| i.time);
+            let looking = ui.data(|d| d.get_temp::<f64>(since)).is_some_and(|t| now - t < LOOKING);
+            let note = match (looking, found.is_empty()) {
+                (true, true) => Some("Looking for speakers…"),
+                (true, false) => Some("Looking for more speakers…"),
+                (false, true) => Some("No speakers found"),
+                (false, false) => None,
+            };
+            if let Some(note) = note {
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-                widgets::icon_at(ui, pos2(r.left() + 20.0, r.center().y), theme::icon::AIRPLAY, 15.0, theme::text_faint());
-                widgets::text_at(ui, pos2(r.left() + 38.0, r.center().y - 8.0), "Looking for AirPlay speakers…", theme::regular(13.0), theme::text_faint(), r.width() - 50.0);
+                if looking {
+                    spinner(ui, pos2(r.left() + 20.0, r.center().y), 5.0, theme::text_faint());
+                }
+                widgets::text_at(ui, pos2(r.left() + 38.0, r.center().y - 8.0), note, theme::regular(13.0), theme::text_faint(), r.width() - 50.0);
             }
             ui.add_space(4.0);
         });
     });
-    if let Some(pick) = pick {
-        app.audio.send(crate::audio::AudioCmd::SetDevice(pick.as_ref().map(|(id, _)| id.clone())));
-        app.output_device = pick;
+    if let Some((to, name)) = pick {
+        app.audio.send(crate::audio::AudioCmd::SetDestination(to.clone()));
+        app.destination = to;
+        app.destination_name = name;
     }
+}
+
+/// A small circle going round, for something on its way.
+fn spinner(ui: &Ui, center: egui::Pos2, radius: f32, color: egui::Color32) {
+    let a = ui.input(|i| i.time) as f32 * 6.0;
+    let points = (0..16).map(|i| {
+        let t = a + i as f32 * 0.28;
+        center + vec2(t.cos(), t.sin()) * radius
+    });
+    ui.painter().add(egui::Shape::line(points.collect(), egui::Stroke::new(1.5, color)));
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+}
+
+/// A speaker on the network in "Play on": its kind's icon, its name and kind, and on the
+/// one picked a check, a spinner while it connects, or why it isn't playing under it.
+fn speaker_row(ui: &mut Ui, r: &crate::destination::Receiver, selected: bool, state: &crate::audio::RemoteState) -> egui::Response {
+    use crate::audio::RemoteState;
+    let why = match state {
+        RemoteState::Failed(why) if selected => Some(why.as_str()),
+        _ => None,
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), if why.is_some() { 52.0 } else { 34.0 }), Sense::click());
+    let resp = widgets::named(resp, &r.name).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+    if h > 0.0 || selected {
+        ui.painter().rect_filled(rect, 8.0, theme::glass(0.05 * selected as u8 as f32 + 0.08 * h));
+    }
+    let kind = r.best();
+    let y = rect.top() + 17.0;
+    let x = rect.left() + 38.0;
+    widgets::icon_at(ui, pos2(rect.left() + 20.0, y), kind.icon(), 15.0, theme::text_dim());
+    let label = ui.painter().layout_no_wrap(kind.label().to_owned(), theme::regular(12.0), theme::text_faint());
+    // At the edge, leaving room for the check only on the row that has it.
+    let label_x = rect.right() - if selected { 36.0 } else { 12.0 } - label.size().x;
+    ui.painter().galley(pos2(label_x, y - label.size().y / 2.0), label, theme::text_faint());
+    let font = if selected { theme::semibold(14.0) } else { theme::regular(14.0) };
+    widgets::text_at_elided(ui, pos2(x, y - 9.0), &r.name, font, theme::text(), label_x - 10.0 - x);
+    if selected {
+        let mark = pos2(rect.right() - 16.0, y);
+        if *state == RemoteState::Connecting {
+            spinner(ui, mark, 6.0, theme::text());
+        } else {
+            widgets::icon_at(ui, mark, theme::icon::CHECK, 15.0, theme::text());
+        }
+    }
+    if let Some(why) = why {
+        widgets::text_at_elided(ui, pos2(x, y + 10.0), why, theme::regular(12.0), theme::text_dim(), rect.right() - 16.0 - x);
+    }
+    resp
+}
+
+/// An option with an icon, and a line under it saying what it does.
+fn hint_row(ui: &mut Ui, mark: char, label: &str, hint: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+    let resp = widgets::named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+    if h > 0.0 {
+        ui.painter().rect_filled(rect, 8.0, theme::glass(0.08 * h));
+    }
+    let x = rect.left() + 38.0;
+    widgets::icon_at(ui, pos2(rect.left() + 20.0, rect.top() + 17.0), mark, 15.0, theme::text_dim());
+    widgets::text_at(ui, pos2(x, rect.top() + 8.0), label, theme::regular(14.0), theme::text(), rect.right() - 12.0 - x);
+    widgets::text_at(ui, pos2(x, rect.top() + 27.0), hint, theme::regular(12.0), theme::text_faint(), rect.right() - 12.0 - x);
+    resp
 }
 
 /// Volume normalization's description: what the levels do, and what it does to the song playing.
