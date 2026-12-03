@@ -73,14 +73,16 @@ httpdate = "1.0.3"
 serde_json = "1.0.151"
 souvlaki = "0.8.3"
 tao = "0.37.1"
-tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 wry = "0.57.0"
 rfd = "0.17.2"
 tray-icon = "0.26.1"
 url = "2.5.8"
 # The opt-in renderer: Vulkan, Metal on macOS (renderer.rs).
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "metal"] }
-tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "native-tls"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "native-tls"] }
+# BitChord LAN Connect: pairing QR code matrix (connect.rs).
+qrcode = { version = "0.14", default-features = false }
 mp4ameta = "0.13.0"
 md-5 = "0.10"
 unicode-normalization = "0.1.26"

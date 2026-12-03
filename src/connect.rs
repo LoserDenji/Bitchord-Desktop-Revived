@@ -1,0 +1,1624 @@
+//! BitChord LAN Connect host: Spotify Connect-style remote playback over local Wi-Fi or VPN.
+//!
+//! Speaks the exact same wire contract (`ConnectProtocol` v1) as BitChord Android and
+//! BitChord Desktop Revived (Kotlin):
+//! - Advertises `_bitchord-connect._tcp.local.` over mDNS (`mdns-sd`).
+//! - Serves HTTP `GET /connect/info` and `POST /connect/pair` (PIN-authenticated, rate-limited).
+//! - Upgrades `GET /connect/ws?token=...` (or `Authorization: Bearer ...`) to a persistent
+//!   WebSocket carrying `welcome` / `state` / `queue` / `pong` / `control` JSON frames.
+//! - Audio is never streamed from phone to PC; only metadata, queue order, and transport
+//!   commands travel over the socket while this Rust app resolves and plays audio locally.
+
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, watch};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::model::{Link, Thumb, Track};
+
+pub const PROTOCOL_VERSION: i32 = 1;
+pub const DEFAULT_PORT: u16 = 17420;
+pub const MDNS_SERVICE_TYPE: &str = "_bitchord-connect._tcp.local.";
+pub const LINK_SCHEME: &str = "bitchord-connect";
+pub const MAX_QUEUE_ITEMS: usize = 100;
+
+pub const FRAME_WELCOME: &str = "welcome";
+pub const FRAME_STATE: &str = "state";
+pub const FRAME_QUEUE: &str = "queue";
+pub const FRAME_PONG: &str = "pong";
+
+pub const FRAME_PING: &str = "ping";
+pub const FRAME_SYNC: &str = "sync";
+pub const FRAME_CONTROL: &str = "control";
+
+pub const ACTION_PLAY: &str = "play";
+pub const ACTION_PAUSE: &str = "pause";
+pub const ACTION_TOGGLE_PLAY_PAUSE: &str = "togglePlayPause";
+pub const ACTION_SEEK: &str = "seek";
+pub const ACTION_NEXT: &str = "next";
+pub const ACTION_PREVIOUS: &str = "previous";
+pub const ACTION_SET_VOLUME: &str = "setVolume";
+pub const ACTION_SET_REPEAT: &str = "setRepeat";
+pub const ACTION_SET_SHUFFLE: &str = "setShuffle";
+pub const ACTION_LOAD_QUEUE: &str = "loadQueue";
+pub const ACTION_UPDATE_UPCOMING: &str = "updateUpcoming";
+pub const ACTION_JUMP_TO: &str = "jumpTo";
+pub const ACTION_STOP: &str = "stop";
+
+pub const REPEAT_OFF: &str = "OFF";
+pub const REPEAT_ONE: &str = "ONE";
+pub const REPEAT_ALL: &str = "ALL";
+
+const MAX_PAIR_FAILURES: usize = 5;
+const PAIR_WINDOW: Duration = Duration::from_secs(60);
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 16 * 1024;
+const CONFIG_FILE: &str = "connect.json";
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectTrack {
+    pub video_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album_name: Option<String>,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+    #[serde(default)]
+    pub is_video: bool,
+    #[serde(default)]
+    pub from_autoplay: bool,
+}
+
+impl ConnectTrack {
+    pub fn from_track(track: &Track) -> Self {
+        Self {
+            video_id: track.id.clone(),
+            title: track.title.clone(),
+            artist: track.artist_line(),
+            album_name: track.album.as_ref().map(|a| a.name.clone()),
+            thumbnail_url: crate::model::pick(&track.thumbs, 400).map(str::to_owned),
+            duration_ms: track.duration.map(|d| d as i64 * 1000),
+            is_video: track.has_video(),
+            from_autoplay: false,
+        }
+    }
+
+    pub fn into_track(self) -> Track {
+        let artists = self
+            .artist
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|name| Link { name: name.to_owned(), id: None })
+            .collect();
+        let thumbs = self
+            .thumbnail_url
+            .filter(|u| !u.trim().is_empty())
+            .map(|url| vec![Thumb { url, width: 544, height: 544 }])
+            .unwrap_or_default();
+        Track {
+            id: self.video_id,
+            title: self.title,
+            artists,
+            album: self.album_name.filter(|a| !a.trim().is_empty()).map(|name| Link { name, id: None }),
+            duration: self.duration_ms.filter(|&ms| ms > 0).map(|ms| (ms / 1000) as u32),
+            thumbs,
+            video: self.is_video,
+            music_video: self.is_video,
+            ..Track::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectHostInfo {
+    pub protocol_version: i32,
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub app_version: String,
+    pub port: u16,
+    pub paired_clients_count: usize,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectPairRequest {
+    #[serde(default)]
+    pin: String,
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    client_name: String,
+    #[serde(default = "default_android")]
+    platform: String,
+}
+
+fn default_android() -> String {
+    "android".to_owned()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectPairResponse {
+    pub token: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub protocol_version: i32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectApiError {
+    pub error: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectPlaybackState {
+    pub seq: i64,
+    pub queue_seq: i64,
+    pub queue_index: i32,
+    pub track: Option<ConnectTrack>,
+    pub is_playing: bool,
+    pub is_loading: bool,
+    pub buffering: bool,
+    pub position_ms: i64,
+    pub anchor_ms: i64,
+    pub duration_ms: i64,
+    pub volume: f32,
+    pub repeat_mode: String,
+    pub shuffle: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectQueueState {
+    pub seq: i64,
+    pub index: i32,
+    pub items: Vec<ConnectTrack>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectServerFrame {
+    #[serde(rename = "type")]
+    pub frame_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    pub server_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<ConnectPlaybackState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<ConnectQueueState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectClientFrame {
+    #[serde(rename = "type")]
+    frame_type: String,
+    #[serde(default)]
+    client_ms: Option<i64>,
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    position_ms: Option<i64>,
+    #[serde(default)]
+    volume: Option<f32>,
+    #[serde(default)]
+    repeat_mode: Option<String>,
+    #[serde(default)]
+    shuffle: Option<bool>,
+    #[serde(default)]
+    tracks: Option<Vec<ConnectTrack>>,
+    #[serde(default)]
+    index: Option<i32>,
+    #[serde(default)]
+    video_id: Option<String>,
+    #[serde(default)]
+    play: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedClient {
+    pub client_id: String,
+    pub client_name: String,
+    pub platform: String,
+    pub token: String,
+    pub paired_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectedClient {
+    pub session_id: u64,
+    pub client_id: String,
+    pub client_name: String,
+    pub platform: String,
+    pub remote_address: String,
+    pub connected_at_ms: i64,
+}
+
+/// Commands emitted by a paired phone to be executed on the UI/playback thread.
+#[derive(Clone, Debug)]
+pub enum ConnectCommand {
+    Play,
+    Pause,
+    TogglePlayPause,
+    Stop,
+    Seek(i64),
+    Next,
+    Previous,
+    SetVolume(f32),
+    SetRepeat(String),
+    SetShuffle(bool),
+    LoadQueue {
+        tracks: Vec<ConnectTrack>,
+        index: usize,
+        position_ms: i64,
+        play: bool,
+        repeat_mode: Option<String>,
+    },
+    UpdateUpcoming(Vec<ConnectTrack>),
+    JumpTo {
+        video_id: String,
+        index: Option<usize>,
+        position_ms: i64,
+        play: bool,
+    },
+}
+
+/// Persistent configuration stored in `<data_dir>/connect.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub device_id: String,
+    pub device_name: String,
+    pub pin: String,
+    #[serde(default)]
+    pub paired_clients: Vec<PairedClient>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl ConnectConfig {
+    pub fn load(data_dir: &Path) -> Self {
+        let path = data_dir.join(CONFIG_FILE);
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(mut cfg) = serde_json::from_str::<Self>(&raw)
+        {
+            if cfg.device_id.trim().is_empty() {
+                cfg.device_id = uuid::Uuid::new_v4().to_string();
+            }
+            if cfg.device_name.trim().is_empty() {
+                cfg.device_name = default_device_name();
+            }
+            if !is_valid_pin(&cfg.pin) {
+                cfg.pin = generate_pin();
+            }
+            return cfg;
+        }
+        let cfg = Self {
+            enabled: true,
+            device_id: uuid::Uuid::new_v4().to_string(),
+            device_name: default_device_name(),
+            pin: generate_pin(),
+            paired_clients: Vec::new(),
+        };
+        cfg.save(data_dir);
+        cfg
+    }
+
+    pub fn save(&self, data_dir: &Path) {
+        let path = data_dir.join(CONFIG_FILE);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, &json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path).or_else(|_| std::fs::write(&path, &json));
+            }
+        }
+    }
+}
+
+/// Snapshot of host status read by the egui Settings/Output UI.
+#[derive(Clone, Debug, Default)]
+pub struct ConnectSnapshot {
+    pub enabled: bool,
+    pub running: bool,
+    pub mdns_active: bool,
+    pub port: u16,
+    pub device_id: String,
+    pub device_name: String,
+    pub pin: String,
+    pub addresses: Vec<String>,
+    pub paired_clients: Vec<PairedClient>,
+    pub connected_clients: Vec<ConnectedClient>,
+    pub last_error: Option<String>,
+}
+
+impl ConnectSnapshot {
+    pub fn primary_address(&self) -> Option<&str> {
+        self.addresses.first().map(String::as_str)
+    }
+
+    pub fn pairing_link(&self) -> Option<String> {
+        let host = self.primary_address()?;
+        Some(build_pairing_link(host, self.port, &self.pin, &self.device_id, &self.device_name))
+    }
+}
+
+pub fn is_valid_pin(pin: &str) -> bool {
+    (4..=6).contains(&pin.len()) && pin.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub fn normalize_custom_pin(raw: &str) -> Option<String> {
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+    is_valid_pin(&digits).then_some(digits)
+}
+
+pub fn generate_pin() -> String {
+    let mut buf = [0u8; 4];
+    let _ = getrandom::fill(&mut buf);
+    let n = u32::from_le_bytes(buf) % 1_000_000;
+    format!("{n:06}")
+}
+
+fn generate_token() -> String {
+    let mut buf = [0u8; 32];
+    let _ = getrandom::fill(&mut buf);
+    let mut out = String::with_capacity(64);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+pub fn default_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "BitChord PC".to_owned())
+}
+
+pub fn now_unix_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+pub fn build_pairing_link(host: &str, port: u16, pin: &str, device_id: &str, device_name: &str) -> String {
+    let mut out = format!("{LINK_SCHEME}://pair?host={}&port={port}", percent_encode(host));
+    if !pin.is_empty() {
+        out.push_str("&pin=");
+        out.push_str(&percent_encode(pin));
+    }
+    if !device_id.is_empty() {
+        out.push_str("&id=");
+        out.push_str(&percent_encode(device_id));
+    }
+    if !device_name.is_empty() {
+        out.push_str("&name=");
+        out.push_str(&percent_encode(device_name));
+    }
+    out
+}
+
+fn percent_encode(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Discovers usable local IPv4 addresses without transmitting packets (UDP route probe).
+/// Prioritizes local LAN (Wi-Fi/Ethernet) first, followed by Tailscale (100.64.0.0/10) if active.
+pub fn discover_local_ipv4s() -> Vec<String> {
+    let mut out = Vec::new();
+    let probes = ["8.8.8.8:80", "1.1.1.1:80", "192.168.1.1:80", "10.0.0.1:80", "100.100.100.100:53"];
+    for target in probes {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(target).is_ok()
+            && let Ok(SocketAddr::V4(v4)) = sock.local_addr()
+        {
+            let ip = *v4.ip();
+            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                let s = ip.to_string();
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    out.sort_by_key(|ip| {
+        let parsed = ip.parse::<Ipv4Addr>().ok();
+        match parsed {
+            Some(v) if v.is_private() => 0u8,
+            Some(v) if v.octets()[0] == 100 && (64..=127).contains(&v.octets()[1]) => 1u8,
+            _ => 2u8,
+        }
+    });
+    out
+}
+
+#[derive(Clone)]
+enum ServerSignal {
+    Broadcast(String),
+    DisconnectClient(String),
+}
+
+struct SharedHost {
+    data_dir: PathBuf,
+    config: Mutex<ConnectConfig>,
+    running: Mutex<bool>,
+    mdns_active: Mutex<bool>,
+    bound_port: Mutex<u16>,
+    addresses: Mutex<Vec<String>>,
+    last_error: Mutex<Option<String>>,
+    connected: Mutex<Vec<ConnectedClient>>,
+    failures: Mutex<HashMap<IpAddr, Vec<Instant>>>,
+    latest_state: Mutex<ConnectPlaybackState>,
+    latest_queue: Mutex<ConnectQueueState>,
+    state_seq: AtomicU64,
+    queue_seq: AtomicU64,
+    next_session: AtomicU64,
+    cmd_tx: Sender<ConnectCommand>,
+    signal_tx: broadcast::Sender<ServerSignal>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl SharedHost {
+    fn snapshot(&self) -> ConnectSnapshot {
+        let cfg = self.config.lock().unwrap().clone();
+        ConnectSnapshot {
+            enabled: cfg.enabled,
+            running: *self.running.lock().unwrap(),
+            mdns_active: *self.mdns_active.lock().unwrap(),
+            port: *self.bound_port.lock().unwrap(),
+            device_id: cfg.device_id,
+            device_name: cfg.device_name,
+            pin: cfg.pin,
+            addresses: self.addresses.lock().unwrap().clone(),
+            paired_clients: cfg.paired_clients,
+            connected_clients: self.connected.lock().unwrap().clone(),
+            last_error: self.last_error.lock().unwrap().clone(),
+        }
+    }
+
+    fn host_info(&self) -> ConnectHostInfo {
+        let cfg = self.config.lock().unwrap();
+        ConnectHostInfo {
+            protocol_version: PROTOCOL_VERSION,
+            device_id: cfg.device_id.clone(),
+            device_name: cfg.device_name.clone(),
+            platform: "pc".to_owned(),
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            port: *self.bound_port.lock().unwrap(),
+            paired_clients_count: cfg.paired_clients.len(),
+        }
+    }
+
+    fn is_rate_limited(&self, ip: IpAddr) -> bool {
+        let mut map = self.failures.lock().unwrap();
+        let now = Instant::now();
+        let list = map.entry(ip).or_default();
+        list.retain(|&t| now.saturating_duration_since(t) < PAIR_WINDOW);
+        list.len() >= MAX_PAIR_FAILURES
+    }
+
+    fn record_failure(&self, ip: IpAddr) {
+        let mut map = self.failures.lock().unwrap();
+        map.entry(ip).or_default().push(Instant::now());
+    }
+
+    fn clear_failures(&self, ip: IpAddr) {
+        self.failures.lock().unwrap().remove(&ip);
+    }
+
+    fn pair_client(&self, ip: IpAddr, req: ConnectPairRequest) -> Result<ConnectPairResponse, (u16, ConnectApiError)> {
+        if self.is_rate_limited(ip) {
+            return Err((
+                429,
+                ConnectApiError {
+                    error: "rate_limited".to_owned(),
+                    message: "Too many failed PIN attempts. Wait a minute and try again.".to_owned(),
+                },
+            ));
+        }
+        let client_id = req.client_id.trim().to_owned();
+        if client_id.is_empty() {
+            return Err((
+                400,
+                ConnectApiError {
+                    error: "invalid_request".to_owned(),
+                    message: "Missing clientId.".to_owned(),
+                },
+            ));
+        }
+        let submitted_pin: String = req.pin.chars().filter(char::is_ascii_digit).collect();
+        let mut cfg = self.config.lock().unwrap();
+        if !constant_time_eq(&submitted_pin, &cfg.pin) {
+            drop(cfg);
+            self.record_failure(ip);
+            return Err((
+                401,
+                ConnectApiError {
+                    error: "invalid_pin".to_owned(),
+                    message: "Incorrect pairing PIN.".to_owned(),
+                },
+            ));
+        }
+        self.clear_failures(ip);
+        let token = generate_token();
+        let client_name = {
+            let trimmed = req.client_name.trim();
+            if trimmed.is_empty() { "Android Phone".to_owned() } else { trimmed.chars().take(64).collect() }
+        };
+        let platform = {
+            let trimmed = req.platform.trim();
+            if trimmed.is_empty() { "android".to_owned() } else { trimmed.to_owned() }
+        };
+        let client = PairedClient {
+            client_id: client_id.clone(),
+            client_name,
+            platform,
+            token: token.clone(),
+            paired_at_ms: now_unix_ms(),
+        };
+        cfg.paired_clients.retain(|c| c.client_id != client_id);
+        cfg.paired_clients.push(client);
+        cfg.save(&self.data_dir);
+        let resp = ConnectPairResponse {
+            token,
+            device_id: cfg.device_id.clone(),
+            device_name: cfg.device_name.clone(),
+            protocol_version: PROTOCOL_VERSION,
+        };
+        drop(cfg);
+        (self.wake)();
+        Ok(resp)
+    }
+
+    fn verify_token(&self, token: &str) -> Option<PairedClient> {
+        if token.is_empty() {
+            return None;
+        }
+        let cfg = self.config.lock().unwrap();
+        cfg.paired_clients.iter().find(|c| constant_time_eq(&c.token, token)).cloned()
+    }
+
+    fn welcome_frame(&self) -> String {
+        let cfg = self.config.lock().unwrap();
+        let frame = ConnectServerFrame {
+            frame_type: FRAME_WELCOME.to_owned(),
+            device_id: Some(cfg.device_id.clone()),
+            device_name: Some(cfg.device_name.clone()),
+            server_ms: now_unix_ms(),
+            client_ms: None,
+            state: Some(self.latest_state.lock().unwrap().clone()),
+            queue: Some(self.latest_queue.lock().unwrap().clone()),
+            error: None,
+            message: None,
+        };
+        serde_json::to_string(&frame).unwrap_or_default()
+    }
+
+    fn state_frame(&self) -> String {
+        let frame = ConnectServerFrame {
+            frame_type: FRAME_STATE.to_owned(),
+            device_id: None,
+            device_name: None,
+            server_ms: now_unix_ms(),
+            client_ms: None,
+            state: Some(self.latest_state.lock().unwrap().clone()),
+            queue: None,
+            error: None,
+            message: None,
+        };
+        serde_json::to_string(&frame).unwrap_or_default()
+    }
+
+    fn queue_frame(&self) -> String {
+        let frame = ConnectServerFrame {
+            frame_type: FRAME_QUEUE.to_owned(),
+            device_id: None,
+            device_name: None,
+            server_ms: now_unix_ms(),
+            client_ms: None,
+            state: None,
+            queue: Some(self.latest_queue.lock().unwrap().clone()),
+            error: None,
+            message: None,
+        };
+        serde_json::to_string(&frame).unwrap_or_default()
+    }
+}
+
+/// Owns the running LAN Connect server, mDNS advertiser, and command channel.
+pub struct ConnectHost {
+    shared: Arc<SharedHost>,
+    cmd_rx: Receiver<ConnectCommand>,
+    shutdown_tx: Option<watch::Sender<bool>>,
+    server_task: Option<JoinHandle<()>>,
+    mdns: Option<mdns_sd::ServiceDaemon>,
+    mdns_fullname: Option<String>,
+    last_published_state: Option<PublishedFingerprint>,
+    last_published_queue: Option<Vec<String>>,
+    last_published_queue_index: i32,
+    last_heartbeat: Instant,
+}
+
+#[derive(Clone, PartialEq)]
+struct PublishedFingerprint {
+    track_id: Option<String>,
+    queue_index: i32,
+    is_playing: bool,
+    buffering: bool,
+    duration_ms: i64,
+    volume_pct: i32,
+    repeat_mode: String,
+    shuffle: bool,
+    position_ms: i64,
+    sampled_at: Instant,
+}
+
+impl ConnectHost {
+    pub fn new(data_dir: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let config = ConnectConfig::load(&data_dir);
+        let (cmd_tx, cmd_rx) = unbounded();
+        let (signal_tx, _) = broadcast::channel(64);
+        let shared = Arc::new(SharedHost {
+            data_dir,
+            config: Mutex::new(config),
+            running: Mutex::new(false),
+            mdns_active: Mutex::new(false),
+            bound_port: Mutex::new(DEFAULT_PORT),
+            addresses: Mutex::new(discover_local_ipv4s()),
+            last_error: Mutex::new(None),
+            connected: Mutex::new(Vec::new()),
+            failures: Mutex::new(HashMap::new()),
+            latest_state: Mutex::new(ConnectPlaybackState {
+                queue_index: -1,
+                volume: 1.0,
+                repeat_mode: REPEAT_OFF.to_owned(),
+                ..ConnectPlaybackState::default()
+            }),
+            latest_queue: Mutex::new(ConnectQueueState {
+                seq: 0,
+                index: -1,
+                items: Vec::new(),
+            }),
+            state_seq: AtomicU64::new(0),
+            queue_seq: AtomicU64::new(0),
+            next_session: AtomicU64::new(1),
+            cmd_tx,
+            signal_tx,
+            wake,
+        });
+        Self {
+            shared,
+            cmd_rx,
+            shutdown_tx: None,
+            server_task: None,
+            mdns: None,
+            mdns_fullname: None,
+            last_published_state: None,
+            last_published_queue: None,
+            last_published_queue_index: -1,
+            last_heartbeat: Instant::now(),
+        }
+    }
+
+    pub fn snapshot(&self) -> ConnectSnapshot {
+        self.shared.snapshot()
+    }
+
+    pub fn commands(&self) -> &Receiver<ConnectCommand> {
+        &self.cmd_rx
+    }
+
+    pub fn start(&mut self, backend: &crate::backend::Backend) {
+        if self.server_task.is_some() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        self.shutdown_tx = Some(shutdown_tx);
+        *shared.last_error.lock().unwrap() = None;
+        *shared.addresses.lock().unwrap() = discover_local_ipv4s();
+
+        // Bind synchronously via std TcpListener so we immediately know the port for mDNS.
+        let std_listener = std::net::TcpListener::bind(("0.0.0.0", DEFAULT_PORT))
+            .or_else(|_| std::net::TcpListener::bind(("0.0.0.0", 0)));
+        let std_listener = match std_listener {
+            Ok(l) => {
+                if let Err(e) = l.set_nonblocking(true) {
+                    *shared.last_error.lock().unwrap() = Some(format!("Socket error: {e}"));
+                    return;
+                }
+                l
+            }
+            Err(e) => {
+                *shared.last_error.lock().unwrap() = Some(format!("Failed to bind port {DEFAULT_PORT}: {e}"));
+                return;
+            }
+        };
+        let port = std_listener.local_addr().map_or(DEFAULT_PORT, |a| a.port());
+        *shared.bound_port.lock().unwrap() = port;
+        *shared.running.lock().unwrap() = true;
+
+        self.start_mdns(port);
+
+        let task = backend.spawn_handle(async move {
+            run_server(std_listener, shared, shutdown_rx).await;
+        });
+        self.server_task = Some(task);
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(task) = self.server_task.take() {
+            task.abort();
+        }
+        self.stop_mdns();
+        *self.shared.running.lock().unwrap() = false;
+        self.shared.connected.lock().unwrap().clear();
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool, backend: &crate::backend::Backend) {
+        {
+            let mut cfg = self.shared.config.lock().unwrap();
+            cfg.enabled = enabled;
+            cfg.save(&self.shared.data_dir);
+        }
+        if enabled {
+            self.start(backend);
+        } else {
+            self.stop();
+        }
+    }
+
+    pub fn set_device_name(&mut self, name: &str) {
+        let trimmed = name.trim();
+        let next = if trimmed.is_empty() { default_device_name() } else { trimmed.chars().take(64).collect() };
+        let changed = {
+            let mut cfg = self.shared.config.lock().unwrap();
+            if cfg.device_name == next {
+                false
+            } else {
+                cfg.device_name = next;
+                cfg.save(&self.shared.data_dir);
+                true
+            }
+        };
+        if changed && *self.shared.running.lock().unwrap() {
+            let port = *self.shared.bound_port.lock().unwrap();
+            self.stop_mdns();
+            self.start_mdns(port);
+        }
+    }
+
+    pub fn set_custom_pin(&self, raw: &str) -> Result<String, String> {
+        let Some(pin) = normalize_custom_pin(raw) else {
+            return Err("PIN must be 4 to 6 digits (0-9).".to_owned());
+        };
+        let mut cfg = self.shared.config.lock().unwrap();
+        cfg.pin = pin.clone();
+        cfg.save(&self.shared.data_dir);
+        Ok(pin)
+    }
+
+    pub fn regenerate_pin(&self) -> String {
+        let pin = generate_pin();
+        let mut cfg = self.shared.config.lock().unwrap();
+        cfg.pin = pin.clone();
+        cfg.save(&self.shared.data_dir);
+        pin
+    }
+
+    pub fn refresh_addresses(&self) {
+        *self.shared.addresses.lock().unwrap() = discover_local_ipv4s();
+    }
+
+    pub fn revoke_client(&self, client_id: &str) {
+        {
+            let mut cfg = self.shared.config.lock().unwrap();
+            cfg.paired_clients.retain(|c| c.client_id != client_id);
+            cfg.save(&self.shared.data_dir);
+        }
+        let _ = self.shared.signal_tx.send(ServerSignal::DisconnectClient(client_id.to_owned()));
+        self.shared.connected.lock().unwrap().retain(|c| c.client_id != client_id);
+    }
+
+    /// Publishes current local playback & queue state to any connected phones when changed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_playback(
+        &mut self,
+        tracks: &[Track],
+        queue_index: Option<usize>,
+        shown_track: Option<&Track>,
+        is_playing: bool,
+        buffering: bool,
+        position_ms: i64,
+        duration_ms: i64,
+        volume: f32,
+        repeat_mode: &str,
+        shuffle: bool,
+    ) {
+        let clamped_index = queue_index.map_or(-1, |i| i as i32);
+        let limited_tracks: Vec<&Track> = if tracks.len() <= MAX_QUEUE_ITEMS {
+            tracks.iter().collect()
+        } else {
+            let cur = queue_index.unwrap_or(0);
+            let start = cur.saturating_sub(15);
+            tracks.iter().skip(start).take(MAX_QUEUE_ITEMS).collect()
+        };
+        let adjusted_index = if tracks.len() <= MAX_QUEUE_ITEMS {
+            clamped_index
+        } else {
+            queue_index.map_or(-1, |cur| {
+                let start = cur.saturating_sub(15);
+                (cur - start) as i32
+            })
+        };
+
+        let queue_ids: Vec<String> = limited_tracks.iter().map(|t| t.id.clone()).collect();
+        let queue_changed = self.last_published_queue.as_ref() != Some(&queue_ids)
+            || self.last_published_queue_index != adjusted_index;
+
+        if queue_changed {
+            let q_seq = self.shared.queue_seq.fetch_add(1, Ordering::Relaxed) as i64 + 1;
+            let items = limited_tracks.into_iter().map(ConnectTrack::from_track).collect();
+            *self.shared.latest_queue.lock().unwrap() = ConnectQueueState {
+                seq: q_seq,
+                index: adjusted_index,
+                items,
+            };
+            self.last_published_queue = Some(queue_ids);
+            self.last_published_queue_index = adjusted_index;
+            if !self.shared.connected.lock().unwrap().is_empty() {
+                let _ = self.shared.signal_tx.send(ServerSignal::Broadcast(self.shared.queue_frame()));
+            }
+        }
+
+        let current_track_id = shown_track.map(|t| t.id.clone());
+        let vol = volume.clamp(0.0, 1.0);
+        let vol_pct = (vol * 100.0).round() as i32;
+        let now = Instant::now();
+        let pos_ms = position_ms.max(0);
+        let dur_ms = duration_ms.max(0);
+
+        let state_changed = match &self.last_published_state {
+            None => true,
+            Some(prev) => {
+                let structural = prev.track_id != current_track_id
+                    || prev.queue_index != adjusted_index
+                    || prev.is_playing != is_playing
+                    || prev.buffering != buffering
+                    || (prev.duration_ms - dur_ms).abs() > 1500
+                    || prev.volume_pct != vol_pct
+                    || prev.repeat_mode != repeat_mode
+                    || prev.shuffle != shuffle;
+                if structural {
+                    true
+                } else if is_playing && !buffering {
+                    let expected = prev.position_ms + prev.sampled_at.elapsed().as_millis() as i64;
+                    let drifted = (pos_ms - expected).abs() > 900;
+                    let heartbeat = self.last_heartbeat.elapsed() >= Duration::from_secs(10);
+                    drifted || heartbeat
+                } else {
+                    (pos_ms - prev.position_ms).abs() > 400
+                }
+            }
+        };
+
+        if state_changed || queue_changed {
+            let s_seq = self.shared.state_seq.fetch_add(1, Ordering::Relaxed) as i64 + 1;
+            let q_seq = self.shared.queue_seq.load(Ordering::Relaxed) as i64;
+            let state = ConnectPlaybackState {
+                seq: s_seq,
+                queue_seq: q_seq,
+                queue_index: adjusted_index,
+                track: shown_track.map(ConnectTrack::from_track),
+                is_playing,
+                is_loading: buffering,
+                buffering,
+                position_ms: pos_ms,
+                anchor_ms: now_unix_ms(),
+                duration_ms: dur_ms,
+                volume: vol,
+                repeat_mode: repeat_mode.to_owned(),
+                shuffle,
+            };
+            *self.shared.latest_state.lock().unwrap() = state;
+            self.last_published_state = Some(PublishedFingerprint {
+                track_id: current_track_id,
+                queue_index: adjusted_index,
+                is_playing,
+                buffering,
+                duration_ms: dur_ms,
+                volume_pct: vol_pct,
+                repeat_mode: repeat_mode.to_owned(),
+                shuffle,
+                position_ms: pos_ms,
+                sampled_at: now,
+            });
+            self.last_heartbeat = now;
+            if !self.shared.connected.lock().unwrap().is_empty() {
+                let _ = self.shared.signal_tx.send(ServerSignal::Broadcast(self.shared.state_frame()));
+            }
+        }
+    }
+
+    fn start_mdns(&mut self, port: u16) {
+        let cfg = self.shared.config.lock().unwrap().clone();
+        let short_id: String = cfg.device_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(6).collect();
+        let instance_name = format!("{} ({short_id})", cfg.device_name);
+        let host_label: String = cfg
+            .device_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(32)
+            .collect();
+        let host_name = format!(
+            "{}.local.",
+            if host_label.is_empty() { "bitchord-pc".to_owned() } else { host_label }
+        );
+        let mut props = HashMap::new();
+        props.insert("id".to_owned(), cfg.device_id);
+        props.insert("name".to_owned(), cfg.device_name);
+        props.insert("v".to_owned(), PROTOCOL_VERSION.to_string());
+        props.insert("platform".to_owned(), "pc".to_owned());
+        props.insert("app".to_owned(), env!("CARGO_PKG_VERSION").to_owned());
+
+        let result = mdns_sd::ServiceDaemon::new().and_then(|daemon| {
+            let service = mdns_sd::ServiceInfo::new(
+                MDNS_SERVICE_TYPE,
+                &instance_name,
+                &host_name,
+                "",
+                port,
+                Some(props),
+            )?
+            .enable_addr_auto();
+            let fullname = service.get_fullname().to_owned();
+            daemon.register(service)?;
+            Ok((daemon, fullname))
+        });
+
+        match result {
+            Ok((daemon, fullname)) => {
+                self.mdns = Some(daemon);
+                self.mdns_fullname = Some(fullname);
+                *self.shared.mdns_active.lock().unwrap() = true;
+                log::info!("connect: mDNS registered on port {port}");
+            }
+            Err(e) => {
+                *self.shared.mdns_active.lock().unwrap() = false;
+                log::warn!("connect: mDNS advertisement unavailable: {e}");
+            }
+        }
+    }
+
+    fn stop_mdns(&mut self) {
+        if let (Some(daemon), Some(fullname)) = (self.mdns.take(), self.mdns_fullname.take()) {
+            let _ = daemon.unregister(&fullname);
+            let _ = daemon.shutdown();
+        }
+        *self.shared.mdns_active.lock().unwrap() = false;
+    }
+}
+
+impl Drop for ConnectHost {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+async fn run_server(std_listener: std::net::TcpListener, shared: Arc<SharedHost>, mut shutdown: watch::Receiver<bool>) {
+    let listener = match TcpListener::from_std(std_listener) {
+        Ok(l) => l,
+        Err(e) => {
+            *shared.last_error.lock().unwrap() = Some(format!("Async listener error: {e}"));
+            *shared.running.lock().unwrap() = false;
+            return;
+        }
+    };
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, peer)) => {
+                        let shared_conn = Arc::clone(&shared);
+                        tokio::spawn(async move {
+                            handle_connection(stream, peer, shared_conn).await;
+                        });
+                    }
+                    Err(e) => {
+                        log::warn!("connect: accept error: {e}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        }
+    }
+    *shared.running.lock().unwrap() = false;
+}
+
+async fn handle_connection(mut stream: TcpStream, peer: SocketAddr, shared: Arc<SharedHost>) {
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            let _ = write_http_json(&mut stream, 431, &ConnectApiError {
+                error: "headers_too_large".to_owned(),
+                message: "Request headers too large.".to_owned(),
+            }).await;
+            return;
+        }
+        match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp)).await {
+            Ok(Ok(0)) | Err(_) => return,
+            Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+            Ok(Err(_)) => return,
+        }
+    };
+
+    let header_text = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = header_text.split("\r\n");
+    let Some(req_line) = lines.next() else { return };
+    let mut parts = req_line.split_whitespace();
+    let (Some(method), Some(raw_target)) = (parts.next(), parts.next()) else { return };
+
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+
+    let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+
+    match (method, path) {
+        ("GET", "/connect/info") => {
+            let info = shared.host_info();
+            let _ = write_http_json(&mut stream, 200, &info).await;
+        }
+        ("POST", "/connect/pair") => {
+            let content_len: usize = headers
+                .get("content-length")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            if content_len > MAX_HTTP_BODY_BYTES {
+                let _ = write_http_json(&mut stream, 413, &ConnectApiError {
+                    error: "payload_too_large".to_owned(),
+                    message: "Pairing body too large.".to_owned(),
+                }).await;
+                return;
+            }
+            while buf.len() - header_end < content_len {
+                match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut tmp)).await {
+                    Ok(Ok(0)) | Err(_) => return,
+                    Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+                    Ok(Err(_)) => return,
+                }
+            }
+            let body = &buf[header_end..header_end + content_len];
+            let req = match serde_json::from_slice::<ConnectPairRequest>(body) {
+                Ok(r) => r,
+                Err(_) => {
+                    let _ = write_http_json(&mut stream, 400, &ConnectApiError {
+                        error: "invalid_json".to_owned(),
+                        message: "Malformed pairing request.".to_owned(),
+                    }).await;
+                    return;
+                }
+            };
+            match shared.pair_client(peer.ip(), req) {
+                Ok(resp) => {
+                    let _ = write_http_json(&mut stream, 200, &resp).await;
+                }
+                Err((status, err)) => {
+                    let _ = write_http_json(&mut stream, status, &err).await;
+                }
+            }
+        }
+        ("GET", "/connect/ws") => {
+            let token = query_param(query, "token").or_else(|| {
+                headers
+                    .get("authorization")
+                    .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+                    .map(|s| s.trim().to_owned())
+            });
+            let Some(paired) = token.as_deref().and_then(|t| shared.verify_token(t)) else {
+                let _ = write_http_json(&mut stream, 401, &ConnectApiError {
+                    error: "unauthorized".to_owned(),
+                    message: "Pairing token is invalid or revoked.".to_owned(),
+                }).await;
+                return;
+            };
+            let prefixed = PrefixedStream { prefix: Cursor::new(buf), inner: stream };
+            let ws = match tokio_tungstenite::accept_async(prefixed).await {
+                Ok(ws) => ws,
+                Err(e) => {
+                    log::debug!("connect: websocket upgrade failed from {peer}: {e}");
+                    return;
+                }
+            };
+            handle_ws_session(ws, peer, paired, shared).await;
+        }
+        _ => {
+            let _ = write_http_json(&mut stream, 404, &ConnectApiError {
+                error: "not_found".to_owned(),
+                message: "Unknown endpoint.".to_owned(),
+            }).await;
+        }
+    }
+}
+
+async fn handle_ws_session(
+    ws: tokio_tungstenite::WebSocketStream<PrefixedStream>,
+    peer: SocketAddr,
+    paired: PairedClient,
+    shared: Arc<SharedHost>,
+) {
+    let session_id = shared.next_session.fetch_add(1, Ordering::Relaxed);
+    let client_id = paired.client_id.clone();
+    {
+        let mut list = shared.connected.lock().unwrap();
+        list.push(ConnectedClient {
+            session_id,
+            client_id: paired.client_id.clone(),
+            client_name: paired.client_name.clone(),
+            platform: paired.platform.clone(),
+            remote_address: peer.ip().to_string(),
+            connected_at_ms: now_unix_ms(),
+        });
+    }
+    (shared.wake)();
+
+    let (mut sink, mut stream) = ws.split();
+    let mut signal_rx = shared.signal_tx.subscribe();
+
+    if sink.send(Message::Text(shared.welcome_frame().into())).await.is_err() {
+        cleanup_session(&shared, session_id);
+        return;
+    }
+
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
+    ping_interval.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = ping_interval.tick() => {
+                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+            sig = signal_rx.recv() => {
+                match sig {
+                    Ok(ServerSignal::Broadcast(text)) => {
+                        if sink.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(ServerSignal::DisconnectClient(revoked_id)) if revoked_id == client_id => {
+                        let _ = sink.send(Message::Close(None)).await;
+                        break;
+                    }
+                    Ok(ServerSignal::DisconnectClient(_)) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if sink.send(Message::Text(shared.state_frame().into())).await.is_err() {
+                            break;
+                        }
+                        if sink.send(Message::Text(shared.queue_frame().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = stream.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(frame) = serde_json::from_str::<ConnectClientFrame>(&text) {
+                            match frame.frame_type.as_str() {
+                                FRAME_PING => {
+                                    let pong = ConnectServerFrame {
+                                        frame_type: FRAME_PONG.to_owned(),
+                                        device_id: None,
+                                        device_name: None,
+                                        server_ms: now_unix_ms(),
+                                        client_ms: frame.client_ms,
+                                        state: None,
+                                        queue: None,
+                                        error: None,
+                                        message: None,
+                                    };
+                                    if let Ok(encoded) = serde_json::to_string(&pong)
+                                        && sink.send(Message::Text(encoded.into())).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                FRAME_SYNC => {
+                                    if sink.send(Message::Text(shared.state_frame().into())).await.is_err() {
+                                        break;
+                                    }
+                                    if sink.send(Message::Text(shared.queue_frame().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                FRAME_CONTROL => {
+                                    if let Some(cmd) = parse_control_frame(frame) {
+                                        let _ = shared.cmd_tx.send(cmd);
+                                        (shared.wake)();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if sink.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => break,
+                }
+            }
+        }
+    }
+
+    cleanup_session(&shared, session_id);
+}
+
+fn cleanup_session(shared: &SharedHost, session_id: u64) {
+    shared.connected.lock().unwrap().retain(|c| c.session_id != session_id);
+    (shared.wake)();
+}
+
+fn parse_control_frame(frame: ConnectClientFrame) -> Option<ConnectCommand> {
+    match frame.action.as_deref()? {
+        ACTION_PLAY => Some(ConnectCommand::Play),
+        ACTION_PAUSE => Some(ConnectCommand::Pause),
+        ACTION_TOGGLE_PLAY_PAUSE => Some(ConnectCommand::TogglePlayPause),
+        ACTION_STOP => Some(ConnectCommand::Stop),
+        ACTION_SEEK => Some(ConnectCommand::Seek(frame.position_ms.unwrap_or(0).max(0))),
+        ACTION_NEXT => Some(ConnectCommand::Next),
+        ACTION_PREVIOUS => Some(ConnectCommand::Previous),
+        ACTION_SET_VOLUME => frame.volume.map(|v| ConnectCommand::SetVolume(v.clamp(0.0, 1.0))),
+        ACTION_SET_REPEAT => frame.repeat_mode.map(ConnectCommand::SetRepeat),
+        ACTION_SET_SHUFFLE => frame.shuffle.map(ConnectCommand::SetShuffle),
+        ACTION_LOAD_QUEUE => {
+            let tracks = frame.tracks.unwrap_or_default();
+            if tracks.is_empty() {
+                return None;
+            }
+            let index = frame.index.unwrap_or(0).max(0) as usize;
+            Some(ConnectCommand::LoadQueue {
+                tracks,
+                index,
+                position_ms: frame.position_ms.unwrap_or(0).max(0),
+                play: frame.play.unwrap_or(true),
+                repeat_mode: frame.repeat_mode,
+            })
+        }
+        ACTION_UPDATE_UPCOMING => Some(ConnectCommand::UpdateUpcoming(frame.tracks.unwrap_or_default())),
+        ACTION_JUMP_TO => {
+            let video_id = frame.video_id.unwrap_or_default();
+            if video_id.is_empty() && frame.index.is_none() {
+                return None;
+            }
+            Some(ConnectCommand::JumpTo {
+                video_id,
+                index: frame.index.filter(|&i| i >= 0).map(|i| i as usize),
+                position_ms: frame.position_ms.unwrap_or(0).max(0),
+                play: frame.play.unwrap_or(true),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for part in query.split('&') {
+        if let Some((k, v)) = part.split_once('=')
+            && percent_decode(k) == key
+        {
+            return Some(percent_decode(v));
+        }
+    }
+    None
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+async fn write_http_json<T: Serialize>(stream: &mut TcpStream, status: u16, payload: &T) -> std::io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        _ => "Error",
+    };
+    let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(&body).await?;
+    stream.flush().await
+}
+
+/// Replays the already-read HTTP upgrade bytes before delegating to the underlying `TcpStream`.
+struct PrefixedStream {
+    prefix: Cursor<Vec<u8>>,
+    inner: TcpStream,
+}
+
+impl AsyncRead for PrefixedStream {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let pos = self.prefix.position() as usize;
+        let len = self.prefix.get_ref().len();
+        if pos < len {
+            let remaining = &self.prefix.get_ref()[pos..];
+            let to_copy = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..to_copy]);
+            self.prefix.set_position((pos + to_copy) as u64);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PrefixedStream {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_pin_validation_accepts_4_to_6_digits() {
+        assert_eq!(normalize_custom_pin("1234"), Some("1234".to_owned()));
+        assert_eq!(normalize_custom_pin(" 912 309 "), Some("912309".to_owned()));
+        assert_eq!(normalize_custom_pin("123"), None);
+        assert_eq!(normalize_custom_pin("1234567"), None);
+        assert_eq!(normalize_custom_pin("abcd"), None);
+    }
+
+    #[test]
+    fn pairing_link_matches_android_contract() {
+        let link = build_pairing_link("192.168.1.9", 17420, "912309", "abc-123", "My PC");
+        assert_eq!(link, "bitchord-connect://pair?host=192.168.1.9&port=17420&pin=912309&id=abc-123&name=My%20PC");
+    }
+
+    #[test]
+    fn track_roundtrip_preserves_fields() {
+        let track = Track {
+            id: "dQw4w9WgXcQ".to_owned(),
+            title: "Never Gonna Give You Up".to_owned(),
+            artists: vec![Link { name: "Rick Astley".to_owned(), id: None }],
+            album: Some(Link { name: "Whenever You Need Somebody".to_owned(), id: None }),
+            duration: Some(213),
+            thumbs: vec![Thumb { url: "https://example.com/art.jpg".to_owned(), width: 544, height: 544 }],
+            ..Track::default()
+        };
+        let wire = ConnectTrack::from_track(&track);
+        assert_eq!(wire.video_id, "dQw4w9WgXcQ");
+        assert_eq!(wire.duration_ms, Some(213_000));
+        let back = wire.into_track();
+        assert_eq!(back.id, "dQw4w9WgXcQ");
+        assert_eq!(back.title, "Never Gonna Give You Up");
+        assert_eq!(back.artist_line(), "Rick Astley");
+        assert_eq!(back.duration, Some(213));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_info_pair_and_ws_control_flow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = ConnectHost::new(tmp.path().to_path_buf(), Arc::new(|| {}));
+        host.set_custom_pin("246810").unwrap();
+
+        let std_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let port = std_listener.local_addr().unwrap().port();
+        *host.shared.bound_port.lock().unwrap() = port;
+
+        let (tx, rx) = watch::channel(false);
+        let shared = Arc::clone(&host.shared);
+        let server = tokio::spawn(async move {
+            run_server(std_listener, shared, rx).await;
+        });
+
+        let client = reqwest::Client::new();
+        let info: ConnectHostInfo = client
+            .get(format!("http://127.0.0.1:{port}/connect/info"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(info.protocol_version, 1);
+        assert_eq!(info.platform, "pc");
+
+        // Wrong PIN rejected with 401
+        let bad = client
+            .post(format!("http://127.0.0.1:{port}/connect/pair"))
+            .json(&serde_json::json!({
+                "pin": "000000",
+                "clientId": "phone-1",
+                "clientName": "Moto G45",
+                "platform": "android"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), 401);
+
+        // Correct PIN returns token
+        let pair: ConnectPairResponse = client
+            .post(format!("http://127.0.0.1:{port}/connect/pair"))
+            .json(&serde_json::json!({
+                "pin": "246810",
+                "clientId": "phone-1",
+                "clientName": "Moto G45",
+                "platform": "android"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!pair.token.is_empty());
+
+        // WebSocket connects with token, receives welcome, and forwards play control
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://127.0.0.1:{port}/connect/ws?token={}",
+            pair.token
+        ))
+        .await
+        .unwrap();
+        let welcome_msg = ws.next().await.unwrap().unwrap();
+        let welcome: ConnectServerFrame = serde_json::from_str(welcome_msg.to_text().unwrap()).unwrap();
+        assert_eq!(welcome.frame_type, FRAME_WELCOME);
+
+        ws.send(Message::Text(
+            serde_json::json!({ "type": "control", "action": "setVolume", "volume": 0.42 })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+        let cmd = host.commands().recv_timeout(Duration::from_secs(2)).unwrap();
+        match cmd {
+            ConnectCommand::SetVolume(v) => assert!((v - 0.42).abs() < 0.001),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let _ = tx.send(true);
+        server.abort();
+    }
+}

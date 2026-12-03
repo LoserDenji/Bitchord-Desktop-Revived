@@ -9,6 +9,7 @@ mod arrive;
 mod bar_swipe;
 mod collections;
 mod comments;
+mod connect;
 mod dev;
 mod dialogs;
 mod glass;
@@ -95,6 +96,8 @@ pub enum Page {
     Transfer,
     /// Listen together.
     Jam,
+    /// BitChord LAN Connect (remote control from Android).
+    Connect,
 }
 
 #[derive(Clone, Copy, PartialEq, Hash, Debug)]
@@ -988,6 +991,8 @@ pub struct App {
     wayland: bool,
     /// Listen together: the room we're in, if any.
     jam: jam::Session,
+    /// BitChord LAN Connect host & UI state.
+    connect: connect::ConnectUi,
     /// Listen together: the relay to use; empty for the app's own.
     jam_server: String,
     /// This device's ids on the relay. They are derived from the data directory the first
@@ -1243,6 +1248,7 @@ impl App {
         };
         let data_dir = backend.data_dir().to_owned();
         let listening_scope = backend.listening_scope();
+        let connect = connect::ConnectUi::new(&backend);
         let mut app = Self {
             backend,
             audio,
@@ -1573,6 +1579,7 @@ impl App {
             recognizing: Default::default(),
             wayland: false,
             jam: Default::default(),
+            connect,
             jam_server: String::new(),
             jam_user: String::new(),
             jam_device: String::new(),
@@ -1628,6 +1635,7 @@ impl App {
             Ok("settings") => app.go(Page::Settings),
             Ok("transfer") => app.go(Page::Transfer),
             Ok("jam") => app.go(Page::Jam),
+            Ok("connect") => app.go(Page::Connect),
             Ok(p) if p.starts_with("album:") => app.go(Page::Album(p[6..].to_owned())),
             Ok(p) if p.starts_with("mood:") => app.go(Page::Mood(p[5..].to_owned())),
             Ok(p) if p.starts_with("artist:") => app.go(Page::Artist(p[7..].to_owned())),
@@ -2284,6 +2292,7 @@ impl eframe::App for App {
             self.apply(a);
         }
         jam::tick(self, ctx);
+        connect::tick(self, ctx);
         self.seek_wheel_rest(ctx, now);
         jam::dev_script(self, ctx, now);
         // The Discord sign-in window landed: file the account, bring the gateway up.
@@ -2873,6 +2882,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.connect.host.stop();
         self.settle_now();
         if let (Some(bg), Some(gl)) = (&self.bg, gl) {
             bg.destroy(gl);

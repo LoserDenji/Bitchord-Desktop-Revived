@@ -185,6 +185,7 @@ fn entries(app: &App) -> Vec<Entry> {
     add(Group::Pages, Command::Go(Page::Library(LibTab::Playlists)), "Library", "", icon::LIBRARY);
     add(Group::Pages, Command::Go(Page::Downloads), "Downloads", "", icon::DOWNLOAD);
     add(Group::Pages, Command::Go(Page::Jam), "Listen together", "", icon::USERS);
+    add(Group::Pages, Command::Go(Page::Connect), "Connect (LAN Remote)", "", icon::LINK);
     add(Group::Pages, Command::Go(Page::Transfer), "Transfer from Spotify", "", icon::UPLOAD);
     add(Group::Pages, Command::Go(Page::Settings), "Settings", "", icon::SETTINGS);
     let song = app.current().is_some();
