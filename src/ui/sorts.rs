@@ -207,6 +207,13 @@ fn fold(s: &str) -> String {
     s.nfd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase).collect()
 }
 
+/// Whether every word of `query` is somewhere in `text`, case and accents aside. An empty
+/// query matches everything.
+pub(super) fn has_words(text: &str, query: &str) -> bool {
+    let text = fold(text);
+    fold(query).split_whitespace().all(|w| text.contains(w))
+}
+
 /// The rows a Shift-click picks: from `from` to `to` in the order on screen (`shown`, or
 /// the whole list when that's `None`). Just `to` when `from` isn't on show.
 pub fn run(shown: Option<&[usize]>, from: usize, to: usize) -> Vec<usize> {
@@ -219,8 +226,17 @@ pub fn run(shown: Option<&[usize]>, from: usize, to: usize) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{KEEP_SORTS, ListSorts, Sort, run, sort_rows};
+    use super::{KEEP_SORTS, ListSorts, Sort, has_words, run, sort_rows};
     use crate::model::{Link, Track};
+
+    /// The playlist picker's search: each word anywhere in the name, case and accents aside.
+    #[test]
+    fn a_playlist_is_found_by_any_of_its_words() {
+        assert!(has_words("Chill Évening Mix", ""));
+        assert!(has_words("Chill Évening Mix", "mix evening"));
+        assert!(has_words("Chill Évening Mix", "  CHILL  "));
+        assert!(!has_words("Chill Évening Mix", "chill morning"));
+    }
 
     fn link(name: &str) -> Link {
         Link { name: name.into(), id: None }
