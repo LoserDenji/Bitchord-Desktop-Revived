@@ -139,6 +139,10 @@ pub struct Picture {
     pub url: Option<String>,
     /// Art to use if Discord refuses the preferred URL.
     pub fallback: Option<String>,
+    /// A hosted spinning/canvas GIF: the desktop can't resolve one over the IPC
+    /// pipe, so its card wears the fallback still (only the linked account's
+    /// gateway registers the GIF, as Mochy does).
+    pub animated: bool,
     pub badge: Option<(u8, bool)>,
     pub preview: Option<Arc<Preview>>,
     pub rotation: Option<Rotation>,
@@ -161,7 +165,7 @@ impl Picture {
     }
 
     pub fn ipc_url(&self, still: bool) -> Option<&str> {
-        if still { self.fallback.as_deref().or(self.url.as_deref()) } else { self.url.as_deref() }
+        if still || self.animated { self.fallback.as_deref().or(self.url.as_deref()) } else { self.url.as_deref() }
     }
 }
 
@@ -314,10 +318,12 @@ impl Artwork {
         if !host && !preview {
             return fallback;
         }
+        let animated = !matches!(job, Job::Still(_));
         let Some(result) = self.get(backend, job, host, preview, track) else { return fallback };
         let mut picture = match result.url.as_deref().and_then(Picture::web) {
             Some(mut picture) => {
                 picture.fallback = fallback.and_then(|p| p.url).filter(|url| Some(url.as_str()) != picture.url.as_deref());
+                picture.animated = animated;
                 picture
             }
             None if result.preview.is_some() => fallback.unwrap_or_default(),
@@ -1108,6 +1114,16 @@ mod tests {
         assert!(!dir.join("partial").exists());
         assert!(dir.join("new").join("image").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_hosted_animation_wears_the_still_on_the_ipc_card() {
+        let mut picture = Picture::web("https://a.uguu.se/turning.gif").unwrap();
+        picture.fallback = Some("https://img/cover".into());
+        assert_eq!(picture.ipc_url(false), Some("https://a.uguu.se/turning.gif"));
+        picture.animated = true;
+        assert_eq!(picture.ipc_url(false), Some("https://img/cover"));
+        assert_eq!(picture.ipc_url(true), Some("https://img/cover"));
     }
 
     #[test]
