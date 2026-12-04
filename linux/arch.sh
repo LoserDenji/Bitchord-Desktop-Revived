@@ -9,10 +9,15 @@
 set -euo pipefail
 
 version="${1:?usage: bash linux/arch.sh <version>}"
-# pkgver can't have a hyphen. A nightly (2.0.2-nightly.20261114) becomes
-# 2.0.2.nightly.20261114, which pacman puts after 2.0.2 and before the next version,
-# as in the app's own updater. The app looks for this name in the release.
-pkg_version="${version//-/.}"
+# pkgver can't have a hyphen. A nightly is named after the version it leads up to
+# (2.0.3-nightly.20261203): as 2.0.3nightly.20261203, with nothing between the version
+# and "nightly", pacman puts it before 2.0.3 and after the one before, as in the app's
+# own updater (a letter straight after the last number sorts before the end, as in
+# 1.0rc1; after a dot it would sort after). The file keeps the name copies before this
+# change look for (bitchord-2.0.3.nightly.20261203-1-x86_64.pkg.tar.zst): pacman goes by
+# the version inside.
+pkg_version="${version/-nightly./nightly.}"
+file_version="${version//-/.}"
 
 if [[ ! "$pkg_version" =~ ^[0-9][0-9A-Za-z.+_]*$ ]]; then
   echo "Invalid Arch package version: $pkg_version" >&2
@@ -72,6 +77,6 @@ chown -R builder:builder _archpkg
 runuser -u builder -- bash -c \
   'cd /src/_archpkg && makepkg --force --noconfirm --nodeps'
 
-pkg="bitchord-$pkg_version-1-x86_64.pkg.tar.zst"
+pkg="bitchord-$file_version-1-x86_64.pkg.tar.zst"
 cp "_archpkg/$pkg" out/
 ls -lh "out/$pkg"

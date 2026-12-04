@@ -12,7 +12,7 @@ use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::mixer::{Mixer, MixerSource};
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
 
-use crate::airplay;
+use crate::destination::{self, Destination, Kind};
 use crate::stream::{self, Shared};
 
 pub use crate::stream::TrackDecoder;
@@ -62,9 +62,9 @@ pub enum AudioCmd {
     /// The output device failed (unplugged, headphones disconnected): sent by the
     /// device's error callback so the audio thread reopens one.
     DeviceLost(u64),
-    /// Play through this device (cpal's id) whenever it's connected; None follows the
-    /// system default.
-    SetDevice(Option<String>),
+    /// Play there: a sound card whenever it's connected (Windows' default otherwise), or
+    /// network speakers whenever they're found.
+    SetDestination(Destination),
     /// Pause at this moment (the sleep timer); None calls it off. Kept here rather than
     /// in the UI, which may not draw a frame while the window is in the tray.
     SleepAt(Option<Instant>),
@@ -73,13 +73,29 @@ pub enum AudioCmd {
     /// or something's just to be looked at again (the pause fade): sets it afresh, leaving
     /// a speaker's own volume alone.
     Refresh,
-    /// An AirPlay speaker's handshake attempt is done, on a thread of its own
-    /// so the engine stays responsive meanwhile.
-    AirPlay { attempt: u64, name: String, session: anyhow::Result<Box<airplay::Session>> },
+    /// Connecting to network speakers (`key`, called `name`) is done, on a thread of its
+    /// own so the engine stays responsive meanwhile.
+    /// `attempt` is `Output::connecting`'s, so an older one for the same speakers (picked,
+    /// then another, then them again) isn't taken for it.
+    Connected { attempt: u64, name: String, kind: Kind, session: anyhow::Result<Box<destination::Session>> },
+}
+
+/// How the network speakers picked are doing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum RemoteState {
+    /// None picked, or none asked for yet.
+    #[default]
+    Idle,
+    Connecting,
+    Playing,
+    /// Couldn't connect, or they went: why, for people. The sound card plays meanwhile.
+    Failed(String),
 }
 
 pub enum AudioEvent {
     Finished { generation: u64 },
+    /// A seek landed here, even if the change is small enough to look like clock drift.
+    Seeked { generation: u64, at: Duration },
     /// Close enough to the end that the next song should start, to crossfade into it.
     Ending { generation: u64 },
     /// Close enough to the end that the next song's decoder should be staged for gapless handoff.
@@ -131,6 +147,8 @@ pub struct AudioStatus {
     level: AtomicU32,
     /// How far the output device runs behind the position (its buffer), in ms.
     latency_ms: AtomicU32,
+    /// How the network speakers picked are doing, for "Play on" to show.
+    remote: std::sync::Mutex<RemoteState>,
     /// Crossfade length in ms; 0 = off.
     crossfade_ms: AtomicU32,
     /// The sleep timer waits for the song's end: nothing runs into the next song (no
@@ -170,6 +188,15 @@ pub struct AudioStatus {
 }
 
 impl AudioStatus {
+    /// Not connecting to the speakers, nor playing on them, any more: the menu says neither.
+    /// Why they failed, if they did, still holds.
+    fn remote_gone(&self) {
+        let mut remote = self.remote.lock().unwrap();
+        if matches!(*remote, RemoteState::Connecting | RemoteState::Playing) {
+            *remote = RemoteState::Idle;
+        }
+    }
+
     pub fn speed(&self) -> f32 {
         self.speed.get()
     }
@@ -798,6 +825,11 @@ impl AudioHandle {
         self.status.volume.lock().unwrap().level()
     }
 
+    /// How the network speakers picked are doing.
+    pub fn remote_state(&self) -> RemoteState {
+        self.status.remote.lock().unwrap().clone()
+    }
+
     /// The app's own volume, to save: not a speaker's, while one's is on the slider.
     pub fn own_volume(&self) -> f32 {
         self.status.volume.lock().unwrap().app
@@ -1102,10 +1134,10 @@ const SLEEP_RISE: Duration = Duration::from_millis(300);
 /// fades out anyway.
 const HANDOFF_WAIT: Duration = Duration::from_secs(3);
 
-/// The players' share of the volume: the slider's, or nothing (full) while an AirPlay
-/// speaker plays, the slider then setting the speaker's own volume, which it changes at once.
+/// The players' share of the volume: the slider's, or nothing (full) while network
+/// speakers play, the slider then setting the speaker's own volume, which it changes at once.
 fn bar_gain(status: &AudioStatus, output: &Output) -> f32 {
-    if output.airplay.is_some() { return 1.0; }
+    if output.remote.is_some() { return 1.0; }
     let slider = status.volume.lock().unwrap();
     if slider.logarithmic { slider.app.powi(3) } else { slider.app }
 }
@@ -1227,26 +1259,31 @@ struct Output {
     /// Our mixer's output while no device has it; the device's `Bridge` holds it.
     slot: Arc<std::sync::Mutex<Option<MixerSource>>>,
     sink: Option<MixerDeviceSink>,
-    /// The AirPlay speaker playing, in place of `sink`.
-    airplay: Option<airplay::Stream>,
-    /// The AirPlay speaker being connected to (its id): nothing takes the mixer's samples
-    /// meanwhile, so the music waits for it.
+    /// The network speakers playing, in place of `sink`.
+    remote: Option<destination::Stream>,
+    /// The network speakers being connected to (`Destination::key`): a sound card playing
+    /// meanwhile goes on till they're ready.
+    /// Each attempt has its own number (`AudioCmd::Connected`'s).
     connecting: Option<(String, u64)>,
+    /// The last handshake started, till it's back. Still theirs if the speakers are picked
+    /// again meanwhile (another picked, then them): a second one would find them busy with it.
+    handshake: Option<(String, u64)>,
     attempt: u64,
     /// A decoder is being built; no speaker should take samples until it lands.
     seeking: bool,
-    /// Whether to try the picked AirPlay speaker. Off once it failed or hung up, so the
-    /// check for a new device doesn't keep taking it back (from another device playing on
-    /// it); on again when the music's asked for.
-    airplay_retry: bool,
-    /// What went wrong with the AirPlay speaker, for the UI to show.
+    /// Whether to try the network speakers picked. Off once they failed or hung up, so the
+    /// check for a new device doesn't keep taking them back (from another device playing
+    /// on them); on again when the music's asked for.
+    remote_retry: bool,
+    /// What went wrong with the network speakers, for the UI to show.
     notice: Option<String>,
     /// The level the speaker playing said it was at, for the slider to take on.
     speaker_level: Option<f32>,
-    /// The device in use (cpal's id, or the AirPlay speaker's), to notice the default changing.
+    /// The device in use (cpal's id, or the speakers' `Destination::key`), to notice the
+    /// default changing.
     device: Option<String>,
-    /// The device the user picked; the default stands in while it's not connected.
-    preferred: Option<String>,
+    /// Where the user picked; Windows' default stands in while it's not there.
+    destination: Destination,
     /// Set by the device's error callback.
     lost: Arc<AtomicBool>,
     generation: u64,
@@ -1255,31 +1292,32 @@ struct Output {
 
 impl Output {
     /// Doesn't open the device: the first song does. Also whether there's one to open.
-    fn new(preferred: Option<String>) -> (Self, bool) {
+    fn new(destination: Destination) -> (Self, bool) {
         // Mix at the device's own format, so the usual case needs no conversion.
-        let device = target(preferred.as_deref());
+        let device = target(card(&destination));
         let found = device.is_some();
         let config = device.and_then(|d| d.default_output_config().ok());
         let channels = config.as_ref().and_then(|c| std::num::NonZero::new(c.channels())).unwrap_or(std::num::NonZero::new(2).unwrap());
         let rate = config.as_ref().and_then(|c| std::num::NonZero::new(c.sample_rate())).unwrap_or(std::num::NonZero::new(48_000).unwrap());
         let (mixer, source) = rodio::mixer::mixer(channels, rate);
         let lost = Arc::new(AtomicBool::new(false));
-        if preferred.as_deref().is_some_and(|p| p.starts_with(airplay::PREFIX)) {
-            airplay::discover();
+        if destination.is_remote() {
+            destination::discover();
         }
         let output = Self {
             mixer,
             slot: Arc::new(std::sync::Mutex::new(Some(source))),
             sink: None,
-            airplay: None,
+            remote: None,
             connecting: None,
+            handshake: None,
             attempt: 0,
             seeking: false,
-            airplay_retry: true,
+            remote_retry: true,
             notice: None,
             speaker_level: None,
             device: None,
-            preferred,
+            destination,
             lost,
             generation: 0,
             checked: Instant::now(),
@@ -1294,27 +1332,27 @@ impl Output {
 
     /// Whether something's taking the mixer's samples, so what's done to a player happens.
     fn pulled(&self) -> bool {
-        self.sink.is_some() || self.airplay.is_some()
+        self.sink.is_some() || self.remote.is_some()
     }
 
     /// Lets go of the device or speaker. A handshake still going is forgotten: its session
     /// is dropped when it comes.
     fn close(&mut self) {
         self.sink = None;
-        self.airplay = None;
+        self.remote = None;
         self.connecting = None;
         self.retire_reporter();
     }
 
-    /// Whether the speaker in use pauses itself (AirPlay 2's): see `airplay::Stream::pauses`.
+    /// Whether the speakers in use pause themselves: see `destination::Stream::pauses`.
     fn pauses(&self) -> bool {
-        self.airplay.as_ref().is_some_and(airplay::Stream::pauses)
+        self.remote.as_ref().is_some_and(destination::Stream::pauses)
     }
 
     /// Drops what the speaker has buffered, so a pause, seek or new song is heard now
-    /// rather than `airplay::LATENCY` later. A sound card's buffer is too short to matter.
+    /// rather than their `Kind::latency` later. A sound card's buffer is too short to matter.
     fn flush(&self) {
-        if let Some(a) = &self.airplay {
+        if let Some(a) = &self.remote {
             a.flush();
         }
     }
@@ -1322,15 +1360,20 @@ impl Output {
     fn seek_hold(&mut self, hold: bool) {
         if self.seeking != hold {
             self.seeking = hold;
-            if let Some(a) = &self.airplay {
+            if let Some(a) = &self.remote {
                 a.seek_hold(hold);
             }
         }
     }
 
-    /// The picked AirPlay speaker, if it's on the network and worth trying.
-    fn airplay_target(&self) -> Option<airplay::Speaker> {
-        self.preferred.as_deref().filter(|p| self.airplay_retry && p.starts_with(airplay::PREFIX)).and_then(airplay::find)
+    /// The network speakers picked, if they're all on the network and worth trying: what
+    /// to call them, and the way to play them together.
+    fn remote_target(&self) -> Option<(String, Kind, Vec<destination::Receiver>)> {
+        let Destination::Remote { kind, members } = &self.destination else { return None };
+        let found = destination::find_all(members).filter(|_| self.remote_retry)?;
+        // The way picked, while they all still have it; otherwise the best they share.
+        let kind = Some(*kind).filter(|&k| destination::all_have(&found, k)).or_else(|| destination::shared_kind(&found))?;
+        Some((self.destination.key(), kind, found))
     }
 
     /// Our mixer's output, back from the device that had it. A stream that failed on its
@@ -1365,14 +1408,16 @@ impl Output {
         }
     }
 
-    /// The speaker's handshake came back (`AudioCmd::AirPlay`): plays through it, or says
-    /// why not (in `notice`) and returns false, for the sound card to stand in.
-    fn connected(&mut self, name: &str, session: anyhow::Result<Box<airplay::Session>>, tx: Sender<AudioCmd>, status: &AudioStatus) -> bool {
+    /// Connecting to the speakers came back (`AudioCmd::Connected`): plays through them, or
+    /// says why not (in `notice`) and returns false, for the sound card to stand in.
+    fn connected(&mut self, name: &str, kind: Kind, session: anyhow::Result<Box<destination::Session>>, tx: Sender<AudioCmd>, status: &AudioStatus) -> bool {
         let installed = session.and_then(|session| {
             // The sound card that played meanwhile gives the mixer back.
             self.sink = None;
             self.retire_reporter();
-            let source = self.take_source().ok_or_else(|| anyhow::anyhow!("mixer still held by the old device"))?;
+            // Failing from here, the sound card stands in, and isn't left to try them again
+            // (and fail again) at once: `open` would otherwise connect anew.
+            let source = self.take_source().ok_or_else(|| anyhow::anyhow!("the audio wasn't handed over")).inspect_err(|_| self.remote_retry = false)?;
             let bridge = Bridge::new(source, self.slot.clone(), status);
             let volume = session.volume();
             let stream = (*session).play(bridge, self.seeking, self.reporter(tx))?;
@@ -1381,15 +1426,18 @@ impl Output {
         match installed {
             Ok((stream, volume)) => {
                 self.speaker_level = volume;
-                status.latency_ms.store(airplay::LATENCY.as_millis() as u32 + limiter::LOOKAHEAD_MS, Ordering::Relaxed);
-                log::info!("audio: playing on AirPlay speaker {name:?}");
-                self.airplay = Some(stream);
+                status.latency_ms.store(kind.latency().as_millis() as u32 + limiter::LOOKAHEAD_MS, Ordering::Relaxed);
+                log::info!("audio: playing on {} speaker {name:?}", kind.label());
+                *status.remote.lock().unwrap() = RemoteState::Playing;
+                self.remote = Some(stream);
                 true
             }
             Err(e) => {
-                log::warn!("audio: AirPlay speaker {name:?}: {e:#}");
-                self.airplay_retry = false;
-                self.notice = Some(format!("Couldn't play on {name}: {}", airplay::describe(&e)));
+                log::warn!("audio: {} speaker {name:?}: {e:#}", kind.label());
+                self.remote_retry = false;
+                let reason = destination::describe(kind, &e);
+                self.notice = Some(format!("Couldn't play on {name}: {reason}"));
+                *status.remote.lock().unwrap() = RemoteState::Failed(reason);
                 false
             }
         }
@@ -1397,7 +1445,7 @@ impl Output {
 
     /// The slider follows the installed speaker; the app's own level stays separate.
     fn sync_slider(&mut self, status: &AudioStatus) -> bool {
-        let active = self.airplay.as_ref().map(|_| self.generation);
+        let active = self.remote.as_ref().map(|_| self.generation);
         let mut slider = status.volume.lock().unwrap();
         if active == slider.speaker.map(|(generation, _)| generation) {
             return false;
@@ -1409,36 +1457,49 @@ impl Output {
     /// Opens the picked device, or the default one. False if there's none to open.
     fn open(&mut self, tx: Sender<AudioCmd>, status: &AudioStatus) -> bool {
         self.checked = Instant::now();
-        // A speaker's handshake takes a while (seconds, for an AirPlay 2 one's clock), so
-        // it goes on elsewhere and comes back as `AudioCmd::AirPlay`. Failing, the sound
+        // Connecting to speakers takes a while (seconds, for an AirPlay 2 one's clock), so
+        // it goes on elsewhere and comes back as `AudioCmd::Connected`. Failing, the sound
         // card stands in, as for one unplugged.
-        if let Some(speaker) = self.airplay_target() {
-            if self.connecting.as_ref().is_some_and(|(id, _)| id == &speaker.id) {
+        if let Some((key, kind, members)) = self.remote_target() {
+            if self.connecting.as_ref().is_some_and(|(k, _)| *k == key) {
                 return true;
             }
-            // A sound card playing goes on till the speaker's ready (`connected`).
-            if self.airplay.take().is_some() {
+            // A sound card playing goes on till the speakers are ready (`connected`).
+            if self.remote.take().is_some() {
                 self.retire_reporter();
             }
-            self.device = Some(speaker.id.clone());
-            self.attempt += 1;
-            let attempt = self.attempt;
-            self.connecting = Some((speaker.id.clone(), attempt));
-            let back = tx.clone();
-            let spawned = std::thread::Builder::new().name("airplay-connect".into()).spawn(move || {
-                let session = airplay::Session::connect(&speaker).map(Box::new);
-                let _ = back.send(AudioCmd::AirPlay { attempt, name: speaker.name, session });
-            });
-            if spawned.is_ok() {
+            self.device = Some(key.clone());
+            *status.remote.lock().unwrap() = RemoteState::Connecting;
+            if let Some(going) = self.handshake.clone().filter(|(k, _)| *k == key) {
+                self.connecting = Some(going);
                 return true;
             }
-            self.connecting = None;
+            self.attempt += 1;
+            let attempt = self.attempt;
+            self.connecting = Some((key.clone(), attempt));
+            self.handshake = Some((key, attempt));
+            let back = tx.clone();
+            let spawned = std::thread::Builder::new().name("speaker-connect".into()).spawn(move || {
+                let name = members.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ");
+                let session = destination::Session::connect(kind, &members).map(Box::new);
+                let _ = back.send(AudioCmd::Connected { attempt, name, kind, session });
+            });
+            if let Err(e) = spawned {
+                log::warn!("audio: couldn't start connecting to {}: {e}", kind.label());
+                self.connecting = None;
+                self.handshake = None;
+                self.remote_retry = false;
+                *status.remote.lock().unwrap() = RemoteState::Failed(destination::describe(kind, &e.into()));
+            } else {
+                return true;
+            }
         }
         // The old device's stream gives our mixer back when it's dropped.
         self.close();
         self.device = None;
+        status.remote_gone();
         let report = self.reporter(tx);
-        let Some(device) = target(self.preferred.as_deref()) else {
+        let Some(device) = target(card(&self.destination)) else {
             return false;
         };
         let id = device.id().map(|i| i.to_string()).ok();
@@ -1478,9 +1539,14 @@ impl Output {
     /// default) differs from the one in use.
     fn default_changed(&mut self) -> bool {
         self.checked = Instant::now();
-        let want = match self.airplay_target() {
-            Some(speaker) => Some(speaker.id),
-            None => target(self.preferred.as_deref()).and_then(|d| d.id().ok()).map(|i| i.to_string()),
+        // Speakers playing stay till they hang up (`DeviceLost`, which pauses): mDNS
+        // forgetting them for a while isn't them going.
+        if self.remote.is_some() && self.device.as_ref() == Some(&self.destination.key()) {
+            return false;
+        }
+        let want = match self.remote_target() {
+            Some((key, ..)) => Some(key),
+            None => target(card(&self.destination)).and_then(|d| d.id().ok()).map(|i| i.to_string()),
         };
         want.is_some() && want != self.device
     }
@@ -1512,6 +1578,14 @@ fn clear(player: &mut Player, output: &Output) {
     fresh.set_volume(player.volume());
     fresh.pause();
     *player = fresh;
+}
+
+/// The sound card picked, if one is.
+fn card(destination: &Destination) -> Option<&str> {
+    match destination {
+        Destination::Local(id) => id.as_deref(),
+        Destination::Remote { .. } => None,
+    }
 }
 
 /// The picked device if it's connected, else the system default.
@@ -1700,7 +1774,7 @@ impl Drop for Bridge {
 /// How often to look for a new default device while playing.
 const DEVICE_CHECK: Duration = Duration::from_secs(1);
 
-pub fn spawn(volume: f32, log_volume: bool, device: Option<String>, events: Sender<AudioEvent>, wake: impl Fn() + Send + 'static) -> AudioHandle {
+pub fn spawn(volume: f32, log_volume: bool, device: Destination, events: Sender<AudioEvent>, wake: impl Fn() + Send + 'static) -> AudioHandle {
     let (tx, rx) = unbounded();
     let status = Arc::new(AudioStatus::default());
     *status.volume.lock().unwrap() = VolumeSlider { app: volume, speaker: None, logarithmic: log_volume };
@@ -1719,7 +1793,7 @@ fn run(
     rx: Receiver<AudioCmd>,
     tx: Sender<AudioCmd>,
     status: Arc<AudioStatus>,
-    device: Option<String>,
+    device: Destination,
     events: Sender<AudioEvent>,
     wake: impl Fn(),
 ) {
@@ -1814,7 +1888,7 @@ fn run(
                 // Starting up again after being let go is the listener's doing, not the next
                 // song coming along: a speaker that failed gets another go.
                 if !output.is_open() {
-                    output.airplay_retry = true;
+                    output.remote_retry = true;
                 }
                 if (!output.is_open() || output.default_changed()) && !output.open(tx.clone(), &status) {
                     let _ = events.send(AudioEvent::Error("No audio output device".into()));
@@ -1826,7 +1900,7 @@ fn run(
                 // one goes, rather than come back up.
                 pause_at = None;
                 if std::mem::take(&mut held) {
-                    output.airplay.as_ref().inspect(|a| a.resume());
+                    output.remote.as_ref().inspect(|a| a.resume());
                 }
                 rewind = None;
                 resume_after_seek = false;
@@ -1999,6 +2073,7 @@ fn run(
                 // Paused, nothing else tells the UI (and the system media controls) where it is now.
                 status.set_position(at.as_millis() as u64);
                 status.seek_revision.fetch_add(1, Ordering::Release);
+                let _ = events.send(AudioEvent::Seeked { generation, at });
                 wake();
             }
             Ok(AudioCmd::Upgrade { generation, decoder, shared: s, at, seekable: s_seekable }) => {
@@ -2013,7 +2088,7 @@ fn run(
                 }
                 log::debug!("audio: upgrade generation {generation} to hi-res stream at {at:?}");
                 if !output.is_open() {
-                    output.airplay_retry = true;
+                    output.remote_retry = true;
                 }
                 if (!output.is_open() || output.default_changed()) && !output.open(tx.clone(), &status) {
                     let _ = events.send(AudioEvent::Error("No audio output device".into()));
@@ -2071,7 +2146,7 @@ fn run(
                 // is it staged again until playing resumes (`hushed`).
                 clear_queued(&mut queued, &mut prepare_sent, false);
                 status.hushed.store(true, Ordering::Relaxed);
-                output.airplay.as_ref().inspect(|a| a.pause());
+                output.remote.as_ref().inspect(|a| a.pause());
                 held = true;
                 pause_at = None;
                 player.pause();
@@ -2167,14 +2242,14 @@ fn run(
                         if current == 0 {
                             continue 'commands;
                         }
-                        output.airplay_retry = true;
+                        output.remote_retry = true;
                         // Headphones may have come back (or gone) while paused.
                         if !output.is_open() || output.default_changed() {
                             output.open(tx.clone(), &status);
                         }
                         if std::mem::take(&mut held) {
                             if output.generation == output_generation {
-                                output.airplay.as_ref().inspect(|a| a.resume());
+                                output.remote.as_ref().inspect(|a| a.resume());
                             } else if held_position.is_some() {
                                 rewind = held_position;
                             }
@@ -2262,6 +2337,7 @@ fn run(
                     log::debug!("audio: seek to {pos:?} in place");
                     status.set_position(pos.as_millis() as u64);
                     status.seek_revision.fetch_add(1, Ordering::Release);
+                    let _ = events.send(AudioEvent::Seeked { generation: current, at: pos });
                     wake();
                     continue 'commands;
                 }
@@ -2297,7 +2373,7 @@ fn run(
             // Failing here is `Start`'s to report.
             Ok(AudioCmd::Warm) => {
                 if !output.is_open() {
-                    output.airplay_retry = true;
+                    output.remote_retry = true;
                     output.open(tx.clone(), &status);
                 }
             }
@@ -2308,9 +2384,10 @@ fn run(
                 let was = output.device.clone();
                 // A speaker that hung up (on to another device, or turned off) isn't taken
                 // straight back: playing again tries it.
-                if output.airplay.is_some() {
-                    output.airplay_retry = false;
-                    output.notice = Some("Lost the AirPlay speaker".to_owned());
+                if output.remote.is_some() {
+                    output.remote_retry = false;
+                    output.notice = Some("Lost the speaker".to_owned());
+                    *status.remote.lock().unwrap() = RemoteState::Failed("Lost the speaker".to_owned());
                 }
                 output.open(tx.clone(), &status);
                 // The device itself went away, not a hiccup on the same one: pause, as
@@ -2327,17 +2404,24 @@ fn run(
                     wake();
                 }
             }
-            Ok(AudioCmd::SetDevice(id)) => {
-                log::info!("audio: output device set to {id:?}");
-                if id.as_deref().is_some_and(|i| i.starts_with(airplay::PREFIX)) {
-                    airplay::discover();
+            Ok(AudioCmd::SetDestination(to)) => {
+                log::info!("audio: playing on {to:?}");
+                if to.is_remote() {
+                    destination::discover();
                 }
-                // Cancel the old handshake even if the new choice has no local fallback.
-                if output.preferred != id {
+                // The same picked again (the menu stays open) leaves a connection going on
+                // as it is. A retry after a failure still connects: `remote_retry` is on
+                // again, and the card in use isn't the speakers.
+                if to != output.destination {
+                    *status.remote.lock().unwrap() = RemoteState::Idle;
+                }
+                output.destination = to;
+                output.remote_retry = true;
+                // Speakers no longer picked aren't to be played on once they're connected,
+                // even with no sound card to open in their place.
+                if output.connecting.as_ref().is_some_and(|(k, _)| *k != output.destination.key()) {
                     output.connecting = None;
                 }
-                output.preferred = id;
-                output.airplay_retry = true;
                 // A device let go while idle opens again with the next song.
                 if !output.is_open() || output.default_changed() {
                     output.open(tx.clone(), &status);
@@ -2351,13 +2435,16 @@ fn run(
                 }
                 sleep = at.map(|at| SleepTimer::new(at, Instant::now()));
             }
-            Ok(AudioCmd::AirPlay { attempt, name, session }) => {
+            Ok(AudioCmd::Connected { attempt, name, kind, session }) => {
+                if output.handshake.as_ref().is_some_and(|(_, a)| *a == attempt) {
+                    output.handshake = None;
+                }
                 // Let go of (or another picked) meanwhile: its session goes.
                 if !output.connecting.as_ref().is_some_and(|(_, active)| *active == attempt) {
                     continue;
                 }
                 output.connecting = None;
-                if !output.connected(&name, session, tx.clone(), &status) && !output.open(tx.clone(), &status) {
+                if !output.connected(&name, kind, session, tx.clone(), &status) && !output.open(tx.clone(), &status) {
                     let _ = events.send(AudioEvent::Error("No audio output device".into()));
                     wake();
                 }
@@ -2366,9 +2453,9 @@ fn run(
                 match cmd {
                     AudioCmd::LogVolume(on) => status.volume.lock().unwrap().set_curve(on),
                     AudioCmd::Volume { value, speaker, logarithmic } => {
-                        let active = output.airplay.as_ref().map(|_| output.generation);
+                        let active = output.remote.as_ref().map(|_| output.generation);
                         if status.volume.lock().unwrap().edit(value, speaker, logarithmic, active) {
-                            output.airplay.as_ref().inspect(|a| a.set_volume(value));
+                            output.remote.as_ref().inspect(|a| a.set_volume(value));
                         }
                     }
                     _ => {}
@@ -2416,7 +2503,7 @@ fn run(
             fading.iter().for_each(|f| f.player.pause());
             // A speaker would otherwise play on for its buffer's length: it stops now, and
             // playing again goes back to what it last played.
-            if output.airplay.is_some() && !output.pauses() && current != 0 {
+            if output.remote.is_some() && !output.pauses() && current != 0 {
                 output.flush();
                 rewind = Some(status.set_heard(song_pos(&song_ms)));
             }
@@ -2866,7 +2953,7 @@ mod tests {
 
     #[test]
     fn a_retired_loss_reporter_cannot_latch_the_new_output() {
-        let (mut output, _) = Output::new(None);
+        let (mut output, _) = Output::new(Destination::default());
         let (tx, rx) = unbounded();
         let old_generation = output.generation;
         let old = output.reporter(tx.clone());
@@ -2888,7 +2975,7 @@ mod tests {
         use std::num::NonZero;
         let (mixer, source) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
         // Let go of while paused: nothing pulls the mixer.
-        let output = Output { mixer, slot: Arc::new(std::sync::Mutex::new(Some(source))), sink: None, airplay: None, connecting: None, attempt: 0, seeking: false, airplay_retry: true, notice: None, speaker_level: None, device: None, preferred: None, lost: Default::default(), generation: 0, checked: Instant::now() };
+        let output = Output { mixer, slot: Arc::new(std::sync::Mutex::new(Some(source))), sink: None, remote: None, connecting: None, handshake: None, attempt: 0, seeking: false, remote_retry: true, notice: None, speaker_level: None, device: None, destination: Destination::default(), lost: Default::default(), generation: 0, checked: Instant::now() };
         let mut player = Player::connect_new(&output.mixer);
         player.set_volume(0.5);
         player.append(rodio::buffer::SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap(), vec![0.0; 96_000]));
@@ -2906,7 +2993,7 @@ mod tests {
         use std::num::NonZero;
         let (mixer, source) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
         // Playing, through a device that stopped pulling before it reported itself gone.
-        let output = Output { mixer, slot: Arc::new(std::sync::Mutex::new(None)), sink: None, airplay: None, connecting: None, attempt: 0, seeking: false, airplay_retry: true, notice: None, speaker_level: None, device: None, preferred: None, lost: Default::default(), generation: 0, checked: Instant::now() };
+        let output = Output { mixer, slot: Arc::new(std::sync::Mutex::new(None)), sink: None, remote: None, connecting: None, handshake: None, attempt: 0, seeking: false, remote_retry: true, notice: None, speaker_level: None, device: None, destination: Destination::default(), lost: Default::default(), generation: 0, checked: Instant::now() };
         let mut player = Player::connect_new(&output.mixer);
         player.set_volume(0.25);
         player.append(rodio::buffer::SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap(), vec![0.5; 96_000]));
@@ -2939,7 +3026,7 @@ mod tests {
     #[test]
     fn the_sleep_timer_pauses_when_it_runs_out_and_not_once_called_off() {
         let (events, _rx) = unbounded();
-        let audio = spawn(1.0, false, None, events, || {});
+        let audio = spawn(1.0, false, Destination::default(), events, || {});
         // Called off: nothing happens at the time it was set for. (Far enough out that
         // the engine, slow to start on CI, doesn't find it already run out.)
         audio.send(AudioCmd::SleepAt(Some(Instant::now() + Duration::from_millis(500))));
@@ -3275,7 +3362,7 @@ mod tests {
 
     #[test]
     fn resuming_on_local_output_restores_app_gain_before_playing() {
-        let (mut output, _) = Output::new(None);
+        let (mut output, _) = Output::new(Destination::default());
         let status = AudioStatus::default();
         *status.volume.lock().unwrap() = VolumeSlider { app: 0.5, speaker: Some((1, 0.9)), logarithmic: true };
 

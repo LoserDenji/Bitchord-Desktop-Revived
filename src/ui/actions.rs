@@ -254,7 +254,7 @@ impl App {
             }
             Action::CancelDownload(key) => self.backend.cancel_downloads(&key),
             Action::AddToPlaylist(tracks) => {
-                if self.logged_in { self.dialog = Some(Dialog::PickPlaylist(tracks)); }
+                if self.logged_in { self.dialog = Some(Dialog::PickPlaylist { tracks, query: String::new() }); }
                 else { self.toast("Sign in to edit playlists"); }
             }
             Action::RemoveFromPlaylist(mut rows) => {

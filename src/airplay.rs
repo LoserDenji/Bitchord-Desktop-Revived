@@ -18,12 +18,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, anyhow, bail};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
 mod ap2;
 mod pair;
 
-/// Output device ids of AirPlay speakers start with this; sound cards' are cpal's.
+/// What a speaker picked was saved as before "Play on": this and its mDNS name (see
+/// `destination::Destination::parse`).
 pub const PREFIX: &str = "airplay:";
 
 pub const RATE: u32 = 44_100;
@@ -46,7 +48,7 @@ const SERVICE: &str = "_raop._tcp.local.";
 /// A speaker found on the network.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Speaker {
-    /// `PREFIX` and its mDNS name: stable, as that starts with the speaker's MAC address.
+    /// The device's own id, its MAC address (see `device_id`): the same however it's found.
     pub id: String,
     pub name: String,
     addr: SocketAddr,
@@ -135,7 +137,7 @@ pub fn discover() {
                         .then(|| s.get_addresses_v4().into_iter().min())
                         .flatten()
                         .map(|ip| Speaker {
-                            id: format!("{PREFIX}{}", s.fullname),
+                            id: device_id(&s.fullname),
                             name: speaker_name(&instance).to_owned(),
                             addr: SocketAddr::new(IpAddr::V4(ip), s.port),
                             pair: txt("pk").is_some(),
@@ -183,9 +185,16 @@ pub fn speakers() -> Vec<Speaker> {
     all
 }
 
-/// The speaker with this output device id, if it's on the network.
-pub fn find(id: &str) -> Option<Speaker> {
-    SPEAKERS.lock().unwrap().get(id.strip_prefix(PREFIX)?).cloned()
+/// A device's id from its mDNS name, "AABBCCDDEEFF@Kitchen._raop._tcp.local.": its MAC
+/// address, in lowercase hex, which Sonos (`RINCON_<MAC>`) and Chromecast give too. A name
+/// without one is encoded as a group member ID, distinct from any MAC address.
+pub fn device_id(fullname: &str) -> String {
+    let instance = fullname.strip_suffix(SERVICE).and_then(|i| i.strip_suffix('.')).unwrap_or(fullname);
+    match instance.split_once('@') {
+        Some((mac, _)) if mac.len() == 12 && mac.chars().all(|c| c.is_ascii_hexdigit()) => mac.to_ascii_lowercase(),
+        // A group's members are separated by commas; keep the entire name without them.
+        _ => format!("name:{}", URL_SAFE_NO_PAD.encode(instance)),
+    }
 }
 
 /// "AABBCCDDEEFF@Kitchen" → "Kitchen".
@@ -1119,7 +1128,25 @@ mod tests {
                 }
             }
         });
-        (Speaker { id: format!("{PREFIX}test"), name: "Test".into(), addr, pair: false, buffered: false, auth_setup: false }, rx, audio)
+        (Speaker { id: "test".into(), name: "Test".into(), addr, pair: false, buffered: false, auth_setup: false }, rx, audio)
+    }
+
+    #[test]
+    fn a_speakers_id_is_its_mac_address() {
+        assert_eq!(device_id("5CAAFD0A1B2C@Living Room._raop._tcp.local."), "5caafd0a1b2c");
+        assert_eq!(device_id("5CAAFD0A1B2C@Living\\032Room._raop._tcp.local."), "5caafd0a1b2c");
+    }
+
+    #[test]
+    fn fallback_ids_round_trip_without_colliding() {
+        for name in ["Kitchen, Dining", "Kitchen  Dining", "kitchen, dining", "Kitchen.", "5C:AA@x", "Café"] {
+            let fullname = format!("{name}._raop._tcp.local.");
+            let id = device_id(&fullname);
+            assert_eq!(URL_SAFE_NO_PAD.decode(id.strip_prefix("name:").unwrap()).unwrap(), name.as_bytes());
+            let legacy = crate::destination::Destination::parse(&format!("{PREFIX}{fullname}"));
+            assert!(legacy.has(&id));
+            assert_eq!(crate::destination::Destination::parse(&legacy.key()), legacy);
+        }
     }
 
     #[test]
@@ -1254,6 +1281,8 @@ mod tests {
     }
 
     #[test]
+    // A peer that answers in pieces: how much of each read landed isn't what's under test.
+    #[allow(clippy::unused_io_amount)]
     fn rtsp_headers_and_body_share_one_deadline() {
         let (mut rtsp, mut peer) = rtsp_peer();
         rtsp.response_timeout = Duration::from_millis(450);
