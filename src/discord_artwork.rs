@@ -107,8 +107,10 @@ impl ImagePrefs {
         Self { mode: Mode::Album, hover: "{album}".into(), ..Default::default() }
     }
 
-    pub fn logo() -> Self {
-        Self { mode: Mode::Logo, hover: "{quality}".into(), ..Default::default() }
+    /// The small picture's default (Mochy's `PLAYBACK_STATUS`): the playback
+    /// badge, with the audio quality on hover.
+    pub fn status() -> Self {
+        Self { mode: Mode::Status, hover: "{quality}".into(), ..Default::default() }
     }
 }
 

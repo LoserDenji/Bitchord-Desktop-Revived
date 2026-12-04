@@ -213,7 +213,7 @@ impl Default for Prefs {
             elapsed_only: false,
             templates: ["{song}".into(), "{artist}".into()],
             annotation: "{quality}".into(),
-            images: [ImagePrefs::album(), ImagePrefs::logo()],
+            images: [ImagePrefs::album(), ImagePrefs::status()],
             button_labels: Default::default(),
             button_urls: Default::default(),
             template_links: [Page::Song, Page::Artist],
@@ -820,7 +820,7 @@ mod tests {
         assert_eq!(c.lines[2].as_ref().map(|l| l.text.as_str()), Some("Evolve"));
         assert_eq!(c.annotation.as_deref(), p.quality.as_deref());
         assert_eq!(c.small_text.as_deref(), p.quality.as_deref());
-        assert_eq!(prefs.images[1].mode, crate::discord_artwork::Mode::Logo);
+        assert_eq!(prefs.images[1].mode, crate::discord_artwork::Mode::Status);
         let wire = serde_json::to_value(activity(&c, false)).unwrap();
         assert_eq!(wire["name"], APP_NAME);
         assert_eq!(wire["state_url"], ARTIST_URL);
