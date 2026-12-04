@@ -122,6 +122,13 @@ impl App {
                     }
                 }
                 AudioEvent::Finished { .. } => {}
+                AudioEvent::Seeked { generation, at } if generation == self.generation => {
+                    let playing = self.playing() || self.buffering;
+                    if let Some(m) = &mut self.media {
+                        m.seeked(playing, at);
+                    }
+                }
+                AudioEvent::Seeked { .. } => {}
                 // Crossfade into the next song, or into the song again on Repeat one; the
                 // end of the queue waits for the end. With the sleep timer set to the
                 // song's end, it plays out instead (`Finished`).

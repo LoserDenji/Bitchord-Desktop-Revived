@@ -18,6 +18,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, anyhow, bail};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
 mod ap2;
@@ -186,13 +187,13 @@ pub fn speakers() -> Vec<Speaker> {
 
 /// A device's id from its mDNS name, "AABBCCDDEEFF@Kitchen._raop._tcp.local.": its MAC
 /// address, in lowercase hex, which Sonos (`RINCON_<MAC>`) and Chromecast give too. A name
-/// without one is its own id.
+/// without one is encoded as a group member ID, distinct from any MAC address.
 pub fn device_id(fullname: &str) -> String {
-    let instance = fullname.strip_suffix(SERVICE).map_or(fullname, |i| i.trim_end_matches('.'));
+    let instance = fullname.strip_suffix(SERVICE).and_then(|i| i.strip_suffix('.')).unwrap_or(fullname);
     match instance.split_once('@') {
         Some((mac, _)) if mac.len() == 12 && mac.chars().all(|c| c.is_ascii_hexdigit()) => mac.to_ascii_lowercase(),
-        // No commas: a group's members are saved with them in between.
-        _ => instance.to_lowercase().replace(',', " "),
+        // A group's members are separated by commas; keep the entire name without them.
+        _ => format!("name:{}", URL_SAFE_NO_PAD.encode(instance)),
     }
 }
 
@@ -1132,11 +1133,20 @@ mod tests {
 
     #[test]
     fn a_speakers_id_is_its_mac_address() {
-        assert_eq!(device_id("5C:AA@x"), "5c:aa@x");
         assert_eq!(device_id("5CAAFD0A1B2C@Living Room._raop._tcp.local."), "5caafd0a1b2c");
         assert_eq!(device_id("5CAAFD0A1B2C@Living\\032Room._raop._tcp.local."), "5caafd0a1b2c");
-        assert_eq!(device_id("Kitchen._raop._tcp.local."), "kitchen");
-        assert_eq!(device_id("Kitchen, Dining._raop._tcp.local."), "kitchen  dining");
+    }
+
+    #[test]
+    fn fallback_ids_round_trip_without_colliding() {
+        for name in ["Kitchen, Dining", "Kitchen  Dining", "kitchen, dining", "Kitchen.", "5C:AA@x", "Café"] {
+            let fullname = format!("{name}._raop._tcp.local.");
+            let id = device_id(&fullname);
+            assert_eq!(URL_SAFE_NO_PAD.decode(id.strip_prefix("name:").unwrap()).unwrap(), name.as_bytes());
+            let legacy = crate::destination::Destination::parse(&format!("{PREFIX}{fullname}"));
+            assert!(legacy.has(&id));
+            assert_eq!(crate::destination::Destination::parse(&legacy.key()), legacy);
+        }
     }
 
     #[test]

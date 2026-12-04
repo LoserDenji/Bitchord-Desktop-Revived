@@ -94,6 +94,8 @@ pub enum RemoteState {
 
 pub enum AudioEvent {
     Finished { generation: u64 },
+    /// A seek landed here, even if the change is small enough to look like clock drift.
+    Seeked { generation: u64, at: Duration },
     /// Close enough to the end that the next song should start, to crossfade into it.
     Ending { generation: u64 },
     /// Close enough to the end that the next song's decoder should be staged for gapless handoff.
@@ -2071,6 +2073,7 @@ fn run(
                 // Paused, nothing else tells the UI (and the system media controls) where it is now.
                 status.set_position(at.as_millis() as u64);
                 status.seek_revision.fetch_add(1, Ordering::Release);
+                let _ = events.send(AudioEvent::Seeked { generation, at });
                 wake();
             }
             Ok(AudioCmd::Upgrade { generation, decoder, shared: s, at, seekable: s_seekable }) => {
@@ -2334,6 +2337,7 @@ fn run(
                     log::debug!("audio: seek to {pos:?} in place");
                     status.set_position(pos.as_millis() as u64);
                     status.seek_revision.fetch_add(1, Ordering::Release);
+                    let _ = events.send(AudioEvent::Seeked { generation: current, at: pos });
                     wake();
                     continue 'commands;
                 }

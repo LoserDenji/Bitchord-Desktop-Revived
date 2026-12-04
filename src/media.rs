@@ -208,14 +208,18 @@ impl Media {
         let now = Instant::now();
         // MPRIS widgets count on from the last position by themselves, so a jump goes out
         // at once, with `Seeked`: one shorter than STILL_DRIFT wouldn't otherwise count.
-        let jumped = MPRIS && jumped(self.sent.as_ref(), loading, pos, now);
-        if let Some(pos) = due(self.sent.as_ref(), self.resend, playing, loading, pos, now, MOVES_ON).or(jumped.then_some(pos)) {
+        if MPRIS && jumped(self.sent.as_ref(), loading, pos, now) {
+            self.seeked(playing, pos);
+        } else if let Some(pos) = due(self.sent.as_ref(), self.resend, playing, loading, pos, now, MOVES_ON) {
             self.send(playing, pos, now);
-            #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-            if jumped {
-                let _ = self.controls.seeked(pos);
-            }
         }
+    }
+
+    /// Report a confirmed seek even if a playback update has already sent this position.
+    pub fn seeked(&mut self, playing: bool, pos: Duration) {
+        self.send(playing, pos, Instant::now());
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+        let _ = self.controls.seeked(pos);
     }
 
     fn send(&mut self, playing: bool, pos: Duration, now: Instant) {
