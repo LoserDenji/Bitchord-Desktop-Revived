@@ -134,6 +134,19 @@ const SECTIONS: [(&str, SettingsTab); 36] = {
     ]
 };
 
+/// Open the command palette directly (e.g. from the macOS menu bar).
+#[cfg(target_os = "macos")]
+pub(super) fn open(app: &mut App) {
+    if app.mini.busy() || app.dialog.is_some() {
+        return;
+    }
+    let p = &mut app.palette;
+    p.open = true;
+    p.query.clear();
+    p.selected = 0;
+    p.fresh = true;
+}
+
 /// Its combination (Ctrl+K, Cmd+K on macOS, set in Settings › Keyboard shortcuts) opens
 /// and closes it. Taken before any text box sees it: there, Ctrl+K would delete to the
 /// end of the line. Its own keys are taken here too, at the start of the frame: else

@@ -585,6 +585,219 @@ impl App {
         }
     }
 
+    /// Mirror player state into the macOS menu bar and run any menu commands clicked.
+    #[cfg(target_os = "macos")]
+    pub(super) fn sync_macos_menu(&mut self, ctx: &egui::Context) {
+        use super::macos_menu::{self, Cmd, State};
+
+        let liked = self.current().is_some_and(|t| self.liked.contains(&t.id));
+        macos_menu::sync(State {
+            logged_in: self.logged_in,
+            account_name: self.account_name.clone(),
+            has_track: self.current().is_some(),
+            playing: self.playing(),
+            liked,
+            shuffle: self.queue.shuffled(),
+            repeat: self.queue.repeat,
+            muted: self.audio.volume() <= 0.0,
+            queue_shown: self.queue_shown(),
+            lyrics_shown: self.np_open && self.np_tab == super::NpTab::Lyrics,
+            mini: self.mini.target(),
+            fullscreen_player: self.fullscreen,
+        });
+
+        let cmds = macos_menu::take();
+        let any_cmd = !cmds.is_empty();
+        for cmd in cmds {
+            let nav_page = |app: &mut Self, page: super::Page| {
+                if app.fullscreen {
+                    app.set_fullscreen(ctx, false);
+                }
+                if app.mini.target() {
+                    app.actions.push(super::Action::Mini(false));
+                }
+                app.np_open = false;
+                app.go(page);
+            };
+            let nav_settings = |app: &mut Self, tab: super::pages::SettingsTab| {
+                nav_page(app, super::Page::Settings);
+                app.settings_search.clear();
+                app.settings_tab = tab;
+            };
+            match cmd {
+                Cmd::Settings => {
+                    nav_page(self, super::Page::Settings);
+                    self.settings_search.clear();
+                }
+                Cmd::SettingsAccount => nav_settings(self, super::pages::SettingsTab::Account),
+                Cmd::SettingsConnections => nav_settings(self, super::pages::SettingsTab::Connections),
+                Cmd::SettingsDiscord => nav_settings(self, super::pages::SettingsTab::Discord),
+                Cmd::SettingsPlayback => nav_settings(self, super::pages::SettingsTab::Playback),
+                Cmd::SettingsEqualizer => {
+                    nav_settings(self, super::pages::SettingsTab::Playback);
+                    self.settings_search = "Equalizer".to_owned();
+                }
+                Cmd::SettingsSources => nav_settings(self, super::pages::SettingsTab::Sources),
+                Cmd::SettingsLyrics => nav_settings(self, super::pages::SettingsTab::Lyrics),
+                Cmd::SettingsAppearance => nav_settings(self, super::pages::SettingsTab::Appearance),
+                Cmd::SettingsGeneral => nav_settings(self, super::pages::SettingsTab::General),
+                Cmd::SettingsShortcuts => nav_settings(self, super::pages::SettingsTab::Shortcuts),
+                Cmd::CheckUpdates => {
+                    nav_settings(self, super::pages::SettingsTab::General);
+                    self.settings_search = "Updates".to_owned();
+                }
+                Cmd::OpenGitHub => ctx.open_url(egui::OpenUrl::new_tab("https://github.com/LoserDenji/Bitchord-Desktop-Revived")),
+                Cmd::ReportIssue => ctx.open_url(egui::OpenUrl::new_tab("https://github.com/LoserDenji/Bitchord-Desktop-Revived/issues")),
+                Cmd::Quit => {
+                    self.quit(ctx);
+                    break;
+                }
+                Cmd::NewPlaylist => self.actions.push(super::Action::NewPlaylist(Vec::new())),
+                Cmd::CommandPalette => super::palette::open(self),
+                Cmd::ImportFiles => self.pick_local(ctx),
+                Cmd::ImportFolder => self.pick_local_folder(ctx),
+                Cmd::UploadMusic => self.pick_uploads(ctx),
+                Cmd::Transfer => nav_page(self, super::Page::Transfer),
+                Cmd::ShowDownloads => crate::downloads::open_folder(),
+                Cmd::Recognize => super::recognize::toggle(self),
+                Cmd::ListenTogether => nav_page(self, super::Page::Jam),
+                Cmd::Search => {
+                    if self.fullscreen {
+                        self.set_fullscreen(ctx, false);
+                    }
+                    if self.mini.target() {
+                        self.actions.push(super::Action::Mini(false));
+                    }
+                    self.np_open = false;
+                    if !matches!(self.page, super::Page::Search(_)) {
+                        let q = self.search_text.trim().to_owned();
+                        self.go(super::Page::Search(q));
+                    }
+                    self.search_refocus = true;
+                }
+                Cmd::Home => nav_page(self, super::Page::Home),
+                Cmd::Explore => nav_page(self, super::Page::New),
+                Cmd::LibPlaylists => nav_page(self, super::Page::Library(super::LibTab::Playlists)),
+                Cmd::LibLiked => nav_page(self, super::Page::Library(super::LibTab::Songs)),
+                Cmd::LibSaved => nav_page(self, super::Page::Library(super::LibTab::Saved)),
+                Cmd::LibAlbums => nav_page(self, super::Page::Library(super::LibTab::Albums)),
+                Cmd::LibArtists => nav_page(self, super::Page::Library(super::LibTab::Artists)),
+                Cmd::LibHistory => nav_page(self, super::Page::Library(super::LibTab::History)),
+                Cmd::LibUploads => nav_page(self, super::Page::Library(super::LibTab::Uploads)),
+                Cmd::Downloads => nav_page(self, super::Page::Downloads),
+                Cmd::Back => {
+                    if !self.mini.busy() {
+                        self.nav_back(ctx);
+                    }
+                }
+                Cmd::Forward => {
+                    if !self.mini.busy() {
+                        self.nav_forward();
+                    }
+                }
+                Cmd::NowPlaying => {
+                    if !self.mini.busy() && self.current().is_some() {
+                        self.np_open = !self.np_open;
+                        if self.fullscreen && !self.np_open {
+                            self.set_fullscreen(ctx, false);
+                        }
+                    }
+                }
+                Cmd::Lyrics => {
+                    if !self.mini.busy() && self.current().is_some() {
+                        self.toggle_lyrics();
+                    }
+                }
+                Cmd::Queue => {
+                    if !self.mini.busy() {
+                        self.toggle_queue();
+                    }
+                }
+                Cmd::FullScreenPlayer => {
+                    if !self.mini.busy() && self.current().is_some() {
+                        self.toggle_fullscreen(ctx);
+                    }
+                }
+                Cmd::MiniPlayer => self.actions.push(super::Action::Mini(!self.mini.target())),
+                Cmd::PlayPause => self.toggle(),
+                Cmd::Next => self.next(),
+                Cmd::Prev => self.prev(),
+                Cmd::SeekForward => {
+                    if self.current().is_some() {
+                        let at = self.audio.status.position().as_secs_f32() + 5.0;
+                        self.seek_to(Duration::from_secs_f32(at.max(0.0)));
+                    }
+                }
+                Cmd::SeekBackward => {
+                    if self.current().is_some() {
+                        let at = self.audio.status.position().as_secs_f32() - 5.0;
+                        self.seek_to(Duration::from_secs_f32(at.max(0.0)));
+                    }
+                }
+                Cmd::Like => {
+                    if let Some(t) = self.current().cloned() {
+                        let like = !self.liked.contains(&t.id);
+                        self.actions.push(super::Action::Like(t, like));
+                    }
+                }
+                Cmd::AddToPlaylist => {
+                    if let Some(t) = self.current().cloned() {
+                        self.actions.push(super::Action::AddToPlaylist(vec![t]));
+                    }
+                }
+                Cmd::SongRadio => {
+                    if let Some(t) = self.current().cloned() {
+                        self.actions.push(super::Action::Radio(t));
+                    }
+                }
+                Cmd::DownloadSong => {
+                    if let Some(t) = self.current().cloned() {
+                        self.actions.push(super::Action::Download(t));
+                    }
+                }
+                Cmd::ShareSong => {
+                    if let Some(t) = self.current().cloned() {
+                        self.actions.push(super::Action::Share(crate::model::Target::Song(t)));
+                    }
+                }
+                Cmd::ShuffleOn => {
+                    if !self.queue.shuffled() {
+                        self.shuffle_toggle();
+                    }
+                }
+                Cmd::ShuffleOff => {
+                    if self.queue.shuffled() {
+                        self.shuffle_toggle();
+                    }
+                }
+                Cmd::RepeatOff => self.queue.repeat = super::Repeat::Off,
+                Cmd::RepeatAll => self.queue.repeat = super::Repeat::All,
+                Cmd::RepeatOne => self.queue.repeat = super::Repeat::One,
+                Cmd::ClearQueue => self.actions.push(super::Action::QueueClear),
+                Cmd::VolumeUp => {
+                    let v = (self.audio.volume() + 0.05).clamp(0.0, 1.0);
+                    self.audio.set_volume(v);
+                }
+                Cmd::VolumeDown => {
+                    let v = (self.audio.volume() - 0.05).clamp(0.0, 1.0);
+                    self.audio.set_volume(v);
+                }
+                Cmd::Mute => super::shell::toggle_mute(self, ctx),
+                Cmd::SignInOut => {
+                    if self.logged_in {
+                        self.settle_now();
+                        self.backend.request(crate::backend::Req::Logout);
+                    } else {
+                        self.start_sign_in(ctx);
+                    }
+                }
+            }
+        }
+        if any_cmd {
+            ctx.request_repaint();
+        }
+    }
+
     /// The window back for the tray's Show or a later launch. Wayland ignores Visible,
     /// un-minimizing and Focus, so there it can only ask for attention (see `tray_window`).
     pub(super) fn bring_back(&mut self, ctx: &egui::Context, wayland: bool) {
