@@ -1049,7 +1049,6 @@ mod tests {
         };
         p.images[0].mode = crate::discord_artwork::Mode::Either;
         p.images[1].mode = crate::discord_artwork::Mode::Status;
-        p.artwork.host = true;
         assert_eq!(serde_json::from_str::<Prefs>(&serde_json::to_string(&p).unwrap()).unwrap(), p);
         let c = card(&song(), &p);
         assert_eq!(c.buttons, vec![("Find Believer".into(), "https://open.spotify.com/search/Believer%20Imagine%20Dragons".into())]);

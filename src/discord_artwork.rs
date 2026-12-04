@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -117,7 +116,6 @@ impl ImagePrefs {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
-    pub host: bool,
     pub spin_seconds: u8,
     pub spin_fps: u8,
     pub canvas_fps: u8,
@@ -130,7 +128,7 @@ pub const CANVAS_SIZE: &[u16] = &[96, 128, 160, 192, 240];
 
 impl Default for Options {
     fn default() -> Self {
-        Self { host: false, spin_seconds: 8, spin_fps: 25, canvas_fps: 30, canvas_size: 128 }
+        Self { spin_seconds: 8, spin_fps: 25, canvas_fps: 30, canvas_size: 128 }
     }
 }
 
@@ -228,14 +226,9 @@ impl State {
 #[derive(Clone, Default)]
 pub struct Artwork {
     state: Arc<Mutex<State>>,
-    publish: Arc<AtomicBool>,
 }
 
 impl Artwork {
-    pub fn allow_publish(&self, allow: bool) {
-        self.publish.store(allow, Ordering::Release);
-    }
-
     /// Generate previews locally. Only the playback path can send bytes to a file host.
     pub fn pictures(&self, backend: &Backend, p: &Presence, prefs: &Prefs, track: Option<&Track>, preview: bool) -> [Option<Picture>; 2] {
         if prefs.hide_details || !prefs.art {
@@ -249,7 +242,8 @@ impl Artwork {
     fn pick(&self, backend: &Backend, p: &Presence, prefs: &Prefs, track: Option<&Track>, slot: usize, preview: bool) -> Option<Picture> {
         let options = &prefs.artwork;
         let img = &prefs.images[slot];
-        let host = options.host && track.is_some() && !preview;
+        // Only the playback path sends bytes to a host; previews stay local.
+        let host = track.is_some() && !preview;
         let logo = || Some(Picture { url: Some(ICON.into()), fallback: Some(ICON_SOURCE.into()), ..Default::default() });
         let album = p.art.as_deref().and_then(Picture::web);
         let mut source = p.art.as_deref().and_then(|url| web_url(url, 2048));
@@ -353,7 +347,7 @@ impl Artwork {
         let track = track.cloned();
         backend.spawn(async move {
             let (job, host) = &key;
-            let outcome = run(&worker, job, *host, preview, track.as_ref(), &this.publish).await;
+            let outcome = run(&worker, job, *host, preview, track.as_ref()).await;
             let (result, ttl) = match outcome {
                 Ok(x) => x,
                 Err(err) => {
@@ -794,7 +788,7 @@ async fn render(backend: &Backend, job: &Job, track: Option<&Track>) -> anyhow::
     }
 }
 
-async fn run(backend: &Backend, job: &Job, host: bool, preview: bool, track: Option<&Track>, publish: &AtomicBool) -> anyhow::Result<(ResultImage, Duration)> {
+async fn run(backend: &Backend, job: &Job, host: bool, preview: bool, track: Option<&Track>) -> anyhow::Result<(ResultImage, Duration)> {
     if *job == Job::StatusAssets {
         let probe = format!("{ASSETS}/playing-00.png");
         let available = backend.http().head(probe.as_str()).timeout(Duration::from_secs(3)).send().await.is_ok_and(|response| response.status().is_success());
@@ -846,7 +840,9 @@ async fn run(backend: &Backend, job: &Job, host: bool, preview: bool, track: Opt
     }
     let hosted = match hosted {
         Some(value) => Some(value),
-        None if host && publish.load(Ordering::Acquire) => {
+        // A picture the status will really show needs its host; Discord only
+        // shows pictures from the web (Mochy uploads whenever one is needed).
+        None if host => {
             if matches!(job, Job::Canvas(..)) {
                 progress::update(progress::Stage::Upload, 0.3);
             }

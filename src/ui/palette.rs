@@ -104,7 +104,6 @@ const SECTIONS: [(&str, SettingsTab); 36] = {
         ("Discord card", Discord),
         ("Discord large image", Discord),
         ("Discord small image", Discord),
-        ("Discord animated artwork", Discord),
         ("Discord timestamps", Discord),
         ("Discord buttons", Discord),
         ("Discord advanced", Discord),

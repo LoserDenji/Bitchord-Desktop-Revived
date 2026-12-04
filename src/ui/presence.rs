@@ -191,13 +191,6 @@ fn rest(app: &App, ui: &mut Ui, prefs: &mut Prefs) {
             }
         });
     });
-    settings_section(ui, "Discord animated artwork", None, None, |ui| {
-        ui.add_enabled_ui(on, |ui| {
-            setting_row(ui, "Host local and animated artwork", Some("Anyone with the link can see uploaded artwork.\nUguu is temporary; the app reuses links for under 3 hours.\nLitterbox uploads expire after 72 hours.\nCatbox uploads can stay public indefinitely. The app’s URL expiry does not delete them."), |ui| {
-                toggle(ui, &mut prefs.artwork.host, "Host local and animated artwork");
-            });
-        });
-    });
     settings_section(ui, "Discord timestamps", None, None, |ui| {
         ui.add_enabled_ui(on, |ui| {
             setting_row(
@@ -257,7 +250,7 @@ fn image_mode(app: &App, ui: &mut Ui, image: &mut discord_artwork::ImagePrefs, a
             setting_row(ui, "Canvas size", Some("A GIF over Discord's budget loses frames, not size. When a clip is unavailable, the cover stays still."), |ui| {
                 step_slider(ui, &mut artwork.canvas_size, discord_artwork::CANVAS_SIZE, |s| format!("{s} px"));
             });
-            note(ui, "Discord can't play video, so BitChord makes a looping GIF of it and hosts it when artwork hosting is enabled. Higher frame rates and bigger pictures take longer, and the still artwork stands in meanwhile. If the song ends before it's done, the GIF keeps going in the background so it's ready next time.");
+            note(ui, "Discord can't play video, so BitChord makes a looping GIF of it and puts it on a file host. Higher frame rates and bigger pictures take longer, and the still artwork stands in meanwhile. If the song ends before it's done, the GIF keeps going in the background so it's ready next time.");
             canvas_progress(ui);
         }
         if image.mode.is_rotating() {
@@ -279,7 +272,7 @@ fn image_mode(app: &App, ui: &mut Ui, image: &mut discord_artwork::ImagePrefs, a
                 });
             }
             divider(ui);
-            setting_row(ui, "Custom image", Some("Enable artwork hosting below to show a selected file on Discord."), |ui| {
+            setting_row(ui, "Custom image", Some("A picked file goes to a file host, so Discord can show it."), |ui| {
                 ui.add_enabled_ui(!app.discord_artwork.importing(), |ui| {
                     let image_set = image.file.is_some() || discord::web_url(&image.url, 256).is_some();
                     if image_set {
@@ -608,11 +601,7 @@ fn notes(p: &Presence, card: &Card, prefs: &Prefs) -> Vec<&'static str> {
         .chain(card.small_art.iter())
         .any(|picture| picture.rotation.is_some() || picture.preview.as_ref().is_some_and(|preview| preview.frames.len() > 1))
     {
-        notes.push(if prefs.artwork.host {
-            "Discord animates hosted GIFs when supported by the client and its motion settings."
-        } else {
-            "This animation stays in the preview until artwork hosting is enabled."
-        });
+        notes.push("Discord animates hosted GIFs when supported by the client and its motion settings.");
     }
     notes
 }
