@@ -500,7 +500,11 @@ fn preview(app: &App, ui: &mut Ui, prefs: &Prefs) {
     let artwork = app.discord_artwork.pictures(&app.backend, &p, prefs, app.playing_track(), true);
     let card = Card::new(&p, prefs, artwork);
     let notes = notes(&p, &card, prefs);
-    let name = app.account_name.as_deref().unwrap_or("You");
+    // The card shows on the linked Discord account's profile, so the preview wears
+    // that account's own name and picture; without a link, this app's stands in.
+    let account = app.discord_link_user.as_ref();
+    let name = account.map(|u| u.name.as_str()).or(app.account_name.as_deref()).unwrap_or("You");
+    let avatar = account.and_then(|u| u.avatar_url.as_deref()).or(app.account_avatar.as_deref());
     settings_card(ui, |ui| {
         ui.add_space(16.0);
         let w = ui.available_width();
@@ -508,7 +512,7 @@ fn preview(app: &App, ui: &mut Ui, prefs: &Prefs) {
         let card_w = if wide { CARD_W } else { w.min(380.0) };
         let side = |ui: &mut Ui| {
             caption(ui, "Member list");
-            member_row(ui, &card, name, app.account_avatar.as_deref(), ui.available_width().min(380.0));
+            member_row(ui, &card, name, avatar, ui.available_width().min(380.0));
             for n in &notes {
                 note(ui, n);
             }
