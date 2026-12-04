@@ -21,7 +21,7 @@ use crate::model::Track;
 
 const CACHE: &str = "discord-artwork-cache";
 const PICTURES: &str = "discord-artwork";
-const MAX_CACHE: u64 = 80 * 1024 * 1024;
+const MAX_CACHE: u64 = 100 * 1024 * 1024;
 const MAX_GIF: usize = 4 * 1024 * 1024;
 const MAX_IMAGE: usize = 16 * 1024 * 1024;
 const MAX_CLIP: usize = 24 * 1024 * 1024;
@@ -80,6 +80,16 @@ impl Mode {
             Self::Apple => "Apple Music animated cover",
             Self::Either => "Spotify or Apple animation",
         }
+    }
+
+    /// A looping GIF of the artwork turning (Mochy's `isRotating`).
+    pub fn is_rotating(self) -> bool {
+        self == Self::SpinArtist || self == Self::SpinAlbum
+    }
+
+    /// A canvas video turned into a GIF (Mochy's `isCanvas`).
+    pub fn is_canvas(self) -> bool {
+        self == Self::Spotify || self == Self::Apple || self == Self::Either
     }
 }
 
@@ -340,6 +350,9 @@ impl Artwork {
                 Ok(x) => x,
                 Err(err) => {
                     log::debug!("discord artwork: {err:#}");
+                    if matches!(job, Job::Canvas(..)) {
+                        progress::failed();
+                    }
                     (ResultImage::default(), RETRY)
                 }
             };
@@ -536,15 +549,27 @@ async fn image_bytes(backend: &Backend, source: &str) -> anyhow::Result<Vec<u8>>
     download(&backend.http(), &url, MAX_IMAGE).await
 }
 
+/// How many frames one full turn gets, and how long each shows (in
+/// hundredths of a second) — Mochy's `framesFor`: a slow turn at a high frame
+/// rate would make a GIF of many megabytes, so frames stop at 400 and each
+/// one shows a little longer instead; the turn keeps its time, only the rate
+/// drops.
 fn spin_timing(seconds: u8, fps: u8) -> (u32, u32) {
-    let length = u32::from(seconds) * 100;
-    let delay = ((100.0 / f32::from(fps)).round() as u32).max(length.div_ceil(400)).max(2);
-    (length.div_ceil(delay), length)
+    let turn = u32::from(seconds) * 100;
+    let mut centis = ((100.0 / f32::from(fps)).round() as u32).max(2);
+    if turn / centis > 400 {
+        centis = turn.div_ceil(400);
+    }
+    let frames = ((turn as f32 / centis as f32).round() as u32).max(12);
+    (frames, turn)
 }
 
 fn spin(bytes: &[u8], seconds: u8, fps: u8) -> anyhow::Result<Vec<u8>> {
     const SIDE: u32 = 96;
-    let img = square(decode_image(bytes)?, SIDE);
+    /// The source is fetched larger than the disc, so the rotation samples
+    /// sharp pixels (Mochy's `SourceSize`).
+    const SOURCE: u32 = 256;
+    let img = square(decode_image(bytes)?, SOURCE);
     let (count, length) = spin_timing(seconds, fps);
     let mut bytes = Vec::new();
     {
@@ -571,25 +596,49 @@ fn spin(bytes: &[u8], seconds: u8, fps: u8) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn canvas_gif(video: &[u8], fps: u8, side: u16) -> anyhow::Result<Vec<u8>> {
-    // Retry a heavy clip at lower resolution and sampling before falling back to the still.
-    for (fps, side) in [(fps, side), (fps.min(20), side.min(128)), (fps.min(12), side.min(96))] {
-        let mut bytes = Vec::new();
-        {
-            let mut gif = GifEncoder::new_with_speed(&mut bytes, 22);
-            gif.set_repeat(Repeat::Infinite)?;
-            crate::motion::visit_clip(video, u32::from(side), fps, |w, h, rgba, ms| {
-                let frame = RgbaImage::from_raw(w as u32, h as u32, rgba).context("invalid video frame")?;
-                let frame = square(frame, side.into());
-                gif.encode_frame(Frame::from_parts(frame, 0, 0, Delay::from_numer_denom_ms(ms, 1)))?;
-                Ok(())
-            })?;
-        }
-        if bytes.len() <= MAX_GIF {
-            return Ok(bytes);
+/// A GIF delay is whole hundredths of a second, so the delays merge the
+/// skipped frames' time into the kept ones': the total stays the video's
+/// length (Mochy's centis distribution).
+fn encode_frames(frames: &[(RgbaImage, u32)], step: usize) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    {
+        let mut gif = GifEncoder::new_with_speed(&mut bytes, 22);
+        gif.set_repeat(Repeat::Infinite)?;
+        let kept = frames.len().div_ceil(step);
+        let total_cs = frames.iter().map(|(_, ms)| *ms).sum::<u32>().div_ceil(10);
+        let mut spent = 0;
+        for (n, (frame, _)) in frames.iter().step_by(step).enumerate() {
+            let end = ((n as f64 + 1.0) * f64::from(total_cs) / kept as f64).round() as u32;
+            let delay = (end - spent).max(2);
+            spent = end;
+            progress::update(progress::Stage::Encode, 0.75 + 0.15 * (n + 1) as f32 / kept as f32);
+            gif.encode_frame(Frame::from_parts(frame.clone(), 0, 0, Delay::from_numer_denom_ms(delay * 10, 1)))?;
         }
     }
-    anyhow::bail!("animated cover exceeds Discord's GIF budget")
+    Ok(bytes)
+}
+
+/// The canvas as a looping GIF (Mochy's CanvasGif render): at least eight
+/// frames, the total duration kept across whole-centisecond delays — and a
+/// GIF over 4 MB loses every other frame, up to an eighth, rather than its
+/// resolution.
+fn canvas_gif(video: &[u8], fps: u8, side: u16) -> anyhow::Result<Vec<u8>> {
+    let mut frames: Vec<(RgbaImage, u32)> = Vec::new();
+    crate::motion::visit_clip(video, u32::from(side), fps, |w, h, rgba, ms| {
+        let frame = RgbaImage::from_raw(w as u32, h as u32, rgba).context("invalid video frame")?;
+        frames.push((square(frame, side.into()), ms));
+        progress::update(progress::Stage::Frames, frames.len() as f32 / 360.0);
+        Ok(())
+    })?;
+    ensure!(frames.len() >= 8, "clip is too short for a GIF");
+    let mut step = 1;
+    let mut gif = encode_frames(&frames, step)?;
+    while gif.len() > MAX_GIF && step < 8 {
+        step *= 2;
+        gif = encode_frames(&frames, step)?;
+    }
+    ensure!(gif.len() <= MAX_GIF, "animated cover exceeds Discord's GIF budget");
+    Ok(gif)
 }
 
 fn make_preview(key: String, bytes: &[u8], animated: bool) -> anyhow::Result<Arc<Preview>> {
@@ -631,7 +680,11 @@ async fn upload(http: &reqwest::Client, bytes: &[u8], gif: bool) -> anyhow::Resu
     use reqwest::multipart::{Form, Part};
     let (name, mime) = if gif { ("bit-chord.gif", "image/gif") } else { ("bit-chord.png", "image/png") };
     let part = || Part::bytes(bytes.to_vec()).file_name(name).mime_str(mime);
-    // Both hosts expire files. A permanent public upload would outlive Reset.
+    // How far each host keeps a file bounds how long one is reused: a little
+    // before the host deletes it, so the status never points at a gone file.
+    let hosted = |keeps_secs: u64| crate::unix_secs() + keeps_secs * 9 / 10;
+    // The hosts in turn (Mochy's PictureHosts): free hosts come and go, so one
+    // being down mustn't stop the picture.
     let uguu = async {
         let reply = http
             .post("https://uguu.se/upload")
@@ -643,9 +696,26 @@ async fn upload(http: &reqwest::Client, bytes: &[u8], gif: bool) -> anyhow::Resu
             .json::<serde_json::Value>()
             .await?;
         let url = reply["files"][0]["url"].as_str().and_then(|url| hosted_url(url, "uguu.se")).context("Uguu returned no artwork URL")?;
-        Ok::<_, anyhow::Error>(Hosted { url, expires: crate::unix_secs() + 2 * 3600 })
+        Ok::<_, anyhow::Error>(Hosted { url, expires: hosted(3 * 3600) })
     };
     if let Ok(hosted) = uguu.await {
+        return Ok(hosted);
+    }
+    // Catbox keeps files for good; the thirty days only bound how long one is reused.
+    let catbox = async {
+        let reply = http
+            .post("https://catbox.moe/user/api.php")
+            .timeout(Duration::from_secs(25))
+            .multipart(Form::new().text("reqtype", "fileupload").part("fileToUpload", part()?))
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        let url = hosted_url(reply.trim(), "catbox.moe").context("Catbox returned no artwork URL")?;
+        Ok::<_, anyhow::Error>(Hosted { url, expires: hosted(30 * 24 * 3600) })
+    };
+    if let Ok(hosted) = catbox.await {
         return Ok(hosted);
     }
     let reply = http
@@ -658,7 +728,7 @@ async fn upload(http: &reqwest::Client, bytes: &[u8], gif: bool) -> anyhow::Resu
         .text()
         .await?;
     let url = hosted_url(reply.trim(), "catbox.moe").context("Litterbox returned no artwork URL")?;
-    Ok(Hosted { url, expires: crate::unix_secs() + 66 * 3600 })
+    Ok(Hosted { url, expires: hosted(72 * 3600) })
 }
 
 fn hosted_url(url: &str, domain: &str) -> Option<String> {
@@ -683,17 +753,24 @@ async fn render(backend: &Backend, job: &Job, track: Option<&Track>) -> anyhow::
             let track = track.context("no song to look up")?;
             let http = backend.http();
             let (fps, side) = (*fps, *side);
-            if *mode != Mode::Apple
-                && let Some(url) = backend.spotify_canvas(id, &track.title, &track.artist_line(), track.duration.map(|d| u64::from(d) * 1000)).await
-                && let Ok(path) = crate::motion::cache_mp4(&http, backend.data_dir(), &url, MAX_CLIP).await
-                && let Ok(Ok(gif)) = tokio::task::spawn_blocking(move || canvas_gif(&read_file(&path, MAX_CLIP)?, fps, side)).await
-            {
-                return Ok(gif);
+            progress::begin(&track.title, source_name(*mode));
+            if *mode != Mode::Apple {
+                progress::update(progress::Stage::Find, 1.0);
+                progress::update(progress::Stage::Download, 0.0);
+                if let Some(url) = backend.spotify_canvas(id, &track.title, &track.artist_line(), track.duration.map(|d| u64::from(d) * 1000)).await
+                    && let Ok(path) = crate::motion::cache_mp4(&http, backend.data_dir(), &url, MAX_CLIP).await
+                    && let Ok(Ok(gif)) = tokio::task::spawn_blocking(move || canvas_gif(&read_file(&path, MAX_CLIP)?, fps, side)).await
+                {
+                    return Ok(gif);
+                }
             }
             ensure!(*mode != Mode::Spotify, "Spotify Canvas is unavailable");
+            progress::update(progress::Stage::Find, 1.0);
+            progress::update(progress::Stage::Download, 0.0);
             let url = crate::canvas::find(&http, backend.data_dir(), track).await.context("Apple Music animated cover is unavailable")?;
             let clip = crate::canvas::load_bounded(&http, &url, side.into(), MAX_CLIP).await?;
             ensure!(clip.init.len() + clip.segments.iter().map(Vec::len).sum::<usize>() <= MAX_CLIP, "animated cover clip is too large");
+            progress::update(progress::Stage::Download, 1.0);
             Ok(tokio::task::spawn_blocking(move || {
                 let mut video = clip.init.clone();
                 for segment in &clip.segments {
@@ -755,23 +832,34 @@ async fn run(backend: &Backend, job: &Job, host: bool, preview: bool, track: Opt
     }
     let hosted = match hosted {
         Some(value) => Some(value),
-        None if host && publish.load(Ordering::Acquire) => match upload(&backend.http(), &bytes, animated).await {
-            Ok(value) => {
-                if let Ok(json) = serde_json::to_vec(&value) {
-                    let _ = std::fs::write(location, json);
+        None if host && publish.load(Ordering::Acquire) => {
+            if matches!(job, Job::Canvas(..)) {
+                progress::update(progress::Stage::Upload, 0.3);
+            }
+            match upload(&backend.http(), &bytes, animated).await {
+                Ok(value) => {
+                    if let Ok(json) = serde_json::to_vec(&value) {
+                        let _ = std::fs::write(location, json);
+                    }
+                    Some(value)
                 }
-                Some(value)
+                Err(err) => {
+                    log::debug!("discord artwork hosting: {err:#}");
+                    if matches!(job, Job::Canvas(..)) {
+                        progress::failed();
+                    }
+                    None
+                }
             }
-            Err(err) => {
-                log::debug!("discord artwork hosting: {err:#}");
-                None
-            }
-        },
+        }
         None => None,
     };
     let _ = std::fs::File::options().write(true).open(path.join("image")).and_then(|f| f.set_modified(SystemTime::now()));
     if new {
         trim(path.parent().expect("cache entry has a parent"));
+    }
+    if matches!(job, Job::Canvas(..)) {
+        progress::done();
     }
     let ttl = hosted.as_ref().map_or(RETRY, |h| Duration::from_secs(h.expires.saturating_sub(crate::unix_secs())));
     let preview = if preview { tokio::task::spawn_blocking(move || make_preview(key, &bytes, animated)).await?.ok() } else { None };
@@ -814,6 +902,128 @@ pub fn badge_bytes(step: u8, paused: bool) -> &'static [u8] {
     const PAUSED: [&[u8]; 21] =
         badges!("paused"; "00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20");
     if paused { PAUSED[usize::from(step)] } else { PLAYING[usize::from(step)] }
+}
+
+/// What the canvas bar calls the source it's making a GIF of.
+fn source_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Spotify => "Spotify Canvas",
+        Mode::Apple => "Apple Music animated cover",
+        _ => "Spotify Canvas or Apple animation",
+    }
+}
+
+/// How far the GIF being made is, for the bar under the canvas options
+/// (Mochy's `CanvasGifProgress`): each stage owns a rough slice, so the
+/// percent is a guess.
+pub mod progress {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// Each stage of the making, and the slice of the bar it owns.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Stage {
+        Find,
+        Download,
+        Frames,
+        Encode,
+        Upload,
+    }
+
+    impl Stage {
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::Find => "Looking for the video",
+                Self::Download => "Downloading the video",
+                Self::Frames => "Cutting frames",
+                Self::Encode => "Building the GIF",
+                Self::Upload => "Uploading it",
+            }
+        }
+
+        fn slice(self) -> std::ops::Range<f32> {
+            match self {
+                Self::Find => 0.0..0.05,
+                Self::Download => 0.05..0.25,
+                Self::Frames => 0.25..0.75,
+                Self::Encode => 0.75..0.90,
+                Self::Upload => 0.90..0.99,
+            }
+        }
+    }
+
+    /// What the bar shows right now.
+    pub struct Snapshot {
+        pub title: String,
+        pub source: &'static str,
+        pub stage: Stage,
+        pub fraction: f32,
+        pub eta_secs: Option<u32>,
+        pub finished: bool,
+        pub failed: bool,
+    }
+
+    struct Inner {
+        started: Instant,
+        title: String,
+        source: &'static str,
+        stage: Stage,
+        fraction: f32,
+        finished: bool,
+        failed: bool,
+        /// When the bar goes away: 8 s after it finished, 15 s after it failed.
+        hide_at: Option<Instant>,
+    }
+
+    static STATE: Mutex<Option<Inner>> = Mutex::new(None);
+
+    pub fn begin(title: &str, source: &'static str) {
+        *STATE.lock().unwrap() = Some(Inner { started: Instant::now(), title: title.to_owned(), source, stage: Stage::Find, fraction: 0.0, finished: false, failed: false, hide_at: None });
+    }
+
+    /// `within` is how far that stage is, 0 to 1. The bar never goes back even
+    /// if two workers report out of order.
+    pub fn update(stage: Stage, within: f32) {
+        let mut guard = STATE.lock().unwrap();
+        let Some(state) = guard.as_mut() else { return };
+        if state.finished || state.failed {
+            return;
+        }
+        let slice = stage.slice();
+        state.stage = stage;
+        state.fraction = state.fraction.max(slice.start + (slice.end - slice.start) * within.clamp(0.0, 1.0)).min(0.99);
+    }
+
+    pub fn done() {
+        let mut guard = STATE.lock().unwrap();
+        if let Some(state) = guard.as_mut() {
+            state.fraction = 1.0;
+            state.finished = true;
+            state.hide_at = Some(Instant::now() + Duration::from_secs(8));
+        }
+    }
+
+    pub fn failed() {
+        let mut guard = STATE.lock().unwrap();
+        if let Some(state) = guard.as_mut() {
+            state.failed = true;
+            state.hide_at = Some(Instant::now() + Duration::from_secs(15));
+        }
+    }
+
+    pub fn snapshot() -> Option<Snapshot> {
+        let mut guard = STATE.lock().unwrap();
+        let state = guard.as_mut()?;
+        if state.hide_at.is_some_and(|at| Instant::now() >= at) {
+            *guard = None;
+            return None;
+        }
+        // Too early the guess is all over the place, so a time only shows once
+        // it's worth something.
+        let elapsed = state.started.elapsed().as_secs_f32();
+        let eta = (state.fraction >= 0.1 && elapsed >= 4.0).then(|| (elapsed * (1.0 - state.fraction) / state.fraction).round() as u32);
+        Some(Snapshot { title: state.title.clone(), source: state.source, stage: state.stage, fraction: state.fraction, eta_secs: eta, finished: state.finished, failed: state.failed })
+    }
 }
 
 #[cfg(test)]
