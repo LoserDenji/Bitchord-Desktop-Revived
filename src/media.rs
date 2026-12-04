@@ -81,6 +81,8 @@ pub struct Media {
     direct: Direct,
     /// What was last sent, so the per-frame sync only reports changes.
     sent: Option<Sent>,
+    /// The MPRIS widget's clock, which ordinary position refreshes don't reset.
+    seek_anchor: Option<Sent>,
     /// New metadata went out, which the position has to follow.
     resend: bool,
     /// The play state last shown on the taskbar buttons.
@@ -132,6 +134,7 @@ impl Media {
             controls,
             direct,
             sent: None,
+            seek_anchor: None,
             resend: false,
             playing: None,
             volume: None,
@@ -196,6 +199,7 @@ impl Media {
 
     /// A song starts playing at `at`.
     pub fn start(&mut self, at: Duration) {
+        self.seek_anchor = None;
         self.send(true, at, Instant::now());
     }
 
@@ -208,7 +212,7 @@ impl Media {
         let now = Instant::now();
         // MPRIS widgets count on from the last position by themselves, so a jump goes out
         // at once, with `Seeked`: one shorter than STILL_DRIFT wouldn't otherwise count.
-        if MPRIS && jumped(self.sent.as_ref(), loading, pos, now) {
+        if MPRIS && jumped(self.seek_anchor.as_ref(), loading, pos, now) {
             self.seeked(playing, pos);
         } else if let Some(pos) = due(self.sent.as_ref(), self.resend, playing, loading, pos, now, MOVES_ON) {
             self.send(playing, pos, now);
@@ -219,12 +223,19 @@ impl Media {
     pub fn seeked(&mut self, playing: bool, pos: Duration) {
         self.send(playing, pos, Instant::now());
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-        let _ = self.controls.seeked(pos);
+        {
+            let _ = self.controls.seeked(pos);
+            self.seek_anchor = self.sent;
+        }
     }
 
     fn send(&mut self, playing: bool, pos: Duration, now: Instant) {
         self.resend = false;
-        self.sent = Some(Sent { playing, pos, at: now });
+        let sent = Sent { playing, pos, at: now };
+        self.sent = Some(sent);
+        if MPRIS {
+            self.seek_anchor.get_or_insert(sent).follow_play_state(playing, now);
+        }
         let progress = Some(MediaPosition(pos));
         let _ = self.controls.set_playback(if playing { MediaPlayback::Playing { progress } } else { MediaPlayback::Paused { progress } });
         if self.playing == Some(playing) {
@@ -325,6 +336,7 @@ fn takes_length(listed: bool, shown: Option<Duration>, len: Option<Duration>) ->
 }
 
 /// What the OS was told: playing or paused, at `pos`, at `at`.
+#[derive(Clone, Copy)]
 struct Sent {
     playing: bool,
     pos: Duration,
@@ -335,6 +347,13 @@ impl Sent {
     /// Where the OS has the position by `now`. `moves_on`: it counts on while playing.
     fn shown(&self, now: Instant, moves_on: bool) -> Duration {
         if self.playing && moves_on { self.pos + now.saturating_duration_since(self.at) } else { self.pos }
+    }
+
+    /// Freeze or restart the widget's own clock across pause and resume.
+    fn follow_play_state(&mut self, playing: bool, now: Instant) {
+        if self.playing != playing {
+            *self = Self { playing, pos: self.shown(now, true), at: now };
+        }
     }
 }
 
@@ -364,8 +383,8 @@ fn stale(sent: Option<&Sent>, playing: bool, pos: Duration, now: Instant, moves_
 /// Whether `pos` is away from where the song would be by now (a seek, a skip, a stall, a
 /// song slow to start), not the song going on: what MPRIS's `Seeked` is for. Not while
 /// a song is loading, when the player's position is still the last one's.
-fn jumped(sent: Option<&Sent>, loading: bool, pos: Duration, now: Instant) -> bool {
-    !loading && sent.is_some_and(|s| pos.abs_diff(s.shown(now, true)) > DRIFT)
+fn jumped(anchor: Option<&Sent>, loading: bool, pos: Duration, now: Instant) -> bool {
+    !loading && anchor.is_some_and(|s| pos.abs_diff(s.shown(now, true)) > DRIFT)
 }
 
 /// How long until `volume`, unchanged `since`, is to be reported (zero: now). `None` if
@@ -526,5 +545,20 @@ mod tests {
         assert!(stale(Some(&playing), true, s(60), t + s(1), false));
         assert_eq!(playing.shown(t + s(5), false), s(10));
         assert_eq!(playing.shown(t + s(5), true), s(15));
+    }
+
+    #[test]
+    fn ordinary_refreshes_and_pauses_do_not_hide_accumulated_stall_drift() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut anchor = Sent { playing: true, pos: s(10), at: t };
+        let first = ms(15_200);
+        assert!(!jumped(Some(&anchor), false, first, t + s(6)));
+        assert_eq!(due(Some(&anchor), false, true, false, first, t + s(6), false), Some(first));
+        anchor.follow_play_state(true, t + s(6));
+        anchor.follow_play_state(false, t + s(6));
+        assert!(!jumped(Some(&anchor), false, first, t + s(60)));
+        anchor.follow_play_state(true, t + s(60));
+        assert!(jumped(Some(&anchor), false, ms(20_400), t + s(66)));
     }
 }
