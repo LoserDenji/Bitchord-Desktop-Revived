@@ -193,7 +193,7 @@ fn rest(app: &App, ui: &mut Ui, prefs: &mut Prefs) {
     });
     settings_section(ui, "Discord animated artwork", None, None, |ui| {
         ui.add_enabled_ui(on, |ui| {
-            setting_row(ui, "Host local and animated artwork", Some("Enable to show local images and generated GIFs on Discord. Uguu, Catbox or Litterbox makes each image public to anyone with its link until it expires."), |ui| {
+            setting_row(ui, "Host local and animated artwork", Some("Anyone with the link can see uploaded artwork.\nUguu is temporary; the app reuses links for under 3 hours.\nLitterbox uploads expire after 72 hours.\nCatbox uploads can stay public indefinitely. The app’s URL expiry does not delete them."), |ui| {
                 toggle(ui, &mut prefs.artwork.host, "Host local and animated artwork");
             });
         });
@@ -502,9 +502,12 @@ fn preview(app: &App, ui: &mut Ui, prefs: &Prefs) {
     let notes = notes(&p, &card, prefs);
     // The card shows on the linked Discord account's profile, so the preview wears
     // that account's own name and picture; without a link, this app's stands in.
-    let account = app.discord_link_user.as_ref();
+    let account = app.discord_link_user.as_ref().filter(|_| app.discord_link_token.is_some());
     let name = account.map(|u| u.name.as_str()).or(app.account_name.as_deref()).unwrap_or("You");
-    let avatar = account.and_then(|u| u.avatar_url.as_deref()).or(app.account_avatar.as_deref());
+    let avatar = match account {
+        Some(user) => user.avatar_url.as_deref(),
+        None => app.account_avatar.as_deref(),
+    };
     settings_card(ui, |ui| {
         ui.add_space(16.0);
         let w = ui.available_width();
@@ -856,7 +859,7 @@ fn canvas_progress(ui: &mut Ui) {
     let detail = if s.failed {
         "It'll try again in a few minutes, the still artwork shows meanwhile".to_owned()
     } else if s.finished {
-        "Done, it shows in your status now".to_owned()
+        String::new()
     } else {
         let pct = (s.fraction * 100.0).round() as u32;
         let eta = s
@@ -864,6 +867,8 @@ fn canvas_progress(ui: &mut Ui) {
             .map_or(String::new(), |secs| if secs < 60 { format!(" · about {secs}s left") } else { format!(" · about {} min left", (secs + 30) / 60) });
         format!("{} · {}% · {}{}", s.source, pct, s.stage.label(), eta)
     };
-    ui.label(RichText::new(detail).font(theme::regular(12.0)).color(theme::text_dim()));
+    if !detail.is_empty() {
+        ui.label(RichText::new(detail).font(theme::regular(12.0)).color(theme::text_dim()));
+    }
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
 }

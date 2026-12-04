@@ -578,6 +578,7 @@ fn spin(bytes: &[u8], seconds: u8, fps: u8) -> anyhow::Result<Vec<u8>> {
         let mut gif = GifEncoder::new_with_speed(&mut bytes, 22);
         gif.set_repeat(Repeat::Infinite)?;
         let center = SIDE as f64 / 2.0;
+        let scale = f64::from(SOURCE) / f64::from(SIDE);
         for i in 0..count {
             let (sin, cos) = (i as f64 / count as f64 * std::f64::consts::TAU).sin_cos();
             let frame = RgbaImage::from_fn(SIDE, SIDE, |x, y| {
@@ -586,9 +587,9 @@ fn spin(bytes: &[u8], seconds: u8, fps: u8) -> anyhow::Result<Vec<u8>> {
                 if r >= center || r < 3.5 {
                     return Rgba([0, 0, 0, 0]);
                 }
-                let sx = (center + cos * x + sin * y) as u32;
-                let sy = (center - sin * x + cos * y) as u32;
-                *img.get_pixel(sx.min(SIDE - 1), sy.min(SIDE - 1))
+                let sx = ((center + cos * x + sin * y) * scale) as u32;
+                let sy = ((center - sin * x + cos * y) * scale) as u32;
+                *img.get_pixel(sx.min(SOURCE - 1), sy.min(SOURCE - 1))
             });
             let ms = (length * (i + 1) / count - length * i / count) * 10;
             gif.encode_frame(Frame::from_parts(frame, 0, 0, Delay::from_numer_denom_ms(ms, 1)))?;
@@ -607,10 +608,12 @@ fn encode_frames(frames: &[(RgbaImage, u32)], step: usize) -> anyhow::Result<Vec
         let mut gif = GifEncoder::new_with_speed(&mut bytes, 22);
         gif.set_repeat(Repeat::Infinite)?;
         let kept = frames.len().div_ceil(step);
-        let total_cs = frames.iter().map(|(_, ms)| *ms).sum::<u32>().div_ceil(10);
+        let mut elapsed_ms = 0;
         let mut spent = 0;
-        for (n, (frame, _)) in frames.iter().step_by(step).enumerate() {
-            let end = ((n as f64 + 1.0) * f64::from(total_cs) / kept as f64).round() as u32;
+        for (n, group) in frames.chunks(step).enumerate() {
+            let (frame, _) = &group[0];
+            elapsed_ms += group.iter().map(|(_, ms)| *ms).sum::<u32>();
+            let end = (elapsed_ms + 5) / 10;
             let delay = (end - spent).max(2);
             spent = end;
             progress::update(progress::Stage::Encode, 0.75 + 0.15 * (n + 1) as f32 / kept as f32);
@@ -703,7 +706,7 @@ async fn upload(http: &reqwest::Client, bytes: &[u8], gif: bool) -> anyhow::Resu
     if let Ok(hosted) = uguu.await {
         return Ok(hosted);
     }
-    // Catbox keeps files for good; the thirty days only bound how long one is reused.
+    // Catbox has no fixed expiry; the thirty days only bound how long we reuse the URL.
     let catbox = async {
         let reply = http
             .post("https://catbox.moe/user/api.php")
@@ -755,7 +758,6 @@ async fn render(backend: &Backend, job: &Job, track: Option<&Track>) -> anyhow::
             let track = track.context("no song to look up")?;
             let http = backend.http();
             let (fps, side) = (*fps, *side);
-            progress::begin(&track.title, source_name(*mode));
             if *mode != Mode::Apple {
                 progress::update(progress::Stage::Find, 1.0);
                 progress::update(progress::Stage::Download, 0.0);
@@ -823,6 +825,10 @@ async fn run(backend: &Backend, job: &Job, host: bool, preview: bool, track: Opt
     let hosted = host.then(cached).flatten();
     if !preview && let Some(h) = hosted.as_ref() {
         return Ok((ResultImage { url: Some(h.url.clone()), preview: None }, Duration::from_secs(h.expires.saturating_sub(crate::unix_secs()))));
+    }
+    if let Job::Canvas(mode, ..) = job {
+        let track = track.context("no song to look up")?;
+        progress::begin(&track.title, source_name(*mode));
     }
     let (bytes, new) = if let Ok(bytes) = read_file(&path.join("image"), MAX_GIF) { (bytes, false) } else { (render(backend, job, track).await?, true) };
     if new && std::fs::create_dir_all(&path).is_ok() {
@@ -1036,15 +1042,36 @@ mod tests {
     fn a_rotation_preserves_its_period_and_bounds_frame_count() {
         assert_eq!(spin_timing(8, 25), (200, 800));
         assert_eq!(spin_timing(20, 50), (400, 2000));
-        let art = RgbaImage::from_fn(96, 96, |x, y| Rgba([x as u8, y as u8, 30, 255]));
+        let art = RgbaImage::from_fn(256, 256, |x, _| {
+            if x < 128 { Rgba([0, 0, 0, 255]) } else { Rgba([255, 255, 255, 255]) }
+        });
         let gif = spin(&png(art).unwrap(), 2, 10).unwrap();
         let frames = GifDecoder::new(Cursor::new(&gif)).unwrap().into_frames().collect_frames().unwrap();
         assert_eq!(frames.len(), 20);
         assert_eq!(frames[0].delay().numer_denom_ms(), (100, 1));
         assert_eq!(frames[0].buffer().get_pixel(0, 0).0[3], 0);
-        assert_ne!(frames[0].buffer(), frames[5].buffer());
+        assert_eq!(*frames[0].buffer().get_pixel(24, 72), Rgba([0, 0, 0, 255]));
+        assert_eq!(*frames[0].buffer().get_pixel(72, 48), Rgba([255, 255, 255, 255]));
+        assert_eq!(*frames[5].buffer().get_pixel(24, 72), Rgba([255, 255, 255, 255]));
         let p = make_preview("sample".into(), &gif, true).unwrap();
         assert_eq!(p.frames.last().unwrap().0, 2000);
+    }
+
+    #[test]
+    fn canvas_frame_thinning_preserves_variable_delays() {
+        let delays = [100, 100, 100, 100, 100, 100, 300, 100];
+        let encoded_delays = |delays: &[u32], step| {
+            let frames = delays.iter().map(|&ms| (RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 255])), ms)).collect::<Vec<_>>();
+            let gif = encode_frames(&frames, step).unwrap();
+            GifDecoder::new(Cursor::new(&gif))
+                .unwrap()
+                .into_frames()
+                .map(|frame| frame.unwrap().delay().numer_denom_ms().0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(encoded_delays(&delays, 1), delays);
+        assert_eq!(encoded_delays(&delays, 2), [200, 200, 200, 400]);
+        assert_eq!(encoded_delays(&[33, 33, 33, 33, 33], 2), [70, 60, 40]);
     }
 
     #[test]
