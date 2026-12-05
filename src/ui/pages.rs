@@ -3790,8 +3790,9 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
                 }
                 ui.add_space(4.0);
             });
-            if let Some(style) = pick {
+            if let Some(style) = pick.filter(|&style| style != app.np_visualizer) {
                 app.np_visualizer = style;
+                app.visual = theme::VisualPreset::Custom;
             }
         });
         divider(ui);

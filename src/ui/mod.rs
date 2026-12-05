@@ -2183,6 +2183,7 @@ impl App {
                 self.lyric_light = true;
                 self.np_bg = None;
                 self.lyrics_full_rate = false;
+                self.np_visualizer = visualizer::Style::Off;
             }
             VisualPreset::High => {
                 self.anim_bg = true;
@@ -2197,6 +2198,9 @@ impl App {
                 self.lyric_light = false;
                 self.np_bg = None;
                 self.lyrics_full_rate = true;
+                if self.np_visualizer == visualizer::Style::Off {
+                    self.np_visualizer = visualizer::Style::default();
+                }
             }
         }
         theme::set_motion(!self.reduce_motion);
@@ -2371,6 +2375,7 @@ impl eframe::App for App {
         // for every frame the player asks for. The player's bookkeeping above is all in
         // `logic`; `ui` below returns before drawing anything while hidden.
         if self.window_hidden {
+            self.visualizer.hide();
             if self.playing() || self.buffering {
                 ctx.request_repaint_after(Duration::from_millis(250));
             } else {
@@ -2411,12 +2416,7 @@ impl eframe::App for App {
         // lyrics ask for every frame while they animate (the karaoke sweep must be
         // smooth). Each egui frame re-lays-out the UI, so frame rate is the main CPU cost.
         let playing = self.playing();
-        // The visualizer's spectrum asks for the full, steady rate the playing row's bars
-        // get while it draws — sinking out of view or easing to rest included, paused or
-        // not — and stops asking the moment it has nothing left to move.
-        if self.np_open && !self.mini.busy() && visualizer::busy(&ctx) {
-            pace::repaint_after(ctx, Duration::from_millis(16));
-        } else if self.np_open && playing && !self.mini.busy() {
+        if self.np_open && playing && !self.mini.busy() {
             // Blur off halves the rate — but the record's spin and a moving cover
             // read as stutter at half of it, so they keep the full one.
             let spinning = !self.reduce_motion && self.look().cover.shape == crate::preset::Shape::Record;
@@ -2502,6 +2502,9 @@ impl eframe::App for App {
         crate::images::sweep(&ctx);
         dev::dev_probe(&ctx);
         let layout = self.mini.layout(&ctx);
+        if layout != mini::Layout::Full || np <= 0.001 {
+            self.visualizer.hide();
+        }
         // Mid-switch to or from the mini player, the frame stays as it is.
         titlebar::sync(&ctx, (layout != mini::Layout::Blank).then_some(layout == mini::Layout::Full));
         // Picture in picture comes before the rest: the video fills the window, and the

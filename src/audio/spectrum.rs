@@ -136,6 +136,11 @@ impl Spectrum {
         self.right.read()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_right_band(&self, value: f32) {
+        self.right.set(0, value);
+    }
+
     /// Starts the analyzer thread and returns the tap that feeds it. The tap has to be told
     /// the format of what it is fed through `Tap::format` before the first sample, and again
     /// whenever that changes.
@@ -597,7 +602,10 @@ mod tests {
             tap.push(1, s);
         }
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !spectrum.left().iter().any(|&band| band > 0.3) && Instant::now() < deadline {
+        while (!spectrum.left().iter().any(|&band| band > 0.3)
+            || !spectrum.right().iter().any(|&band| band > 0.3))
+            && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(

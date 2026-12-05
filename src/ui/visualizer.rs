@@ -97,10 +97,6 @@ const STALL: Duration = Duration::from_millis(250);
 /// here land in the same span.
 const RISE: Duration = Duration::from_millis(160);
 const SINK: Duration = Duration::from_millis(100);
-/// How long the drive keeps listening after the last frame that drew it: past this the
-/// view went away without saying so (the window hidden, the view swapped out), and the
-/// spectrum drops at once rather than sinking on frames that never come.
-const UNSEEN: Duration = Duration::from_millis(750);
 /// How close a drawn level has to come to its target to be put on it, so a paused track
 /// comes to rest instead of easing towards zero forever.
 const REST: f32 = 1e-3;
@@ -121,11 +117,14 @@ pub struct Drive {
     /// When the drive last stepped, on its own clock so a late frame moves the levels
     /// further instead of falling behind.
     beat: Option<Instant>,
-    /// When the drive was last asked for levels, shown or hidden.
-    seen: Option<Instant>,
 }
 
 impl Drive {
+    /// The view stopped drawing, so there are no frames left to sink through.
+    pub(super) fn hide(&mut self) {
+        *self = Self::default();
+    }
+
     /// The levels to draw, scaled by how far the spectrum has come into view.
     fn levels(&self) -> Levels {
         let scaled = |bands: &[f32]| bands.iter().map(|band| band * self.presence).collect();
@@ -146,14 +145,6 @@ impl Drive {
     /// returns whether anything is still moving, for the frame pacing.
     fn step(&mut self, spectrum: &Spectrum, shown: bool, playing: bool, reduce_motion: bool) -> bool {
         let now = Instant::now();
-        // A gap longer than the drive was ever allowed to miss means no frame drew it
-        // meanwhile: start over rather than sink over frames that never came.
-        if self.seen.is_some_and(|seen| now.duration_since(seen) > UNSEEN) {
-            self.presence = 0.0;
-            self.listening = None;
-            self.resting = false;
-        }
-        self.seen = Some(now);
         let since = self
             .beat
             .replace(now)
@@ -197,12 +188,12 @@ impl Drive {
         // Paused, with every bar fallen flat and the spectrum fully in view, nothing can
         // move until playback does, so the drive stops rather than ticking over a still
         // picture.
-        let flat = |bands: &[f32]| bands.iter().all(|band| *band <= REST);
-        if shown && !playing && !moved && self.presence == 1.0 && before == 1.0 && flat(&self.shown.left) && flat(&self.shown.right) {
+        let flat = self.shown.left.iter().chain(&self.shown.right).all(|band| *band <= REST);
+        if shown && !playing && !moved && self.presence == 1.0 && before == 1.0 && flat {
             self.resting = true;
             self.listening = None;
         }
-        (shown && (playing || moved)) || self.presence != before
+        (shown && (playing || moved || !flat)) || self.presence != before
     }
 }
 
@@ -263,9 +254,7 @@ pub fn draw(app: &mut App, ui: &Ui, full: Rect) {
     let playing = app.playing() || app.buffering;
     let busy = app.visualizer.step(&app.audio.status.spectrum, shown, playing, app.reduce_motion);
     if busy {
-        // Read before the lock: the frame number lives under it too.
-        let frame = ui.ctx().cumulative_frame_nr();
-        ui.ctx().data_mut(|d| d.insert_temp(busy_id(), frame));
+        super::pace::repaint_after(ui.ctx(), Duration::from_millis(16));
     }
     let presence = app.visualizer.presence();
     if presence <= 0.001 {
@@ -282,17 +271,6 @@ pub fn draw(app: &mut App, ui: &Ui, full: Rect) {
     let color = legible(app.accent_color());
     let levels = app.visualizer.levels();
     painter.extend(shapes(strip, &levels, max, style, color, presence, ui.ctx().pixels_per_point()));
-}
-
-/// Whether the visualizer was still moving on the last frame, the way the playing row's
-/// bars tell the frame pacing they're on screen.
-pub fn busy(ctx: &egui::Context) -> bool {
-    let now = ctx.cumulative_frame_nr();
-    ctx.data(|d| d.get_temp::<u64>(busy_id()).is_some_and(|frame| frame + 1 >= now))
-}
-
-fn busy_id() -> egui::Id {
-    egui::Id::unique("np-visualizer-frame")
 }
 
 /// The tint to draw with: the accent, unless it is too dark to read over the view's dark
@@ -533,6 +511,33 @@ mod tests {
         assert!(!drive.step(&spectrum, true, false, false));
         advance(&mut drive, 50);
         assert!(drive.step(&spectrum, true, true, false), "playing again wakes it");
+    }
+
+    #[test]
+    fn paused_bands_keep_repainting_between_analyzer_updates() {
+        let spectrum = Spectrum::new();
+        spectrum.set_test_right_band(0.5);
+        let mut drive = Drive::default();
+        drive.step(&spectrum, true, true, true);
+
+        assert!(drive.step(&spectrum, true, false, true), "analyzer hasn't started to fall");
+        assert!(drive.listening.is_some());
+
+        spectrum.set_test_right_band(0.0);
+        advance(&mut drive, 50);
+        for _ in 0..20 {
+            if !drive.step(&spectrum, true, false, true) {
+                break;
+            }
+            advance(&mut drive, 50);
+        }
+        assert!(drive.resting);
+        assert!(drive.listening.is_none());
+
+        drive.step(&spectrum, true, true, true);
+        assert!(drive.listening.is_some());
+        drive.hide();
+        assert!(drive.listening.is_none());
     }
 
     #[test]
