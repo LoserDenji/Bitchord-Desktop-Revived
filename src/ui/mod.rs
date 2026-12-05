@@ -49,6 +49,7 @@ pub use titlebar::set_view as set_titlebar_view;
 mod transfer;
 mod recognize;
 mod undo;
+mod visualizer;
 mod wheel;
 mod widgets;
 
@@ -925,6 +926,11 @@ pub struct App {
     /// Settings › Appearance: Now playing's edge volume as the half disc pressed on
     /// the window's border, rather than the bar (the default) the view grew up with.
     np_vol_dial: bool,
+    /// Settings › Appearance: how the spectrum is drawn at Now playing's foot (Sonora's
+    /// visualizer, ported); Off leaves it out.
+    np_visualizer: visualizer::Style,
+    /// The visualizer's eased levels and how far they've come into view (not saved).
+    visualizer: visualizer::Drive,
     /// A queue row being dragged to a new place (see `row_drag`).
     row_drag: Option<row_drag::RowDrag>,
     /// Settings › Appearance: the covers Apple Music moves (where it has a clip for the
@@ -1540,6 +1546,8 @@ impl App {
             np_bg: get("np_bg").and_then(|v| crate::preset::BgMode::from_name(&v)),
             // The bar is the default; the dial is a choice.
             np_vol_dial: get("np_vol_dial").is_some_and(|v| v == "1"),
+            np_visualizer: visualizer::Style::from_key(&get("np_visualizer").unwrap_or_default()),
+            visualizer: Default::default(),
             animated_covers: get("animated_covers").is_none_or(|v| v == "1"),
             visual: theme::VisualPreset::from_key(&get("visual_preset").unwrap_or_default()),
             reduce_motion: get("reduce_motion").is_some_and(|v| v == "1"),
@@ -2175,6 +2183,7 @@ impl App {
                 self.lyric_light = true;
                 self.np_bg = None;
                 self.lyrics_full_rate = false;
+                self.np_visualizer = visualizer::Style::Off;
             }
             VisualPreset::High => {
                 self.anim_bg = true;
@@ -2189,6 +2198,9 @@ impl App {
                 self.lyric_light = false;
                 self.np_bg = None;
                 self.lyrics_full_rate = true;
+                if self.np_visualizer == visualizer::Style::Off {
+                    self.np_visualizer = visualizer::Style::default();
+                }
             }
         }
         theme::set_motion(!self.reduce_motion);
@@ -2363,6 +2375,7 @@ impl eframe::App for App {
         // for every frame the player asks for. The player's bookkeeping above is all in
         // `logic`; `ui` below returns before drawing anything while hidden.
         if self.window_hidden {
+            self.visualizer.hide();
             if self.playing() || self.buffering {
                 ctx.request_repaint_after(Duration::from_millis(250));
             } else {
@@ -2489,6 +2502,9 @@ impl eframe::App for App {
         crate::images::sweep(&ctx);
         dev::dev_probe(&ctx);
         let layout = self.mini.layout(&ctx);
+        if layout != mini::Layout::Full || np <= 0.001 {
+            self.visualizer.hide();
+        }
         // Mid-switch to or from the mini player, the frame stays as it is.
         titlebar::sync(&ctx, (layout != mini::Layout::Blank).then_some(layout == mini::Layout::Full));
         // Picture in picture comes before the rest: the video fills the window, and the
@@ -2851,6 +2867,7 @@ impl eframe::App for App {
         storage.set_string("np_art", b(self.np_tab == NpTab::Art));
         storage.set_string("np_bg", self.np_bg.map(|m| m.name().to_owned()).unwrap_or_default());
         storage.set_string("np_vol_dial", b(self.np_vol_dial));
+        storage.set_string("np_visualizer", self.np_visualizer.key().to_owned());
         // Dev hook: YTM_VISUAL tries a preset without saving it as the listener's.
         if dev_var("YTM_VISUAL").is_none() {
             storage.set_string("visual_preset", self.visual.key().to_owned());
