@@ -1245,7 +1245,10 @@ fn contains_words(outer: &[String], inner: &[String]) -> bool {
 }
 
 fn clean(word: &str) -> String {
-    word.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+    // Unicode letters too: the ASCII-only strip emptied a Japanese or Arabic title,
+    // so the search went out with nothing and no row — an exact match included —
+    // could rank (#76).
+    word.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
 const VERSION_WORDS: &[&str] = &[
@@ -1936,6 +1939,25 @@ mod tests {
         assert_eq!(pick("Call Me Maybe"), 1);
         assert_eq!(pick("Call Me Maybe (Live at Wembley)"), 0);
         assert_eq!(pick("Call Me Maybe (Official Audio)"), 1);
+    }
+
+    #[test]
+    fn a_non_latin_title_matches_its_own_row() {
+        let row = |title: &str| Candidate {
+            id: "1".into(),
+            title: title.into(),
+            artist: "YOASOBI".into(),
+            duration: Some(200),
+            quality: String::new(),
+            format: String::new(),
+            atmos: false,
+            stream_url: None,
+        };
+        let pick = |title: &str| rank(vec![row(title)], "アイドル", "YOASOBI", Some(200), false).len();
+        assert_eq!(pick("アイドル"), 1);
+        assert_eq!(pick("群青"), 0);
+        // the words the search goes out with: they were emptied before the fix
+        assert_eq!(searchable_title("كيمر عرب", "حسام الرسام"), "كيمر عرب");
     }
 
     #[test]
