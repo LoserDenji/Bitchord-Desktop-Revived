@@ -417,15 +417,35 @@ fn step_slider<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, values: &[T], la
     let last = values.len().saturating_sub(1);
     let index = values.iter().position(|v| *v == *value).unwrap_or(0);
     let mut fraction = if last > 0 { index as f32 / last as f32 } else { 0.0 };
+    let before = *value;
+    if resp.has_focus() {
+        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+    }
     if let Some(pos) = resp.interact_pointer_pos() {
         let x = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
         if let Some(&picked) = values.get((x * last as f32).round() as usize) {
-            if picked != *value {
-                *value = picked;
-                resp.mark_changed();
-            }
+            *value = picked;
             fraction = x;
         }
+    } else if resp.has_focus() {
+        let (left, right) = ui.input_mut(|input| {
+            let left = input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
+            let right = input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
+            (left, right)
+        });
+        if left != 0 || right != 0 {
+            // The first key after focus arrives may already have queued focus movement.
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
+        let steps = right as isize - left as isize;
+        if steps != 0 {
+            let index = index.saturating_add_signed(steps).min(last);
+            *value = values[index];
+            fraction = if last > 0 { index as f32 / last as f32 } else { 0.0 };
+        }
+    }
+    if *value != before {
+        resp.mark_changed();
     }
     let track_y = rect.bottom() - 6.0;
     ui.painter().rect_filled(
