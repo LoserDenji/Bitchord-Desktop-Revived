@@ -66,18 +66,13 @@ impl Glass {
         Self { gl, ..Default::default() }
     }
 
-    /// The pill's glass: what last frame's read caught under it, blurred and frosted,
-    /// then the read of this frame. `on` keeps the heavy blur off when the listener
-    /// asked, and wgpu never reads at all — both return `false` and leave the pill to
-    /// stand opaque, the way sonora's bar does with its blur off. `tint` is the popover
-    /// surface the frost mixes toward.
-    pub fn step(&mut self, ui: &mut egui::Ui, pill: Rect, on: bool, tint: Color32) -> bool {
+    /// Queue this frame's read and return the frosted texture from the previous read.
+    /// Without GL or with heavy blur off, the caller paints the opaque popover surface.
+    pub fn prepare(&mut self, ui: &egui::Ui, pill: Rect, on: bool, tint: Color32) -> Option<egui::TextureId> {
         if !on || !self.gl || pill.any_nan() || pill.width() < 40.0 || pill.height() < 20.0 {
-            return false;
+            return None;
         }
-        // First shape of the island's layer, ahead of the glass and the fill: the page
-        // is all that has landed on the framebuffer here, so the read stays a read of
-        // the page and never of the glass it feeds.
+        // Capture only the page, before any of the capsule's own shapes are painted.
         let rect = pill.expand(REACH);
         let ppp = ui.ctx().pixels_per_point();
         let slot = self.slot.clone();
@@ -122,20 +117,9 @@ impl Glass {
                 Some(tex) => tex.set(img, TextureOptions::LINEAR),
                 None => self.tex = Some(ui.ctx().load_texture("player-glass", img, TextureOptions::LINEAR)),
             }
-            // The fill sits on this rather than on the sharp page; a pill gliding
-            // under a still pointer smears a frame behind itself, where the blur
-            // loses it.
-            if let Some(tex) = &self.tex {
-                ui.painter().image(
-                    tex.id(),
-                    pill,
-                    Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            }
-            return true;
+            return self.tex.as_ref().map(egui::TextureHandle::id);
         }
-        false
+        None
     }
 }
 

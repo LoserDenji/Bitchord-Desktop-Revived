@@ -1063,15 +1063,22 @@ fn suggestion_text(ui: &Ui, pos: Pos2, text: &str, typed: &str, width: f32) {
 /// line in the middle, favourites / lyrics / queue / volume on the right.
 /// The island's glide: while the pointer rests on the pill it holds where it stands,
 /// so its buttons stay under it as a sidebar comes or goes, then eases to the page's
-/// centre once the pointer leaves (Sonora's held island). `centre` is where the pill
-/// belongs this frame; `held` says the pointer is on it.
-fn held_centre(ctx: &egui::Context, page: Rect, centre: f32, held: bool) -> f32 {
-    // Where the pill stands now, so a hold keeps it there (kept clear of the page's
-    // sides, so a narrowed window still holds it inside).
+/// centre once the pointer leaves (Sonora's held island).
+fn held_centre(ctx: &egui::Context, page: Rect, width: f32, held: bool) -> f32 {
+    let centre = page.center().x;
+    let travel = (page.width() / 2.0 - BAR_GUTTER - width / 2.0).max(0.0);
+    let inside = |x: f32| x.clamp(centre - travel, centre + travel);
     let id = egui::Id::unique("player-island-at");
-    let at = ctx.data(|d| d.get_temp::<f32>(id)).unwrap_or(centre);
-    let shown = if held { at } else { ctx.animate_value_with_time(egui::Id::unique("player-island"), centre, 0.2 * theme::speed()) };
-    let shown = shown.clamp(page.left(), page.right());
+    let anim = egui::Id::unique("player-island");
+    let shown = if held {
+        let at = ctx.data(|d| d.get_temp::<f32>(id)).unwrap_or(centre);
+        let at = inside(at);
+        // Start the release glide at the actual held position, even after a resize.
+        ctx.animate_value_with_time(anim, at, 0.0);
+        at
+    } else {
+        inside(ctx.animate_value_with_time(anim, centre, 0.2 * theme::speed()))
+    };
     ctx.data_mut(|d| d.insert_temp(id, shown));
     shown
 }
@@ -1081,6 +1088,7 @@ fn held_centre(ctx: &egui::Context, page: Rect, centre: f32, held: bool) -> f32 
 /// is slimmer, but this pill's row was laid out for the height and width it had on main.
 pub const BAR_H: f32 = 56.0;
 pub const BAR_FOOT: f32 = 16.0;
+const BAR_GUTTER: f32 = 12.0;
 /// How tall the room the island stands in is, as a multiple of the pill's zone (sonora's
 /// `ISLAND_FADE`): the page's last rows scroll through it, under the pill and its swipes.
 const ISLAND_FADE: f32 = 2.0;
@@ -1104,27 +1112,27 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     super::bar_swipe::swipe(app, ui.ctx(), full, "bar", None);
     // The pill takes the page's width up to the fork's capsule, clear of its sides —
     // sonora's island runs to 800, but this row was laid out at the width it had on main.
-    let w = (page.width() - 24.0).min(668.0);
+    let w = (page.width() - 2.0 * BAR_GUTTER).clamp(0.0, 668.0);
     // Held where it stands while the pointer is on it, so the buttons stay under the
     // pointer as a sidebar or the queue comes and goes. The band is where the pill was
     // last drawn, clear of the page's edges and with a little slack above it.
     let band_id = egui::Id::unique("player-island-band");
     let band = ui.ctx().data(|d| d.get_temp::<Rect>(band_id)).unwrap_or(Rect::from_center_size(pos2(page.center().x, full.bottom() - BAR_FOOT - BAR_H / 2.0), vec2(w, BAR_H + 20.0)));
     let held = frosted && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| band.contains(p));
-    let centre = held_centre(ui.ctx(), page, page.center().x, held);
+    let centre = held_centre(ui.ctx(), page, w, held);
     let cap = Rect::from_min_size(pos2(centre - w / 2.0, full.bottom() - BAR_FOOT - BAR_H), vec2(w, BAR_H));
     ui.ctx().data_mut(|d| d.insert_temp(band_id, cap.expand(10.0)));
     let ctx = ui.ctx().clone();
-    // The glass under the pill: the page one frame back, blurred, saturated and mixed
-    // toward the popover surface — sonora's bar frost — then this frame's read. Only
-    // the island stands on it; the covered bar keeps an opaque pill.
-    let glassed = frosted && app.glass.step(ui, cap, !app.disable_blur, theme::surface_fill());
+    let fill = theme::surface_fill();
+    // Read the bare page before the shadow; the glass covers the shadow's interior.
+    let glass = if frosted { app.glass.prepare(ui, cap, !app.disable_blur, fill) } else { None };
     widgets::soft_shadow(ui, cap, BAR_H / 2.0, 14.0, 0.3);
-    // The frost carries the fill: where the glass painted, the pill is only its rim over
-    // it; where there is none (wgpu, the heavy-blur switch, the first frames) sonora's
-    // bar stands opaque on the popover colour — never a black box over the page.
-    if !glassed {
-        ui.painter().rect_filled(cap, BAR_H / 2.0, theme::surface_fill());
+    if let Some(tex) = glass {
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        ui.painter().image(tex, cap, uv, egui::Color32::WHITE);
+    } else {
+        // Without a frame of glass (or with blur off), the pill stands opaque.
+        ui.painter().rect_filled(cap, BAR_H / 2.0, fill);
     }
     // Sonora's island edge: one hairline border and the shadow, no lit top half — the
     // sheen rect stood half the pill tall, so egui clamped its corner arc to the rect's
@@ -1892,7 +1900,7 @@ pub fn toast(app: &mut App, ctx: &egui::Context, now: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{QUEUE_W, load_queue_w};
+    use super::{BAR_GUTTER, QUEUE_W, held_centre, load_queue_w};
 
     /// Up next starts at its own width; saved, it stays between its narrowest and widest.
     #[test]
@@ -1903,5 +1911,33 @@ mod tests {
         assert_eq!(load_queue_w(Some("512".into())), 512.0);
         assert_eq!(load_queue_w(Some("10".into())), QUEUE_W.0);
         assert_eq!(load_queue_w(Some("5000".into())), QUEUE_W.2);
+    }
+
+    #[test]
+    fn island_holds_mid_glide_and_stays_clear_of_the_queue() {
+        let ctx = egui::Context::default();
+        let width = 668.0;
+        let frame = |time, right, held| {
+            let page = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(right, 600.0));
+            let mut x = 0.0;
+            ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |_| {
+                x = held_centre(&ctx, page, width, held);
+            }).drop_without_applying_deltas();
+            x
+        };
+
+        assert_eq!(frame(0.0, 1120.0, false), 560.0);
+        frame(0.01, 960.0, false);
+        let moving = frame(0.04, 960.0, false);
+        assert!(480.0 < moving && moving < 560.0);
+        assert_eq!(frame(0.05, 960.0, true), moving);
+        assert_eq!(frame(0.50, 960.0, true), moving);
+        assert_eq!(frame(0.51, 960.0, false), moving);
+        assert_eq!(frame(0.80, 960.0, false), 480.0);
+
+        let shifted = frame(0.81, 780.0, true);
+        assert_eq!(shifted + width / 2.0, 780.0 - BAR_GUTTER);
+        assert_eq!(frame(1.0, 780.0, false), shifted);
+        assert_eq!(frame(1.30, 780.0, false), 390.0);
     }
 }
