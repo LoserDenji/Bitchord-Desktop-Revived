@@ -22,13 +22,23 @@ use crate::discord_artwork::{ImagePrefs, Picture};
 
 /// Application ID from the Discord Developer Portal. Its name is what Discord shows
 /// as "Listening to <name>" in the profile card. This project's own, set at build
-/// time (`BITCHORD_DISCORD_CLIENT_ID`): until 2.0.3 the fork rode on ytm-rs's
-/// application, showing its users as ytm-rs on Discord. A build without one of its
-/// own (empty here) keeps the card off rather than do that again.
-const CLIENT_ID: &str = match option_env!("BITCHORD_DISCORD_CLIENT_ID") {
-    Some(id) if !id.is_empty() => id,
+/// time (`YTM_DISCORD_ID` on CI, the older `BITCHORD_DISCORD_CLIENT_ID` still taken):
+/// until 2.0.3 the fork rode on ytm-rs's application, showing its users as ytm-rs on
+/// Discord. A build without one of its own (empty here) keeps the card off rather
+/// than do that again.
+const CLIENT_ID: &str = match (option_env!("YTM_DISCORD_ID"), option_env!("BITCHORD_DISCORD_CLIENT_ID")) {
+    (Some(id), _) if !id.is_empty() => id,
+    (_, Some(id)) if !id.is_empty() => id,
     _ => "",
 };
+
+/// The application the presence is filed under: the runtime override, else this
+/// build's. The linked account's card registers its artwork under the same one —
+/// a GIF mirrored under an application the presence doesn't carry shows as
+/// Discord's error image.
+pub fn app_id() -> String {
+    std::env::var("YTM_DISCORD_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| CLIENT_ID.to_owned())
+}
 
 /// That application's name, unless the listener gives another.
 pub const APP_NAME: &str = "BitChord PC";
@@ -620,7 +630,7 @@ pub struct Discord {
 
 impl Discord {
     pub fn spawn() -> Option<Self> {
-        let id = std::env::var("YTM_DISCORD_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| CLIENT_ID.to_owned());
+        let id = app_id();
         if id.is_empty() {
             log::warn!("discord: no application of this project's own in this build; the card stays off");
             return None;

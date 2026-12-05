@@ -17,14 +17,16 @@ Two integrations use accounts the project had to register for itself (before 2.0
 rode on ytm-rs's, which belonged to that project's author):
 
 - **Discord** — the application behind Rich Presence. Its ID is baked in at build
-  time from the `BITCHORD_DISCORD_CLIENT_ID` variable (Settings → Developer settings
-  in the Discord Developer Portal). Without it, the Discord card stays off.
+  time from the `YTM_DISCORD_ID` variable (Settings → Developer settings in the
+  Discord Developer Portal; `BITCHORD_DISCORD_CLIENT_ID` is the older name for
+  it, and `YTM_DISCORD_ID` also overrides it at runtime). Without it, the
+  Discord card stays off.
 - **Last.fm** — the API key and secret for scrobbling, from the
   `BITCHORD_LASTFM_API_KEY` and `BITCHORD_LASTFM_SECRET` variables (registered at
   [last.fm/api/accounts/create](https://www.last.fm/api/accounts/create)). Without
   them, scrobbling stays off.
 
-Set the three as repository variables before cutting a release; a build without them
+Set the four as repository variables before cutting a release; a build without them
 ships with both features disabled.
 
 ## Privacy
