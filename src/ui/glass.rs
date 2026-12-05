@@ -1,14 +1,15 @@
-//! The island player's glass: the page blurred under the pill's fill, as sonora's
-//! backdrop blur draws it.
-//!
-//! egui paints flat shapes and cannot re-filter what it has already drawn, so on the
-//! OpenGL renderer (the one the app starts with) the pill's rect is read back from the
-//! framebuffer once a frame, blurred on the CPU the way art.rs spreads covers, and
-//! painted back the next frame under the pill's translucent fill — one frame behind,
-//! which a blur hides. wgpu draws through eframe's own render pass and offers no read
-//! of its target, and Settings › Appearance's heavy-blur switch turns the read off,
-//! so both fall back to the fill alone. GPUI's own `backdrop_blur` is the priciest
-//! thing sonora's renderer does per frame, and it keeps the same kind of escape hatch.
+//! The island player's glass: the page blurred under the pill, frost already mixed in —
+//! sonora's bar surface blurs what is behind it, pulls the blur's colours apart around
+//! their luma so they come through the fill as a glow, and mixes most of the way toward
+//! the popover colour. egui paints flat shapes and cannot re-filter what it has already
+//! drawn, so on the OpenGL renderer (the one the app starts with) the pill's rect is read
+//! back from the framebuffer once a frame, blurred on the CPU the way art.rs spreads
+//! covers, frosted here, and painted back the next frame — one frame behind, which a blur
+//! hides. wgpu draws through eframe's own render pass and offers no read of its target,
+//! and Settings › Appearance's heavy-blur switch turns the read off, so both leave the
+//! pill opaque on the popover colour the way sonora's non-translucent bar stands. GPUI's
+//! own `backdrop_blur` is the priciest thing sonora's renderer does per frame, and it
+//! keeps the same kind of escape hatch.
 
 use std::sync::{Arc, Mutex};
 
@@ -16,11 +17,19 @@ use eframe::glow::HasContext as _;
 use egui::{Color32, ColorImage, Rect, TextureOptions};
 
 /// How far the read reaches beyond the pill's edge, points: the kernel samples this
-/// far around it, so its rim never has to smear whatever lies beside the pill.
-const REACH: f32 = 16.0;
-/// The blur's radius in points — sonora's bar frost (18) pulled in a little, since
-/// two box passes spread further than the one Gaussian they stand in for.
-const RADIUS: f32 = 15.0;
+/// far around it, so its rim never has to smear whatever lies beside the pill — and
+/// a patch past the frost's radius, so the full blur has room to run at any zoom.
+const REACH: f32 = 24.0;
+/// The blur's radius in points — sonora's bar frost (`BAR_BLUR`).
+const RADIUS: f32 = 18.0;
+/// How hard the frost pulls the blur's colours apart around their luma — sonora's
+/// `BAR_SATURATION`: the saturation lets the colours under the fill come through as a
+/// glow, so the bar still reads as glass.
+const SATURATE: f32 = 1.8;
+/// How far the frost mixes what passes under it toward the popover surface — sonora's
+/// `BAR_FILL`, pulled in from seven tenths since this pill sits over the page raw (the
+/// fork's window is never see-through at the OS, so no second wash runs under it).
+const TINT: f32 = 0.5;
 
 /// One framebuffer read from under the pill.
 struct Grab {
@@ -57,12 +66,14 @@ impl Glass {
         Self { gl, ..Default::default() }
     }
 
-    /// The pill's glass: what last frame's read caught under it, blurred, then the
-    /// read of this frame. `on` keeps the heavy blur off when the listener asked, and
-    /// wgpu never reads at all — both leave the fill to stand on the page as it is.
-    pub fn step(&mut self, ui: &mut egui::Ui, pill: Rect, on: bool) {
+    /// The pill's glass: what last frame's read caught under it, blurred and frosted,
+    /// then the read of this frame. `on` keeps the heavy blur off when the listener
+    /// asked, and wgpu never reads at all — both return `false` and leave the pill to
+    /// stand opaque, the way sonora's bar does with its blur off. `tint` is the popover
+    /// surface the frost mixes toward.
+    pub fn step(&mut self, ui: &mut egui::Ui, pill: Rect, on: bool, tint: Color32) -> bool {
         if !on || !self.gl || pill.any_nan() || pill.width() < 40.0 || pill.height() < 20.0 {
-            return;
+            return false;
         }
         // First shape of the island's layer, ahead of the glass and the fill: the page
         // is all that has landed on the framebuffer here, so the read stays a read of
@@ -104,8 +115,9 @@ impl Glass {
             *slot.lock().unwrap() = grab;
         });
         ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(cb) });
-        if let Some(g) = self.slot.lock().unwrap().take() {
-            let img = blurred(&g, pill);
+        if let Some(g) = self.slot.lock().unwrap().take()
+            && let Some(img) = blurred(&g, pill, tint)
+        {
             match &mut self.tex {
                 Some(tex) => tex.set(img, TextureOptions::LINEAR),
                 None => self.tex = Some(ui.ctx().load_texture("player-glass", img, TextureOptions::LINEAR)),
@@ -121,16 +133,19 @@ impl Glass {
                     Color32::WHITE,
                 );
             }
+            return true;
         }
+        false
     }
 }
 
-/// The grab blurred down to the pill's rect: two box passes, then the pill's own
-/// rounded rim as the alpha, premultiplied the way egui's textures blend.
-fn blurred(g: &Grab, pill: Rect) -> ColorImage {
+/// The grab frosted down to the pill's rect: two box passes, the saturation and the
+/// popover tint, then the pill's own rounded rim as the alpha, premultiplied the way
+/// egui's textures blend. `None` when nothing lies under the pill to frost, so the
+/// caller stands the pill on its fill that frame.
+fn blurred(g: &Grab, pill: Rect, tint: Color32) -> Option<ColorImage> {
     let w = ((pill.width() * g.ppp).round() as usize).max(1);
     let h = ((pill.height() * g.ppp).round() as usize).max(1);
-    let blank = ColorImage::new([w, h], vec![Color32::TRANSPARENT; w * h]);
     // The room the read still has past the pill on every side: the screen's clamps can
     // eat into `REACH`, and whole-pixel rounding moves the edges by one either way, so
     // the blur may only sample this far past the rim — a kernel wider than the room
@@ -139,7 +154,7 @@ fn blurred(g: &Grab, pill: Rect) -> ColorImage {
     let room = ox.min(oy).min(g.w.saturating_sub(ox + w)).min(g.h.saturating_sub(oy + h));
     if room == 0 {
         // Nothing to sample past the pill: stand on the fill this frame.
-        return blank;
+        return None;
     }
     let rad = ((RADIUS * g.ppp).round() as usize).max(1).min(room);
     let mut rgba = g.rgba.clone();
@@ -147,6 +162,7 @@ fn blurred(g: &Grab, pill: Rect) -> ColorImage {
     box_blur(&mut rgba, g.w, g.h, rad);
     // The rim's radius rides the pill's height, kept inside it like the fill's own.
     let r = ((pill.height() / 2.0 * g.ppp).round()).min(w as f32 / 2.0).max(1.0);
+    let (tr, tg, tb) = (tint.r() as f32, tint.g() as f32, tint.b() as f32);
     let mut img = ColorImage::new([w, h], vec![Color32::TRANSPARENT; w * h]);
     // The crop's corner came with the read, so a clamp at the screen's foot shifts it
     // instead of drifting off the pill.
@@ -155,20 +171,27 @@ fn blurred(g: &Grab, pill: Rect) -> ColorImage {
         let sy = g.h - 1 - (oy + y);
         for x in 0..w {
             let i = (sy * g.w + ox + x) * 4;
+            // Sonora's bar frost: the blurred page's colours are pulled apart around
+            // their luma, so they glow through the fill, and the popover surface is
+            // mixed in over them, so the pill keeps its contrast over bright art.
+            let (c0, c1, c2) = (rgba[i] as f32, rgba[i + 1] as f32, rgba[i + 2] as f32);
+            let luma = 0.299 * c0 + 0.587 * c1 + 0.114 * c2;
+            let glow = |c: f32| (luma + (c - luma) * SATURATE).clamp(0.0, 255.0);
+            let frost = |c: f32, t: f32| glow(c) * (1.0 - TINT) + t * TINT;
             let qx = (x as f32 + 0.5 - w as f32 / 2.0).abs() - (w as f32 / 2.0 - r);
             let qy = (y as f32 + 0.5 - h as f32 / 2.0).abs() - (h as f32 / 2.0 - r);
             let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
             let k = ((0.5 - d).clamp(0.0, 1.0) * 255.0).round() as u32;
             let prem = |c: u8| ((c as u32 * k) / 255) as u8;
             img.pixels[y * w + x] = Color32::from_rgba_premultiplied(
-                prem(rgba[i]),
-                prem(rgba[i + 1]),
-                prem(rgba[i + 2]),
+                prem(frost(c0, tr).round() as u8),
+                prem(frost(c1, tg).round() as u8),
+                prem(frost(c2, tb).round() as u8),
                 k as u8,
             );
         }
     }
-    img
+    Some(img)
 }
 
 /// One box-blur pass, horizontal then vertical over RGBA with edge-clamped windows,

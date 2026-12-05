@@ -1081,46 +1081,22 @@ fn held_centre(ctx: &egui::Context, page: Rect, centre: f32, held: bool) -> f32 
 /// is slimmer, but this pill's row was laid out for the height and width it had on main.
 pub const BAR_H: f32 = 56.0;
 pub const BAR_FOOT: f32 = 16.0;
-/// How tall the band the page fades out through under the island stands, as a multiple
-/// of the pill's zone (sonora's `ISLAND_FADE`), and how far toward the page's own ground
-/// it fades at the window's foot (`ISLAND_HAZE`) — drawn in straight pieces, since a
-/// mesh gradient only runs straight between two stops (`HAZE_PIECES`).
+/// How tall the room the island stands in is, as a multiple of the pill's zone (sonora's
+/// `ISLAND_FADE`): the page's last rows scroll through it, under the pill and its swipes.
 const ISLAND_FADE: f32 = 2.0;
-const ISLAND_HAZE: f32 = 0.5;
-const HAZE_PIECES: usize = 8;
 
-/// The room the island takes at the page's foot: the pill's zone under the haze band
-/// the page melts into.
+/// The room the island takes at the page's foot.
 pub fn island_band() -> f32 {
     (BAR_H + BAR_FOOT) * ISLAND_FADE
-}
-
-/// The band under the island where the page melts into its own ground: the background's
-/// colour at each screen line, eased in over the band's height and never past half, so
-/// what scrolls under the pill passes behind it rather than through it. Sonora's island
-/// fade, on the colours the fork's full-bleed headers already melt into. Straight
-/// pieces, since a mesh gradient only runs straight between two stops.
-fn island_haze(app: &App, ui: &Ui, band: Rect) {
-    let screen = ui.ctx().input(|i| i.raw.screen_rect.unwrap_or(ui.clip_rect()));
-    // Sonora's Gentle ramp: flat at both ends, so no line reads as where the haze starts.
-    let gentle = |t: f32| t * t * (3.0 - 2.0 * t);
-    let fy = |y: f32| ((y - screen.top()) / screen.height()).clamp(0.0, 1.0);
-    let step = band.height() / HAZE_PIECES as f32;
-    for piece in 0..HAZE_PIECES {
-        let y0 = band.top() + step * piece as f32;
-        let y1 = y0 + step;
-        let top = theme::with_alpha(page_line_color(app, fy(y0)), ISLAND_HAZE * gentle(piece as f32 / HAZE_PIECES as f32));
-        let bottom = theme::with_alpha(page_line_color(app, fy(y1)), ISLAND_HAZE * gentle((piece + 1) as f32 / HAZE_PIECES as f32));
-        vgradient(ui.painter(), Rect::from_min_max(pos2(band.left(), y0), pos2(band.right(), y1)), top, bottom);
-    }
 }
 
 pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rect) {
     let full = ui.max_rect();
     if frosted {
-        // The page melts into its own ground under the island, and the pill's row
-        // takes no click, though the page still scrolls there (sonora's island guard).
-        island_haze(app, ui, full);
+        // The page runs under the island to the window's foot, and the pill's row takes
+        // no click, though the page still scrolls there (sonora's island guard). No wash
+        // over it: sonora's see-through island blurs the page as it is, and a haze here
+        // reached the glass's read first, flattening the colours it was meant to glow.
         let guard = Rect::from_min_max(pos2(full.left(), full.bottom() - BAR_FOOT - BAR_H), full.max);
         ui.interact(guard, ui.scope_id().with("player-guard"), Sense::click());
     }
@@ -1139,13 +1115,17 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     let cap = Rect::from_min_size(pos2(centre - w / 2.0, full.bottom() - BAR_FOOT - BAR_H), vec2(w, BAR_H));
     ui.ctx().data_mut(|d| d.insert_temp(band_id, cap.expand(10.0)));
     let ctx = ui.ctx().clone();
-    // The glass under the fill: the page one frame back, blurred, then this frame's
-    // read. Only the island stands on it; the covered bar keeps its frosted fill.
-    if frosted {
-        app.glass.step(ui, cap, !app.disable_blur);
-    }
+    // The glass under the pill: the page one frame back, blurred, saturated and mixed
+    // toward the popover surface — sonora's bar frost — then this frame's read. Only
+    // the island stands on it; the covered bar keeps an opaque pill.
+    let glassed = frosted && app.glass.step(ui, cap, !app.disable_blur, theme::surface_fill());
     widgets::soft_shadow(ui, cap, BAR_H / 2.0, 14.0, 0.3);
-    ui.painter().rect_filled(cap, BAR_H / 2.0, theme::panel(0.6));
+    // The frost carries the fill: where the glass painted, the pill is only its rim over
+    // it; where there is none (wgpu, the heavy-blur switch, the first frames) sonora's
+    // bar stands opaque on the popover colour — never a black box over the page.
+    if !glassed {
+        ui.painter().rect_filled(cap, BAR_H / 2.0, theme::surface_fill());
+    }
     // Sonora's island edge: one hairline border and the shadow, no lit top half — the
     // sheen rect stood half the pill tall, so egui clamped its corner arc to the rect's
     // own half-height and the wash spilled past the pill's rim onto the page.
