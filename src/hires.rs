@@ -1145,10 +1145,10 @@ fn title_parts(raw: &str, artist: &str) -> TitleParts {
         let (head, tail) = (text[..at].to_owned(), text[at + 3..].to_owned());
         if is_artist_name(&head, artist) {
             text = tail;
-        } else if is_artist_name(&tail, artist) {
-            text = head;
         } else {
-            classify(&tail, &mut versions);
+            if !is_full_artist_credit(&tail, artist) {
+                classify(&tail, &mut versions);
+            }
             text = head;
         }
     }
@@ -1179,7 +1179,10 @@ fn classify(segment: &str, versions: &mut BTreeSet<String>) {
     if matches!(joined.as_str(), "albumversion" | "originalversion" | "originalmix" | "singleversion" | "radioversion" | "radioedit" | "stereoversion" | "monoversion" | "studioversion" | "fullversion" | "standardversion" | "explicitversion" | "deluxeversion" | "originaltrack") {
         return;
     }
-    for word in words {
+    for mut word in words {
+        if word == "ライブ" {
+            word = "live".to_owned();
+        }
         if VERSION_WORDS.contains(&word.as_str()) {
             versions.insert(word);
         }
@@ -1196,6 +1199,19 @@ fn is_artist_name(text: &str, artist: &str) -> bool {
     }
     let credited: Vec<String> = normalize_match_text(artist).split([' ', '.', '·']).map(clean).filter(|w| !w.is_empty()).collect();
     words.iter().all(|w| credited.contains(w))
+}
+
+fn is_full_artist_credit(text: &str, artist: &str) -> bool {
+    fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+        text.split([' ', '.', '·']).map(clean).filter(|w| !w.is_empty())
+    }
+
+    // A partial credit like "live" from "Live Band" can be a version marker.
+    let tail: Vec<String> = words(text).collect();
+    let artist = normalize_match_text(artist);
+    !tail.is_empty()
+        && (words(&artist.replace('&', " and ")).eq(tail.iter().map(String::as_str))
+            || artist.split([',', '&', '/', ';', '·', '|']).any(|name| words(name).eq(tail.iter().map(String::as_str))))
 }
 
 fn artist_names(value: &str) -> Vec<Vec<String>> {
@@ -1264,7 +1280,7 @@ fn clean(word: &str) -> String {
 const VERSION_WORDS: &[&str] = &[
     "remix", "remixes", "rmx", "refix", "flip", "bootleg", "mashup", "medley", "live", "concert", "unplugged", "acoustic", "instrumental", "karaoke", "vocals", "vocal",
     "acapella", "acappella", "backing", "stems", "stem", "cover", "demo", "reprise", "remake", "rework", "extended", "edit", "version", "mix", "dub", "vip", "session",
-    "sessions", "reverb", "nightcore", "lofi", "orchestral", "symphonic", "part", "pt", "chapter", "ライブ",
+    "sessions", "reverb", "nightcore", "lofi", "orchestral", "symphonic", "part", "pt", "chapter",
 ];
 
 // ── HTTP ─────────────────────────────────────────────────────────────────
@@ -1995,6 +2011,22 @@ mod tests {
         assert!(matches_addon_row("アイドル (ライブ)", "YOASOBI", "アイドル - ライブ", "YOASOBI"));
         assert!(matches_addon_row("アイドル", "YOASOBI", "アイドル (公式音源)", "YOASOBI"));
         assert!(matches_addon_row("アイドル", "ライブ", "ライブ - アイドル", "ライブ"));
+    }
+
+    #[test]
+    fn live_suffix_is_a_version_unless_it_is_a_complete_artist_credit() {
+        assert!(!matches_addon_row("Song - Live", "Live Band", "Song", "Live Band"));
+        assert!(matches_addon_row("Song - Live", "Live Band", "Song (Live)", "Live Band"));
+        assert!(matches_addon_row("Song", "Live Band", "Song - Live Band", "Live Band"));
+        assert!(matches_addon_row("Song", "Artist & Live", "Song - Live", "Artist & Live"));
+    }
+
+    #[test]
+    fn english_and_japanese_live_labels_share_one_version() {
+        assert!(matches_addon_row("Song (Live)", "Artist", "Song (ライブ)", "Artist"));
+        assert!(matches_addon_row("Song (Live)", "Artist", "Song (Live / ライブ)", "Artist"));
+        assert!(!matches_addon_row("Song", "Artist", "Song (Live / ライブ)", "Artist"));
+        assert_eq!(searchable_title("Song (Live / ライブ)", "Artist"), "song live");
     }
 
     fn matches_addon_row(title: &str, artist: &str, row_title: &str, row_artist: &str) -> bool {
