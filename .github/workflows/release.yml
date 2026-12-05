@@ -85,6 +85,7 @@ jobs:
       YTM_VERSION: ${{ needs.prepare.outputs.version }}
       # This project's own accounts (see CODE_SIGNING.md); unset = feature off.
       BITCHORD_DISCORD_CLIENT_ID: ${{ vars.BITCHORD_DISCORD_CLIENT_ID }}
+      YTM_DISCORD_ID: ${{ vars.YTM_DISCORD_ID }}
       BITCHORD_LASTFM_API_KEY: ${{ vars.BITCHORD_LASTFM_API_KEY }}
       BITCHORD_LASTFM_SECRET: ${{ vars.BITCHORD_LASTFM_SECRET }}
     steps:
@@ -155,6 +156,7 @@ jobs:
       YTM_VERSION: ${{ needs.prepare.outputs.version }}
       # This project's own accounts (see CODE_SIGNING.md); unset = feature off.
       BITCHORD_DISCORD_CLIENT_ID: ${{ vars.BITCHORD_DISCORD_CLIENT_ID }}
+      YTM_DISCORD_ID: ${{ vars.YTM_DISCORD_ID }}
       BITCHORD_LASTFM_API_KEY: ${{ vars.BITCHORD_LASTFM_API_KEY }}
       BITCHORD_LASTFM_SECRET: ${{ vars.BITCHORD_LASTFM_SECRET }}
     steps:
@@ -248,6 +250,7 @@ jobs:
       YTM_VERSION: ${{ needs.prepare.outputs.version }}
       # This project's own accounts (see CODE_SIGNING.md); unset = feature off.
       BITCHORD_DISCORD_CLIENT_ID: ${{ vars.BITCHORD_DISCORD_CLIENT_ID }}
+      YTM_DISCORD_ID: ${{ vars.YTM_DISCORD_ID }}
       BITCHORD_LASTFM_API_KEY: ${{ vars.BITCHORD_LASTFM_API_KEY }}
       BITCHORD_LASTFM_SECRET: ${{ vars.BITCHORD_LASTFM_SECRET }}
     steps:
@@ -263,6 +266,7 @@ jobs:
             -v "$PWD:/src" -w /src \
             -e YTM_VERSION \
             -e BITCHORD_DISCORD_CLIENT_ID \
+            -e YTM_DISCORD_ID \
             -e BITCHORD_LASTFM_API_KEY \
             -e BITCHORD_LASTFM_SECRET \
             archlinux:latest bash linux/arch.sh "$VERSION"
@@ -290,6 +294,7 @@ jobs:
       YTM_VERSION: ${{ needs.prepare.outputs.version }}
       # This project's own accounts (see CODE_SIGNING.md); unset = feature off.
       BITCHORD_DISCORD_CLIENT_ID: ${{ vars.BITCHORD_DISCORD_CLIENT_ID }}
+      YTM_DISCORD_ID: ${{ vars.YTM_DISCORD_ID }}
       BITCHORD_LASTFM_API_KEY: ${{ vars.BITCHORD_LASTFM_API_KEY }}
       BITCHORD_LASTFM_SECRET: ${{ vars.BITCHORD_LASTFM_SECRET }}
     steps:

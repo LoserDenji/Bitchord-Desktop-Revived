@@ -26,9 +26,6 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
 
-/// BitChord's own Discord application (DiscordApplication.kt): what buttons and
-/// the external-artwork mirror are filed under.
-pub const APPLICATION_ID: &str = "1543679166967193620";
 const GATEWAY: &str = "wss://gateway.discord.gg/?v=9&encoding=json";
 const API: &str = "https://discord.com/api/v9";
 
@@ -78,7 +75,7 @@ fn status_display_type(s: crate::discord::Status) -> u8 {
     }
 }
 
-fn gateway_activity(c: &crate::discord::Card, large: Option<String>, small: Option<String>) -> Value {
+fn gateway_activity(c: &crate::discord::Card, app: &str, large: Option<String>, small: Option<String>) -> Value {
     use crate::discord::{Kind, field};
     let mut activity = json!({
         "name": field(c.name()),
@@ -116,8 +113,10 @@ fn gateway_activity(c: &crate::discord::Card, large: Option<String>, small: Opti
         }
         activity["assets"] = assets;
     }
-    if activity.get("assets").is_some() || !c.buttons.is_empty() {
-        activity["application_id"] = json!(APPLICATION_ID);
+    // Buttons and mirrored artwork only resolve under the application they were
+    // filed with; a build without one sends the card without them.
+    if (activity.get("assets").is_some() || !c.buttons.is_empty()) && !app.is_empty() {
+        activity["application_id"] = json!(app);
     }
     if !c.buttons.is_empty() {
         activity["buttons"] = json!(c.buttons.iter().map(|(label, _)| label).collect::<Vec<_>>());
@@ -436,6 +435,9 @@ impl Gateway {
 pub struct Service {
     backend: crate::backend::Backend,
     http: reqwest::Client,
+    /// The application the card and its artwork mirror are filed under (Mochy's
+    /// `DiscordAuth.ClientId`): the project's own, as the IPC card's.
+    app: String,
     gateway: Arc<Mutex<Option<Arc<Gateway>>>>,
     status: Arc<std::sync::Mutex<Status>>,
     /// Holds the idle close so a new activity can cancel it.
@@ -456,6 +458,7 @@ impl Service {
         Self {
             backend: backend.clone(),
             http,
+            app: crate::discord::app_id(),
             gateway: Arc::new(Mutex::new(None)),
             status: Arc::new(std::sync::Mutex::new(("off", None))),
             idle: Arc::new(Mutex::new(None)),
@@ -473,6 +476,11 @@ impl Service {
     /// cached (ArtworkCache). A mirror that wouldn't come keeps the raw URL, as
     /// RpcImage.ExternalImage does.
     async fn external_asset(&self, token: &str, image_url: &str) -> Option<String> {
+        // Without an application of the project's own there is nothing to mirror
+        // under; the raw URL goes out as it is.
+        if self.app.is_empty() {
+            return None;
+        }
         let mut cache = self.artwork.lock().await;
         if let Some((asset, _)) = cache.get(image_url).filter(|(asset, at)| asset.is_some() || at.elapsed() < Duration::from_secs(60)) {
             return asset.clone();
@@ -480,9 +488,7 @@ impl Service {
         let result = async {
             let response = self
                 .http
-                .post(format!(
-                    "{API}/applications/{APPLICATION_ID}/external-assets"
-                ))
+                .post(format!("{API}/applications/{}/external-assets", self.app))
                 .header("Authorization", token)
                 .timeout(Duration::from_secs(6))
                 .json(&json!({ "urls": [image_url] }))
@@ -533,7 +539,7 @@ impl Service {
             _ => (None, None),
         };
         json!({
-            "activities": [gateway_activity(card, large, small)],
+            "activities": [gateway_activity(card, self.app.as_str(), large, small)],
             "afk": true,
             "since": now_ms(),
             "status": "online",
@@ -679,8 +685,8 @@ mod tests {
         c.small_text = Some("Paused".into());
         c.times = Some((50, None));
         c.buttons = vec![("Link".into(), "https://example.com".into())];
-        let activity = gateway_activity(&c, Some("mp:large".into()), Some("mp:small".into()));
-        assert_eq!(activity["application_id"], APPLICATION_ID);
+        let activity = gateway_activity(&c, "123", Some("mp:large".into()), Some("mp:small".into()));
+        assert_eq!(activity["application_id"], "123");
         assert_eq!(activity["type"], 0);
         assert_eq!(activity["status_display_type"], 2);
         assert_eq!(activity["timestamps"], json!({"start": 50}));
@@ -697,14 +703,22 @@ mod tests {
         );
         assert_eq!(activity["buttons"], json!(["Link"]));
         assert_eq!(activity["metadata"]["button_urls"], json!(["https://example.com"]));
-        assert!(gateway_activity(&c, None, Some("mp:small".into())).get("assets").is_none());
+        assert!(gateway_activity(&c, "123", None, Some("mp:small".into())).get("assets").is_none());
 
         c.annotation = Some("FLAC · 44.1kHz".into());
         c.lines[1] = Some(crate::discord::Line { text: "Artist".into(), url: Some("https://example.com/artist".into()) });
-        let updated = gateway_activity(&c, Some("mp:large".into()), None);
+        let updated = gateway_activity(&c, "123", Some("mp:large".into()), None);
         assert_eq!(updated["state"], "Artist");
         assert_eq!(updated["state_url"], "https://example.com/artist");
         assert_eq!(updated["assets"]["large_text"], "FLAC · 44.1kHz");
+    }
+
+    #[test]
+    fn the_application_id_only_rides_along_when_one_is_configured() {
+        let mut c = crate::discord::Card::default();
+        c.buttons = vec![("Link".into(), "https://example.com".into())];
+        assert!(gateway_activity(&c, "", None, None).get("application_id").is_none());
+        assert_eq!(gateway_activity(&c, "123", None, None)["application_id"], "123");
     }
 
     #[test]

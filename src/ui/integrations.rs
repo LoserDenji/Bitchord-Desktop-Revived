@@ -65,9 +65,6 @@ mod update_notice_tests {
 impl App {
     pub(super) fn set_discord_enabled(&mut self, enabled: bool) {
         self.discord_enabled = enabled;
-        if !enabled {
-            self.discord_artwork.allow_publish(false);
-        }
         if enabled {
             // A linked account publishes presence through the account's own gateway;
             // without one, the plain IPC client (the app id's card) does it.
@@ -233,7 +230,6 @@ impl App {
             if settle.is_zero()
                 || wanted.hide_details != applied.hide_details
                 || wanted.when_paused != applied.when_paused
-                || (applied.artwork.host && !wanted.artwork.host)
             {
                 applied.clone_from(wanted);
             } else {
@@ -242,7 +238,6 @@ impl App {
         }
         let prefs = self.discord_applied.as_ref().expect("settings were applied above");
         let presence = self.discord_presence().filter(|p| !p.paused || prefs.when_paused);
-        self.discord_artwork.allow_publish(presence.is_some() && !prefs.hide_details && prefs.art && prefs.artwork.host);
         let want = presence.map(|p| {
             let artwork = self.discord_artwork.pictures(&self.backend, &p, prefs, self.playing_track(), false);
             crate::discord::Card::new(&p, prefs, artwork)

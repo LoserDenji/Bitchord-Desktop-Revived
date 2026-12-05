@@ -14,6 +14,7 @@ const CONTROL_W: f32 = 210.0;
 const LINKED_W: f32 = CONTROL_W + 8.0 + 34.0;
 /// The profile card's width, with the member list beside it.
 const CARD_W: f32 = 340.0;
+const FILE_HOST_NOTICE: &str = "Local images are uploaded to a public file host so Discord can show them during playback.";
 
 pub(super) fn settings(app: &mut App, ui: &mut Ui) {
     connection(app, ui);
@@ -105,7 +106,7 @@ fn rest(app: &App, ui: &mut Ui, prefs: &mut Prefs) {
     let on = !prefs.hide_details;
     settings_section(ui, "Discord status", None, None, |ui| {
         setting_row(ui, "Activity type", Some("The verb Discord shows above the activity."), |ui| {
-            dropdown(ui, "Activity type", &mut prefs.kind, &[Kind::Listening, Kind::Playing], |k| k.label().into());
+            segmented(ui, &mut prefs.kind, &[Kind::Listening, Kind::Playing], |k| k.label().to_owned());
         });
         divider(ui);
         setting_row(ui, "App name", Some("Leave blank for BitChord PC. Supports the same variables as the activity text."), |ui| {
@@ -166,7 +167,7 @@ fn rest(app: &App, ui: &mut Ui, prefs: &mut Prefs) {
             });
             ui.add_enabled_ui(prefs.art, |ui| {
                 divider(ui);
-                image_mode(app, ui, &mut prefs.images[0], 0);
+                image_mode(app, ui, &mut prefs.images[0], &mut prefs.artwork, 0);
                 divider(ui);
                 setting_row(ui, "Large image hover text", Some("The preview shows this tooltip. Discord uses the third line for both while that line is filled in."), |ui| {
                     dropdown(ui, "Large image hover text", &mut prefs.lines[2], &Show::ALL, |s| s.label().into());
@@ -182,37 +183,13 @@ fn rest(app: &App, ui: &mut Ui, prefs: &mut Prefs) {
     });
     settings_section(ui, "Discord small image", None, None, |ui| {
         ui.add_enabled_ui(on, |ui| {
-            image_mode(app, ui, &mut prefs.images[1], 1);
+            image_mode(app, ui, &mut prefs.images[1], &mut prefs.artwork, 1);
             if prefs.images[1].mode != Mode::Off {
                 divider(ui);
                 setting_row(ui, "Small image hover text", Some("Discord displays the small image over the large one."), |ui| {
                     text_field(ui, "Small image hover text", &mut prefs.images[1].hover, discord::STATUS_QUALITY, 256);
                 });
             }
-        });
-    });
-    settings_section(ui, "Discord animated artwork", None, None, |ui| {
-        ui.add_enabled_ui(on, |ui| {
-            setting_row(ui, "Host local and animated artwork", Some("Enable to show local images and generated GIFs on Discord. Uguu or Litterbox makes each image public to anyone with its link until it expires."), |ui| {
-                toggle(ui, &mut prefs.artwork.host, "Host local and animated artwork");
-            });
-            divider(ui);
-            setting_row(ui, "Seconds per turn", None, |ui| {
-                let steps: Vec<_> = (2..=20).collect();
-                dropdown(ui, "Seconds per turn", &mut prefs.artwork.spin_seconds, &steps, |s| format!("{s} s"));
-            });
-            divider(ui);
-            setting_row(ui, "Rotation frame rate", None, |ui| {
-                dropdown(ui, "Rotation frame rate", &mut prefs.artwork.spin_fps, discord_artwork::SPIN_FPS, |f| format!("{f} fps"));
-            });
-            divider(ui);
-            setting_row(ui, "Canvas frame rate", Some("Spotify Canvas uses the Spotify account connected for Playlist Transfer."), |ui| {
-                dropdown(ui, "Canvas frame rate", &mut prefs.artwork.canvas_fps, discord_artwork::CANVAS_FPS, |f| format!("{f} fps"));
-            });
-            divider(ui);
-            setting_row(ui, "Canvas size", Some("Large GIFs use fewer frames or a smaller size. When a clip is unavailable, the cover stays still."), |ui| {
-                dropdown(ui, "Canvas size", &mut prefs.artwork.canvas_size, discord_artwork::CANVAS_SIZE, |s| format!("{s} px"));
-            });
         });
     });
     settings_section(ui, "Discord timestamps", None, None, |ui| {
@@ -249,33 +226,65 @@ fn rest(app: &App, ui: &mut Ui, prefs: &mut Prefs) {
     settings_section(ui, "Discord advanced", None, None, |ui| {
         ui.add_enabled_ui(on, |ui| {
             setting_row(ui, "Minimum update interval", Some("Discord's rate limit may delay updates further. Stopped playback clears the activity immediately."), |ui| {
-                dropdown(ui, "Minimum update interval", &mut prefs.refresh_seconds, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], |s| format!("{s} s"));
+                step_slider(ui, &mut prefs.refresh_seconds, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], |s| format!("{s} s"));
             });
         });
     });
 }
 
-fn image_mode(app: &App, ui: &mut Ui, prefs: &mut discord_artwork::ImagePrefs, slot: usize) {
+/// An image slot's source, and the controls that only matter for the source
+/// chosen — Mochy's pattern of options that appear right under, only when
+/// required: a canvas source adds its smoothness and size plus the progress
+/// of the GIF being made, a rotating one its pace.
+fn image_mode(app: &App, ui: &mut Ui, image: &mut discord_artwork::ImagePrefs, artwork: &mut discord_artwork::Options, slot: usize) {
     ui.push_id(("discord image", slot), |ui| {
         setting_row(ui, "Artwork source", None, |ui| {
             let modes = if slot == 0 { &Mode::ALL[1..] } else { &Mode::ALL[..] };
-            dropdown(ui, "Artwork source", &mut prefs.mode, modes, |m| m.label().into());
+            dropdown(ui, "Artwork source", &mut image.mode, modes, |m| m.label().into());
         });
-        if prefs.mode == Mode::Custom {
-            if prefs.file.is_none() {
+        if matches!(image.mode, Mode::Album | Mode::Artist)
+            && app.playing_track().is_none_or(|track| crate::backend::art_uri(track).is_some_and(|uri| uri.starts_with(crate::local::COVER)))
+        {
+            note(ui, FILE_HOST_NOTICE);
+        }
+        if image.mode.is_canvas() {
+            divider(ui);
+            setting_row(ui, "Canvas frame rate", Some("Spotify Canvas uses the Spotify account connected for Playlist Transfer."), |ui| {
+                step_slider(ui, &mut artwork.canvas_fps, discord_artwork::CANVAS_FPS, |f| format!("{f} fps"));
+            });
+            divider(ui);
+            setting_row(ui, "Canvas size", Some("A GIF over Discord's budget loses frames, not size. When a clip is unavailable, the cover stays still."), |ui| {
+                step_slider(ui, &mut artwork.canvas_size, discord_artwork::CANVAS_SIZE, |s| format!("{s} px"));
+            });
+            note(ui, "Discord can't play video, so BitChord makes a looping GIF of it and puts it on a file host. Higher frame rates and bigger pictures take longer, and the still artwork stands in meanwhile. If the song ends before it's done, the GIF keeps going in the background so it's ready next time.");
+            canvas_progress(ui);
+        }
+        if image.mode.is_rotating() {
+            divider(ui);
+            setting_row(ui, "Seconds per turn", None, |ui| {
+                let steps: Vec<u8> = (2..=20).collect();
+                step_slider(ui, &mut artwork.spin_seconds, &steps, |s| format!("{s} s"));
+            });
+            divider(ui);
+            setting_row(ui, "Rotation frame rate", None, |ui| {
+                step_slider(ui, &mut artwork.spin_fps, discord_artwork::SPIN_FPS, |f| format!("{f} fps"));
+            });
+        }
+        if image.mode == Mode::Custom {
+            if image.file.is_none() {
                 divider(ui);
                 setting_row(ui, "Image URL", Some("Use a direct HTTP or HTTPS image link."), |ui| {
-                    text_field(ui, "Image URL", &mut prefs.url, "https://…", 256);
+                    text_field(ui, "Image URL", &mut image.url, "https://…", 256);
                 });
             }
             divider(ui);
-            setting_row(ui, "Custom image", Some("Enable artwork hosting below to show a selected file on Discord."), |ui| {
+            setting_row(ui, "Custom image", Some(FILE_HOST_NOTICE), |ui| {
                 ui.add_enabled_ui(!app.discord_artwork.importing(), |ui| {
-                    let image_set = prefs.file.is_some() || discord::web_url(&prefs.url, 256).is_some();
+                    let image_set = image.file.is_some() || discord::web_url(&image.url, 256).is_some();
                     if image_set {
                         if widgets::pill(ui, "Remove", None, false).clicked() {
-                            prefs.file = None;
-                            prefs.url.clear();
+                            image.file = None;
+                            image.url.clear();
                         }
                     } else if widgets::pill(ui, "Choose image", None, false).clicked() {
                         app.discord_artwork.import(&app.backend, slot);
@@ -400,6 +409,85 @@ fn text_field(ui: &mut Ui, id: &str, value: &mut String, hint: &str, limit: usiz
     ui.painter().set(bg, egui::Shape::rect_filled(rect, 10.0, theme::glass(0.08 + 0.03 * focus)));
 }
 
+/// A thin track with the value riding above the end of the fill: tap or drag
+/// anywhere and it snaps to one of `values` (Mochy's `DiscordStepSlider`).
+fn step_slider<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, values: &[T], label: impl Fn(T) -> String) {
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(ui.available_width().min(CONTROL_W), 34.0), Sense::click_and_drag());
+    let last = values.len().saturating_sub(1);
+    let index = values.iter().position(|v| *v == *value).unwrap_or(0);
+    let mut fraction = if last > 0 { index as f32 / last as f32 } else { 0.0 };
+    let before = *value;
+    if resp.has_focus() {
+        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+    }
+    if let Some(pos) = resp.interact_pointer_pos() {
+        let x = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        if let Some(&picked) = values.get((x * last as f32).round() as usize) {
+            *value = picked;
+            fraction = x;
+        }
+    } else if resp.has_focus() {
+        let (left, right) = ui.input_mut(|input| {
+            let left = input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
+            let right = input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
+            (left, right)
+        });
+        if left != 0 || right != 0 {
+            // The first key after focus arrives may already have queued focus movement.
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
+        let steps = right as isize - left as isize;
+        if steps != 0 {
+            let index = index.saturating_add_signed(steps).min(last);
+            *value = values[index];
+            fraction = if last > 0 { index as f32 / last as f32 } else { 0.0 };
+        }
+    }
+    if *value != before {
+        resp.mark_changed();
+    }
+    let track_y = rect.bottom() - 6.0;
+    ui.painter().rect_filled(
+        Rect::from_min_size(pos2(rect.left(), track_y), vec2(rect.width(), 3.0)),
+        1.5,
+        theme::with_alpha(Color32::WHITE, 0.18),
+    );
+    ui.painter().rect_filled(
+        Rect::from_min_size(pos2(rect.left(), track_y), vec2((rect.width() * fraction).max(6.0), 3.0)),
+        1.5,
+        Color32::WHITE,
+    );
+    // The value follows the end of the fill; the last one waits at the end.
+    let font = egui::FontId::monospace(12.0);
+    let value_galley = ui.painter().layout_no_wrap(label(*value), font.clone(), theme::text());
+    let last_galley = ui.painter().layout_no_wrap(label(values[last]), font, theme::text_dim());
+    let label_x = (rect.left() + rect.width() * fraction - value_galley.size().x / 2.0)
+        .clamp(rect.left(), (rect.right() - last_galley.size().x - 4.0).max(rect.left()));
+    ui.painter().galley(pos2(label_x, rect.top()), value_galley, Color32::WHITE);
+    ui.painter().galley(pos2(rect.right() - last_galley.size().x, rect.top()), last_galley, theme::text_dim());
+}
+
+/// The choices side by side, the chosen one on a lighter pill (Mochy's
+/// `DiscordSegmented`).
+fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, all: &[T], label: impl Fn(T) -> String) {
+    let (rect, _) = ui.allocate_exact_size(vec2(CONTROL_W, 34.0), Sense::hover());
+    ui.painter().rect_filled(rect, 17.0, theme::glass(0.08));
+    let side = rect.width() / all.len() as f32;
+    for (i, option) in all.iter().enumerate() {
+        let selected = *option == *value;
+        let pill = Rect::from_min_size(pos2(rect.left() + side * i as f32, rect.top()), vec2(side, rect.height()));
+        if selected {
+            ui.painter().rect_filled(pill.shrink(3.0), 15.0, theme::glass(0.14));
+        }
+        let text = ui.painter().layout_no_wrap(label(*option), theme::regular(13.0), if selected { theme::text() } else { theme::text_dim() });
+        let at = pill.center() - vec2(text.size().x / 2.0, text.size().y / 2.0);
+        if ui.interact(pill, ui.scope_id().with(("segmented", i)), Sense::click()).clicked() {
+            *value = *option;
+        }
+        ui.painter().galley(at, text, Color32::WHITE);
+    }
+}
+
 /// Shown with nothing playing.
 fn example() -> Presence {
     let now = crate::unix_ms() as i64;
@@ -431,7 +519,14 @@ fn preview(app: &App, ui: &mut Ui, prefs: &Prefs) {
     let artwork = app.discord_artwork.pictures(&app.backend, &p, prefs, app.playing_track(), true);
     let card = Card::new(&p, prefs, artwork);
     let notes = notes(&p, &card, prefs);
-    let name = app.account_name.as_deref().unwrap_or("You");
+    // The card shows on the linked Discord account's profile, so the preview wears
+    // that account's own name and picture; without a link, this app's stands in.
+    let account = app.discord_link_user.as_ref().filter(|_| app.discord_link_token.is_some());
+    let name = account.map(|u| u.name.as_str()).or(app.account_name.as_deref()).unwrap_or("You");
+    let avatar = match account {
+        Some(user) => user.avatar_url.as_deref(),
+        None => app.account_avatar.as_deref(),
+    };
     settings_card(ui, |ui| {
         ui.add_space(16.0);
         let w = ui.available_width();
@@ -439,7 +534,7 @@ fn preview(app: &App, ui: &mut Ui, prefs: &Prefs) {
         let card_w = if wide { CARD_W } else { w.min(380.0) };
         let side = |ui: &mut Ui| {
             caption(ui, "Member list");
-            member_row(ui, &card, name, app.account_avatar.as_deref(), ui.available_width().min(380.0));
+            member_row(ui, &card, name, avatar, ui.available_width().min(380.0));
             for n in &notes {
                 note(ui, n);
             }
@@ -512,11 +607,7 @@ fn notes(p: &Presence, card: &Card, prefs: &Prefs) -> Vec<&'static str> {
         .chain(card.small_art.iter())
         .any(|picture| picture.rotation.is_some() || picture.preview.as_ref().is_some_and(|preview| preview.frames.len() > 1))
     {
-        notes.push(if prefs.artwork.host {
-            "Discord animates hosted GIFs when supported by the client and its motion settings."
-        } else {
-            "This animation stays in the preview until artwork hosting is enabled."
-        });
+        notes.push("Discord animates hosted GIFs when supported by the client and its motion settings.");
     }
     notes
 }
@@ -752,4 +843,47 @@ fn member_row(ui: &mut Ui, c: &Card, name: &str, avatar: Option<&str>, width: f3
 
 fn full_uv() -> Rect {
     Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))
+}
+
+/// Progress of the GIF being made right now, under the canvas options
+/// (Mochy's CanvasGifProgressRow).
+fn canvas_progress(ui: &mut Ui) {
+    ui.add_space(12.0);
+    let Some(s) = discord_artwork::progress::snapshot() else {
+        ui.label(RichText::new("Progress shows up here while a GIF is being made").font(theme::regular(12.0)).color(theme::text_dim()));
+        return;
+    };
+    let head = if s.failed {
+        format!("Couldn't make the GIF for {}", s.title)
+    } else if s.finished {
+        format!("GIF ready for {}", s.title)
+    } else {
+        format!("Making the GIF for {}", s.title)
+    };
+    ui.label(RichText::new(head).font(theme::regular(13.0)));
+    if !s.failed {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+        ui.painter().rect_filled(rect, 3.0, theme::glass(0.10));
+        ui.painter().rect_filled(
+            Rect::from_min_size(rect.min, vec2(rect.width() * s.fraction.clamp(0.0, 1.0), rect.height())),
+            3.0,
+            ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED),
+        );
+    }
+    // Rough time left, only there once the guess is worth anything.
+    let detail = if s.failed {
+        "It'll try again in a few minutes, the still artwork shows meanwhile".to_owned()
+    } else if s.finished {
+        String::new()
+    } else {
+        let pct = (s.fraction * 100.0).round() as u32;
+        let eta = s
+            .eta_secs
+            .map_or(String::new(), |secs| if secs < 60 { format!(" · about {secs}s left") } else { format!(" · about {} min left", (secs + 30) / 60) });
+        format!("{} · {}% · {}{}", s.source, pct, s.stage.label(), eta)
+    };
+    if !detail.is_empty() {
+        ui.label(RichText::new(detail).font(theme::regular(12.0)).color(theme::text_dim()));
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
 }
