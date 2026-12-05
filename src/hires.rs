@@ -1081,8 +1081,8 @@ fn rank(mut candidates: Vec<Candidate>, title: &str, artist: &str, duration: Opt
 }
 
 fn score(candidate: &Candidate, title: &str, artist: &str, duration: Option<u32>, prefer_atmos: bool) -> Option<i32> {
-    let wanted = title_parts(title, artist);
-    let got = title_parts(&candidate.title, &candidate.artist);
+    let wanted = title_parts(title, artist, Some(&candidate.artist));
+    let got = title_parts(&candidate.title, &candidate.artist, Some(artist));
     if wanted.0.is_empty() || wanted.0 != got.0 || wanted.1 != got.1 {
         return None;
     }
@@ -1112,7 +1112,7 @@ fn score(candidate: &Candidate, title: &str, artist: &str, duration: Option<u32>
 
 /// The title with the packaging taken off, version markers kept.
 fn searchable_title(title: &str, artist: &str) -> String {
-    let (words, versions) = title_parts(title, artist);
+    let (words, versions) = title_parts(title, artist, None);
     let mut out = words;
     for version in versions {
         out.push(' ');
@@ -1128,7 +1128,7 @@ fn primary_artist(artist: &str) -> String {
 type TitleParts = (String, Vec<String>);
 
 /// A title split into its core words and its version markers.
-fn title_parts(raw: &str, artist: &str) -> TitleParts {
+fn title_parts(raw: &str, artist: &str, other_artist: Option<&str>) -> TitleParts {
     let mut versions = BTreeSet::new();
     let mut text = normalize_match_text(raw).replace('&', " and ");
     for _ in 0..3 {
@@ -1146,7 +1146,7 @@ fn title_parts(raw: &str, artist: &str) -> TitleParts {
         if is_artist_name(&head, artist) {
             text = tail;
         } else {
-            if !is_full_artist_credit(&tail, artist) {
+            if !is_full_artist_credit(&tail, artist, other_artist) {
                 classify(&tail, &mut versions);
             }
             text = head;
@@ -1201,17 +1201,32 @@ fn is_artist_name(text: &str, artist: &str) -> bool {
     words.iter().all(|w| credited.contains(w))
 }
 
-fn is_full_artist_credit(text: &str, artist: &str) -> bool {
+fn is_full_artist_credit(text: &str, artist: &str, other_artist: Option<&str>) -> bool {
+    const CREDIT_SEPARATORS: [char; 6] = [',', '&', '/', ';', '·', '|'];
+
     fn words(text: &str) -> impl Iterator<Item = String> + '_ {
         text.split([' ', '.', '·']).map(clean).filter(|w| !w.is_empty())
     }
 
-    // A partial credit like "live" from "Live Band" can be a version marker.
     let tail: Vec<String> = words(text).collect();
+    if tail.is_empty() {
+        return false;
+    }
     let artist = normalize_match_text(artist);
-    !tail.is_empty()
-        && (words(&artist.replace('&', " and ")).eq(tail.iter().map(String::as_str))
-            || artist.split([',', '&', '/', ';', '·', '|']).any(|name| words(name).eq(tail.iter().map(String::as_str))))
+    let exact_credit = |name: &str| words(name).eq(tail.iter().map(String::as_str));
+    if exact_credit(&artist.replace('&', " and ")) || artist.split(CREDIT_SEPARATORS).any(exact_credit) {
+        return true;
+    }
+
+    // The other side can confirm a spelling with a dropped middle name. Require
+    // both endpoints so a lone version marker like "live" cannot borrow a credit.
+    tail.len() >= 2
+        && other_artist.is_some_and(|other| normalize_match_text(other).split(CREDIT_SEPARATORS).any(exact_credit))
+        && artist.split(CREDIT_SEPARATORS).any(|name| {
+            let name: Vec<String> = words(name).collect();
+            name.first() == tail.first() && name.last() == tail.last()
+                && (ordered_subset(&name, &tail) || ordered_subset(&tail, &name))
+        })
 }
 
 fn artist_names(value: &str) -> Vec<Vec<String>> {
@@ -2019,6 +2034,19 @@ mod tests {
         assert!(matches_addon_row("Song - Live", "Live Band", "Song (Live)", "Live Band"));
         assert!(matches_addon_row("Song", "Live Band", "Song - Live Band", "Live Band"));
         assert!(matches_addon_row("Song", "Artist & Live", "Song - Live", "Artist & Live"));
+    }
+
+    #[test]
+    fn artist_variants_agree_on_suffix_credits() {
+        for suffix_credit in ["The Live Band", "The Band"] {
+            for (artist, row_artist) in [("The Live Band", "The Band"), ("The Band", "The Live Band")] {
+                let title = format!("Song - {suffix_credit}");
+                assert!(matches_addon_row(&title, artist, &title, row_artist));
+                assert!(matches_addon_row("Song", artist, &title, row_artist));
+            }
+        }
+        assert!(!matches_addon_row("Song - Live", "Live Band", "Song", "Live"));
+        assert!(!matches_addon_row("Song - Live at Band", "Live Band", "Song", "Live Band"));
     }
 
     #[test]
