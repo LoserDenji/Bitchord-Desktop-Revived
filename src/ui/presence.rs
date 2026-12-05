@@ -14,6 +14,7 @@ const CONTROL_W: f32 = 210.0;
 const LINKED_W: f32 = CONTROL_W + 8.0 + 34.0;
 /// The profile card's width, with the member list beside it.
 const CARD_W: f32 = 340.0;
+const FILE_HOST_NOTICE: &str = "Local images are uploaded to a public file host so Discord can show them during playback.";
 
 pub(super) fn settings(app: &mut App, ui: &mut Ui) {
     connection(app, ui);
@@ -241,6 +242,11 @@ fn image_mode(app: &App, ui: &mut Ui, image: &mut discord_artwork::ImagePrefs, a
             let modes = if slot == 0 { &Mode::ALL[1..] } else { &Mode::ALL[..] };
             dropdown(ui, "Artwork source", &mut image.mode, modes, |m| m.label().into());
         });
+        if matches!(image.mode, Mode::Album | Mode::Artist)
+            && app.playing_track().is_none_or(|track| crate::backend::art_uri(track).is_some_and(|uri| uri.starts_with(crate::local::COVER)))
+        {
+            note(ui, FILE_HOST_NOTICE);
+        }
         if image.mode.is_canvas() {
             divider(ui);
             setting_row(ui, "Canvas frame rate", Some("Spotify Canvas uses the Spotify account connected for Playlist Transfer."), |ui| {
@@ -272,7 +278,7 @@ fn image_mode(app: &App, ui: &mut Ui, image: &mut discord_artwork::ImagePrefs, a
                 });
             }
             divider(ui);
-            setting_row(ui, "Custom image", Some("A picked file goes to a file host, so Discord can show it."), |ui| {
+            setting_row(ui, "Custom image", Some(FILE_HOST_NOTICE), |ui| {
                 ui.add_enabled_ui(!app.discord_artwork.importing(), |ui| {
                     let image_set = image.file.is_some() || discord::web_url(&image.url, 256).is_some();
                     if image_set {

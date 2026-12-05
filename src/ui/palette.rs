@@ -92,7 +92,7 @@ struct Entry {
 
 /// Settings' categories and sections, by their titles. One named as its category opens
 /// that; any other is looked for with Settings' own search.
-const SECTIONS: [(&str, SettingsTab); 36] = {
+const SECTIONS: [(&str, SettingsTab); 35] = {
     use SettingsTab::*;
     [
         ("Account", Account),
