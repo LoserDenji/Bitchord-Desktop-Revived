@@ -1115,9 +1115,14 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     let cap = Rect::from_min_size(pos2(centre - w / 2.0, full.bottom() - BAR_FOOT - BAR_H), vec2(w, BAR_H));
     ui.ctx().data_mut(|d| d.insert_temp(band_id, cap.expand(10.0)));
     let ctx = ui.ctx().clone();
+    // The glass under the fill: the page one frame back, blurred, then this frame's
+    // read. Only the island stands on it; the covered bar keeps its frosted fill.
+    if frosted {
+        app.glass.step(ui, cap, !app.disable_blur);
+    }
     widgets::soft_shadow(ui, cap, BAR_H / 2.0, 20.0, 0.45);
-    // Liquid glass: the page's colours wash through a milky pane — a translucent fill,
-    // a lit top half and a bright rim standing in for the blur egui can't do.
+    // Liquid glass: the page's colours wash through a milky pane — the blurred read
+    // under a translucent fill, a lit top half and a bright rim.
     ui.painter().rect_filled(cap, BAR_H / 2.0, theme::panel(0.85));
     let top = Rect::from_min_max(cap.min, pos2(cap.max.x, cap.min.y + BAR_H * 0.55));
     ui.painter().rect_filled(top, egui::CornerRadius { nw: 28, ne: 28, sw: 0, se: 0 }, theme::glass(0.07));

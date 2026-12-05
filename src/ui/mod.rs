@@ -11,6 +11,7 @@ mod collections;
 mod comments;
 mod dev;
 mod dialogs;
+mod glass;
 mod glyphs;
 mod hero;
 mod integrations;
@@ -525,6 +526,8 @@ pub struct App {
     /// The last song link in the search box that was looked up: its song, or why there's none.
     link_preview: Option<(Link, Result<Track, String>)>,
     bg: Option<Background>,
+    /// The island player's glass: the page blurred under the pill (glass.rs).
+    glass: glass::Glass,
 
     // navigation
     page: Page,
@@ -1276,6 +1279,7 @@ impl App {
             link_pending: None,
             link_preview: None,
             bg,
+            glass: glass::Glass::new(crate::renderer::active() == crate::renderer::Renderer::OpenGl),
             page: Page::Home,
             back: Vec::new(),
             forward: Vec::new(),
