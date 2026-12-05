@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 use crate::stream::Format;
 
@@ -1129,7 +1130,7 @@ type TitleParts = (String, Vec<String>);
 /// A title split into its core words and its version markers.
 fn title_parts(raw: &str, artist: &str) -> TitleParts {
     let mut versions = BTreeSet::new();
-    let mut text = raw.to_ascii_lowercase().replace('&', " and ");
+    let mut text = normalize_match_text(raw).replace('&', " and ");
     for _ in 0..3 {
         let Some((start, end)) = bracket_span(&text) else { break };
         classify(&text[start + 1..end], &mut versions);
@@ -1143,10 +1144,8 @@ fn title_parts(raw: &str, artist: &str) -> TitleParts {
         let Some(at) = text.find(" - ") else { break };
         let (head, tail) = (text[..at].to_owned(), text[at + 3..].to_owned());
         if is_artist_name(&head, artist) {
-            classify(&head, &mut versions);
             text = tail;
         } else if is_artist_name(&tail, artist) {
-            classify(&tail, &mut versions);
             text = head;
         } else {
             classify(&tail, &mut versions);
@@ -1195,19 +1194,24 @@ fn is_artist_name(text: &str, artist: &str) -> bool {
     if words.is_empty() {
         return false;
     }
-    let credited: Vec<String> = artist.to_ascii_lowercase().split([' ', '.', '·']).map(clean).filter(|w| !w.is_empty()).collect();
+    let credited: Vec<String> = normalize_match_text(artist).split([' ', '.', '·']).map(clean).filter(|w| !w.is_empty()).collect();
     words.iter().all(|w| credited.contains(w))
 }
 
 fn artist_names(value: &str) -> Vec<Vec<String>> {
-    let normalized = value.to_ascii_lowercase().trim().to_owned();
-    if normalized.is_empty() || matches!(normalized.as_str(), "unknown" | "unknown artist" | "unknown artist(s)") {
+    let normalized = normalize_match_text(value);
+    let normalized = normalized.trim();
+    if normalized.is_empty() || matches!(normalized, "unknown" | "unknown artist" | "unknown artist(s)") {
         return Vec::new();
     }
     normalized
         .split([',', '&', '/', ';', '·', '|'])
         .map(|name| {
-            let mut parts: Vec<String> = name.split([' ', '.']).map(clean).filter(|w| w.len() > 1).collect();
+            let mut parts: Vec<String> = name.split([' ', '.']).map(clean).filter(|w| !w.is_empty()).collect();
+            // Keep the initials of mixed-script names without changing ASCII-only matching.
+            if parts.iter().all(|w| w.is_ascii()) {
+                parts.retain(|w| w.len() > 1);
+            }
             if parts.is_empty() {
                 parts = vec![name.trim().to_owned()];
             }
@@ -1244,17 +1248,23 @@ fn contains_words(outer: &[String], inner: &[String]) -> bool {
     !inner.is_empty() && inner.len() <= outer.len() && (0..=outer.len() - inner.len()).any(|start| outer[start..start + inner.len()] == *inner)
 }
 
+fn normalize_match_text(text: &str) -> String {
+    text.to_lowercase().nfc().collect()
+}
+
 fn clean(word: &str) -> String {
-    // Unicode letters too: the ASCII-only strip emptied a Japanese or Arabic title,
-    // so the search went out with nothing and no row — an exact match included —
-    // could rank (#76).
-    word.chars().filter(|c| c.is_alphanumeric()).collect()
+    // Keep marks attached to letters even when NFC has no precomposed form.
+    let mut after_base = false;
+    word.chars().filter(|&c| {
+        after_base = c.is_alphanumeric() || (after_base && is_combining_mark(c));
+        after_base
+    }).collect()
 }
 
 const VERSION_WORDS: &[&str] = &[
     "remix", "remixes", "rmx", "refix", "flip", "bootleg", "mashup", "medley", "live", "concert", "unplugged", "acoustic", "instrumental", "karaoke", "vocals", "vocal",
     "acapella", "acappella", "backing", "stems", "stem", "cover", "demo", "reprise", "remake", "rework", "extended", "edit", "version", "mix", "dub", "vip", "session",
-    "sessions", "reverb", "nightcore", "lofi", "orchestral", "symphonic", "part", "pt", "chapter",
+    "sessions", "reverb", "nightcore", "lofi", "orchestral", "symphonic", "part", "pt", "chapter", "ライブ",
 ];
 
 // ── HTTP ─────────────────────────────────────────────────────────────────
@@ -1958,6 +1968,47 @@ mod tests {
         assert_eq!(pick("群青"), 0);
         // the words the search goes out with: they were emptied before the fix
         assert_eq!(searchable_title("كيمر عرب", "حسام الرسام"), "كيمر عرب");
+    }
+
+    #[test]
+    fn unicode_case_matches_in_titles_and_artist_credits() {
+        assert!(matches_addon_row("élan", "Artiste", "Élan", "Artiste"));
+        assert!(matches_addon_row("Song", "élan", "ÉLAN - Song", "Élan"));
+    }
+
+    #[test]
+    fn mixed_script_artist_initials_distinguish_credits() {
+        assert!(matches_addon_row("Song", "王 A", "Song", "王 a"));
+        assert!(!matches_addon_row("Song", "王 A", "Song", "王 B"));
+    }
+
+    #[test]
+    fn canonically_equivalent_titles_match_without_losing_voicing() {
+        assert!(matches_addon_row("か\u{3099}", "Artist", "が", "Artist"));
+        assert!(!matches_addon_row("か\u{3099}", "Artist", "か", "Artist"));
+        assert!(!matches_addon_row("セ\u{309a}", "Artist", "セ", "Artist"));
+    }
+
+    #[test]
+    fn japanese_live_label_distinguishes_recordings() {
+        assert!(!matches_addon_row("アイドル", "YOASOBI", "アイドル (ライブ)", "YOASOBI"));
+        assert!(matches_addon_row("アイドル (ライブ)", "YOASOBI", "アイドル - ライブ", "YOASOBI"));
+        assert!(matches_addon_row("アイドル", "YOASOBI", "アイドル (公式音源)", "YOASOBI"));
+        assert!(matches_addon_row("アイドル", "ライブ", "ライブ - アイドル", "ライブ"));
+    }
+
+    fn matches_addon_row(title: &str, artist: &str, row_title: &str, row_artist: &str) -> bool {
+        let row = Candidate {
+            id: "1".into(),
+            title: row_title.into(),
+            artist: row_artist.into(),
+            duration: None,
+            quality: String::new(),
+            format: String::new(),
+            atmos: false,
+            stream_url: None,
+        };
+        score(&row, title, artist, None, false).is_some()
     }
 
     #[test]
