@@ -2600,9 +2600,14 @@ impl eframe::App for App {
                     ui.add_space(2.0);
                     pages::page(self, ui, now);
                 });
-            // The player: a floating island over the page, whose last rows scroll under
-            // the soft haze it stands on rather than stopping at a seam.
-            let strip = egui::Rect::from_min_max(page.min, page.max);
+            // The player: a floating island over the page's foot, whose last rows scroll under
+            // the soft haze it stands on rather than stopping at a seam. The Area holds only the
+            // island's own room — the pill and the band the page melts into — so nothing on the
+            // page above it answers to the player.
+            let strip = egui::Rect::from_min_max(
+                egui::pos2(page.left(), screen.bottom() - shell::island_band()),
+                egui::pos2(main_right, screen.bottom()),
+            );
             egui::Area::new(egui::Id::unique("player-bar"))
                 .fixed_pos(strip.min)
                 .order(egui::Order::Middle)

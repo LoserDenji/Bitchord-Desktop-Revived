@@ -1076,39 +1076,52 @@ fn held_centre(ctx: &egui::Context, page: Rect, centre: f32, held: bool) -> f32 
     shown
 }
 
+/// The pill's height, and how far it keeps from the window's foot — the island's zone,
+/// whose row the page's last rows pass behind.
+pub const BAR_H: f32 = 56.0;
+pub const BAR_FOOT: f32 = 16.0;
+/// How tall the band the page fades out through under the island stands, as a multiple
+/// of the pill's zone (sonora's `ISLAND_FADE`).
+const ISLAND_FADE: f32 = 2.0;
+
+/// The room the island takes at the page's foot: the pill's zone under the band the
+/// page fades out through.
+pub fn island_band() -> f32 {
+    (BAR_H + BAR_FOOT) * ISLAND_FADE
+}
+
 pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rect) {
     let full = ui.max_rect();
     if frosted {
-        // The page scrolls on under this strip: fade it out rather than end it at the
-        // player's edge. Clicks in the fade stay with the player, not the rows beneath.
+        // The page scrolls on under this band and fades toward the player rather than
+        // end at a seam, and the pill's row takes no click, though the page still
+        // scrolls there (sonora's island guard).
         vgradient(ui.painter(), full, theme::panel(0.0), theme::panel(0.66));
-        ui.interact(full, ui.scope_id().with("player-strip"), Sense::hover());
+        let guard = Rect::from_min_max(pos2(full.left(), full.bottom() - BAR_FOOT - BAR_H), full.max);
+        ui.interact(guard, ui.scope_id().with("player-guard"), Sense::click());
     }
     // A finger swiping up the bar opens it too, and down closes it.
     super::bar_swipe::swipe(app, ui.ctx(), full, "bar", None);
-    const H: f32 = 56.0;
-    /// The widest the island grows, so it stays a pill on a wide page rather than a bar
-    /// (Sonora's `ISLAND_MAX`).
-    const W_MAX: f32 = 800.0;
-    // The pill takes the page's width up to that, clear of its sides.
-    let w = ((page.width() - 32.0).min(W_MAX)).max(300.0);
+    // The pill takes the page's width up to the capsule the fork always drew, clear of
+    // its sides; sonora caps its own at `ISLAND_MAX` 800, this one sat at 668.
+    let w = (page.width() - 24.0).min(668.0);
     // Held where it stands while the pointer is on it, so the buttons stay under the
     // pointer as a sidebar or the queue comes and goes. The band is where the pill was
     // last drawn, clear of the page's edges and with a little slack above it.
     let band_id = egui::Id::unique("player-island-band");
-    let band = ui.ctx().data(|d| d.get_temp::<Rect>(band_id)).unwrap_or(Rect::from_center_size(pos2(page.center().x, full.bottom() - 44.0), vec2(w, H + 20.0)));
-    let held = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| band.contains(p));
+    let band = ui.ctx().data(|d| d.get_temp::<Rect>(band_id)).unwrap_or(Rect::from_center_size(pos2(page.center().x, full.bottom() - 44.0), vec2(w, BAR_H + 20.0)));
+    let held = frosted && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| band.contains(p));
     let centre = held_centre(ui.ctx(), page, page.center().x, held);
-    let cap = Rect::from_min_size(pos2(centre - w / 2.0, full.bottom() - 16.0 - H), vec2(w, H));
+    let cap = Rect::from_min_size(pos2(centre - w / 2.0, full.bottom() - BAR_FOOT - BAR_H), vec2(w, BAR_H));
     ui.ctx().data_mut(|d| d.insert_temp(band_id, cap.expand(10.0)));
     let ctx = ui.ctx().clone();
-    widgets::soft_shadow(ui, cap, H / 2.0, 24.0, 0.5);
+    widgets::soft_shadow(ui, cap, BAR_H / 2.0, 20.0, 0.45);
     // Liquid glass: the page's colours wash through a milky pane — a translucent fill,
     // a lit top half and a bright rim standing in for the blur egui can't do.
-    ui.painter().rect_filled(cap, H / 2.0, theme::panel(0.82));
-    let top = Rect::from_min_max(cap.min, pos2(cap.max.x, cap.min.y + H * 0.55));
+    ui.painter().rect_filled(cap, BAR_H / 2.0, theme::panel(0.85));
+    let top = Rect::from_min_max(cap.min, pos2(cap.max.x, cap.min.y + BAR_H * 0.55));
     ui.painter().rect_filled(top, egui::CornerRadius { nw: 28, ne: 28, sw: 0, se: 0 }, theme::glass(0.07));
-    ui.painter().rect_stroke(cap, H / 2.0, egui::Stroke::new(1.0, theme::glass(0.2)), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(cap, BAR_H / 2.0, egui::Stroke::new(1.0, theme::glass(0.2)), egui::StrokeKind::Inside);
     ui.painter().hline(cap.x_range().shrink(26.0), cap.top() + 1.0, egui::Stroke::new(1.0, theme::glass(0.24)));
 
     let status = app.audio.status.clone();
