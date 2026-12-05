@@ -1061,7 +1061,22 @@ fn suggestion_text(ui: &Ui, pos: Pos2, text: &str, typed: &str, width: f32) {
 /// The player: one frosted capsule floating over the bottom of the window, as in the
 /// BitChord desktop app. Transport on the left, the sleeve with its titles and seek
 /// line in the middle, favourites / lyrics / queue / volume on the right.
-pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool) {
+/// The island's glide: while the pointer rests on the pill it holds where it stands,
+/// so its buttons stay under it as a sidebar comes or goes, then eases to the page's
+/// centre once the pointer leaves (Sonora's held island). `centre` is where the pill
+/// belongs this frame; `held` says the pointer is on it.
+fn held_centre(ctx: &egui::Context, page: Rect, centre: f32, held: bool) -> f32 {
+    // Where the pill stands now, so a hold keeps it there (kept clear of the page's
+    // sides, so a narrowed window still holds it inside).
+    let id = egui::Id::unique("player-island-at");
+    let at = ctx.data(|d| d.get_temp::<f32>(id)).unwrap_or(centre);
+    let shown = if held { at } else { ctx.animate_value_with_time(egui::Id::unique("player-island"), centre, 0.2 * theme::speed()) };
+    let shown = shown.clamp(page.left(), page.right());
+    ctx.data_mut(|d| d.insert_temp(id, shown));
+    shown
+}
+
+pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rect) {
     let full = ui.max_rect();
     if frosted {
         // The page scrolls on under this strip: fade it out rather than end it at the
@@ -1072,13 +1087,25 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool) {
     // A finger swiping up the bar opens it too, and down closes it.
     super::bar_swipe::swipe(app, ui.ctx(), full, "bar", None);
     const H: f32 = 56.0;
-    let w = (full.width() - 24.0).min(668.0);
-    let cap = Rect::from_min_size(pos2(full.center().x - w / 2.0, full.bottom() - 16.0 - H), vec2(w, H));
+    /// The widest the island grows, so it stays a pill on a wide page rather than a bar
+    /// (Sonora's `ISLAND_MAX`).
+    const W_MAX: f32 = 800.0;
+    // The pill takes the page's width up to that, clear of its sides.
+    let w = ((page.width() - 32.0).min(W_MAX)).max(300.0);
+    // Held where it stands while the pointer is on it, so the buttons stay under the
+    // pointer as a sidebar or the queue comes and goes. The band is where the pill was
+    // last drawn, clear of the page's edges and with a little slack above it.
+    let band_id = egui::Id::unique("player-island-band");
+    let band = ui.ctx().data(|d| d.get_temp::<Rect>(band_id)).unwrap_or(Rect::from_center_size(pos2(page.center().x, full.bottom() - 44.0), vec2(w, H + 20.0)));
+    let held = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| band.contains(p));
+    let centre = held_centre(ui.ctx(), page, page.center().x, held);
+    let cap = Rect::from_min_size(pos2(centre - w / 2.0, full.bottom() - 16.0 - H), vec2(w, H));
+    ui.ctx().data_mut(|d| d.insert_temp(band_id, cap.expand(10.0)));
     let ctx = ui.ctx().clone();
-    widgets::soft_shadow(ui, cap, H / 2.0, 20.0, 0.45);
-    // Frosted: the page's colours show through a milky pane, with a lit top half and
-    // a bright rim standing in for the blur egui can't do.
-    ui.painter().rect_filled(cap, H / 2.0, theme::panel(0.88));
+    widgets::soft_shadow(ui, cap, H / 2.0, 24.0, 0.5);
+    // Liquid glass: the page's colours wash through a milky pane — a translucent fill,
+    // a lit top half and a bright rim standing in for the blur egui can't do.
+    ui.painter().rect_filled(cap, H / 2.0, theme::panel(0.82));
     let top = Rect::from_min_max(cap.min, pos2(cap.max.x, cap.min.y + H * 0.55));
     ui.painter().rect_filled(top, egui::CornerRadius { nw: 28, ne: 28, sw: 0, se: 0 }, theme::glass(0.07));
     ui.painter().rect_stroke(cap, H / 2.0, egui::Stroke::new(1.0, theme::glass(0.2)), egui::StrokeKind::Inside);

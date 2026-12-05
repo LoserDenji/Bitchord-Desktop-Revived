@@ -2532,11 +2532,12 @@ impl eframe::App for App {
         }
         if !self.fullscreen && covered {
             // Now playing hides the pages: the player bar keeps its full-width place.
+            let page = screen;
             egui::Panel::bottom("player").resizable(false)
                 .exact_size(self.bar_height())
                 .frame(egui::Frame::new())
                 .show_separator_line(false)
-                .show(ui, |ui| shell::player_bar(self, ui, now, false));
+                .show(ui, |ui| shell::player_bar(self, ui, now, false, page));
         }
         if !self.fullscreen && !covered {
             use crate::preset::SidebarStyle;
@@ -2584,6 +2585,10 @@ impl eframe::App for App {
                 }
             }
             let main_right = ui.available_rect_before_wrap().right();
+            // The main section's room, so the island centres on the page and glides to
+            // it as the sidebars come and go — held where it stands while the pointer
+            // rests on it, so its buttons stay under the pointer (Sonora's island).
+            let page = egui::Rect::from_min_max(egui::pos2(section.left(), screen.top()), egui::pos2(main_right, screen.bottom()));
             egui::CentralPanel::default()
                 // Nothing at the right: the pages' scroll bar hugs the window's edge (the
                 // page keeps its own gutter inside), like the base this fork came from.
@@ -2595,15 +2600,15 @@ impl eframe::App for App {
                     ui.add_space(2.0);
                     pages::page(self, ui, now);
                 });
-            // The player: a frosted strip over the bottom of the main section, above the
-            // pages, so their last rows fade under it instead of stopping at a seam.
-            let strip = egui::Rect::from_min_max(egui::pos2(section.left(), screen.bottom() - self.bar_height()), egui::pos2(main_right, screen.bottom()));
+            // The player: a floating island over the page, whose last rows scroll under
+            // the soft haze it stands on rather than stopping at a seam.
+            let strip = egui::Rect::from_min_max(page.min, page.max);
             egui::Area::new(egui::Id::unique("player-bar"))
                 .fixed_pos(strip.min)
                 .order(egui::Order::Middle)
                 .show(&ctx, |ui| {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
-                        shell::player_bar(self, ui, now, true);
+                        shell::player_bar(self, ui, now, true, page);
                     });
                 });
         }
