@@ -32,6 +32,9 @@ struct Grab {
     /// The scale the read ran at, so the crop and the radius ride the same zoom the
     /// window draws with.
     ppp: f32,
+    /// The pill's top-left pixel within the read, so the crop follows it even where
+    /// the screen's edges ate into the [`REACH`].
+    at: (usize, usize),
 }
 
 /// The pill's blurred backdrop: read back on the GL thread, blurred here, painted back.
@@ -84,8 +87,21 @@ impl Glass {
                     eframe::glow::PixelPackData::Slice(Some(&mut rgba)),
                 );
             }
-            *slot.lock().unwrap() =
-                Some(Grab { rgba, w: vp.width_px as usize, h: vp.height_px as usize, ppp });
+            // A driver that hands nothing back leaves the slice all zero; keep the
+            // frame's fill alone rather than paint a black pill out of it.
+            let grab = (rgba.iter().any(|&b| b != 0)).then_some(Grab {
+                // The pill's corner in the read, in the same whole-pixel rounding the
+                // viewport was clamped with, so the crop rides the screen's edges.
+                at: (
+                    ((pill.left() * ppp).round() as i32 - vp.left_px).max(0) as usize,
+                    ((pill.top() * ppp).round() as i32 - vp.top_px).max(0) as usize,
+                ),
+                rgba,
+                w: vp.width_px as usize,
+                h: vp.height_px as usize,
+                ppp,
+            });
+            *slot.lock().unwrap() = grab;
         });
         ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(cb) });
         if let Some(g) = self.slot.lock().unwrap().take() {
@@ -115,28 +131,30 @@ fn blurred(g: &Grab, pill: Rect) -> ColorImage {
     let w = ((pill.width() * g.ppp).round() as usize).max(1);
     let h = ((pill.height() * g.ppp).round() as usize).max(1);
     let blank = ColorImage::new([w, h], vec![Color32::TRANSPARENT; w * h]);
-    let m = ((REACH * g.ppp).round() as usize).max(1);
-    if g.w < w + 2 * m || g.h < h + 2 * m {
-        // The pill moved past its last read's reach: stand on the fill this frame
-        // rather than smear whatever lies beside the grab.
+    // The room the read still has past the pill on every side: the screen's clamps can
+    // eat into `REACH`, and whole-pixel rounding moves the edges by one either way, so
+    // the blur may only sample this far past the rim — a kernel wider than the room
+    // clamps at the read's edge and smears what lies beside the pill into it.
+    let (ox, oy) = g.at;
+    let room = ox.min(oy).min(g.w.saturating_sub(ox + w)).min(g.h.saturating_sub(oy + h));
+    if room == 0 {
+        // Nothing to sample past the pill: stand on the fill this frame.
         return blank;
     }
-    let rad = ((RADIUS * g.ppp).round() as usize).max(1);
+    let rad = ((RADIUS * g.ppp).round() as usize).max(1).min(room);
     let mut rgba = g.rgba.clone();
     box_blur(&mut rgba, g.w, g.h, rad);
     box_blur(&mut rgba, g.w, g.h, rad);
     // The rim's radius rides the pill's height, kept inside it like the fill's own.
     let r = ((pill.height() / 2.0 * g.ppp).round()).min(w as f32 / 2.0).max(1.0);
     let mut img = ColorImage::new([w, h], vec![Color32::TRANSPARENT; w * h]);
-    // The pill sits centred in the grab, its crop rounded to whole device pixels —
-    // never mind a one-pixel drift between the point rect and the read.
-    let cx = (g.w - w) / 2;
-    let cy = (g.h - h) / 2;
+    // The crop's corner came with the read, so a clamp at the screen's foot shifts it
+    // instead of drifting off the pill.
     for y in 0..h {
         // The grab's rows run bottom-up; the image runs top-down.
-        let sy = cy + h - 1 - y;
+        let sy = g.h - 1 - (oy + y);
         for x in 0..w {
-            let i = (sy * g.w + cx + x) * 4;
+            let i = (sy * g.w + ox + x) * 4;
             let qx = (x as f32 + 0.5 - w as f32 / 2.0).abs() - (w as f32 / 2.0 - r);
             let qy = (y as f32 + 0.5 - h as f32 / 2.0).abs() - (h as f32 / 2.0 - r);
             let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
