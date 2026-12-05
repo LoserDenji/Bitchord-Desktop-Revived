@@ -49,6 +49,7 @@ pub use titlebar::set_view as set_titlebar_view;
 mod transfer;
 mod recognize;
 mod undo;
+mod visualizer;
 mod wheel;
 mod widgets;
 
@@ -925,6 +926,11 @@ pub struct App {
     /// Settings › Appearance: Now playing's edge volume as the half disc pressed on
     /// the window's border, rather than the bar (the default) the view grew up with.
     np_vol_dial: bool,
+    /// Settings › Appearance: how the spectrum is drawn at Now playing's foot (Sonora's
+    /// visualizer, ported); Off leaves it out.
+    np_visualizer: visualizer::Style,
+    /// The visualizer's eased levels and how far they've come into view (not saved).
+    visualizer: visualizer::Drive,
     /// A queue row being dragged to a new place (see `row_drag`).
     row_drag: Option<row_drag::RowDrag>,
     /// Settings › Appearance: the covers Apple Music moves (where it has a clip for the
@@ -1540,6 +1546,8 @@ impl App {
             np_bg: get("np_bg").and_then(|v| crate::preset::BgMode::from_name(&v)),
             // The bar is the default; the dial is a choice.
             np_vol_dial: get("np_vol_dial").is_some_and(|v| v == "1"),
+            np_visualizer: visualizer::Style::from_key(&get("np_visualizer").unwrap_or_default()),
+            visualizer: Default::default(),
             animated_covers: get("animated_covers").is_none_or(|v| v == "1"),
             visual: theme::VisualPreset::from_key(&get("visual_preset").unwrap_or_default()),
             reduce_motion: get("reduce_motion").is_some_and(|v| v == "1"),
@@ -2403,7 +2411,12 @@ impl eframe::App for App {
         // lyrics ask for every frame while they animate (the karaoke sweep must be
         // smooth). Each egui frame re-lays-out the UI, so frame rate is the main CPU cost.
         let playing = self.playing();
-        if self.np_open && playing && !self.mini.busy() {
+        // The visualizer's spectrum asks for the full, steady rate the playing row's bars
+        // get while it draws — sinking out of view or easing to rest included, paused or
+        // not — and stops asking the moment it has nothing left to move.
+        if self.np_open && !self.mini.busy() && visualizer::busy(&ctx) {
+            pace::repaint_after(ctx, Duration::from_millis(16));
+        } else if self.np_open && playing && !self.mini.busy() {
             // Blur off halves the rate — but the record's spin and a moving cover
             // read as stutter at half of it, so they keep the full one.
             let spinning = !self.reduce_motion && self.look().cover.shape == crate::preset::Shape::Record;
@@ -2851,6 +2864,7 @@ impl eframe::App for App {
         storage.set_string("np_art", b(self.np_tab == NpTab::Art));
         storage.set_string("np_bg", self.np_bg.map(|m| m.name().to_owned()).unwrap_or_default());
         storage.set_string("np_vol_dial", b(self.np_vol_dial));
+        storage.set_string("np_visualizer", self.np_visualizer.key().to_owned());
         // Dev hook: YTM_VISUAL tries a preset without saving it as the listener's.
         if dev_var("YTM_VISUAL").is_none() {
             storage.set_string("visual_preset", self.visual.key().to_owned());

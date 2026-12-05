@@ -97,6 +97,9 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
             }
             let k = b.scrim / 0.3;
             super::shell::vgradient(ui.painter(), rect, theme::shade((0.18 * k).min(0.95)), theme::shade((0.42 * k).min(0.95)));
+            // The spectrum at the view's foot, over the scrim and behind everything the
+            // view draws above it, whichever tab is showing.
+            super::visualizer::draw(app, ui, rect);
             if app.ambient_light && app.shown_video().is_some() {
                 paint_glow(app, ui, rect);
             }

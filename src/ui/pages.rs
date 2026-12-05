@@ -3775,6 +3775,26 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
+        setting_row(ui, "Now playing visualizer", Some("The spectrum of what's playing — Sonora's visualizer, ported — drawn at the foot of Now playing, behind whichever tab is showing. Bars rise from the bottom edge; Wave is a line gliding through the bands with a glow; Both layer them."), |ui| {
+            let mut pick = None;
+            let btn = dropdown_button(ui, app.np_visualizer.label(), 120.0, "Now playing visualizer");
+            egui::Popup::menu(&btn).show(|ui| {
+                ui.set_width(120.0);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                ui.add_space(4.0);
+                for style in crate::ui::visualizer::Style::ALL {
+                    if option_row(ui, style.label(), style == app.np_visualizer).clicked() {
+                        pick = Some(style);
+                        ui.close();
+                    }
+                }
+                ui.add_space(4.0);
+            });
+            if let Some(style) = pick {
+                app.np_visualizer = style;
+            }
+        });
+        divider(ui);
         setting_row(ui, "Font", Some("For the whole app and the lyrics. Any font installed on this computer works, e.g. one made for your language."), |ui| {
             if let Some(name) = font_picker(ui) {
                 theme::set_font_choice(&name);
