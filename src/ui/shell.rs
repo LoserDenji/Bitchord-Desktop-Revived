@@ -1077,9 +1077,10 @@ fn held_centre(ctx: &egui::Context, page: Rect, centre: f32, held: bool) -> f32 
 }
 
 /// The pill's height, and how far it keeps from the window's foot — the island's zone,
-/// whose row the page's last rows pass behind.
-pub const BAR_H: f32 = 56.0;
-pub const BAR_FOOT: f32 = 16.0;
+/// whose row the page's last rows pass behind. Sonora's island is slimmer than tall:
+/// a bar of a pill reads as a bar.
+pub const BAR_H: f32 = 50.0;
+pub const BAR_FOOT: f32 = 14.0;
 /// How tall the band the page fades out through under the island stands, as a multiple
 /// of the pill's zone (sonora's `ISLAND_FADE`), and how far toward the page's own ground
 /// it fades at the window's foot (`ISLAND_HAZE`) — drawn in straight pieces, since a
@@ -1125,14 +1126,14 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     }
     // A finger swiping up the bar opens it too, and down closes it.
     super::bar_swipe::swipe(app, ui.ctx(), full, "bar", None);
-    // The pill takes the page's width up to the capsule the fork always drew, clear of
-    // its sides; sonora caps its own at `ISLAND_MAX` 800, this one sat at 668.
-    let w = (page.width() - 24.0).min(668.0);
+    // The pill takes the page's width up to sonora's slim island, well clear of its
+    // sides — the fork's capsule sat at 668 and read as a bar rather than a pill.
+    let w = (page.width() - 48.0).min(560.0);
     // Held where it stands while the pointer is on it, so the buttons stay under the
     // pointer as a sidebar or the queue comes and goes. The band is where the pill was
     // last drawn, clear of the page's edges and with a little slack above it.
     let band_id = egui::Id::unique("player-island-band");
-    let band = ui.ctx().data(|d| d.get_temp::<Rect>(band_id)).unwrap_or(Rect::from_center_size(pos2(page.center().x, full.bottom() - 44.0), vec2(w, BAR_H + 20.0)));
+    let band = ui.ctx().data(|d| d.get_temp::<Rect>(band_id)).unwrap_or(Rect::from_center_size(pos2(page.center().x, full.bottom() - BAR_FOOT - BAR_H / 2.0), vec2(w, BAR_H + 20.0)));
     let held = frosted && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| band.contains(p));
     let centre = held_centre(ui.ctx(), page, page.center().x, held);
     let cap = Rect::from_min_size(pos2(centre - w / 2.0, full.bottom() - BAR_FOOT - BAR_H), vec2(w, BAR_H));

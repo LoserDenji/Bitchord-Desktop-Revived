@@ -2122,10 +2122,10 @@ impl App {
         }
     }
 
-    /// Height of the bottom player area: the capsule's 56 points plus the margin it
+    /// Height of the bottom player area: the capsule's 50 points plus the margin it
     /// floats on.
     fn bar_height(&self) -> f32 {
-        86.0
+        80.0
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
