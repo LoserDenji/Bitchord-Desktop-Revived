@@ -3638,8 +3638,8 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
-        setting_row(ui, "Disable heavy background blur", Some("Replaces intensive GPU shader blur effects with a clean static ambient tint. Drastically reduces GPU usage, heat and battery consumption on integrated GPUs."), |ui| {
-            if toggle(ui, &mut app.disable_blur, "Disable heavy background blur").changed() {
+        setting_row(ui, "Disable heavy blur", Some("Replaces intensive GPU blur — the animated background and the player bar's glass — with clean flat fills. Drastically reduces GPU usage, heat and battery consumption on integrated GPUs."), |ui| {
+            if toggle(ui, &mut app.disable_blur, "Disable heavy blur").changed() {
                 app.visual = theme::VisualPreset::Custom;
             }
         });

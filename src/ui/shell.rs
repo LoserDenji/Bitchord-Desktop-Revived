@@ -1061,28 +1061,83 @@ fn suggestion_text(ui: &Ui, pos: Pos2, text: &str, typed: &str, width: f32) {
 /// The player: one frosted capsule floating over the bottom of the window, as in the
 /// BitChord desktop app. Transport on the left, the sleeve with its titles and seek
 /// line in the middle, favourites / lyrics / queue / volume on the right.
-pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool) {
+/// The island's glide: while the pointer rests on the pill it holds where it stands,
+/// so its buttons stay under it as a sidebar comes or goes, then eases to the page's
+/// centre once the pointer leaves (Sonora's held island).
+fn held_centre(ctx: &egui::Context, page: Rect, width: f32, held: bool) -> f32 {
+    let centre = page.center().x;
+    let travel = (page.width() / 2.0 - BAR_GUTTER - width / 2.0).max(0.0);
+    let inside = |x: f32| x.clamp(centre - travel, centre + travel);
+    let id = egui::Id::unique("player-island-at");
+    let anim = egui::Id::unique("player-island");
+    let shown = if held {
+        let at = ctx.data(|d| d.get_temp::<f32>(id)).unwrap_or(centre);
+        let at = inside(at);
+        // Start the release glide at the actual held position, even after a resize.
+        ctx.animate_value_with_time(anim, at, 0.0);
+        at
+    } else {
+        inside(ctx.animate_value_with_time(anim, centre, 0.2 * theme::speed()))
+    };
+    ctx.data_mut(|d| d.insert_temp(id, shown));
+    shown
+}
+
+/// The pill's height, and how far it keeps from the window's foot — the island's zone,
+/// whose row the page's last rows pass behind. The fork's capsule size: sonora's island
+/// is slimmer, but this pill's row was laid out for the height and width it had on main.
+pub const BAR_H: f32 = 56.0;
+pub const BAR_FOOT: f32 = 16.0;
+const BAR_GUTTER: f32 = 12.0;
+/// How tall the room the island stands in is, as a multiple of the pill's zone (sonora's
+/// `ISLAND_FADE`): the page's last rows scroll through it, under the pill and its swipes.
+const ISLAND_FADE: f32 = 2.0;
+
+/// The room the island takes at the page's foot.
+pub fn island_band() -> f32 {
+    (BAR_H + BAR_FOOT) * ISLAND_FADE
+}
+
+pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rect) {
     let full = ui.max_rect();
     if frosted {
-        // The page scrolls on under this strip: fade it out rather than end it at the
-        // player's edge. Clicks in the fade stay with the player, not the rows beneath.
-        vgradient(ui.painter(), full, theme::panel(0.0), theme::panel(0.66));
-        ui.interact(full, ui.scope_id().with("player-strip"), Sense::hover());
+        // The page runs under the island to the window's foot, and the pill's row takes
+        // no click, though the page still scrolls there (sonora's island guard). No wash
+        // over it: sonora's see-through island blurs the page as it is, and a haze here
+        // reached the glass's read first, flattening the colours it was meant to glow.
+        let guard = Rect::from_min_max(pos2(full.left(), full.bottom() - BAR_FOOT - BAR_H), full.max);
+        ui.interact(guard, ui.scope_id().with("player-guard"), Sense::click());
     }
     // A finger swiping up the bar opens it too, and down closes it.
     super::bar_swipe::swipe(app, ui.ctx(), full, "bar", None);
-    const H: f32 = 56.0;
-    let w = (full.width() - 24.0).min(668.0);
-    let cap = Rect::from_min_size(pos2(full.center().x - w / 2.0, full.bottom() - 16.0 - H), vec2(w, H));
+    // The pill takes the page's width up to the fork's capsule, clear of its sides —
+    // sonora's island runs to 800, but this row was laid out at the width it had on main.
+    let w = (page.width() - 2.0 * BAR_GUTTER).clamp(0.0, 668.0);
+    // Held where it stands while the pointer is on it, so the buttons stay under the
+    // pointer as a sidebar or the queue comes and goes. The band is where the pill was
+    // last drawn, clear of the page's edges and with a little slack above it.
+    let band_id = egui::Id::unique("player-island-band");
+    let band = ui.ctx().data(|d| d.get_temp::<Rect>(band_id)).unwrap_or(Rect::from_center_size(pos2(page.center().x, full.bottom() - BAR_FOOT - BAR_H / 2.0), vec2(w, BAR_H + 20.0)));
+    let held = frosted && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| band.contains(p));
+    let centre = held_centre(ui.ctx(), page, w, held);
+    let cap = Rect::from_min_size(pos2(centre - w / 2.0, full.bottom() - BAR_FOOT - BAR_H), vec2(w, BAR_H));
+    ui.ctx().data_mut(|d| d.insert_temp(band_id, cap.expand(10.0)));
     let ctx = ui.ctx().clone();
-    widgets::soft_shadow(ui, cap, H / 2.0, 20.0, 0.45);
-    // Frosted: the page's colours show through a milky pane, with a lit top half and
-    // a bright rim standing in for the blur egui can't do.
-    ui.painter().rect_filled(cap, H / 2.0, theme::panel(0.88));
-    let top = Rect::from_min_max(cap.min, pos2(cap.max.x, cap.min.y + H * 0.55));
-    ui.painter().rect_filled(top, egui::CornerRadius { nw: 28, ne: 28, sw: 0, se: 0 }, theme::glass(0.07));
-    ui.painter().rect_stroke(cap, H / 2.0, egui::Stroke::new(1.0, theme::glass(0.2)), egui::StrokeKind::Inside);
-    ui.painter().hline(cap.x_range().shrink(26.0), cap.top() + 1.0, egui::Stroke::new(1.0, theme::glass(0.24)));
+    let fill = theme::surface_fill();
+    // Read the bare page before the shadow; the glass covers the shadow's interior.
+    let glass = if frosted { app.glass.prepare(ui, cap, !app.disable_blur, fill) } else { None };
+    widgets::soft_shadow(ui, cap, BAR_H / 2.0, 14.0, 0.3);
+    if let Some(tex) = glass {
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        ui.painter().image(tex, cap, uv, egui::Color32::WHITE);
+    } else {
+        // Without a frame of glass (or with blur off), the pill stands opaque.
+        ui.painter().rect_filled(cap, BAR_H / 2.0, fill);
+    }
+    // Sonora's island edge: one hairline border and the shadow, no lit top half — the
+    // sheen rect stood half the pill tall, so egui clamped its corner arc to the rect's
+    // own half-height and the wash spilled past the pill's rim onto the page.
+    ui.painter().rect_stroke(cap, BAR_H / 2.0, egui::Stroke::new(1.0, theme::glass(0.2)), egui::StrokeKind::Inside);
 
     let status = app.audio.status.clone();
     // An Automix handoff keeps the outgoing song on this strip until the next one is
@@ -1845,7 +1900,7 @@ pub fn toast(app: &mut App, ctx: &egui::Context, now: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{QUEUE_W, load_queue_w};
+    use super::{BAR_GUTTER, QUEUE_W, held_centre, load_queue_w};
 
     /// Up next starts at its own width; saved, it stays between its narrowest and widest.
     #[test]
@@ -1856,5 +1911,33 @@ mod tests {
         assert_eq!(load_queue_w(Some("512".into())), 512.0);
         assert_eq!(load_queue_w(Some("10".into())), QUEUE_W.0);
         assert_eq!(load_queue_w(Some("5000".into())), QUEUE_W.2);
+    }
+
+    #[test]
+    fn island_holds_mid_glide_and_stays_clear_of_the_queue() {
+        let ctx = egui::Context::default();
+        let width = 668.0;
+        let frame = |time, right, held| {
+            let page = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(right, 600.0));
+            let mut x = 0.0;
+            ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |_| {
+                x = held_centre(&ctx, page, width, held);
+            }).drop_without_applying_deltas();
+            x
+        };
+
+        assert_eq!(frame(0.0, 1120.0, false), 560.0);
+        frame(0.01, 960.0, false);
+        let moving = frame(0.04, 960.0, false);
+        assert!(480.0 < moving && moving < 560.0);
+        assert_eq!(frame(0.05, 960.0, true), moving);
+        assert_eq!(frame(0.50, 960.0, true), moving);
+        assert_eq!(frame(0.51, 960.0, false), moving);
+        assert_eq!(frame(0.80, 960.0, false), 480.0);
+
+        let shifted = frame(0.81, 780.0, true);
+        assert_eq!(shifted + width / 2.0, 780.0 - BAR_GUTTER);
+        assert_eq!(frame(1.0, 780.0, false), shifted);
+        assert_eq!(frame(1.30, 780.0, false), 390.0);
     }
 }

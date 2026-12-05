@@ -11,6 +11,7 @@ mod collections;
 mod comments;
 mod dev;
 mod dialogs;
+mod glass;
 mod glyphs;
 mod hero;
 mod integrations;
@@ -525,6 +526,8 @@ pub struct App {
     /// The last song link in the search box that was looked up: its song, or why there's none.
     link_preview: Option<(Link, Result<Track, String>)>,
     bg: Option<Background>,
+    /// The island player's glass: the page blurred under the pill (glass.rs).
+    glass: glass::Glass,
 
     // navigation
     page: Page,
@@ -1276,6 +1279,7 @@ impl App {
             link_pending: None,
             link_preview: None,
             bg,
+            glass: glass::Glass::new(crate::renderer::active() == crate::renderer::Renderer::OpenGl),
             page: Page::Home,
             back: Vec::new(),
             forward: Vec::new(),
@@ -2118,10 +2122,10 @@ impl App {
         }
     }
 
-    /// Height of the bottom player area: the capsule's 56 points plus the margin it
+    /// Height of the bottom player area: the capsule's 50 points plus the margin it
     /// floats on.
     fn bar_height(&self) -> f32 {
-        86.0
+        80.0
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
@@ -2532,11 +2536,12 @@ impl eframe::App for App {
         }
         if !self.fullscreen && covered {
             // Now playing hides the pages: the player bar keeps its full-width place.
+            let page = screen;
             egui::Panel::bottom("player").resizable(false)
                 .exact_size(self.bar_height())
                 .frame(egui::Frame::new())
                 .show_separator_line(false)
-                .show(ui, |ui| shell::player_bar(self, ui, now, false));
+                .show(ui, |ui| shell::player_bar(self, ui, now, false, page));
         }
         if !self.fullscreen && !covered {
             use crate::preset::SidebarStyle;
@@ -2584,6 +2589,10 @@ impl eframe::App for App {
                 }
             }
             let main_right = ui.available_rect_before_wrap().right();
+            // The main section's room, so the island centres on the page and glides to
+            // it as the sidebars come and go — held where it stands while the pointer
+            // rests on it, so its buttons stay under the pointer (Sonora's island).
+            let page = egui::Rect::from_min_max(egui::pos2(section.left(), screen.top()), egui::pos2(main_right, screen.bottom()));
             egui::CentralPanel::default()
                 // Nothing at the right: the pages' scroll bar hugs the window's edge (the
                 // page keeps its own gutter inside), like the base this fork came from.
@@ -2595,15 +2604,20 @@ impl eframe::App for App {
                     ui.add_space(2.0);
                     pages::page(self, ui, now);
                 });
-            // The player: a frosted strip over the bottom of the main section, above the
-            // pages, so their last rows fade under it instead of stopping at a seam.
-            let strip = egui::Rect::from_min_max(egui::pos2(section.left(), screen.bottom() - self.bar_height()), egui::pos2(main_right, screen.bottom()));
+            // The player: a floating island over the page's foot, whose last rows scroll under
+            // it to the window's foot rather than stopping at a seam. The Area holds only the
+            // island's own room — the pill and the band its swipes cover — so nothing on the
+            // page above it answers to the player.
+            let strip = egui::Rect::from_min_max(
+                egui::pos2(page.left(), screen.bottom() - shell::island_band()),
+                egui::pos2(main_right, screen.bottom()),
+            );
             egui::Area::new(egui::Id::unique("player-bar"))
                 .fixed_pos(strip.min)
                 .order(egui::Order::Middle)
                 .show(&ctx, |ui| {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
-                        shell::player_bar(self, ui, now, true);
+                        shell::player_bar(self, ui, now, true, page);
                     });
                 });
         }
