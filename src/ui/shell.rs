@@ -1145,18 +1145,11 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         app.glass.step(ui, cap, !app.disable_blur);
     }
     widgets::soft_shadow(ui, cap, BAR_H / 2.0, 14.0, 0.3);
-    // Liquid glass: the page's colours wash through a milky pane — the blurred read
-    // (or, where there is none, the page itself) seen through a translucent fill, a
-    // lit top half and a bright rim. The fill keeps out of the glass's way: a
-    // near-opaque one stood over the blur and the pane read as the flat box it
-    // replaced.
     ui.painter().rect_filled(cap, BAR_H / 2.0, theme::panel(0.6));
-    let top = Rect::from_min_max(cap.min, pos2(cap.max.x, cap.min.y + BAR_H * 0.55));
-    // The highlight's rim is the pill's own, so its corners never overrun the cap.
-    let rim = (BAR_H / 2.0) as u8;
-    ui.painter().rect_filled(top, egui::CornerRadius { nw: rim, ne: rim, sw: 0, se: 0 }, theme::glass(0.07));
+    // Sonora's island edge: one hairline border and the shadow, no lit top half — the
+    // sheen rect stood half the pill tall, so egui clamped its corner arc to the rect's
+    // own half-height and the wash spilled past the pill's rim onto the page.
     ui.painter().rect_stroke(cap, BAR_H / 2.0, egui::Stroke::new(1.0, theme::glass(0.2)), egui::StrokeKind::Inside);
-    ui.painter().hline(cap.x_range().shrink(26.0), cap.top() + 1.0, egui::Stroke::new(1.0, theme::glass(0.24)));
 
     let status = app.audio.status.clone();
     // An Automix handoff keeps the outgoing song on this strip until the next one is
