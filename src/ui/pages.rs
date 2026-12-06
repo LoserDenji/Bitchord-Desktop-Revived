@@ -92,6 +92,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::Settings => {}
             Page::Transfer => super::transfer::page(app, ui, now),
             Page::Jam => super::jam::page(app, ui),
+            Page::Connect => super::connect::page(app, ui),
         }
         // Room to scroll the last rows clear of the player's frosted strip.
         ui.add_space(96.0);
@@ -2330,6 +2331,14 @@ fn settings_account(app: &mut App, ui: &mut Ui) {
         if open_row(ui, "Listen together", &format!("Play the same music at the same moment, on up to {} devices.", crate::jam::DEFAULT_MEMBERS)) {
             app.go(Page::Jam);
         }
+        divider(ui);
+        let connect_desc = match app.connect.active_remote_name() {
+            Some(phone) => format!("Connected to {phone} · control PC playback over local Wi-Fi or Tailscale."),
+            None => "Pair BitChord Android over local Wi-Fi or Tailscale with PIN and QR code to control PC playback.".to_owned(),
+        };
+        if open_row(ui, "Connect (LAN Remote)", &connect_desc) {
+            app.go(Page::Connect);
+        }
     });
     if busy && filter_show(ui, "finish signing in in the window that opened") {
         ui.add_space(6.0);
@@ -4292,31 +4301,41 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
                     let now = ui.input(|i| i.time);
                     ui.data_mut(|d| d.insert_temp(since, now));
                 }
-                return;
-            }
-            let found = destination::receivers();
-            let state = app.audio.remote_state();
-            for r in &found {
-                if speaker_row(ui, r, app.destination.has(&r.id), &state).clicked() {
-                    pick = Some((Destination::speaker(r), r.name.clone()));
+            } else {
+                let found = destination::receivers();
+                let state = app.audio.remote_state();
+                for r in &found {
+                    if speaker_row(ui, r, app.destination.has(&r.id), &state).clicked() {
+                        pick = Some((Destination::speaker(r), r.name.clone()));
+                    }
+                }
+                // Looking, for a while after it's opened; then nothing, or that there's none.
+                const LOOKING: f64 = 8.0;
+                let now = ui.input(|i| i.time);
+                let looking = ui.data(|d| d.get_temp::<f64>(since)).is_some_and(|t| now - t < LOOKING);
+                let note = match (looking, found.is_empty()) {
+                    (true, true) => Some("Looking for speakers…"),
+                    (true, false) => Some("Looking for more speakers…"),
+                    (false, true) => Some("No speakers found"),
+                    (false, false) => None,
+                };
+                if let Some(note) = note {
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+                    if looking {
+                        spinner(ui, pos2(r.left() + 20.0, r.center().y), 5.0, theme::text_faint());
+                    }
+                    widgets::text_at(ui, pos2(r.left() + 38.0, r.center().y - 8.0), note, theme::regular(13.0), theme::text_faint(), r.width() - 50.0);
                 }
             }
-            // Looking, for a while after it's opened; then nothing, or that there's none.
-            const LOOKING: f64 = 8.0;
-            let now = ui.input(|i| i.time);
-            let looking = ui.data(|d| d.get_temp::<f64>(since)).is_some_and(|t| now - t < LOOKING);
-            let note = match (looking, found.is_empty()) {
-                (true, true) => Some("Looking for speakers…"),
-                (true, false) => Some("Looking for more speakers…"),
-                (false, true) => Some("No speakers found"),
-                (false, false) => None,
+            ui.add_space(4.0);
+            divider(ui);
+            let connect_label = match app.connect.active_remote_name() {
+                Some(phone) => format!("Remote: {phone}"),
+                None => "Connect (LAN Remote)".to_owned(),
             };
-            if let Some(note) = note {
-                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-                if looking {
-                    spinner(ui, pos2(r.left() + 20.0, r.center().y), 5.0, theme::text_faint());
-                }
-                widgets::text_at(ui, pos2(r.left() + 38.0, r.center().y - 8.0), note, theme::regular(13.0), theme::text_faint(), r.width() - 50.0);
+            if option_row_marked(ui, &connect_label, Some(theme::icon::LINK), false).clicked() {
+                app.actions.push(Action::Go(Page::Connect));
+                ui.close();
             }
             ui.add_space(4.0);
         });

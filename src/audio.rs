@@ -49,6 +49,8 @@ pub enum AudioCmd {
     Pause,
     Resume,
     Stop,
+    /// Stop playback and hold the displayed position at `at` (rather than resetting to 0:00).
+    HoldAt(Duration),
     /// Another song is on its way: with crossfade on, fade this one out instead of
     /// stopping it, and fade the next one in when it starts.
     Handoff,
@@ -287,7 +289,7 @@ impl AudioStatus {
         f32::from_bits(self.level.load(Ordering::Relaxed))
     }
 
-    fn set_position(&self, ms: u64) {
+    pub fn set_position(&self, ms: u64) {
         self.position_ms.store(ms, Ordering::Relaxed);
         self.sampled_at.store(now_ms(), Ordering::Relaxed);
     }
@@ -2208,7 +2210,7 @@ fn run(
                 status.playing.store(false, Ordering::Relaxed);
                 status.set_position(0);
             }
-            Ok(cmd @ (AudioCmd::Stop | AudioCmd::Handoff)) => {
+            Ok(cmd @ (AudioCmd::Stop | AudioCmd::Handoff | AudioCmd::HoldAt(_))) => {
                 clear_queued(&mut queued, &mut prepare_sent, true);
                 // Cut short (a skip, or stop), not a song that ended: a speaker's buffer of
                 // it goes too. One that ended keeps it, the end of the song still to be heard.
@@ -2247,7 +2249,11 @@ fn run(
                     old.cancel();
                 }
                 status.playing.store(false, Ordering::Relaxed);
-                status.set_position(0);
+                let hold_ms = match cmd {
+                    AudioCmd::HoldAt(at) => at.as_millis() as u64,
+                    _ => 0,
+                };
+                status.set_position(hold_ms);
             }
             Ok(cmd @ (AudioCmd::Resume | AudioCmd::Seek(_) | AudioCmd::SeekLive { .. } | AudioCmd::SeekFailed { .. })) => 'seek: {
                 let (pos, live) = match cmd {

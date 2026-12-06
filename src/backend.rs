@@ -1201,6 +1201,10 @@ impl Backend {
         (self.wake)()
     }
 
+    pub fn wake_arc(&self) -> Arc<dyn Fn() + Send + Sync> {
+        Arc::clone(&self.wake)
+    }
+
     pub fn request(&self, req: Req) {
         self.request_scoped(req, None);
     }
