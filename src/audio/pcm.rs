@@ -309,7 +309,10 @@ impl RingConsumer {
                 self.inner.read.store(w_snap, std::sync::atomic::Ordering::Release);
             }
             self.seen_flush = acked2;
-            break;
+            // Hold silence until the producer commits the seek boundary (`acked_epoch >= req`),
+            // so we don't advance into partially rewritten pre-cut or post-cut samples.
+            out.fill(0.0);
+            return 0;
         }
         let r = self.inner.read.load(std::sync::atomic::Ordering::Relaxed);
         let w = self.inner.write.load(std::sync::atomic::Ordering::Acquire);

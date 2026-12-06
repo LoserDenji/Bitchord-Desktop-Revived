@@ -2228,7 +2228,7 @@ fn info_row(ui: &mut Ui, label: &str, value: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
     ui.painter().text(pos2(r.left() + 12.0, r.center().y), egui::Align2::LEFT_CENTER, label, theme::regular(13.0), theme::text_dim());
     let g = widgets::galley(ui, value, theme::semibold(13.0), theme::text(), 190.0);
-    ui.painter().galley(pos2(r.right() - 12.0 - g.size().x, r.center().y - g.size().y / 2.0), g, theme::text());
+    widgets::galley_tipped(ui, pos2(r.right() - 12.0 - g.size().x, r.center().y - g.size().y / 2.0), g, theme::text(), value);
 }
 
 /// The stated bitrate, or the one the file's size and length imply.

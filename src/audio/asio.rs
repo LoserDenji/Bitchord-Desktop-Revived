@@ -4,7 +4,7 @@
 //! Steinberg's C++ SDK, negotiating the track's native sample rate and pushing audio through
 //! the driver's `bufferSwitch` real-time callback.
 
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::UnsafeCell;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
@@ -606,11 +606,6 @@ static SLOT_CTXS: [AtomicPtr<CallbackCtx>; MAX_SLOTS] = [const { AtomicPtr::new(
 static SLOT_REFS: [AtomicUsize; MAX_SLOTS] = [const { AtomicUsize::new(0) }; MAX_SLOTS];
 static SLOT_IN_USE: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
 
-thread_local! {
-    // Fallback only if a non-conformant ASIO driver invokes `bufferSwitch` re-entrantly.
-    static ASIO_REENTRANT_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
-}
-
 struct SlotGuard(Option<usize>);
 
 impl SlotGuard {
@@ -699,51 +694,28 @@ unsafe extern "C" fn cb_buffer_switch<const SLOT: usize>(double_buffer_index: i3
     let half = if double_buffer_index == 0 { 0 } else { 1 };
     let total = ctx.buffer_size * ctx.channels;
 
-    if ctx.in_switch.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-        let scratch = unsafe { &mut *ctx.scratch.get() };
-        let consumer = unsafe { &mut *ctx.consumer.get() };
-        consumer.pop_or_zero(&mut scratch[..total]);
-        for ch in 0..ctx.channels {
-            let buf_ptr = ctx.buffers[ch][half];
-            if !buf_ptr.is_null() {
-                unsafe {
-                    pcm::write_planar_channel(
-                        &scratch[..total],
-                        ch,
-                        ctx.channels,
-                        ctx.buffer_size,
-                        buf_ptr,
-                        ctx.formats[ch],
-                    );
-                }
+    if ctx.in_switch.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let scratch = unsafe { &mut *ctx.scratch.get() };
+    let consumer = unsafe { &mut *ctx.consumer.get() };
+    consumer.pop_or_zero(&mut scratch[..total]);
+    for ch in 0..ctx.channels {
+        let buf_ptr = ctx.buffers[ch][half];
+        if !buf_ptr.is_null() {
+            unsafe {
+                pcm::write_planar_channel(
+                    &scratch[..total],
+                    ch,
+                    ctx.channels,
+                    ctx.buffer_size,
+                    buf_ptr,
+                    ctx.formats[ch],
+                );
             }
         }
-        ctx.in_switch.store(false, Ordering::Release);
-    } else {
-        // Re-entrant callback on a buggy driver: output silence without racing `RingConsumer`.
-        ASIO_REENTRANT_SCRATCH.with(|cell| {
-            let mut scratch = cell.borrow_mut();
-            if scratch.len() < total {
-                scratch.resize(total, 0.0);
-            }
-            scratch[..total].fill(0.0);
-            for ch in 0..ctx.channels {
-                let buf_ptr = ctx.buffers[ch][half];
-                if !buf_ptr.is_null() {
-                    unsafe {
-                        pcm::write_planar_channel(
-                            &scratch[..total],
-                            ch,
-                            ctx.channels,
-                            ctx.buffer_size,
-                            buf_ptr,
-                            ctx.formats[ch],
-                        );
-                    }
-                }
-            }
-        });
     }
+    ctx.in_switch.store(false, Ordering::Release);
 
     if ctx.use_output_ready.load(Ordering::Relaxed) {
         let raw = ctx.iasio_raw.load(Ordering::Acquire) as *mut c_void;

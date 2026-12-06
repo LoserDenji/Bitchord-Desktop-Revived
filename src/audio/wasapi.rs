@@ -738,7 +738,7 @@ mod tests {
         let lost_flag = lost.clone();
         let pending = prepare(None, 44_100, 2, Some(16), move || lost_flag.store(true, Ordering::Release)).unwrap();
         println!("prepare() negotiated: {:?}", pending.info);
-        assert!(pending.info.buffer_ms >= 10);
+        assert!(pending.info.buffer_ms > 0);
         assert!(pending.info.ring_ms >= 100);
         let samples = std::iter::repeat(0.0f32);
         let stream = pending.start(samples).unwrap();

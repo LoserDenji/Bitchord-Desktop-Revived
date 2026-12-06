@@ -1163,6 +1163,9 @@ struct Queued {
     source: SourceSlot<Meter<tempo::Tempo<TrackDecoder>>>,
     metadata: Box<GaplessMetadata>,
     generation: u64,
+    rate: u32,
+    channels: u16,
+    bits: Option<u32>,
     shared: Arc<Shared>,
     fallback_duration_ms: u64,
     fade_out: Arc<AtomicU32>,
@@ -2063,6 +2066,12 @@ impl Output {
         }
     }
 
+    fn set_track_format(&mut self, rate: u32, channels: u16, bits: Option<u32>) {
+        self.want_rate = rate.max(8_000);
+        self.want_channels = channels.max(1);
+        self.want_bits = bits;
+    }
+
     fn matches_exclusive_track(&self, rate: u32, channels: u16, bits: Option<u32>) -> bool {
         if self.want_rate != rate || self.want_channels != channels || self.want_bits != bits {
             return false;
@@ -2096,9 +2105,7 @@ impl Output {
         let rate = rate.max(8_000);
         let channels = channels.max(1);
         let same_track = self.matches_exclusive_track(rate, channels, bits);
-        self.want_rate = rate;
-        self.want_channels = channels;
-        self.want_bits = bits;
+        self.set_track_format(rate, channels, bits);
 
         if self.remote_target().is_some() || !self.mode.is_exclusive() {
             if !self.is_open() || self.default_changed() {
@@ -2254,6 +2261,19 @@ fn clear(player: &mut Player, output: &Output) {
     fresh.set_volume(player.volume());
     fresh.pause();
     *player = fresh;
+}
+
+fn sync_norm_gains(status: &AudioStatus, shared: Option<&Shared>, norm: &AtomicU32, queued: Option<&Queued>, fading: &[Fading]) {
+    norm.store(norm_gain(status, shared).to_bits(), Ordering::Relaxed);
+    if shared.is_some() {
+        show_norm(status, shared);
+    }
+    if let Some(q) = queued {
+        q.norm.store(norm_gain(status, Some(&q.shared)).to_bits(), Ordering::Relaxed);
+    }
+    for f in fading {
+        f.norm.store(norm_gain(status, f.shared.as_deref()).to_bits(), Ordering::Relaxed);
+    }
 }
 
 fn sync_players_volume(player: &Player, fading: &[Fading], status: &AudioStatus, output: &Output, sleep_vol: f32) {
@@ -2678,6 +2698,11 @@ fn run(
                     let rem = until.saturating_duration_since(Instant::now());
                     if !rem.is_zero() {
                         std::thread::sleep(rem);
+                        if generation != status.wanted_gen.load(Ordering::Relaxed) {
+                            log::debug!("audio: dropping stale generation {generation} after drain wait");
+                            natural_drain_until = drain_until;
+                            continue 'commands;
+                        }
                     }
                 }
                 let prev_stream = output.has_local_stream();
@@ -2793,7 +2818,7 @@ fn run(
                 let source = pending.slot.clone();
                 player.append(pending);
                 log::debug!("audio: queued gapless generation {generation} behind {after} (norm {gain:.3})");
-                queued = Some(Queued { source, generation, shared: s, fallback_duration_ms, fade_out: next_fade_out, song_ms: next_song_ms, norm: next_norm, phase, metadata });
+                queued = Some(Queued { source, generation, rate: next_rate, channels: next_channels, bits: next_bits, shared: s, fallback_duration_ms, fade_out: next_fade_out, song_ms: next_song_ms, norm: next_norm, phase, metadata });
             }
             Ok(AudioCmd::ClearNext) => {
                 if clear_queued(&mut queued, &mut prepare_sent, false) {
@@ -2822,6 +2847,7 @@ fn run(
                     old.cancel();
                 }
                 current = q.generation;
+                output.set_track_format(q.rate, q.channels, q.bits);
                 output.seek_hold(false);
                 fade_out = q.fade_out;
                 song_ms = q.song_ms;
@@ -2866,6 +2892,8 @@ fn run(
                 {
                     let _ = events.send(AudioEvent::Error("No audio output device".into()));
                     wake();
+                } else {
+                    output.set_track_format(track_rate, track_channels, track_bits);
                 }
                 let gain = norm_gain(&status, shared.as_deref());
                 show_norm(&status, shared.as_deref());
@@ -2935,6 +2963,7 @@ fn run(
                         output.flush();
                     }
                 }
+                output.set_track_format(track_rate, track_channels, track_bits);
                 let gain = norm_gain(&status, Some(&s));
                 show_norm(&status, Some(&s));
                 log::info!("audio: hi-res loudness {:?} dB, normalization gain {gain:.3}", s.loudness_db);
@@ -3229,8 +3258,12 @@ fn run(
                     output.notice = Some("Lost the speaker".to_owned());
                     *status.remote.lock().unwrap() = RemoteState::Failed("Lost the speaker".to_owned());
                 }
+                let was_bp = status.bit_perfect();
                 output.open(tx.clone(), &status);
                 sync_players_volume(&player, &fading, &status, &output, sleep_vol);
+                if status.bit_perfect() != was_bp {
+                    sync_norm_gains(&status, shared.as_deref(), &norm, queued.as_ref(), &fading);
+                }
                 wake();
                 // The device itself went away, not a hiccup on the same one: pause, as
                 // unplugging headphones does, rather than carry on out of the speakers.
@@ -3306,7 +3339,6 @@ fn run(
                     if output.remote_target().is_none() && output.remote.take().is_some() {
                         output.retire_reporter();
                         status.remote_gone();
-                        held = false;
                     }
                 }
                 output.mode = mode;
@@ -3352,31 +3384,13 @@ fn run(
                     }
                 }
                 sync_players_volume(&player, &fading, &status, &output, sleep_vol);
-                norm.store(norm_gain(&status, shared.as_deref()).to_bits(), Ordering::Relaxed);
-                if shared.is_some() {
-                    show_norm(&status, shared.as_deref());
-                }
-                if let Some(q) = &queued {
-                    q.norm.store(norm_gain(&status, Some(&q.shared)).to_bits(), Ordering::Relaxed);
-                }
-                for f in &fading {
-                    f.norm.store(norm_gain(&status, f.shared.as_deref()).to_bits(), Ordering::Relaxed);
-                }
+                sync_norm_gains(&status, shared.as_deref(), &norm, queued.as_ref(), &fading);
                 wake();
             }
             Ok(AudioCmd::SetBitPerfect(on)) => {
                 status.bit_perfect_pref.store(on, Ordering::Relaxed);
                 output.sync_mode_flags(&status);
-                norm.store(norm_gain(&status, shared.as_deref()).to_bits(), Ordering::Relaxed);
-                if shared.is_some() {
-                    show_norm(&status, shared.as_deref());
-                }
-                if let Some(q) = &queued {
-                    q.norm.store(norm_gain(&status, Some(&q.shared)).to_bits(), Ordering::Relaxed);
-                }
-                for f in &fading {
-                    f.norm.store(norm_gain(&status, f.shared.as_deref()).to_bits(), Ordering::Relaxed);
-                }
+                sync_norm_gains(&status, shared.as_deref(), &norm, queued.as_ref(), &fading);
                 if status.bit_perfect() {
                     clear_queued(&mut queued, &mut prepare_sent, false);
                 }
@@ -3440,17 +3454,8 @@ fn run(
                 }
                 sync_players_volume(&player, &fading, &status, &output, sleep_vol);
                 wake();
-                norm.store(norm_gain(&status, shared.as_deref()).to_bits(), Ordering::Relaxed);
                 // The level may be what changed.
-                if shared.is_some() {
-                    show_norm(&status, shared.as_deref());
-                }
-                if let Some(q) = &queued {
-                    q.norm.store(norm_gain(&status, Some(&q.shared)).to_bits(), Ordering::Relaxed);
-                }
-                for f in &fading {
-                    f.norm.store(norm_gain(&status, f.shared.as_deref()).to_bits(), Ordering::Relaxed);
-                }
+                sync_norm_gains(&status, shared.as_deref(), &norm, queued.as_ref(), &fading);
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
@@ -3496,8 +3501,12 @@ fn run(
             && !output.lost.load(Ordering::Relaxed)
             && (!output.is_open() || output.default_changed())
         {
+            let was_bp = status.bit_perfect();
             output.open(tx.clone(), &status);
             sync_players_volume(&player, &fading, &status, &output, sleep_vol);
+            if status.bit_perfect() != was_bp {
+                sync_norm_gains(&status, shared.as_deref(), &norm, queued.as_ref(), &fading);
+            }
             wake();
         }
         // A speaker that held a pause gone (another device picked): what it held is lost,
@@ -3634,15 +3643,20 @@ fn run(
             }
         }
         if idle_release.is_some_and(|at| at <= Instant::now()) {
-            idle_release = None;
-            natural_drain_until = None;
-            if current == 0 && fading.is_empty() && output.remote.is_none() && output.mode.is_exclusive() {
-                log::debug!("audio: releasing exclusive device after idle drain");
-                output.close_local();
-                output.device = None;
-                output.retire_reporter();
-                output.sync_mode_flags(&status);
-                wake();
+            if current == 0 && !fading.is_empty() {
+                let drain = status.latency().max(Duration::from_millis(250)).min(Duration::from_secs(2));
+                idle_release = Some(Instant::now() + drain);
+            } else {
+                idle_release = None;
+                natural_drain_until = None;
+                if current == 0 && fading.is_empty() && output.remote.is_none() && output.mode.is_exclusive() {
+                    log::debug!("audio: releasing exclusive device after idle drain");
+                    output.close_local();
+                    output.device = None;
+                    output.retire_reporter();
+                    output.sync_mode_flags(&status);
+                    wake();
+                }
             }
         }
         // The sleep timer's fade, and the volume back once it's over or called off.
@@ -4624,7 +4638,7 @@ mod tests {
 
         let (dec48, sh48) = pcm_track(48_000, 2, Some(16), 2500);
         handle.status.wanted_gen.store(1, Ordering::Release);
-        handle.send(AudioCmd::Start { generation: 1, decoder: dec48, shared: sh48, at: Duration::ZERO });
+        handle.send(AudioCmd::Start { generation: 1, decoder: dec48, shared: sh48, at: Duration::from_millis(10) });
         assert!(wait_until(2000, &|| handle.status.started(1)), "48 kHz track did not start");
         let out48 = handle.active_output();
         println!("Active (48 kHz): {out48:?}");
@@ -4635,8 +4649,16 @@ mod tests {
         }
 
         // In-place seek over local stream (`has_local_stream()`).
+        let seek_rev = handle.status.seek_revision.load(Ordering::Acquire);
         handle.send(AudioCmd::Seek(Duration::from_millis(400)));
-        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            wait_until(1000, &|| {
+                handle.status.seek_revision.load(Ordering::Acquire) > seek_rev
+                    && handle.status.position() >= Duration::from_millis(350)
+            }),
+            "in-place seek did not update position: {:?}",
+            handle.status.position(),
+        );
 
         // Switch track sample rate dynamically to 44.1 kHz.
         let (dec44, sh44) = pcm_track(44_100, 2, Some(16), 2500);
@@ -4685,7 +4707,7 @@ mod tests {
         handle.send(AudioCmd::Start { generation: 50, decoder: dec_s, shared: sh_s, at: Duration::ZERO });
         assert!(wait_until(2000, &|| handle.status.started(50)));
         handle.set_output_mode(OutputMode::Shared, None);
-        let switched = wait_until(2500, &|| handle.active_output().mode == OutputMode::Shared);
+        let switched = wait_until(2500, &|| handle.active_output().mode == OutputMode::Shared && handle.active_output().fallback_reason.is_none());
         let out_shared = handle.active_output();
         println!("Switched to Shared: {out_shared:?}");
         assert!(switched, "mode did not switch to Shared: {out_shared:?}");
