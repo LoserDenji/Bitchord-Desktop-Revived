@@ -887,17 +887,12 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
     if widgets::icon_button(&mut left, icon::SKIP_FORWARD, 20.0, "Next", false).clicked() {
         app.next();
     }
+    let locked = app.volume_locked();
     let vol = app.audio.volume();
     let vglyph = if vol == 0.0 { icon::VOLUME_X } else if vol < 0.5 { icon::VOLUME_1 } else { icon::VOLUME_2 };
-    if widgets::icon_button(&mut left, vglyph, 19.0, if vol > 0.0 { "Mute" } else { "Unmute" }, false).clicked() {
-        let stash = super::shell::unmute_id();
-        if vol > 0.0 {
-            left.data_mut(|d| d.insert_temp(stash, vol));
-            app.audio.set_volume(0.0);
-        } else {
-            let v = left.data(|d| d.get_temp::<f32>(stash)).unwrap_or(0.6);
-            app.audio.set_volume(v);
-        }
+    let tip = if locked { "Volume locked at 100%" } else if vol > 0.0 { "Mute" } else { "Unmute" };
+    if left.add_enabled_ui(!locked, |ui| widgets::icon_button(ui, vglyph, 19.0, tip, false)).inner.clicked() {
+        super::shell::toggle_mute(app, left.ctx());
     }
     let (slider, _) = left.allocate_exact_size(vec2(90.0, 20.0), Sense::hover());
     super::shell::volume_slider(app, &mut left, slider, "video-full-vol");
@@ -1973,6 +1968,20 @@ fn paint_quality_icon(ui: &Ui, center: egui::Pos2, height: f32, atmos: bool, tin
     ui.painter().image(quality_icon_texture(ui, atmos, mark).id(), rect, uv, tint);
 }
 
+/// Output pill label shown when playing a standard YouTube stream under Exclusive/ASIO or fallback.
+fn output_only_label(active: &crate::audio::ActiveOutput) -> Option<&'static str> {
+    if active.remote {
+        return None;
+    }
+    if active.fallback_reason.is_some() {
+        Some("Shared")
+    } else if active.mode.is_exclusive() {
+        Some(active.mode.short_label())
+    } else {
+        None
+    }
+}
+
 /// How wide the quality mark is, so a line can leave room for it.
 pub(super) fn audio_badge_width(ui: &Ui, app: &App, small: bool) -> f32 {
     let Some((_, info)) = app.audio_info.as_ref() else {
@@ -1980,6 +1989,10 @@ pub(super) fn audio_badge_width(ui: &Ui, app: &App, small: bool) -> f32 {
             let label = "Upgrading quality";
             let text = widgets::galley(ui, label, badge_font(small), Color32::WHITE, 200.0).size().x;
             return text + glyph_side(small) + 5.0;
+        }
+        let active = app.audio.active_output();
+        if let Some(label) = output_only_label(&active) {
+            return widgets::galley(ui, label, badge_font(small), Color32::WHITE, 200.0).size().x;
         }
         return 0.0;
     };
@@ -2018,7 +2031,23 @@ pub(super) fn audio_badge(app: &App, ui: &mut Ui, at: egui::Pos2, small: bool) -
         ui.painter().galley(pos2(x, at.y + (h - g.size().y) / 2.0), g, ink);
         return w;
     }
-    let Some((_, info)) = app.audio_info.as_ref() else { return 0.0 };
+    let Some((_, info)) = app.audio_info.as_ref() else {
+        let active = app.audio.active_output();
+        let Some(label) = output_only_label(&active) else { return 0.0 };
+        let font = badge_font(small);
+        let g = widgets::galley(ui, label, font, Color32::WHITE, 200.0);
+        let h = g.size().y;
+        let rect = Rect::from_min_size(at, vec2(g.size().x, h));
+        let resp = ui.interact(rect, ui.scope_id().with("audio-badge-output"), Sense::click());
+        let resp = named(resp, "Audio output").on_hover_cursor(egui::CursorIcon::PointingHand);
+        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+        let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.12);
+        let ink = theme::with_alpha(theme::text_dim(), 0.85 + 0.15 * hover);
+        ui.painter().galley(at, g, ink);
+        let dsp_bypassed = app.audio.status.bit_perfect();
+        egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| output_only_menu(ui, &active, dsp_bypassed));
+        return rect.width();
+    };
     let font = badge_font(small);
     // A mix in progress wears its own name over the quality mark; the details keep the truth.
     let g = widgets::galley(ui, if app.mixing() { "Mixing" } else { info.badge() }, font, Color32::WHITE, 200.0);
@@ -2051,7 +2080,8 @@ pub(super) fn audio_badge(app: &App, ui: &mut Ui, at: egui::Pos2, small: bool) -
         }
         ui.painter().galley(pos2(x, at.y + (h - g.size().y) / 2.0), g, ink);
     }
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| audio_info_menu(ui, info, &app.audio.active_output()));
+    let dsp_bypassed = app.audio.status.bit_perfect();
+    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| audio_info_menu(ui, info, &app.audio.active_output(), dsp_bypassed));
     w
 }
 
@@ -2086,11 +2116,54 @@ pub(super) fn audio_badge_icon(app: &App, ui: &mut Ui, center: egui::Pos2, small
     let accent = app.accent_color();
     let tint = theme::with_alpha(accent, 0.85 + 0.15 * hover);
     paint_quality_icon(ui, center, gh, info.atmos, tint, true);
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| audio_info_menu(ui, info, &app.audio.active_output()));
+    let dsp_bypassed = app.audio.status.bit_perfect();
+    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| audio_info_menu(ui, info, &app.audio.active_output(), dsp_bypassed));
+}
+
+/// Output path details alone when the current stream carries no hi-res track badge.
+fn output_only_menu(ui: &mut Ui, active: &crate::audio::ActiveOutput, dsp_bypassed: bool) {
+    ui.set_width(300.0);
+    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+    ui.add_space(4.0);
+    output_path_section(ui, active, dsp_bypassed, false);
+    ui.add_space(6.0);
+}
+
+fn output_path_section(ui: &mut Ui, active: &crate::audio::ActiveOutput, dsp_bypassed: bool, with_divider: bool) {
+    if with_divider {
+        menu_divider(ui);
+    }
+    menu_caption(ui, "OUTPUT PATH");
+    info_row(ui, "Mode", if active.remote { "Network speaker" } else { active.mode.label() });
+    if !active.device_name.is_empty() {
+        info_row(ui, "Device", &active.device_name);
+    }
+    if !active.remote && active.sample_rate > 0 {
+        let mut fmt = rate_text(active.sample_rate);
+        if !active.format_label.is_empty() {
+            fmt.push_str(&format!(" · {}", active.format_label));
+        }
+        info_row(ui, "Hardware format", &fmt);
+    }
+    if !active.remote && active.mode.is_exclusive() {
+        let signal = if active.bit_perfect {
+            "Bit-perfect"
+        } else if dsp_bypassed {
+            "DSP bypassed"
+        } else {
+            "DSP active"
+        };
+        info_row(ui, "Signal path", signal);
+    }
+    if !active.remote
+        && let Some(reason) = &active.fallback_reason
+    {
+        info_row(ui, "Fallback", reason);
+    }
 }
 
 /// What the stream is: its source, format and the numbers under those.
-fn audio_info_menu(ui: &mut Ui, info: &crate::hires::Info, active: &crate::audio::ActiveOutput) {
+fn audio_info_menu(ui: &mut Ui, info: &crate::hires::Info, active: &crate::audio::ActiveOutput, dsp_bypassed: bool) {
     ui.set_width(300.0);
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
     ui.add_space(4.0);
@@ -2140,26 +2213,8 @@ fn audio_info_menu(ui: &mut Ui, info: &crate::hires::Info, active: &crate::audio
     if info.duration_ms > 0 {
         info_row(ui, "Duration", &super::fmt_time((info.duration_ms / 1000) as u32));
     }
-    if active.sample_rate > 0 || active.mode.is_exclusive() || active.fallback_reason.is_some() {
-        menu_divider(ui);
-        menu_caption(ui, "OUTPUT PATH");
-        info_row(ui, "Mode", active.mode.label());
-        if !active.device_name.is_empty() {
-            info_row(ui, "Device", &active.device_name);
-        }
-        if active.sample_rate > 0 {
-            let mut fmt = rate_text(active.sample_rate);
-            if !active.format_label.is_empty() {
-                fmt.push_str(&format!(" · {}", active.format_label));
-            }
-            info_row(ui, "Hardware format", &fmt);
-        }
-        if active.mode.is_exclusive() {
-            info_row(ui, "Signal path", if active.bit_perfect { "Bit-perfect" } else { "DSP active" });
-        }
-        if let Some(reason) = &active.fallback_reason {
-            info_row(ui, "Fallback", reason);
-        }
+    if active.remote || active.sample_rate > 0 || active.mode.is_exclusive() || active.fallback_reason.is_some() {
+        output_path_section(ui, active, dsp_bypassed, true);
     }
     ui.add_space(6.0);
 }
@@ -2237,7 +2292,7 @@ fn stats_line(s: &crate::stream::Stats, active: &crate::audio::ActiveOutput) -> 
         parts.push(format!("{} kbps", thousands(kbps)));
     }
     parts.push(channels_text(s.channels));
-    if active.mode.is_exclusive() || active.fallback_reason.is_some() {
+    if !active.remote && (active.mode.is_exclusive() || active.fallback_reason.is_some()) {
         let mut out = if active.fallback_reason.is_some() {
             "Shared (fallback)".to_owned()
         } else {

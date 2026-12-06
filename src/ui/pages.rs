@@ -2557,7 +2557,7 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
     settings_ratings(app, ui);
 }
 
-const BIT_PERFECT_BYPASS: &str = "Bypassed while Bit-perfect mode is active.";
+pub(super) const BIT_PERFECT_BYPASS: &str = "Bypassed while Bit-perfect mode is active.";
 
 pub(super) fn format_rate_khz(hz: u32) -> String {
     if hz.is_multiple_of(1000) {
@@ -2602,6 +2602,11 @@ fn settings_audio_output(app: &mut App, ui: &mut Ui) {
                                 app.asio_device = Some(first.id.clone());
                                 app.asio_device_name = first.name.clone();
                             }
+                        }
+                        if mode.is_exclusive() && app.destination.is_remote() {
+                            app.destination = crate::destination::Destination::Local(None);
+                            app.destination_name.clear();
+                            app.audio.send(crate::audio::AudioCmd::SetDestination(crate::destination::Destination::Local(None)));
                         }
                         app.apply_output_mode();
                         ui.close();
@@ -2658,7 +2663,7 @@ fn settings_audio_output(app: &mut App, ui: &mut Ui) {
         divider(ui);
         ui.add_enabled_ui(app.output_mode.is_exclusive(), |ui| {
             let mut bp = app.output_mode.is_exclusive() && app.bit_perfect;
-            setting_row(ui, "Bit-perfect mode", Some("Bypass equalizer, volume normalization, limiter, crossfade, Automix, and playback speed so audio reaches the hardware untouched."), |ui| {
+            setting_row(ui, "Bit-perfect mode", Some("Bypass equalizer, volume normalization, limiter, crossfade, Automix, and playback speed. Enable Lock volume at 100% as well for completely unaltered bit-perfect output."), |ui| {
                 if toggle(ui, &mut bp, "Bit-perfect mode").changed() {
                     app.bit_perfect = bp;
                     app.set_bit_perfect();
@@ -2674,6 +2679,7 @@ fn settings_audio_output(app: &mut App, ui: &mut Ui) {
             });
         });
         divider(ui);
+        let dsp_bypassed = app.audio.status.bit_perfect();
         let status_text = if live.sample_rate > 0 {
             let mut info = format!("{} · {}", live.device_name, format_rate_khz(live.sample_rate));
             if !live.format_label.is_empty() {
@@ -2681,6 +2687,8 @@ fn settings_audio_output(app: &mut App, ui: &mut Ui) {
             }
             if live.bit_perfect {
                 info.push_str(" · Bit-perfect");
+            } else if live.mode.is_exclusive() && dsp_bypassed {
+                info.push_str(" · DSP bypassed");
             }
             info
         } else {
@@ -4369,11 +4377,14 @@ pub(super) fn destination_label(app: &App) -> String {
 }
 
 fn play_on_picker(app: &mut App, ui: &mut Ui) {
-    let label = match app.output_mode {
-        crate::audio::OutputMode::WasapiExclusive if cfg!(windows) && !app.destination.is_remote() => {
-            format!("{} (Exclusive)", destination_label(app))
-        }
-        _ => destination_label(app),
+    let live = app.audio.active_output();
+    let label = if live.fallback_reason.is_some() {
+        let name = if live.device_name.is_empty() { destination_label(app) } else { live.device_name };
+        format!("{name} (Shared)")
+    } else if cfg!(windows) && app.output_mode == crate::audio::OutputMode::WasapiExclusive && !app.destination.is_remote() {
+        format!("{} (Exclusive)", destination_label(app))
+    } else {
+        destination_label(app)
     };
     let btn = dropdown_button(ui, &label, 210.0, "Output device");
     play_on_menu(app, &btn, 340.0);
@@ -4472,7 +4483,9 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
                         if option_row_marked(ui, &d.name, Some(theme::icon::DISC_3), selected).clicked() {
                             app.asio_device = Some(d.id);
                             app.asio_device_name = d.name;
-                            pick = Some((Destination::Local(None), String::new()));
+                            if app.destination.is_remote() {
+                                pick = Some((Destination::Local(None), String::new()));
+                            }
                             app.apply_output_mode();
                             ui.close();
                         }

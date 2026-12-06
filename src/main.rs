@@ -273,8 +273,9 @@ fn main() -> eframe::Result {
             let log_setting = cc.storage.and_then(|s| s.get_string("log_volume"));
             let log_volume = log_setting.as_deref().is_none_or(|v| v == "1");
             let volume = if log_setting.is_none() { volume.cbrt() } else { volume };
+            let ytm_mute = std::env::var_os("YTM_MUTE").is_some();
             // Dev hook: YTM_MUTE starts silent and never persists the volume.
-            let volume = if std::env::var_os("YTM_MUTE").is_some() { 0.0 } else { volume };
+            let volume = if ytm_mute { 0.0 } else { volume };
 
             let device = destination::Destination::parse(&cc.storage.and_then(|s| s.get_string("output_device")).unwrap_or_default());
             let output_mode = cc
@@ -300,7 +301,7 @@ fn main() -> eframe::Result {
                     mode: output_mode,
                     asio_device,
                     bit_perfect,
-                    lock_volume,
+                    lock_volume: lock_volume && !ytm_mute,
                 },
                 audio_tx,
                 wake,

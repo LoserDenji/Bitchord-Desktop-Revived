@@ -98,6 +98,7 @@ pub struct ActiveOutput {
     pub channels: u16,
     pub format_label: String,
     pub bit_perfect: bool,
+    pub remote: bool,
     pub fallback_reason: Option<String>,
 }
 
@@ -1599,6 +1600,17 @@ impl Output {
         self.has_local_stream() || self.remote.is_some()
     }
 
+    fn has_exclusive_stream(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.exclusive.is_some() || self.asio.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     fn exclusive_armed_or_active(&self) -> bool {
         if self.remote.is_some() || self.sink.is_some() {
             return false;
@@ -1633,6 +1645,7 @@ impl Output {
         let allow = self.exclusive_armed_or_active();
         let bp = allow && status.bit_perfect_pref.load(Ordering::Relaxed);
         let locked = allow && status.lock_volume_pref.load(Ordering::Relaxed);
+        let unity = locked || status.volume.lock().unwrap().app >= 0.999;
         status.active_bit_perfect.store(bp, Ordering::Relaxed);
         status.active_volume_locked.store(locked, Ordering::Relaxed);
         status.speed.set_bypass(bp);
@@ -1645,6 +1658,7 @@ impl Output {
                 channels: self.active_channels,
                 format_label: self.active_format.clone(),
                 bit_perfect: false,
+                remote: true,
                 fallback_reason: None,
             }
         } else if self.sink.is_some() {
@@ -1655,6 +1669,7 @@ impl Output {
                 channels: self.active_channels,
                 format_label: self.active_format.clone(),
                 bit_perfect: false,
+                remote: false,
                 fallback_reason: self.fallback_reason.clone(),
             }
         } else {
@@ -1665,28 +1680,33 @@ impl Output {
                 sample_rate: 0,
                 channels: 0,
                 format_label: String::new(),
-                bit_perfect: bp,
+                bit_perfect: bp && unity,
+                remote: false,
                 fallback_reason: self.fallback_reason.clone(),
             };
             #[cfg(windows)]
             if let Some(s) = &self.exclusive {
+                let rate_match = self.want_rate == 0 || s.info.rate == self.want_rate;
                 active = ActiveOutput {
                     mode: OutputMode::WasapiExclusive,
                     device_name: self.active_device_name.clone(),
                     sample_rate: s.info.rate,
                     channels: s.info.channels,
                     format_label: s.info.format.label().to_owned(),
-                    bit_perfect: bp,
+                    bit_perfect: bp && unity && rate_match,
+                    remote: false,
                     fallback_reason: None,
                 };
             } else if let Some(s) = &self.asio {
+                let rate_match = self.want_rate == 0 || s.info.rate == self.want_rate;
                 active = ActiveOutput {
                     mode: OutputMode::Asio,
                     device_name: s.info.device_name.clone(),
                     sample_rate: s.info.rate,
                     channels: s.info.channels,
                     format_label: s.info.format.label().to_owned(),
-                    bit_perfect: bp,
+                    bit_perfect: bp && unity && rate_match,
+                    remote: false,
                     fallback_reason: None,
                 };
             }
@@ -1718,11 +1738,20 @@ impl Output {
         self.remote.as_ref().is_some_and(destination::Stream::pauses)
     }
 
-    /// Drops what the speaker has buffered, so a pause, seek or new song is heard now
-    /// rather than their `Kind::latency` later. A sound card's buffer is too short to matter.
+    /// Drops buffered hardware/speaker audio on pause, seek, or track skip so changes
+    /// are heard without waiting out the queued ring buffer.
     fn flush(&self) {
         if let Some(a) = &self.remote {
             a.flush();
+        }
+        #[cfg(windows)]
+        {
+            if let Some(e) = &self.exclusive {
+                e.flush();
+            }
+            if let Some(a) = &self.asio {
+                a.flush();
+            }
         }
     }
 
@@ -2219,6 +2248,14 @@ fn clear(player: &mut Player, output: &Output) {
     *player = fresh;
 }
 
+fn sync_players_volume(player: &Player, fading: &[Fading], status: &AudioStatus, output: &Output, sleep_vol: f32) {
+    let v = bar_gain(status, output) * sleep_vol;
+    player.set_volume(v);
+    for f in fading {
+        f.player.set_volume(v);
+    }
+}
+
 /// The sound card picked, if one is.
 fn card(destination: &Destination) -> Option<&str> {
     match destination {
@@ -2573,6 +2610,9 @@ fn run(
     let mut recovering_rewind = false;
     // Resume may wait for a decoder while the old one stays paused.
     let mut resume_after_seek = false;
+    // Let a naturally-finished song drain its hardware ring buffer before closing or switching clocks.
+    let mut natural_drain_until: Option<Instant> = None;
+    let mut idle_release: Option<Instant> = None;
     // Paused by an AirPlay 2 speaker pausing itself, which holds what it was sent.
     let mut held = false;
     // Last heard on the old timeline. A successful paused seek supersedes it.
@@ -2580,7 +2620,7 @@ fn run(
     'commands: loop {
         // Poll while playing so the position stays fresh and the end is noticed; idle otherwise.
         let timeout = if sleep_rise.is_some() { Duration::from_millis(10) } else if (current != 0 || !fading.is_empty()) && !player.is_paused() { Duration::from_millis(100) } else { Duration::from_secs(3600) };
-        let timeout = [pause_at, sleep.map(|t| t.at)].into_iter().flatten().fold(timeout, |t, at| t.min(at.saturating_duration_since(Instant::now())));
+        let timeout = [pause_at, sleep.map(|t| t.at), idle_release].into_iter().flatten().fold(timeout, |t, at| t.min(at.saturating_duration_since(Instant::now())));
         let output_generation = output.generation;
         match rx.recv_timeout(timeout) {
             Ok(AudioCmd::Start { generation, decoder, shared: s, at }) => {
@@ -2592,6 +2632,9 @@ fn run(
                 let track_rate = rodio::Source::sample_rate(&decoder).get();
                 let track_channels = rodio::Source::channels(&decoder).get();
                 let track_bits = s.info.as_ref().and_then(|i| i.bit_depth);
+                let had_active_song = current != 0;
+                let drain_until = natural_drain_until.take();
+                idle_release = None;
                 clear_queued(&mut queued, &mut prepare_sent, true);
                 clear(&mut player, &output);
                 // A song asked for while paused plays. What was fading out under the paused
@@ -2605,9 +2648,27 @@ fn run(
                 if !output.is_open() {
                     output.remote_retry = true;
                 }
+                if !had_active_song
+                    && fading.is_empty()
+                    && output.remote_target().is_none()
+                    && output.mode.is_exclusive()
+                    && output.has_exclusive_stream()
+                    && !output.matches_exclusive_track(track_rate, track_channels, track_bits)
+                    && let Some(until) = drain_until
+                {
+                    let rem = until.saturating_duration_since(Instant::now());
+                    if !rem.is_zero() {
+                        std::thread::sleep(rem);
+                    }
+                }
+                let prev_stream = output.has_local_stream();
                 if !output.open_for_track(tx.clone(), &status, &mut player, &mut fading, track_rate, track_channels, track_bits) {
                     let _ = events.send(AudioEvent::Error("No audio output device".into()));
                     wake();
+                }
+                // Drop an interrupted track's buffered tail immediately when reusing the same stream.
+                if had_active_song && prev_stream && fading.iter().all(|f| f.player.empty()) {
+                    output.flush();
                 }
                 if std::mem::take(&mut held) {
                     output.remote.as_ref().inspect(|a| a.resume());
@@ -2628,7 +2689,7 @@ fn run(
                     sleep_vol = sleep_vol.min(timer.gain(Instant::now()));
                 }
                 sleep_hush = false;
-                player.set_volume(bar_gain(&status, &output) * sleep_vol);
+                sync_players_volume(&player, &fading, &status, &output, sleep_vol);
                 // Fade in only over a song still playing, both over the same length.
                 fading.retain(|f| {
                     if f.player.empty() {
@@ -2787,11 +2848,16 @@ fn run(
                     let _ = events.send(AudioEvent::Error("No audio output device".into()));
                     wake();
                 }
+                let gain = norm_gain(&status, shared.as_deref());
+                show_norm(&status, shared.as_deref());
+                norm = Arc::new(AtomicU32::new(gain.to_bits()));
                 fade_out = Arc::new(AtomicU32::new(0));
                 let analysis = shared.as_ref().expect("a current generation has a stream").tempo.clone();
                 song_ms = Arc::new(AtomicU64::new(0));
                 player.append(Meter::new(tempo(decoder, at, &song_ms), status.clone(), 0, fade_out.clone(), false, analysis).with_norm(norm.clone()));
-                if !paused {
+                if paused {
+                    sync_players_volume(&player, &fading, &status, &output, sleep_vol);
+                } else {
                     resume_players(&mut output, &status, &player, &fading, sleep_vol);
                 }
                 held_position = None;
@@ -2822,6 +2888,8 @@ fn run(
                     output.remote_retry = true;
                 }
                 let paused = player.is_paused();
+                natural_drain_until = None;
+                idle_release = None;
                 let need_reopen = !output.is_open()
                     || output.default_changed()
                     || (output.remote_target().is_none()
@@ -2839,17 +2907,19 @@ fn run(
                     if let Some(old) = shared.take() {
                         old.cancel();
                     }
-                    if need_reopen
-                        && !output.open_for_track(tx.clone(), &status, &mut player, &mut fading, track_rate, track_channels, track_bits)
-                    {
-                        let _ = events.send(AudioEvent::Error("No audio output device".into()));
-                        wake();
+                    if need_reopen {
+                        if !output.open_for_track(tx.clone(), &status, &mut player, &mut fading, track_rate, track_channels, track_bits) {
+                            let _ = events.send(AudioEvent::Error("No audio output device".into()));
+                            wake();
+                        }
+                    } else {
+                        output.flush();
                     }
                 }
                 let gain = norm_gain(&status, Some(&s));
                 show_norm(&status, Some(&s));
                 log::info!("audio: hi-res loudness {:?} dB, normalization gain {gain:.3}", s.loudness_db);
-                player.set_volume(bar_gain(&status, &output) * sleep_vol);
+                sync_players_volume(&player, &fading, &status, &output, sleep_vol);
                 norm = Arc::new(AtomicU32::new(gain.to_bits()));
                 fade_out = Arc::new(AtomicU32::new(0));
                 let fade_in = if can_xfade { QUICK_FADE_MS } else { 0 };
@@ -2885,6 +2955,7 @@ fn run(
                 // As any pause: the next song chained behind for gapless doesn't start, nor
                 // is it staged again until playing resumes (`hushed`).
                 clear_queued(&mut queued, &mut prepare_sent, false);
+                resume_after_seek = false;
                 status.hushed.store(true, Ordering::Relaxed);
                 output.remote.as_ref().inspect(|a| a.pause());
                 held = true;
@@ -2900,6 +2971,7 @@ fn run(
                 // Cancel any unstarted or in-flight gapless track so pausing near the end
                 // can't start the next song; resuming re-stages it if still near the end.
                 clear_queued(&mut queued, &mut prepare_sent, false);
+                resume_after_seek = false;
                 // Fade out first; the players pause once it's done (below). Another pause
                 // meanwhile (the media controls' and the window's) doesn't put that off.
                 // With the fade off, it's over in a few ms.
@@ -2941,6 +3013,8 @@ fn run(
                 if (current != 0 && !player.empty()) || fading.iter().any(|f| !f.player.empty()) {
                     output.flush();
                 }
+                natural_drain_until = None;
+                idle_release = None;
                 rewind = None;
                 resume_after_seek = false;
                 held_position = None;
@@ -2961,23 +3035,32 @@ fn run(
                     } else {
                         clear(&mut player, &output);
                     }
+                    if let Some(old) = shared.take() {
+                        old.cancel();
+                    }
                 } else {
+                    // Cancel active/fading downloads first so closing exclusive streams unblocks immediately.
+                    if let Some(old) = shared.take() {
+                        old.cancel();
+                    }
+                    for f in &fading {
+                        if let Some(s) = &f.shared {
+                            s.cancel();
+                        }
+                    }
                     clear(&mut player, &output);
                     fading.clear();
                     if output.remote.is_none() && output.mode.is_exclusive() {
                         // Release exclusive DAC/ASIO lock on explicit Stop so other apps regain audio.
                         output.close_local();
                         output.device = None;
+                        output.retire_reporter();
                         output.sync_mode_flags(&status);
                     }
                 }
                 current = 0;
                 status.mix_active.store(false, Ordering::Relaxed);
                 status.mix_generation.store(0, Ordering::Release);
-                // Also stops a seek still waiting on this download.
-                if let Some(old) = shared.take() {
-                    old.cancel();
-                }
                 status.playing.store(false, Ordering::Relaxed);
                 status.set_position(0);
             }
@@ -2992,6 +3075,7 @@ fn run(
                         // Headphones may have come back (or gone) while paused.
                         if !output.is_open() || output.default_changed() {
                             output.open(tx.clone(), &status);
+                            sync_players_volume(&player, &fading, &status, &output, sleep_vol);
                         }
                         if std::mem::take(&mut held) {
                             if output.generation == output_generation {
@@ -3076,6 +3160,7 @@ fn run(
                 // Those seeks rebuild off-thread too.
                 let in_place = seekable && shared.as_ref().is_none_or(|s| (!s.feed && !s.windowed()) || s.is_complete());
                 if in_place && output.has_local_stream() && !output.seeking && player.try_seek(pos).is_ok() {
+                    output.flush();
                     rewind = None;
                     if std::mem::take(&mut resume_after_seek) && !status.hushed.load(Ordering::Relaxed) {
                         resume_players(&mut output, &status, &player, &fading, sleep_vol);
@@ -3117,6 +3202,8 @@ fn run(
                     *status.remote.lock().unwrap() = RemoteState::Failed("Lost the speaker".to_owned());
                 }
                 output.open(tx.clone(), &status);
+                sync_players_volume(&player, &fading, &status, &output, sleep_vol);
+                wake();
                 // The device itself went away, not a hiccup on the same one: pause, as
                 // unplugging headphones does, rather than carry on out of the speakers.
                 if output.device != was && !player.is_paused() && (current != 0 || !fading.is_empty()) {
@@ -3150,15 +3237,22 @@ fn run(
                 if output.connecting.as_ref().is_some_and(|(k, _)| *k != output.destination.key()) {
                     output.connecting = None;
                 }
+                idle_release = None;
+                natural_drain_until = None;
                 // A device let go while idle opens again with the next song.
                 if !output.is_open() || output.default_changed() {
                     if current == 0 && fading.is_empty() && output.mode.is_exclusive() && output.remote_target().is_none() {
+                        output.close_local();
+                        output.device = None;
+                        output.retire_reporter();
                         output.sync_mode_flags(&status);
                     } else {
                         output.open(tx.clone(), &status);
+                        sync_players_volume(&player, &fading, &status, &output, sleep_vol);
                     }
                 } else {
                     output.sync_mode_flags(&status);
+                    sync_players_volume(&player, &fading, &status, &output, sleep_vol);
                 }
                 wake();
             }
@@ -3168,6 +3262,8 @@ fn run(
                 output.mode = mode;
                 output.asio_device = asio_device;
                 output.fallback_reason = None;
+                idle_release = None;
+                natural_drain_until = None;
                 if output.remote.is_some() {
                     output.sync_mode_flags(&status);
                     wake();
@@ -3176,18 +3272,27 @@ fn run(
                 if current == 0 && fading.is_empty() {
                     output.close_local();
                     output.device = None;
+                    output.retire_reporter();
                     output.sync_mode_flags(&status);
                     wake();
                     continue 'commands;
                 }
+                if mode.is_exclusive() {
+                    clear_queued(&mut queued, &mut prepare_sent, false);
+                }
                 if !mode.is_exclusive() || (output.want_rate == output.mixer_rate && output.want_channels == output.mixer_channels) {
                     output.open(tx.clone(), &status);
                 } else {
-                    let can_reseek = seekable && shared.as_ref().is_some_and(|s| (!s.feed && !s.windowed()) || s.is_complete());
+                    let can_reseek = shared.as_ref().is_some_and(|s| (!s.feed && !s.windowed()) || s.is_complete());
                     if can_reseek && let Some(s) = shared.clone() {
                         seek_seq += 1;
-                        let pos = song_pos(&song_ms);
-                        resume_after_seek = !player.is_paused();
+                        let raw_pos = song_pos(&song_ms);
+                        let pos = if !player.is_paused() && !output.seeking && output.has_local_stream() {
+                            raw_pos.saturating_sub(status.latency())
+                        } else {
+                            held_position.or(rewind).unwrap_or(raw_pos)
+                        };
+                        resume_after_seek |= !player.is_paused();
                         player.pause();
                         fading.iter().for_each(|f| f.player.pause());
                         output.seek_hold(true);
@@ -3196,8 +3301,7 @@ fn run(
                         output.open(tx.clone(), &status);
                     }
                 }
-                let v = bar_gain(&status, &output) * sleep_vol;
-                player.set_volume(v);
+                sync_players_volume(&player, &fading, &status, &output, sleep_vol);
                 norm.store(norm_gain(&status, shared.as_deref()).to_bits(), Ordering::Relaxed);
                 if shared.is_some() {
                     show_norm(&status, shared.as_deref());
@@ -3206,7 +3310,6 @@ fn run(
                     q.norm.store(norm_gain(&status, Some(&q.shared)).to_bits(), Ordering::Relaxed);
                 }
                 for f in &fading {
-                    f.player.set_volume(v);
                     f.norm.store(norm_gain(&status, f.shared.as_deref()).to_bits(), Ordering::Relaxed);
                 }
                 wake();
@@ -3232,11 +3335,7 @@ fn run(
             Ok(AudioCmd::SetLockVolume(on)) => {
                 status.lock_volume_pref.store(on, Ordering::Relaxed);
                 output.sync_mode_flags(&status);
-                let v = bar_gain(&status, &output) * sleep_vol;
-                player.set_volume(v);
-                for f in &fading {
-                    f.player.set_volume(v);
-                }
+                sync_players_volume(&player, &fading, &status, &output, sleep_vol);
                 wake();
             }
             Ok(AudioCmd::OpenAsioPanel) => {
@@ -3269,23 +3368,28 @@ fn run(
                 output.connecting = None;
                 if !output.connected(&name, kind, session, tx.clone(), &status) && !output.open(tx.clone(), &status) {
                     let _ = events.send(AudioEvent::Error("No audio output device".into()));
-                    wake();
                 }
+                sync_players_volume(&player, &fading, &status, &output, sleep_vol);
+                wake();
             }
             Ok(cmd @ (AudioCmd::Volume { .. } | AudioCmd::LogVolume(_) | AudioCmd::Refresh)) => {
                 match cmd {
                     AudioCmd::LogVolume(on) => status.volume.lock().unwrap().set_curve(on),
                     AudioCmd::Volume { value, speaker, logarithmic } => {
                         let active = output.remote.as_ref().map(|_| output.generation);
-                        if status.volume.lock().unwrap().edit(value, speaker, logarithmic, active) {
+                        if !(speaker.is_none() && status.volume_locked())
+                            && status.volume.lock().unwrap().edit(value, speaker, logarithmic, active)
+                        {
                             output.remote.as_ref().inspect(|a| a.set_volume(value));
+                        }
+                        if speaker.is_none() && output.exclusive_armed_or_active() {
+                            output.sync_mode_flags(&status);
                         }
                     }
                     _ => {}
                 }
-                let v = bar_gain(&status, &output) * sleep_vol;
+                sync_players_volume(&player, &fading, &status, &output, sleep_vol);
                 wake();
-                player.set_volume(v);
                 norm.store(norm_gain(&status, shared.as_deref()).to_bits(), Ordering::Relaxed);
                 // The level may be what changed.
                 if shared.is_some() {
@@ -3295,7 +3399,6 @@ fn run(
                     q.norm.store(norm_gain(&status, Some(&q.shared)).to_bits(), Ordering::Relaxed);
                 }
                 for f in &fading {
-                    f.player.set_volume(v);
                     f.norm.store(norm_gain(&status, f.shared.as_deref()).to_bits(), Ordering::Relaxed);
                 }
             }
@@ -3344,6 +3447,8 @@ fn run(
             && (!output.is_open() || output.default_changed())
         {
             output.open(tx.clone(), &status);
+            sync_players_volume(&player, &fading, &status, &output, sleep_vol);
+            wake();
         }
         // A speaker that held a pause gone (another device picked): what it held is lost,
         // so playing again goes back to what it last played.
@@ -3461,11 +3566,32 @@ fn run(
                     Some(failure) => AudioEvent::Interrupted { generation: current, at: song_pos(&song_ms), failure },
                     None => AudioEvent::Finished { generation: current },
                 };
+                let natural_end = matches!(event, AudioEvent::Finished { .. });
                 let _ = events.send(event);
                 current = 0;
                 output.seek_hold(false);
                 shared = None;
                 status.playing.store(false, Ordering::Relaxed);
+                if output.remote.is_none() && output.mode.is_exclusive() && output.has_exclusive_stream() {
+                    let drain = status.latency().max(Duration::from_millis(250)).min(Duration::from_secs(2));
+                    let until = Instant::now() + drain;
+                    idle_release = Some(until);
+                    if natural_end {
+                        natural_drain_until = Some(until);
+                    }
+                }
+                wake();
+            }
+        }
+        if idle_release.is_some_and(|at| at <= Instant::now()) {
+            idle_release = None;
+            natural_drain_until = None;
+            if current == 0 && fading.is_empty() && output.remote.is_none() && output.mode.is_exclusive() {
+                log::debug!("audio: releasing exclusive device after idle drain");
+                output.close_local();
+                output.device = None;
+                output.retire_reporter();
+                output.sync_mode_flags(&status);
                 wake();
             }
         }
@@ -4342,13 +4468,19 @@ mod tests {
         if cfg!(windows) {
             assert!(handle.status.volume_locked());
             assert_eq!(handle.volume(), 1.0);
+            assert!(handle.active_output().bit_perfect);
             handle.set_volume(0.1);
+            // Queued direct AudioCmd::Volume commands must also respect volume lock.
+            handle.send(AudioCmd::Volume { value: 0.1, speaker: None, logarithmic: false });
+            std::thread::sleep(Duration::from_millis(50));
             assert_eq!(handle.volume(), 1.0);
-            // Unlocking restores the user's saved volume cleanly.
+            // Unlocking restores the user's saved volume cleanly and switches ActiveOutput out of bit-perfect.
             handle.set_lock_volume(false);
             std::thread::sleep(Duration::from_millis(50));
             assert!(!handle.status.volume_locked());
             assert!((handle.own_volume() - 0.35).abs() < 1e-5);
+            assert!(handle.status.bit_perfect());
+            assert!(!handle.active_output().bit_perfect);
         } else {
             assert!(!handle.status.volume_locked());
             assert!((handle.volume() - 0.35).abs() < 1e-5);
@@ -4515,6 +4647,8 @@ mod tests {
             assert!(wait_until(3000, &|| handle.status.started(song_gen) && handle.active_output().sample_rate > 0));
             let out_asio = handle.active_output();
             println!("ASIO test [{}]: {out_asio:?}", d.name);
+            assert_eq!(out_asio.mode, OutputMode::Asio, "ASIO driver {} fell back: {:?}", d.name, out_asio.fallback_reason);
+            assert!(out_asio.fallback_reason.is_none(), "ASIO driver {} reported fallback: {:?}", d.name, out_asio.fallback_reason);
             handle.send(AudioCmd::Stop);
             assert!(wait_until(1500, &|| handle.active_output().sample_rate == 0));
         }

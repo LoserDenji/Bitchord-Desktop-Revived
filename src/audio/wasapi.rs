@@ -6,7 +6,7 @@
 //! and matching the track's sample rate whenever the hardware supports it.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -16,7 +16,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eMultimedia, eRender,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eConsole, eRender,
 };
 use windows::Win32::Media::KernelStreaming::KSDATAFORMAT_SUBTYPE_PCM;
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
@@ -57,18 +57,30 @@ pub struct Negotiated {
 pub struct Stream {
     pub info: Negotiated,
     stop: Arc<AtomicBool>,
-    stop_event: isize,
+    stop_event: Arc<HandleGuard>,
+    flusher: Option<pcm::FlushHandle>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    rendered: Arc<AtomicUsize>,
     join: Option<JoinHandle<()>>,
+}
+
+impl Stream {
+    pub fn flush(&self) {
+        if let Some(flusher) = &self.flusher {
+            flusher.flush();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn rendered_periods(&self) -> usize {
+        self.rendered.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if self.stop_event != 0 {
-            unsafe {
-                let _ = SetEvent(HANDLE(self.stop_event as *mut c_void));
-            }
-        }
+        self.stop_event.signal();
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -79,35 +91,47 @@ impl Drop for Stream {
 /// the `Bridge` built at that exact `(rate, channels)` so `Mixer` never resamples needlessly.
 pub struct Pending {
     pub info: Negotiated,
-    source_tx: crossbeam_channel::Sender<Option<Box<dyn Iterator<Item = f32> + Send>>>,
+    source_tx: crossbeam_channel::Sender<Option<(pcm::BufferedSource, pcm::RingConsumer)>>,
+    start_rx: crossbeam_channel::Receiver<anyhow::Result<Arc<AtomicUsize>>>,
     stop: Arc<AtomicBool>,
-    stop_event: isize,
+    stop_event: Arc<HandleGuard>,
     join: JoinHandle<()>,
 }
 
 impl Pending {
-    /// Installs the sample source and begins audio output.
+    /// Installs the sample source and waits for hardware `Start()` confirmation.
     pub fn start(self, source: impl Iterator<Item = f32> + Send + 'static) -> anyhow::Result<Stream> {
-        self.source_tx
-            .send(Some(Box::new(source)))
-            .map_err(|_| anyhow::anyhow!("WASAPI exclusive thread exited before starting"))?;
-        Ok(Stream {
-            info: self.info,
-            stop: self.stop,
-            stop_event: self.stop_event,
-            join: Some(self.join),
-        })
+        let frames = ((self.info.rate as u64 * self.info.buffer_ms as u64) / 1000).max(1) as usize;
+        let (feeder, consumer) = pcm::BufferedSource::start(Box::new(source), self.info.rate, self.info.channels, frames)?;
+        let flusher = feeder.flush_handle();
+        if self.source_tx.send(Some((feeder, consumer))).is_err() {
+            anyhow::bail!("WASAPI exclusive thread exited before starting");
+        }
+        match self.start_rx.recv() {
+            Ok(Ok(rendered)) => Ok(Stream {
+                info: self.info,
+                stop: self.stop,
+                stop_event: self.stop_event,
+                flusher,
+                rendered,
+                join: Some(self.join),
+            }),
+            Ok(Err(e)) => {
+                let _ = self.join.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = self.join.join();
+                anyhow::bail!("WASAPI exclusive thread exited before Start() completed")
+            }
+        }
     }
 
     /// Cancels a pending open without starting playback.
     pub fn abort(self) {
         let _ = self.source_tx.send(None);
         self.stop.store(true, Ordering::Release);
-        if self.stop_event != 0 {
-            unsafe {
-                let _ = SetEvent(HANDLE(self.stop_event as *mut c_void));
-            }
-        }
+        self.stop_event.signal();
         let _ = self.join.join();
     }
 }
@@ -129,13 +153,29 @@ impl Drop for ComGuard {
     }
 }
 
-struct HandleGuard(HANDLE);
+struct HandleGuard(isize);
+
+// Safety: Win32 Event HANDLEs are thread-safe kernel handles signaled via SetEvent.
+impl HandleGuard {
+    fn raw(&self) -> HANDLE {
+        HANDLE(self.0 as *mut c_void)
+    }
+
+    fn signal(&self) {
+        if self.0 != 0 {
+            unsafe {
+                let _ = SetEvent(self.raw());
+            }
+        }
+    }
+}
 
 impl Drop for HandleGuard {
     fn drop(&mut self) {
-        if !self.0.is_invalid() {
+        let h = self.raw();
+        if !h.is_invalid() {
             unsafe {
-                let _ = CloseHandle(self.0);
+                let _ = CloseHandle(h);
             }
         }
     }
@@ -160,8 +200,9 @@ pub fn prepare(
     want_bits: Option<u32>,
     on_lost: impl Fn() + Send + 'static,
 ) -> anyhow::Result<Pending> {
-    let (ready_tx, ready_rx) = bounded::<anyhow::Result<(Negotiated, isize)>>(1);
-    let (source_tx, source_rx) = bounded::<Option<Box<dyn Iterator<Item = f32> + Send>>>(1);
+    let (ready_tx, ready_rx) = bounded::<anyhow::Result<(Negotiated, Arc<HandleGuard>)>>(1);
+    let (source_tx, source_rx) = bounded::<Option<(pcm::BufferedSource, pcm::RingConsumer)>>(1);
+    let (start_tx, start_rx) = bounded::<anyhow::Result<Arc<AtomicUsize>>>(1);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
     let preferred = preferred.map(str::to_owned);
@@ -170,15 +211,14 @@ pub fn prepare(
         .name("wasapi-exclusive".into())
         .spawn(move || {
             let _com = ComGuard::init();
-            let stop_handle = match unsafe { CreateEventW(None, true, false, None) } {
+            let stop_raw = match unsafe { CreateEventW(None, true, false, None) } {
                 Ok(h) => h,
                 Err(e) => {
                     let _ = ready_tx.send(Err(anyhow::anyhow!("CreateEventW: {e}")));
                     return;
                 }
             };
-            let _stop_guard = HandleGuard(stop_handle);
-            let stop_event_raw = stop_handle.0 as isize;
+            let stop_guard = Arc::new(HandleGuard(stop_raw.0 as isize));
 
             let setup = open_client(preferred.as_deref(), want_rate, want_channels, want_bits);
             let (client, render, audio_handle, negotiated) = match setup {
@@ -188,59 +228,55 @@ pub fn prepare(
                     return;
                 }
             };
-            let _audio_guard = HandleGuard(audio_handle);
+            let _audio_guard = HandleGuard(audio_handle.0 as isize);
 
-            if ready_tx.send(Ok((negotiated.clone(), stop_event_raw))).is_err() {
+            if ready_tx.send(Ok((negotiated.clone(), stop_guard.clone()))).is_err() {
                 return;
             }
-            let Some(source) = source_rx.recv().ok().flatten() else {
+            let Some((feeder, mut ring)) = source_rx.recv().ok().flatten() else {
                 return;
             };
 
             let buffer_frames = match unsafe { client.GetBufferSize() } {
                 Ok(f) if f > 0 => f,
-                Ok(_) | Err(_) => {
-                    on_lost();
+                Ok(_) => {
+                    drop(feeder);
+                    let _ = start_tx.send(Err(anyhow::anyhow!("WASAPI reported 0 buffer frames")));
                     return;
                 }
-            };
-
-            // Decouple real-time DMA feeding from mixer locks and audio decoding so
-            // hardware interrupts never wait on Symphonia or StreamReader mutexes.
-            let feeder = match pcm::BufferedSource::start(
-                source,
-                negotiated.rate,
-                negotiated.channels,
-                buffer_frames as usize,
-            ) {
-                Ok(f) => f,
                 Err(e) => {
-                    log::warn!("audio: WASAPI feeder spawn failed: {e}");
-                    on_lost();
+                    drop(feeder);
+                    let _ = start_tx.send(Err(anyhow::anyhow!("WASAPI GetBufferSize failed: {e}")));
                     return;
                 }
             };
-            let ring = feeder.ring();
 
+            let rendered = Arc::new(AtomicUsize::new(0));
             // Pre-fill one full buffer of silence before Start() as WASAPI requires.
             unsafe {
                 if render.GetBuffer(buffer_frames).is_ok() {
                     let _ = render.ReleaseBuffer(buffer_frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
                 }
                 if let Err(e) = client.Start() {
-                    log::warn!("audio: WASAPI exclusive Start failed: {e}");
                     drop(feeder);
-                    on_lost();
+                    let _ = start_tx.send(Err(anyhow::anyhow!("WASAPI exclusive Start failed: {e}")));
                     return;
                 }
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            }
+            if start_tx.send(Ok(rendered.clone())).is_err() {
+                unsafe {
+                    let _ = client.Stop();
+                }
+                drop(feeder);
+                return;
             }
 
             let channels = negotiated.channels as usize;
             let format = negotiated.format;
             let bytes_per_frame = channels * format.bytes_per_sample();
             let mut scratch = vec![0.0f32; buffer_frames as usize * channels];
-            let handles = [audio_handle, stop_handle];
+            let handles = [audio_handle, stop_guard.raw()];
             let mut lost = false;
             let mut timeouts = 0u32;
             const WAIT_TIMEOUT_CODE: u32 = 258;
@@ -287,6 +323,7 @@ pub fn prepare(
                     lost = true;
                     break;
                 }
+                rendered.fetch_add(1, Ordering::Relaxed);
             }
 
             unsafe {
@@ -302,6 +339,7 @@ pub fn prepare(
         Ok(Ok((info, stop_event))) => Ok(Pending {
             info,
             source_tx,
+            start_rx,
             stop,
             stop_event,
             join,
@@ -331,9 +369,9 @@ fn open_client(
         Some(id) => {
             let raw = id.strip_prefix("wasapi:").unwrap_or(id);
             unsafe { enumerator.GetDevice(&HSTRING::from(raw)) }
-                .or_else(|_| unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) })
+                .or_else(|_| unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) })
         }
-        None => unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) },
+        None => unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) },
     }
     .map_err(|e| anyhow::anyhow!("no active Windows audio device: {e}"))?;
 
@@ -458,7 +496,8 @@ enum InitFailure {
 }
 
 fn initialize_exclusive_period(
-    client: &IAudioClient,
+    device: &IMMDevice,
+    client: &mut IAudioClient,
     period: i64,
     wf: *const WAVEFORMATEX,
 ) -> windows::core::Result<()> {
@@ -476,6 +515,8 @@ fn initialize_exclusive_period(
         match res {
             Ok(()) => return Ok(()),
             Err(e) if e.code().0 as u32 == AUDCLNT_E_DEVICE_IN_USE_CODE && attempt < 3 => {
+                // Re-activate a fresh IAudioClient before retrying per COM docs.
+                *client = unsafe { device.Activate(CLSCTX_ALL, None) }?;
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
             Err(e) => return Err(e),
@@ -492,7 +533,7 @@ fn init_exclusive(
     period: i64,
 ) -> Result<u32, InitFailure> {
     // A recently closed Shared stream can keep the endpoint busy for a few milliseconds.
-    match initialize_exclusive_period(client, period, wf) {
+    match initialize_exclusive_period(device, client, period, wf) {
         Ok(()) => unsafe { client.GetBufferSize() }
             .map_err(|e| InitFailure::Fatal(format!("GetBufferSize failed: {e}"))),
         Err(e) if e.code().0 as u32 == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED_CODE => {
@@ -506,7 +547,7 @@ fn init_exclusive(
             *client = unsafe { device.Activate(CLSCTX_ALL, None) }
                 .map_err(|e| InitFailure::Fatal(format!("couldn't re-activate device: {e}")))?;
             let aligned = ((10_000_000.0 * frames as f64 / rate.max(1) as f64) + 0.5) as i64;
-            initialize_exclusive_period(client, aligned, wf)
+            initialize_exclusive_period(device, client, aligned, wf)
                 .map_err(|err| classify_init_error(err.code()))?;
             unsafe { client.GetBufferSize() }
                 .map_err(|e| InitFailure::Fatal(format!("GetBufferSize failed: {e}")))
@@ -628,7 +669,7 @@ mod tests {
         let _com = ComGuard::init();
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.unwrap();
-        let device: IMMDevice = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) }.unwrap();
+        let device: IMMDevice = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.unwrap();
         let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }.unwrap();
         let (mut def_p, mut min_p) = (0i64, 0i64);
         unsafe { client.GetDevicePeriod(Some(&mut def_p), Some(&mut min_p)) }.unwrap();
@@ -647,7 +688,7 @@ mod tests {
 
         // Open with open_client and sample GetCurrentPadding on real event callbacks.
         let (client, render, event, neg) = open_client(None, 44_100, 2, Some(16)).unwrap();
-        let _ev = HandleGuard(event);
+        let _ev = HandleGuard(event.0 as isize);
         let frames = unsafe { client.GetBufferSize() }.unwrap();
         println!("open_client negotiated: {neg:?}, buffer_frames={frames}");
         unsafe {
@@ -691,7 +732,13 @@ mod tests {
         assert!(pending.info.ring_ms >= 100);
         let samples = std::iter::repeat(0.0f32);
         let stream = pending.start(samples).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(600));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+        while stream.rendered_periods() < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let count = stream.rendered_periods();
+        println!("rendered_periods observed: {count}");
+        assert!(count >= 3, "expected rendered periods, saw only {count}");
         drop(stream);
         assert!(!lost.load(Ordering::Acquire), "WASAPI exclusive reported lost during smooth streaming");
     }

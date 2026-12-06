@@ -1506,14 +1506,16 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool) {
 fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color32, dot_floor: f32) {
     let ctx = ui.ctx().clone();
     let jam = app.jam.active();
-    let changed = !jam && (app.speed - 1.0).abs() > 0.001;
+    let bp = app.bit_perfect_active();
+    let bypassed = jam || bp;
+    let changed = !bypassed && (app.speed - 1.0).abs() > 0.001;
     let r = resp.rect;
     let h = theme::anim_bool(&ctx, resp.id.with("h"), resp.hovered(), 0.15);
     if h > 0.0 {
         ui.painter().rect_filled(r, r.height() / 2.0, theme::glass(0.10 * h));
     }
     let color = if changed { theme::text() } else { theme::lerp_color(theme::text_dim(), theme::text(), h) };
-    let speed = if jam { 1.0 } else { app.speed };
+    let speed = if bypassed { 1.0 } else { app.speed };
     let g = widgets::galley(ui, &super::pages::times(speed), theme::semibold(12.5), color, 60.0);
     ui.painter().galley(r.center() - g.size() / 2.0, g, color);
     if changed {
@@ -1526,14 +1528,15 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         ui.add_space(6.0);
         let pad = 10.0;
-        if jam {
+        if bypassed {
+            let note = if jam { super::pages::TEMPO_IN_JAM } else { super::pages::BIT_PERFECT_BYPASS };
             ui.horizontal(|ui| {
                 ui.add_space(pad);
-                ui.add(egui::Label::new(egui::RichText::new(super::pages::TEMPO_IN_JAM).font(theme::regular(12.5)).color(theme::text_dim())).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(note).font(theme::regular(12.5)).color(theme::text_dim())).wrap());
             });
             ui.add_space(6.0);
         }
-        ui.add_enabled_ui(!jam, |ui| {
+        ui.add_enabled_ui(!bypassed, |ui| {
             ui.horizontal(|ui| {
                 ui.add_space(pad);
                 ui.label(egui::RichText::new("Speed").font(theme::semibold(13.5)).color(theme::text()));

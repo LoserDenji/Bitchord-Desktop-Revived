@@ -798,7 +798,8 @@ impl App {
         let repeat_one = self.repeats_one();
         let expected = self.gapless_next(repeat_one);
         let matches = self.gapless
-            && !((self.crossfade || self.automix) && !self.bit_perfect_active())
+            && (!((self.crossfade || self.automix) && !self.bit_perfect_active())
+                || self.audio.status.started(staged.generation))
             && !self.jam.active()
             && staged.after == self.generation
             && staged.repeat_one == repeat_one
