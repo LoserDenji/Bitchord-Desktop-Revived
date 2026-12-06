@@ -1376,8 +1376,13 @@ impl ConnectHost {
         let result = mdns_sd::ServiceDaemon::new().and_then(|daemon| {
             // `_bitchord-connect` is 16 bytes, exceeding mdns-sd's 15-byte default cap.
             daemon.set_service_name_len_max(MDNS_SERVICE_NAME_LEN_MAX)?;
+            // The HTTP/WebSocket listener binds IPv4 (`0.0.0.0`), so restrict mDNS to IPv4.
+            // Advertising link-local IPv6 AAAA records (`fe80::...`) causes Android NSD to
+            // resolve an unreachable scoped IPv6 address (`fe80::...%wlan0`) instead of the
+            // PC's LAN IPv4 address.
+            daemon.disable_interface(mdns_sd::IfKind::IPv6)?;
             let monitor = daemon.monitor()?;
-            let service = mdns_sd::ServiceInfo::new(
+            let mut service = mdns_sd::ServiceInfo::new(
                 MDNS_SERVICE_TYPE,
                 &instance_name,
                 &host_name,
@@ -1386,6 +1391,7 @@ impl ConnectHost {
                 Some(props),
             )?
             .enable_addr_auto();
+            service.set_interfaces(vec![mdns_sd::IfKind::IPv4]);
             let fullname = service.get_fullname().to_owned();
             daemon.register(service)?;
             Ok((daemon, fullname, monitor))
