@@ -19,6 +19,7 @@ pub use crate::stream::TrackDecoder;
 
 pub mod eq;
 pub mod limiter;
+pub mod spectrum;
 pub mod tempo;
 
 pub struct GaplessMetadata {
@@ -145,6 +146,8 @@ pub struct AudioStatus {
     active_norm: AtomicU32,
     /// Smoothed output loudness 0..1 (f32 bits), for audio-reactive visuals.
     level: AtomicU32,
+    /// What's playing, analysed into bands for the visualizer to draw (see `spectrum`).
+    pub spectrum: spectrum::Spectrum,
     /// How far the output device runs behind the position (its buffer), in ms.
     latency_ms: AtomicU32,
     /// How the network speakers picked are doing, for "Play on" to show.
@@ -1720,6 +1723,8 @@ struct Bridge {
     eq: eq::Eq,
     /// Last, after the volume, so it only acts on what would really clip.
     limiter: limiter::Limiter,
+    /// The visualizer's tap: everything this bridge hands the device, analysed for drawing.
+    tap: spectrum::Tap,
 }
 
 impl Bridge {
@@ -1730,7 +1735,9 @@ impl Bridge {
         let rate = rodio::Source::sample_rate(&source).get();
         let eq = eq::Eq::new(status.eq.clone(), rate, channels);
         let limiter = limiter::Limiter::new(status.limit.clone(), rate, channels);
-        Self { inner: Some(source), slot, channels, n: 0, eq, limiter }
+        let mut tap = status.spectrum.attach();
+        tap.format(rate, channels);
+        Self { inner: Some(source), slot, channels, n: 0, eq, limiter, tap }
     }
 }
 
@@ -1740,7 +1747,14 @@ impl Iterator for Bridge {
         let channel = (self.n % self.channels.max(1) as u64) as usize;
         self.n += 1;
         let s = self.inner.as_mut().and_then(Iterator::next).unwrap_or(0.0);
-        Some(self.limiter.process(self.eq.process(s, channel), channel))
+        let out = self.limiter.process(self.eq.process(s, channel), channel);
+        // Unheard, the tap costs one atomic load a frame; heard, it is what the visualizer
+        // draws, mixed and at the listener's own volume.
+        if channel == 0 {
+            self.tap.begin();
+        }
+        self.tap.push(channel as u16, out);
+        Some(out)
     }
 }
 

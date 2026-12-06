@@ -64,6 +64,12 @@ plist = "1.10.4"
 
 # Recognize song (recognize/): Shazam's signature, and its request's IDs.
 realfft = "3.5"
+# The visualizer's spectrum (audio/spectrum.rs), a Sonora port: what's playing, FFT'd
+# into bands. Already in the tree through realfft, so nothing new is built.
+rustfft = "6.4"
+# The spectrum's ring (audio/spectrum.rs): the device thread hands its samples to the
+# analyzer without blocking, allocating or waiting on a lock.
+rtrb = "0.4"
 crc32fast = "1.5.2"
 uuid = { version = "1.27", features = ["v4"] }
 sha1 = "0.10.7"
