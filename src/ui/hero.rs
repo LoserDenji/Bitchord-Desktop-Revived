@@ -2,8 +2,8 @@
 //! full-bleed carousel a picture tall, its words at the foot over a scrim, feathered
 //! wipes between the cards, a zoom as the page scrolls it away, the gacha's drum of
 //! covers on its own card — and, this fork's own, the rows of what's around the card
-//! on the right, each behind a pane of glass. The first card greets the signed-in
-//! account by the time of day.
+//! on the right, each behind a pane of the player's glass. The first card greets the
+//! signed-in account by the time of day.
 //!
 //! The look is Mochy's `native/src/pages/hero.rs` moved onto egui: what it draws with
 //! layers and ramped masks becomes per-vertex ramps on meshes, and the maths — the
@@ -38,16 +38,16 @@ const SWIPE_QUIET: f64 = 0.28;
 const SWIPE_COOLDOWN: f64 = 0.45;
 /// A gacha needs this many songs to roll from.
 const GACHA_MIN_POOL: usize = 4;
-/// The gacha pointer's coral (Mochy's `POINTER_CORAL`).
-const CORAL: Color32 = Color32::from_rgb(0xf0, 0x90, 0x8d);
 /// The frosted pill's ink (Mochy's `.hero-pill-btn`).
 const PILL_INK: Color32 = Color32::from_rgb(0x2f, 0x2f, 0x2f);
-/// The overlay's words sit this far up from the stage's foot (Mochy's pad bottom 78),
-/// the pager dots this far above it (Mochy's dots' `bottom: 86`), and the art's foot
-/// fades into the page over the last 96 px (Mochy's anchored foot fade).
+/// The overlay's words sit this far up from the stage's foot (Mochy's pad bottom 78)
+/// and the pager dots this far above it (Mochy's dots' `bottom: 86`); the art melts
+/// into the page over its lower stretch, the artist banner's own ramp.
 const WORDS_FOOT: f32 = 78.0;
 const DOTS_UP: f32 = 86.0;
-const FOOT_FADE: f32 = 96.0;
+/// How much of the stage's height the foot's melt takes (the artist banner's own
+/// `melt_edges` foot), the tight second pass under it taking the last 72 px.
+const FOOT_RAMP: f32 = 0.55;
 /// The rows' column, in from the stage's right edge (the fork's own, kept from the
 /// old hero's grid), and how far down the window buttons sit above it.
 const ROWS_X: f32 = 32.0;
@@ -832,13 +832,34 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, now: f64) {
     ui.set_clip_rect(Rect::from_min_max(pos2(bleed.left(), screen.top()), pos2(bleed.right(), band.bottom())));
     let accent = app.accent_color();
     paint_stage(ui, &app.hero.gacha, bleed, &cards, page, slide, zoom, ty, shell, veil, dim, foot, accent, now);
+    // The pill rides the melt's middle line the artist banner's buttons ride — half
+    // over the art, half over the page below — so the overlay's clip crosses the
+    // foot, while the stage's own clip above kept the drifting art inside.
+    ui.set_clip_rect(Rect::from_min_max(pos2(bleed.left(), screen.top()), pos2(bleed.right(), outer.bottom())));
     if shell > 0.01 {
         let w = band.width();
+        // the rows' glass: the stage painted behind them this frame, read back and
+        // frosted the player's way — one sheet for the column, each pane cutting its
+        // own window from it. The read runs here, after the stage's paint, so the
+        // frost is of what the eye sees behind the panes; the texture itself arrives
+        // a frame late, which a blur hides (the pill's own trick).
+        let sheet = if rows.is_empty() {
+            None
+        } else {
+            let mut column = rows[0].0.translate(vec2(0.0, ty));
+            for (r, _) in rows.iter().skip(1) {
+                column = column.union(r.translate(vec2(0.0, ty)));
+            }
+            app.glass.prepare_sheet(ui, column, !app.disable_blur, theme::surface_fill()).map(|tex| (tex, column))
+        };
         if let Some((from, forward, u)) = slide {
             let dir = if forward { 1.0 } else { -1.0 };
             // the rows melt like the art does: the outgoing ones fade at their place,
             // the incoming ones arrive as the wipe's feather passes their column — a
-            // slide flies the words, the rows have no width to fly
+            // slide flies the words, the rows have no width to fly. Going forward the
+            // cover drifts left and its rows' covers hung over the art wiping in, so
+            // they get off quicker; going back it slides under them instead and the
+            // slower fade reads fine.
             let feather = bleed.width() * FEATHER;
             let sweep = bleed.width() + feather;
             let line = if forward { bleed.right() - sweep * u } else { bleed.left() + sweep * u };
@@ -847,15 +868,14 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, now: f64) {
                 shell * ((at - line) / (if forward { feather } else { -feather })).clamp(0.0, 1.0)
             };
             if let Some(out_words) = &out_words {
-                let out_kind = cards.get(from);
-                let out_rows = rows_for(app, out_kind, band);
-                paint_overlay(ui, out_kind, out_words, band, (&out_rows.0, &out_rows.1), vec2(-dir * w * u, ty), shell, None, vec2(-dir * 28.0 * u, ty), shell * (1.0 - smoothstep(0.0, 0.4, u)));
+                let out_rows = rows_for(app, cards.get(from), band);
+                paint_overlay(ui, out_words, band, sheet, (&out_rows.0, &out_rows.1), vec2(-dir * w * u, ty), shell, None, vec2(-dir * 28.0 * u, ty), shell * (1.0 - smoothstep(0.0, if forward { 0.22 } else { 0.4 }, u)));
             }
             let in_rows = rows_for(app, kind.as_ref(), band);
             let melt = melt_at(&in_rows.1);
-            paint_overlay(ui, kind.as_ref(), &words, band, (&in_rows.0, &in_rows.1), vec2(dir * w * (1.0 - u), ty), shell, pill_resp.as_ref(), vec2(0.0, ty), melt);
+            paint_overlay(ui, &words, band, sheet, (&in_rows.0, &in_rows.1), vec2(dir * w * (1.0 - u), ty), shell, pill_resp.as_ref(), vec2(0.0, ty), melt);
         } else {
-            paint_overlay(ui, kind.as_ref(), &words, band, (&rows_label, &rows), vec2(0.0, ty), shell, pill_resp.as_ref(), vec2(0.0, ty), shell);
+            paint_overlay(ui, &words, band, sheet, (&rows_label, &rows), vec2(0.0, ty), shell, pill_resp.as_ref(), vec2(0.0, ty), shell);
         }
     }
 
@@ -879,11 +899,14 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, now: f64) {
         }
     }
 
-    // --- the dots (Mochy's: the lit one stretched, so the deck reads at a glance)
+    // --- the dots (Mochy's: the lit one stretched, so the deck reads at a glance).
+    // They sit in the melt's full colour at the foot, where the artist page's own
+    // buttons take the theme's ink — white would drown on the light pages.
+    let ink = if theme::light() { theme::text() } else { Color32::WHITE };
     for (_, rect, active, resp) in &dots {
         let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
         let a = (if *active { 0.94 } else { 0.36 + 0.3 * h } * shell).clamp(0.0, 1.0);
-        let color = theme::with_alpha(Color32::WHITE, a);
+        let color = theme::with_alpha(ink, a);
         // a resting dot is square, and a square capsule's arcs meet in a point whose
         // feathered ends double-cover one pixel — a bright seam at the caps; a circle
         // tessellates clean
@@ -976,32 +999,28 @@ fn paint_stage(
         ui.painter().rect_filled(bleed, 0.0, theme::shade((dim * shell).clamp(0.0, 1.0)));
     }
 
-    // the anchored foot fade: the page's own colour over the last stretch, so
-    // scrolling never exposes a seam above the rows (Mochy's fade to black, this
-    // fork's to its page — the blend the reference is after). A tight second pass
-    // takes the last stretch the rest of the way; the stage is clipped at its foot,
-    // where the page's own line is that same colour, so the melt reads to the edge
-    // with no wash needed below it. The ramps ride the scroll's fade with everything
+    // the foot melts the artist banner's way: the page's own colour ramps over the
+    // art's lower stretch, full at the pane's foot — where the page's own line is
+    // that same colour, and the stage is clipped, so no wash below the edge — and a
+    // tight second pass takes the last stretch the rest of the way. The old foot
+    // blacked the art out first and washed the page over the black; the banner's own
+    // melt lets the art go instead. The ramps ride the scroll's fade with everything
     // else — a foot left holding the page's colour hung at the window's top once the
     // stage was gone.
-    let fade = Rect::from_min_max(pos2(bleed.left(), bleed.bottom() - FOOT_FADE), bleed.right_bottom());
-    super::shell::vgradient(ui.painter(), fade, theme::with_alpha(foot, 0.0), theme::with_alpha(foot, shell));
+    let ramp = bleed.height() * FOOT_RAMP;
+    super::shell::vgradient(ui.painter(), Rect::from_min_max(pos2(bleed.left(), bleed.bottom() - ramp), bleed.right_bottom()), theme::with_alpha(foot, 0.0), theme::with_alpha(foot, shell));
     super::shell::vgradient(ui.painter(), Rect::from_min_max(pos2(bleed.left(), bleed.bottom() - 72.0), bleed.right_bottom()), theme::with_alpha(foot, 0.0), theme::with_alpha(foot, shell));
 }
 
-/// The scrim over the stage's art (Mochy's `paint_hero_scrim`): a flat dark, a dark
-/// sky fading out by the middle, and two overlapping ramps to pure black at the foot
-/// — the words' contrast wherever the art is bright, and no seam where one gradient
-/// ends and the next begins.
+/// The scrim over the stage's art (Mochy's `paint_hero_scrim`): a flat dark and a
+/// dark sky fading out by the middle — the words' contrast wherever the art is
+/// bright. The foot's dark is the melt's own now: the page's colour ramps over the
+/// art the artist banner's way, in place of the black ramps that cut it off hard.
 fn paint_scrim(painter: &egui::Painter, rect: Rect, op: f32) {
     let black = |a: f32| theme::with_alpha(Color32::BLACK, (a * op).clamp(0.0, 1.0));
     painter.rect_filled(rect, 0.0, black(0.16));
     let top_h = rect.height() * 0.30;
     super::shell::vgradient(painter, Rect::from_min_max(rect.left_top(), pos2(rect.right(), rect.top() + top_h)), black(0.46), black(0.0));
-    let mid_y = rect.top() + rect.height() * 0.34;
-    super::shell::vgradient(painter, Rect::from_min_max(pos2(rect.left(), mid_y), rect.right_bottom()), black(0.0), black(0.76));
-    let low_y = rect.top() + rect.height() * 0.64;
-    super::shell::vgradient(painter, Rect::from_min_max(pos2(rect.left(), low_y), rect.right_bottom()), black(0.0), black(1.0));
 }
 
 // ------------------------------------------------------------------ the cover stage
@@ -1138,7 +1157,7 @@ fn first_frame(ui: &Ui, url: &str) -> f32 {
 
 /// The gacha's card at the stage (Mochy's `paint_gacha_field` and
 /// `paint_gacha_reel`): the drum of covers over the app's own background, the frosted
-/// band over the drum's lower half, and the coral pointer beside the focused cover —
+/// band over the drum's lower half, and the accent pointer beside the focused cover —
 /// moved by the slide and wiped in through `edge` (the drum's pieces wear the ramp at
 /// their own centre; the field's light carries it per vertex).
 #[allow(clippy::too_many_arguments)]
@@ -1196,13 +1215,14 @@ fn paint_gacha_stage(ui: &Ui, accent: Color32, gacha: &Gacha, rect: Rect, drift:
     let bot_y = rect.top() + rect.height() * 0.56;
     band_vgradient(ui.painter(), Rect::from_min_max(pos2(rect.left(), bot_y), rect.right_bottom()), theme::with_alpha(Color32::BLACK, 0.0), theme::with_alpha(Color32::BLACK, shell * wipe(rect.center().x)));
 
-    // the coral pointer beside the focused card, kicking on every slot tick and
-    // popping when the win lands
+    // the accent pointer beside the focused card, kicking on every slot tick and
+    // popping when the win lands — the accent everything else takes (the like
+    // colour's, off the playing cover), the coral Mochy wears left to the reference
     let win_pop = if gacha.burst > 0.0 { 1.0 + 0.18 * (gacha.burst * std::f32::consts::PI).sin() } else { 1.0 };
     let ptr = 42.0 * unit * zoom * win_pop;
     let px = center.x - focus * 0.5 - 76.0 * unit * zoom - gacha.kick * 7.0;
     let py = center.y + 5.0 * unit * zoom - ptr * 0.5;
-    pointer(ui, pos2(px, py), ptr, theme::with_alpha(CORAL, (shell * wipe(px)).clamp(0.0, 1.0)));
+    pointer(ui, pos2(px, py), ptr, theme::with_alpha(accent, (shell * wipe(px)).clamp(0.0, 1.0)));
 }
 
 /// A vertical gradient with an alpha ramp — the pieces of the gacha's shading that
@@ -1299,7 +1319,7 @@ fn glow(ui: &Ui, center: Pos2, r: f32, color: Color32) {
     ring(r, Color32::TRANSPARENT);
 }
 
-/// The coral pointer — Mochy's `pointer` svg, a rounded triangle pointing at the
+/// The accent pointer — Mochy's `pointer` svg, a rounded triangle pointing at the
 /// focused cover: its beziers sampled to a polygon, so it scales to any size.
 fn pointer(ui: &Ui, at: Pos2, size: f32, color: Color32) {
     if color.a() == 0 || size < 2.0 {
@@ -1333,7 +1353,7 @@ fn pointer(ui: &Ui, at: Pos2, size: f32, color: Color32) {
 
 /// The words of one card's overlay, laid out ahead of the paint so the pill's hit is
 /// read with the clicks (Mochy's `text_overlay` layout): the label line, the title
-/// (wrapped twice at most), and the pill's rect at the foot of the stack.
+/// (wrapped twice at most), and the pill's rect riding the melt's line at the foot.
 struct Words {
     is_greeting: bool,
     reason: String,
@@ -1378,11 +1398,13 @@ impl Words {
             }),
             _ => None,
         };
-        // the pill's rect: at the stack's foot, its width from its own words
+        // the pill's rect: centred on the page, riding the melt's middle line at the
+        // stage's foot — cut in half by it, the artist banner's buttons are — its
+        // width from its own words
         let pill_rect = pill.as_ref().map(|p| {
             let wg = ui.painter().layout_no_wrap(p.word.clone(), theme::semibold(14.5), Color32::PLACEHOLDER);
             let w = wg.size().x + if p.glyph.is_some() { 24.0 } else { 0.0 } + 35.0;
-            Rect::from_min_size(pos2(band.left(), band.bottom() - WORDS_FOOT - 35.0), vec2(w, 35.0))
+            Rect::from_center_size(pos2(band.center().x, band.bottom()), vec2(w, 35.0))
         }).unwrap_or(Rect::ZERO);
         let label_cover = match kind {
             Some(CardKind::Discover { seed, .. }) => pick(&seed.thumbs, 60).map(str::to_owned),
@@ -1393,18 +1415,20 @@ impl Words {
 }
 
 /// The overlay for one card: the words at the foot (the greeting's title first, its
-/// label under it; the others' label over the title), the frosted pill, and — this
-/// fork's own — the rows of what's around the card on the right, each behind a pane
-/// of glass. The words fly `by` (the slide's flight and the scroll's drift); the
+/// label under it; the others' label over the title), the frosted pill riding the
+/// melt's middle line centred on the page — the artist banner's buttons' own seat —
+/// and — this fork's own — the rows of what's around the card on the right, each
+/// behind a pane of the player's glass (`glass`, the frosted sheet cut for the
+/// column). The words fly `by` (the slide's flight and the scroll's drift); the
 /// rows carry their own `rows_by`/`rows_op`, so a slide melts them at their place
 /// while the words fly. The pill's hover comes from the response read with the
 /// clicks.
 #[allow(clippy::too_many_arguments)]
 fn paint_overlay(
     ui: &mut Ui,
-    kind: Option<&CardKind>,
     words: &Words,
     band: Rect,
+    glass: Option<(egui::TextureId, Rect)>,
     rows: (&str, &[(Rect, GridRow)]),
     by: Vec2,
     op: f32,
@@ -1416,14 +1440,13 @@ fn paint_overlay(
     let label_size = if words.is_greeting { (band.width() * 0.019).clamp(17.0, 23.0) } else { 15.0 };
     let max_w = (band.width() * 0.8).min(720.0);
 
-    // the stack, from its foot: the pill, the title, the label — the greeting's title
-    // at the head with its label under the word, the others' label over the title
-    let mut y = band.bottom() - WORDS_FOOT + by.y;
+    // the pill out of the words' stack, on the melt's line; the stack starts at its
+    // own foot: the title, the label — the greeting's title at the head with its
+    // label under the word, the others' label over the title
     if let Some(pill) = &words.pill {
-        let rect = words.pill_rect.translate(by);
-        paint_pill(ui, pill, rect, pill_resp, op);
-        y -= 35.0 + 14.0;
+        paint_pill(ui, pill, words.pill_rect.translate(by), pill_resp, op);
     }
+    let y = band.bottom() - WORDS_FOOT + by.y;
     let title_h = words.title.size().y;
     let reason_h = widgets::galley(ui, &words.reason, theme::bold(label_size), Color32::WHITE, max_w).size().y;
     if words.is_greeting {
@@ -1435,7 +1458,7 @@ fn paint_overlay(
     }
 
     // --- the rows (the fork's own): the songs around this card, each on glass
-    paint_rows(ui, kind, rows, rows_by, rows_op);
+    paint_rows(ui, rows, glass, rows_by, rows_op);
 }
 
 /// The label line: the reason, the seed's round cover (a discovery names what grew
@@ -1508,12 +1531,14 @@ fn rows_for(app: &App, kind: Option<&CardKind>, band: Rect) -> (String, Vec<(Rec
     (label, out)
 }
 
-/// The rows on their panes of glass: the stage's art behind them, blurred (the haze
-/// the scroll's veil runs on) — one sheet of the whole art behind the column, each
-/// pane cut from it, darkened under the frost so the words hold over any art. The
-/// clicks were read ahead of the paint (a row plays on the frame it's pressed); the
-/// hover comes off the same response by its id.
-fn paint_rows(ui: &mut Ui, kind: Option<&CardKind>, rows: (&str, &[(Rect, GridRow)]), by: Vec2, op: f32) {
+/// The rows on their panes of the player's glass: the stage behind the column read
+/// back from the framebuffer and frosted the pill's way — blurred, the colours pulled
+/// apart around their luma, mixed toward the popover — one sheet for the whole
+/// column, each pane cutting its own rounded window from it. Without a frame of glass
+/// (wgpu, the heavy-blur switch, the first frames) a pane stands on the popover fill
+/// the way the pill does. The clicks were read ahead of the paint (a row plays on the
+/// frame it's pressed); the hover comes off the same response by its id.
+fn paint_rows(ui: &mut Ui, rows: (&str, &[(Rect, GridRow)]), glass: Option<(egui::TextureId, Rect)>, by: Vec2, op: f32) {
     let (label, row_list) = rows;
     let Some((first, _)) = row_list.first() else { return };
     // the rows' heading (the old hero's own), at the rows' own head
@@ -1524,6 +1549,9 @@ fn paint_rows(ui: &mut Ui, kind: Option<&CardKind>, rows: (&str, &[(Rect, GridRo
         theme::semibold(10.5),
         theme::with_alpha(Color32::WHITE, 0.55 * op),
     );
+    // the words on the glass take the player's own ink: the frost mixes toward the
+    // popover surface, which is near-white on the light pages, so the ink follows it
+    let ink = if theme::light() { theme::text() } else { Color32::WHITE };
     for (i, (rect, row)) in row_list.iter().enumerate() {
         let rect = rect.translate(by);
         let h = ui
@@ -1532,28 +1560,45 @@ fn paint_rows(ui: &mut Ui, kind: Option<&CardKind>, rows: (&str, &[(Rect, GridRo
             .map(|r| theme::anim_bool(ui.ctx(), r.id.with("h"), r.hovered(), 0.15))
             .unwrap_or(0.0);
 
-        // the pane: the stage's art behind the rows, blurred — one sheet of the whole
-        // art behind the column, not each row's own stretch (per-row crops read as
-        // mismatched smears over a bright sky) — darkened under the frost, so the
-        // words keep their contrast over any art the deck brings up
-        if let Some(handle) = haze(ui, card_thumbs(kind)) {
-            ui.painter().image(handle.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), theme::with_alpha(Color32::WHITE, op));
+        // the pane: the player's frost, one sheet for the whole column — not each
+        // row's own stretch, and not the art drawn again behind them (a redraw read
+        // as mismatched smears over a bright sky). The shadow goes down first; the
+        // glass covers its interior, as the pill's does.
+        widgets::soft_shadow(ui, rect, 12.0, 10.0, 0.28 * op);
+        match glass {
+            Some((tex, sheet)) => {
+                // this pane's window out of the sheet, rounded by the image's own
+                // corners (the sheet carries no rim of its own)
+                let uv = Rect::from_min_max(
+                    pos2((rect.left() - sheet.left()) / sheet.width().max(1.0), (rect.top() - sheet.top()) / sheet.height().max(1.0)),
+                    pos2((rect.right() - sheet.left()) / sheet.width().max(1.0), (rect.bottom() - sheet.top()) / sheet.height().max(1.0)),
+                );
+                egui::Image::from_texture(egui::load::SizedTexture::new(tex, sheet.size()))
+                    .uv(uv)
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .tint(Color32::WHITE.gamma_multiply(op))
+                    .paint_at(ui, rect);
+            }
+            None => {
+                ui.painter().rect_filled(rect, 12.0, theme::with_alpha(theme::surface_fill(), op));
+            }
         }
-        // the frost and the rim: a dark glass the art glows through, a hairline edge,
-        // the hover raising it
-        ui.painter().rect_filled(rect, 12.0, theme::with_alpha(Color32::BLACK, 0.40 * op));
-        ui.painter().rect_filled(rect, 12.0, theme::with_alpha(theme::glass(0.10 + 0.08 * h), op));
-        ui.painter().rect_stroke(rect, 12.0, egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, 0.14 * op)), egui::StrokeKind::Inside);
+        // the rim and the hover: one hairline the pill's own, the hover raising it
+        ui.painter().rect_stroke(rect, 12.0, egui::Stroke::new(1.0, theme::with_alpha(theme::glass(0.2), op)), egui::StrokeKind::Inside);
+        if h > 0.0 {
+            ui.painter().rect_filled(rect, 12.0, theme::with_alpha(theme::glass(0.08 * h), op));
+        }
 
-        // the cover, the title, the sub — the old hero's row, kept
+        // the cover, the title, the sub — the old hero's row, kept; the cover fades
+        // with its row now (at full strength it hung over the art a slide wiped in)
         let img = Rect::from_center_size(pos2(rect.left() + 26.0, rect.center().y), Vec2::splat(40.0));
-        widgets::paint_cover(ui, img, &row.thumbs, theme::thumb_radius().min(8.0), 1.0);
+        paint_cover_op(ui, img, &row.thumbs, theme::thumb_radius().min(8.0), op);
         let text_w = rect.width() - 62.0;
-        let g = widgets::galley(ui, &row.title, theme::semibold(13.5), theme::with_alpha(Color32::WHITE, op), text_w);
+        let g = widgets::galley(ui, &row.title, theme::semibold(13.5), theme::with_alpha(ink, op), text_w);
         let th = g.size().y;
-        ui.painter().galley(pos2(rect.left() + 54.0, rect.center().y - th - 1.0), g, theme::with_alpha(Color32::WHITE, op));
-        let s = widgets::galley(ui, &row.sub, theme::regular(11.5), theme::with_alpha(Color32::WHITE, 0.72 * op), text_w);
-        ui.painter().galley(pos2(rect.left() + 54.0, rect.center().y + 1.0), s, theme::with_alpha(Color32::WHITE, 0.72 * op));
+        ui.painter().galley(pos2(rect.left() + 54.0, rect.center().y - th - 1.0), g, theme::with_alpha(ink, op));
+        let s = widgets::galley(ui, &row.sub, theme::regular(11.5), theme::with_alpha(ink, 0.72 * op), text_w);
+        ui.painter().galley(pos2(rect.left() + 54.0, rect.center().y + 1.0), s, theme::with_alpha(ink, 0.72 * op));
         if h > 0.5 {
             ui.painter().rect_filled(img, theme::thumb_radius().min(8.0), theme::with_alpha(Color32::BLACK, 0.5 * h * op));
             widgets::play_triangle(ui, img.center(), 7.0, theme::with_alpha(Color32::WHITE, h * op));
@@ -1563,7 +1608,7 @@ fn paint_rows(ui: &mut Ui, kind: Option<&CardKind>, rows: (&str, &[(Rect, GridRo
 
 // ------------------------------------------------------------------ the haze
 
-/// A cover's blurred copy — the stage's veil and the rows' glass: the bytes the image
+/// A cover's blurred copy — the stage's veil: the bytes the image
 /// loaders hold are decoded once, averaged down to a few dozen pixels (a real blur,
 /// cheap to stretch), kept for the session. `None` while it downloads (the loader
 /// wakes the ui when it lands).
