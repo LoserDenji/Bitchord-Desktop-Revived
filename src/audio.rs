@@ -21,6 +21,7 @@ pub mod eq;
 pub mod limiter;
 #[cfg(any(windows, test))]
 pub mod pcm;
+pub mod spectrum;
 pub mod tempo;
 #[cfg(windows)]
 mod asio;
@@ -243,6 +244,8 @@ pub struct AudioStatus {
     active_norm: AtomicU32,
     /// Smoothed output loudness 0..1 (f32 bits), for audio-reactive visuals.
     level: AtomicU32,
+    /// What's playing, analysed into bands for the visualizer to draw (see `spectrum`).
+    pub spectrum: spectrum::Spectrum,
     /// How far the output device runs behind the position (its buffer), in ms.
     latency_ms: AtomicU32,
     /// How the network speakers picked are doing, for "Play on" to show.
@@ -2418,6 +2421,8 @@ struct Bridge {
     limiter: limiter::Limiter,
     /// Bypasses EQ and limiter when Exclusive/ASIO bit-perfect mode is active.
     bit_perfect: Arc<AtomicBool>,
+    /// The visualizer's tap: everything this bridge hands the device, analysed for drawing.
+    tap: spectrum::Tap,
 }
 
 impl Bridge {
@@ -2428,7 +2433,9 @@ impl Bridge {
         let rate = rodio::Source::sample_rate(&source).get();
         let eq = eq::Eq::new(status.eq.clone(), rate, channels);
         let limiter = limiter::Limiter::new(status.limit.clone(), rate, channels);
-        Self { inner: Some(source), slot, channels, n: 0, eq, limiter, bit_perfect: status.active_bit_perfect.clone() }
+        let mut tap = status.spectrum.attach();
+        tap.format(rate, channels);
+        Self { inner: Some(source), slot, channels, n: 0, eq, limiter, bit_perfect: status.active_bit_perfect.clone(), tap }
     }
 }
 
@@ -2438,11 +2445,18 @@ impl Iterator for Bridge {
         let channel = (self.n % self.channels.max(1) as u64) as usize;
         self.n += 1;
         let s = self.inner.as_mut().and_then(Iterator::next).unwrap_or(0.0);
-        if self.bit_perfect.load(Ordering::Relaxed) {
-            Some(s)
+        let out = if self.bit_perfect.load(Ordering::Relaxed) {
+            s
         } else {
-            Some(self.limiter.process(self.eq.process(s, channel), channel))
+            self.limiter.process(self.eq.process(s, channel), channel)
+        };
+        // Unheard, the tap costs one atomic load a frame; heard, it is what the visualizer
+        // draws, mixed and at the listener's own volume.
+        if channel == 0 {
+            self.tap.begin();
         }
+        self.tap.push(channel as u16, out);
+        Some(out)
     }
 }
 

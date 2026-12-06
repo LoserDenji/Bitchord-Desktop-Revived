@@ -11,6 +11,7 @@ mod collections;
 mod comments;
 mod dev;
 mod dialogs;
+mod glass;
 mod glyphs;
 mod hero;
 mod integrations;
@@ -48,6 +49,7 @@ pub use titlebar::set_view as set_titlebar_view;
 mod transfer;
 mod recognize;
 mod undo;
+mod visualizer;
 mod wheel;
 mod widgets;
 
@@ -525,6 +527,8 @@ pub struct App {
     /// The last song link in the search box that was looked up: its song, or why there's none.
     link_preview: Option<(Link, Result<Track, String>)>,
     bg: Option<Background>,
+    /// The island player's glass: the page blurred under the pill (glass.rs).
+    glass: glass::Glass,
 
     // navigation
     page: Page,
@@ -928,6 +932,11 @@ pub struct App {
     /// Settings › Appearance: Now playing's edge volume as the half disc pressed on
     /// the window's border, rather than the bar (the default) the view grew up with.
     np_vol_dial: bool,
+    /// Settings › Appearance: how the spectrum is drawn at Now playing's foot (Sonora's
+    /// visualizer, ported); Off leaves it out.
+    np_visualizer: visualizer::Style,
+    /// The visualizer's eased levels and how far they've come into view (not saved).
+    visualizer: visualizer::Drive,
     /// A queue row being dragged to a new place (see `row_drag`).
     row_drag: Option<row_drag::RowDrag>,
     /// Settings › Appearance: the covers Apple Music moves (where it has a clip for the
@@ -1282,6 +1291,7 @@ impl App {
             link_pending: None,
             link_preview: None,
             bg,
+            glass: glass::Glass::new(crate::renderer::active() == crate::renderer::Renderer::OpenGl),
             page: Page::Home,
             back: Vec::new(),
             forward: Vec::new(),
@@ -1548,6 +1558,8 @@ impl App {
             np_bg: get("np_bg").and_then(|v| crate::preset::BgMode::from_name(&v)),
             // The bar is the default; the dial is a choice.
             np_vol_dial: get("np_vol_dial").is_some_and(|v| v == "1"),
+            np_visualizer: visualizer::Style::from_key(&get("np_visualizer").unwrap_or_default()),
+            visualizer: Default::default(),
             animated_covers: get("animated_covers").is_none_or(|v| v == "1"),
             visual: theme::VisualPreset::from_key(&get("visual_preset").unwrap_or_default()),
             reduce_motion: get("reduce_motion").is_some_and(|v| v == "1"),
@@ -2130,10 +2142,10 @@ impl App {
         }
     }
 
-    /// Height of the bottom player area: the capsule's 56 points plus the margin it
+    /// Height of the bottom player area: the capsule's 50 points plus the margin it
     /// floats on.
     fn bar_height(&self) -> f32 {
-        86.0
+        80.0
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
@@ -2183,6 +2195,7 @@ impl App {
                 self.lyric_light = true;
                 self.np_bg = None;
                 self.lyrics_full_rate = false;
+                self.np_visualizer = visualizer::Style::Off;
             }
             VisualPreset::High => {
                 self.anim_bg = true;
@@ -2197,6 +2210,9 @@ impl App {
                 self.lyric_light = false;
                 self.np_bg = None;
                 self.lyrics_full_rate = true;
+                if self.np_visualizer == visualizer::Style::Off {
+                    self.np_visualizer = visualizer::Style::default();
+                }
             }
         }
         theme::set_motion(!self.reduce_motion);
@@ -2371,6 +2387,7 @@ impl eframe::App for App {
         // for every frame the player asks for. The player's bookkeeping above is all in
         // `logic`; `ui` below returns before drawing anything while hidden.
         if self.window_hidden {
+            self.visualizer.hide();
             if self.playing() || self.buffering {
                 ctx.request_repaint_after(Duration::from_millis(250));
             } else {
@@ -2497,6 +2514,9 @@ impl eframe::App for App {
         crate::images::sweep(&ctx);
         dev::dev_probe(&ctx);
         let layout = self.mini.layout(&ctx);
+        if layout != mini::Layout::Full || np <= 0.001 {
+            self.visualizer.hide();
+        }
         // Mid-switch to or from the mini player, the frame stays as it is.
         titlebar::sync(&ctx, (layout != mini::Layout::Blank).then_some(layout == mini::Layout::Full));
         // Picture in picture comes before the rest: the video fills the window, and the
@@ -2544,11 +2564,12 @@ impl eframe::App for App {
         }
         if !self.fullscreen && covered {
             // Now playing hides the pages: the player bar keeps its full-width place.
+            let page = screen;
             egui::Panel::bottom("player").resizable(false)
                 .exact_size(self.bar_height())
                 .frame(egui::Frame::new())
                 .show_separator_line(false)
-                .show(ui, |ui| shell::player_bar(self, ui, now, false));
+                .show(ui, |ui| shell::player_bar(self, ui, now, false, page));
         }
         if !self.fullscreen && !covered {
             use crate::preset::SidebarStyle;
@@ -2596,6 +2617,10 @@ impl eframe::App for App {
                 }
             }
             let main_right = ui.available_rect_before_wrap().right();
+            // The main section's room, so the island centres on the page and glides to
+            // it as the sidebars come and go — held where it stands while the pointer
+            // rests on it, so its buttons stay under the pointer (Sonora's island).
+            let page = egui::Rect::from_min_max(egui::pos2(section.left(), screen.top()), egui::pos2(main_right, screen.bottom()));
             egui::CentralPanel::default()
                 // Nothing at the right: the pages' scroll bar hugs the window's edge (the
                 // page keeps its own gutter inside), like the base this fork came from.
@@ -2607,15 +2632,20 @@ impl eframe::App for App {
                     ui.add_space(2.0);
                     pages::page(self, ui, now);
                 });
-            // The player: a frosted strip over the bottom of the main section, above the
-            // pages, so their last rows fade under it instead of stopping at a seam.
-            let strip = egui::Rect::from_min_max(egui::pos2(section.left(), screen.bottom() - self.bar_height()), egui::pos2(main_right, screen.bottom()));
+            // The player: a floating island over the page's foot, whose last rows scroll under
+            // it to the window's foot rather than stopping at a seam. The Area holds only the
+            // island's own room — the pill and the band its swipes cover — so nothing on the
+            // page above it answers to the player.
+            let strip = egui::Rect::from_min_max(
+                egui::pos2(page.left(), screen.bottom() - shell::island_band()),
+                egui::pos2(main_right, screen.bottom()),
+            );
             egui::Area::new(egui::Id::unique("player-bar"))
                 .fixed_pos(strip.min)
                 .order(egui::Order::Middle)
                 .show(&ctx, |ui| {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(strip).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
-                        shell::player_bar(self, ui, now, true);
+                        shell::player_bar(self, ui, now, true, page);
                     });
                 });
         }
@@ -2854,6 +2884,7 @@ impl eframe::App for App {
         storage.set_string("np_art", b(self.np_tab == NpTab::Art));
         storage.set_string("np_bg", self.np_bg.map(|m| m.name().to_owned()).unwrap_or_default());
         storage.set_string("np_vol_dial", b(self.np_vol_dial));
+        storage.set_string("np_visualizer", self.np_visualizer.key().to_owned());
         // Dev hook: YTM_VISUAL tries a preset without saving it as the listener's.
         if dev_var("YTM_VISUAL").is_none() {
             storage.set_string("visual_preset", self.visual.key().to_owned());

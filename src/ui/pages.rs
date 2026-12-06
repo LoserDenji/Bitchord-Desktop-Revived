@@ -3797,8 +3797,8 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
-        setting_row(ui, "Disable heavy background blur", Some("Replaces intensive GPU shader blur effects with a clean static ambient tint. Drastically reduces GPU usage, heat and battery consumption on integrated GPUs."), |ui| {
-            if toggle(ui, &mut app.disable_blur, "Disable heavy background blur").changed() {
+        setting_row(ui, "Disable heavy blur", Some("Replaces intensive GPU blur — the animated background and the player bar's glass — with clean flat fills. Drastically reduces GPU usage, heat and battery consumption on integrated GPUs."), |ui| {
+            if toggle(ui, &mut app.disable_blur, "Disable heavy blur").changed() {
                 app.visual = theme::VisualPreset::Custom;
             }
         });
@@ -3931,6 +3931,27 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             });
             if let Some(dial) = pick {
                 app.np_vol_dial = dial;
+            }
+        });
+        divider(ui);
+        setting_row(ui, "Now playing visualizer", Some("The spectrum of what's playing — Sonora's visualizer, ported — drawn at the foot of Now playing, behind whichever tab is showing. Bars rise from the bottom edge; Wave is a line gliding through the bands with a glow; Both layer them."), |ui| {
+            let mut pick = None;
+            let btn = dropdown_button(ui, app.np_visualizer.label(), 120.0, "Now playing visualizer");
+            egui::Popup::menu(&btn).show(|ui| {
+                ui.set_width(120.0);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                ui.add_space(4.0);
+                for style in crate::ui::visualizer::Style::ALL {
+                    if option_row(ui, style.label(), style == app.np_visualizer).clicked() {
+                        pick = Some(style);
+                        ui.close();
+                    }
+                }
+                ui.add_space(4.0);
+            });
+            if let Some(style) = pick.filter(|&style| style != app.np_visualizer) {
+                app.np_visualizer = style;
+                app.visual = theme::VisualPreset::Custom;
             }
         });
         divider(ui);

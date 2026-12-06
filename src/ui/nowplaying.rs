@@ -25,6 +25,7 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
         super::bar_swipe::reset(ctx, SWIPE_KEY);
     }
     if t <= 0.001 {
+        app.visualizer.hide();
         // Closed: nothing to decode for. It picks up from the music's place when opened.
         if app.video.take().is_some() {
             app.video_frame = None;
@@ -48,6 +49,7 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
             // Swallow input so the page underneath doesn't react.
             let sheet_id = ui.allocate_rect(rect, Sense::click_and_drag()).id;
             if let Some(video) = &video_only {
+                app.visualizer.hide();
                 video_fullscreen(app, ui, rect, video, now);
                 return;
             }
@@ -97,6 +99,9 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
             }
             let k = b.scrim / 0.3;
             super::shell::vgradient(ui.painter(), rect, theme::shade((0.18 * k).min(0.95)), theme::shade((0.42 * k).min(0.95)));
+            // The spectrum at the view's foot, over the scrim and behind everything the
+            // view draws above it, whichever tab is showing.
+            super::visualizer::draw(app, ui, rect);
             if app.ambient_light && app.shown_video().is_some() {
                 paint_glow(app, ui, rect);
             }
