@@ -2606,9 +2606,10 @@ fn settings_audio_output(app: &mut App, ui: &mut Ui) {
                         if mode.is_exclusive() && app.destination.is_remote() {
                             app.destination = crate::destination::Destination::Local(None);
                             app.destination_name.clear();
-                            app.audio.send(crate::audio::AudioCmd::SetDestination(crate::destination::Destination::Local(None)));
+                            app.apply_output();
+                        } else {
+                            app.apply_output_mode();
                         }
-                        app.apply_output_mode();
                         ui.close();
                     }
                 }
@@ -2663,7 +2664,7 @@ fn settings_audio_output(app: &mut App, ui: &mut Ui) {
         divider(ui);
         ui.add_enabled_ui(app.output_mode.is_exclusive(), |ui| {
             let mut bp = app.output_mode.is_exclusive() && app.bit_perfect;
-            setting_row(ui, "Bit-perfect mode", Some("Bypass equalizer, volume normalization, limiter, crossfade, Automix, and playback speed. Enable Lock volume at 100% as well for completely unaltered bit-perfect output."), |ui| {
+            setting_row(ui, "Bit-perfect mode", Some("Bypass equalizer, volume normalization, limiter, crossfade, Automix, and playback speed. Use Lock volume at 100% for unity gain; unaltered output also requires a hardware format compatible with the track."), |ui| {
                 if toggle(ui, &mut bp, "Bit-perfect mode").changed() {
                     app.bit_perfect = bp;
                     app.set_bit_perfect();
@@ -4425,9 +4426,10 @@ fn output_mode_bar(app: &mut App, ui: &mut Ui) {
                 if app.destination.is_remote() {
                     app.destination = crate::destination::Destination::Local(None);
                     app.destination_name.clear();
-                    app.audio.send(crate::audio::AudioCmd::SetDestination(crate::destination::Destination::Local(None)));
+                    app.apply_output();
+                } else {
+                    app.apply_output_mode();
                 }
-                app.apply_output_mode();
             }
         }
     });
@@ -4484,9 +4486,12 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
                             app.asio_device = Some(d.id);
                             app.asio_device_name = d.name;
                             if app.destination.is_remote() {
-                                pick = Some((Destination::Local(None), String::new()));
+                                app.destination = Destination::Local(None);
+                                app.destination_name.clear();
+                                app.apply_output();
+                            } else {
+                                app.apply_output_mode();
                             }
-                            app.apply_output_mode();
                             ui.close();
                         }
                     }

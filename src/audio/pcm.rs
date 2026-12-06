@@ -155,12 +155,15 @@ struct RingInner {
     mask: usize,
     read: std::sync::atomic::AtomicUsize,
     write: std::sync::atomic::AtomicUsize,
-    clear_gen: std::sync::atomic::AtomicU64,
+    flush_req: std::sync::atomic::AtomicU64,
+    acked_epoch: std::sync::atomic::AtomicU64,
+    cut_write: std::sync::atomic::AtomicUsize,
 }
 
-// Safety: Only `RingProducer` mutates `write` and writes slots in `[write, read + cap)`,
-// while only `RingConsumer` mutates `read` and reads slots published by a Release store to `write`.
-// Keeping both ends non-clonable and `!Sync` prevents concurrent producers or consumers statically.
+// Safety: Only `RingProducer` mutates `write`, `acked_epoch`, `cut_write`, and writes slots
+// in `[write, read + cap)`, while only `RingConsumer` mutates `read` and reads slots published
+// by a Release store to `write` / `acked_epoch`. Keeping both ends non-clonable and `!Sync`
+// prevents concurrent producers or consumers statically.
 unsafe impl Send for RingInner {}
 unsafe impl Sync for RingInner {}
 
@@ -168,6 +171,7 @@ unsafe impl Sync for RingInner {}
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct RingProducer {
     inner: std::sync::Arc<RingInner>,
+    local_epoch: u64,
     _not_sync: std::marker::PhantomData<*mut f32>,
 }
 
@@ -177,7 +181,7 @@ unsafe impl Send for RingProducer {}
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct RingConsumer {
     inner: std::sync::Arc<RingInner>,
-    seen_clear: u64,
+    seen_flush: u64,
     _not_sync: std::marker::PhantomData<*mut f32>,
 }
 
@@ -192,12 +196,14 @@ pub fn ring_channel(min_samples: usize) -> (RingProducer, RingConsumer) {
         mask: cap - 1,
         read: std::sync::atomic::AtomicUsize::new(0),
         write: std::sync::atomic::AtomicUsize::new(0),
-        clear_gen: std::sync::atomic::AtomicU64::new(0),
+        flush_req: std::sync::atomic::AtomicU64::new(0),
+        acked_epoch: std::sync::atomic::AtomicU64::new(0),
+        cut_write: std::sync::atomic::AtomicUsize::new(0),
     });
-    let producer = RingProducer { inner: inner.clone(), _not_sync: std::marker::PhantomData };
+    let producer = RingProducer { inner: inner.clone(), local_epoch: 0, _not_sync: std::marker::PhantomData };
     let consumer = RingConsumer {
         inner,
-        seen_clear: 0,
+        seen_flush: 0,
         _not_sync: std::marker::PhantomData,
     };
     (producer, consumer)
@@ -208,6 +214,23 @@ impl RingProducer {
     #[cfg(test)]
     pub fn capacity(&self) -> usize {
         self.inner.buf.len()
+    }
+
+    /// Publishes an explicit write-cursor boundary before producing any post-flush chunks so
+    /// the consumer can discard pre-seek samples without skipping post-seek commits.
+    pub fn sync_flush(&mut self) -> u64 {
+        let req = self.inner.flush_req.load(std::sync::atomic::Ordering::Acquire);
+        if req != self.local_epoch {
+            let w = self.inner.write.load(std::sync::atomic::Ordering::Relaxed);
+            self.inner.cut_write.store(w, std::sync::atomic::Ordering::Release);
+            self.inner.acked_epoch.store(req, std::sync::atomic::Ordering::Release);
+            self.local_epoch = req;
+        }
+        req
+    }
+
+    pub fn flush_req(&self) -> u64 {
+        self.inner.flush_req.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn readable(&self) -> usize {
@@ -245,6 +268,7 @@ impl RingProducer {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl RingConsumer {
+    #[cfg(test)]
     pub fn readable(&self) -> usize {
         let w = self.inner.write.load(std::sync::atomic::Ordering::Acquire);
         let r = self.inner.read.load(std::sync::atomic::Ordering::Acquire);
@@ -253,13 +277,39 @@ impl RingConsumer {
 
     /// Reads up to `out.len()` samples lock-free; pads any shortfall with silence.
     pub fn pop_or_zero(&mut self, out: &mut [f32]) -> usize {
-        let cg = self.inner.clear_gen.load(std::sync::atomic::Ordering::Acquire);
-        if cg != self.seen_clear {
-            // Advance `read` up to the latest committed write on the consumer thread so
-            // queued pre-seek samples are dropped without racing with the producer's `write`.
+        let cap = self.inner.buf.len();
+        loop {
+            let req = self.inner.flush_req.load(std::sync::atomic::Ordering::Acquire);
+            if req == self.seen_flush {
+                break;
+            }
+            let acked = self.inner.acked_epoch.load(std::sync::atomic::Ordering::Acquire);
+            if acked >= req {
+                let cut = self.inner.cut_write.load(std::sync::atomic::Ordering::Acquire);
+                let acked_after = self.inner.acked_epoch.load(std::sync::atomic::Ordering::Acquire);
+                if acked_after != acked {
+                    continue;
+                }
+                let r = self.inner.read.load(std::sync::atomic::Ordering::Relaxed);
+                if cut.wrapping_sub(r) <= cap {
+                    self.inner.read.store(cut, std::sync::atomic::Ordering::Release);
+                }
+                self.seen_flush = acked;
+                break;
+            }
+            // Producer has not acknowledged `req` yet: every sample committed up to `w_snap`
+            // belongs to `< req` unless `acked_epoch` raced across the boundary right before load.
             let w_snap = self.inner.write.load(std::sync::atomic::Ordering::Acquire);
-            self.inner.read.store(w_snap, std::sync::atomic::Ordering::Release);
-            self.seen_clear = cg;
+            let acked2 = self.inner.acked_epoch.load(std::sync::atomic::Ordering::Acquire);
+            if acked2 != acked {
+                continue;
+            }
+            let r = self.inner.read.load(std::sync::atomic::Ordering::Relaxed);
+            if w_snap.wrapping_sub(r) <= cap {
+                self.inner.read.store(w_snap, std::sync::atomic::Ordering::Release);
+            }
+            self.seen_flush = acked2;
+            break;
         }
         let r = self.inner.read.load(std::sync::atomic::Ordering::Relaxed);
         let w = self.inner.write.load(std::sync::atomic::Ordering::Acquire);
@@ -267,7 +317,7 @@ impl RingConsumer {
         let n = out.len().min(avail);
         if n > 0 {
             let start = r & self.inner.mask;
-            let first = n.min(self.inner.buf.len() - start);
+            let first = n.min(cap - start);
             unsafe {
                 for (i, dst) in out[..first].iter_mut().enumerate() {
                     *dst = *self.inner.buf[start + i].get();
@@ -288,16 +338,72 @@ impl RingConsumer {
 #[derive(Clone)]
 pub struct FlushHandle {
     inner: std::sync::Arc<RingInner>,
-    flush_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     thread: std::thread::Thread,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl FlushHandle {
     pub fn flush(&self) {
-        self.flush_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        self.inner.clear_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.inner.flush_req.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.thread.unpark();
+    }
+}
+
+/// Deferred audio feeder prepared before hardware `Start()` so zero live mixer samples
+/// are consumed if device startup fails.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct PreparedFeeder {
+    source: Box<dyn Iterator<Item = f32> + Send>,
+    producer: RingProducer,
+    target_samples: usize,
+    ch: usize,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl PreparedFeeder {
+    pub fn start(self) -> anyhow::Result<BufferedSource> {
+        let mut producer = self.producer;
+        let mut source = self.source;
+        let target_samples = self.target_samples;
+        let ch = self.ch;
+        let inner = producer.inner.clone();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_w = stop.clone();
+        let join = std::thread::Builder::new()
+            .name("audio-feeder".into())
+            .spawn(move || {
+                let chunk_samples = 512 * ch;
+                let mut scratch = Vec::with_capacity(chunk_samples);
+                loop {
+                    let stop_now = stop_w.load(std::sync::atomic::Ordering::Acquire);
+                    let epoch = producer.sync_flush();
+                    if stop_now {
+                        break;
+                    }
+                    let readable = producer.readable();
+                    if readable < target_samples {
+                        let space = target_samples - readable;
+                        let mut want = space.min(chunk_samples);
+                        want -= want % ch;
+                        if want > 0 && producer.writable() >= want {
+                            pull_samples(&mut *source, &mut scratch, want);
+                            // Drop chunks pulled across an in-place seek boundary.
+                            if epoch == producer.flush_req() {
+                                producer.push(&scratch[..want]);
+                            }
+                            continue;
+                        }
+                    }
+                    std::thread::park_timeout(std::time::Duration::from_millis(2));
+                }
+                drop(source);
+            })?;
+
+        Ok(BufferedSource {
+            inner,
+            stop,
+            join: Some(join),
+        })
     }
 }
 
@@ -306,7 +412,6 @@ impl FlushHandle {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct BufferedSource {
     inner: std::sync::Arc<RingInner>,
-    flush_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -327,69 +432,47 @@ pub fn ring_latency_ms(rate: u32, period_frames: usize) -> u32 {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl BufferedSource {
+    pub fn prepare(
+        source: Box<dyn Iterator<Item = f32> + Send>,
+        rate: u32,
+        channels: u16,
+        period_frames: usize,
+    ) -> (PreparedFeeder, RingConsumer) {
+        let ch = (channels as usize).max(1);
+        let min_frames = ring_target_frames(rate, period_frames);
+        let target_samples = min_frames * ch;
+        let (producer, consumer) = ring_channel(target_samples.saturating_mul(2));
+        (
+            PreparedFeeder {
+                source,
+                producer,
+                target_samples,
+                ch,
+            },
+            consumer,
+        )
+    }
+
+    #[cfg(test)]
     pub fn start(
-        mut source: Box<dyn Iterator<Item = f32> + Send>,
+        source: Box<dyn Iterator<Item = f32> + Send>,
         rate: u32,
         channels: u16,
         period_frames: usize,
     ) -> anyhow::Result<(Self, RingConsumer)> {
-        let ch = (channels as usize).max(1);
-        let min_frames = ring_target_frames(rate, period_frames);
-        let target_samples = min_frames * ch;
-        let (mut producer, consumer) = ring_channel(target_samples.saturating_mul(2));
-        let inner = producer.inner.clone();
-        let flush_epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-        let epoch_w = flush_epoch.clone();
-        let stop_w = stop.clone();
-        let join = std::thread::Builder::new()
-            .name("audio-feeder".into())
-            .spawn(move || {
-                let chunk_samples = 512 * ch;
-                let mut scratch = Vec::with_capacity(chunk_samples);
-                while !stop_w.load(std::sync::atomic::Ordering::Acquire) {
-                    let readable = producer.readable();
-                    if readable < target_samples {
-                        let space = target_samples - readable;
-                        let mut want = space.min(chunk_samples);
-                        want -= want % ch;
-                        if want > 0 && producer.writable() >= want {
-                            let epoch = epoch_w.load(std::sync::atomic::Ordering::Acquire);
-                            pull_samples(&mut *source, &mut scratch, want);
-                            // Drop chunks pulled across an in-place seek boundary.
-                            if epoch == epoch_w.load(std::sync::atomic::Ordering::Acquire) {
-                                producer.push(&scratch[..want]);
-                            }
-                            continue;
-                        }
-                    }
-                    std::thread::park_timeout(std::time::Duration::from_millis(2));
-                }
-                drop(source);
-            })?;
-
-        // Briefly prefill before hardware Start() so initial periods contain live samples.
+        let (prepared, consumer) = Self::prepare(source, rate, channels, period_frames);
+        let target_samples = prepared.target_samples;
+        let feeder = prepared.start()?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
         while consumer.readable() < target_samples && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-
-        Ok((
-            Self {
-                inner,
-                flush_epoch,
-                stop,
-                join: Some(join),
-            },
-            consumer,
-        ))
+        Ok((feeder, consumer))
     }
 
     pub fn flush_handle(&self) -> Option<FlushHandle> {
         self.join.as_ref().map(|j| FlushHandle {
             inner: self.inner.clone(),
-            flush_epoch: self.flush_epoch.clone(),
             thread: j.thread().clone(),
         })
     }
@@ -536,5 +619,38 @@ mod tests {
         feeder.flush();
         let _ = rx.pop_or_zero(&mut chunk);
         drop(feeder);
+    }
+
+    #[test]
+    fn flush_boundary_preserves_post_flush_samples_committed_before_consumer_wakes() {
+        let (mut tx, mut rx) = ring_channel(32);
+        assert_eq!(tx.push(&[1.0; 12]), 12);
+
+        let flush = FlushHandle {
+            inner: tx.inner.clone(),
+            thread: std::thread::current(),
+        };
+        flush.flush();
+
+        // Producer observes the flush and commits post-seek samples BEFORE consumer runs.
+        assert_eq!(tx.sync_flush(), 1);
+        assert_eq!(tx.push(&[2.0, 3.0, 4.0, 5.0]), 4);
+
+        let mut out = [0.0; 6];
+        assert_eq!(rx.pop_or_zero(&mut out), 4);
+        assert_eq!(out, [2.0, 3.0, 4.0, 5.0, 0.0, 0.0]);
+
+        // Consumer waking BEFORE producer sees the flush discards pre-flush data cleanly,
+        // then keeps post-flush samples once producer acknowledges the boundary.
+        assert_eq!(tx.push(&[6.0; 8]), 8);
+        flush.flush();
+        let mut mid = [9.0; 4];
+        assert_eq!(rx.pop_or_zero(&mut mid), 0);
+        assert_eq!(mid, [0.0; 4]);
+        assert_eq!(tx.sync_flush(), 2);
+        assert_eq!(tx.push(&[7.0, 8.0]), 2);
+        let mut after = [0.0; 4];
+        assert_eq!(rx.pop_or_zero(&mut after), 2);
+        assert_eq!(after, [7.0, 8.0, 0.0, 0.0]);
     }
 }

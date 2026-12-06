@@ -91,24 +91,23 @@ impl Drop for Stream {
 /// the `Bridge` built at that exact `(rate, channels)` so `Mixer` never resamples needlessly.
 pub struct Pending {
     pub info: Negotiated,
-    source_tx: crossbeam_channel::Sender<Option<(pcm::BufferedSource, pcm::RingConsumer)>>,
-    start_rx: crossbeam_channel::Receiver<anyhow::Result<Arc<AtomicUsize>>>,
+    source_tx: crossbeam_channel::Sender<Option<(pcm::PreparedFeeder, pcm::RingConsumer)>>,
+    start_rx: crossbeam_channel::Receiver<anyhow::Result<(Arc<AtomicUsize>, Option<pcm::FlushHandle>)>>,
     stop: Arc<AtomicBool>,
     stop_event: Arc<HandleGuard>,
     join: JoinHandle<()>,
 }
 
 impl Pending {
-    /// Installs the sample source and waits for hardware `Start()` confirmation.
+    /// Installs the sample source and waits for hardware `Start()` confirmation before feeding live PCM.
     pub fn start(self, source: impl Iterator<Item = f32> + Send + 'static) -> anyhow::Result<Stream> {
         let frames = ((self.info.rate as u64 * self.info.buffer_ms as u64) / 1000).max(1) as usize;
-        let (feeder, consumer) = pcm::BufferedSource::start(Box::new(source), self.info.rate, self.info.channels, frames)?;
-        let flusher = feeder.flush_handle();
-        if self.source_tx.send(Some((feeder, consumer))).is_err() {
+        let (prepared, consumer) = pcm::BufferedSource::prepare(Box::new(source), self.info.rate, self.info.channels, frames);
+        if self.source_tx.send(Some((prepared, consumer))).is_err() {
             anyhow::bail!("WASAPI exclusive thread exited before starting");
         }
         match self.start_rx.recv() {
-            Ok(Ok(rendered)) => Ok(Stream {
+            Ok(Ok((rendered, flusher))) => Ok(Stream {
                 info: self.info,
                 stop: self.stop,
                 stop_event: self.stop_event,
@@ -201,8 +200,8 @@ pub fn prepare(
     on_lost: impl Fn() + Send + 'static,
 ) -> anyhow::Result<Pending> {
     let (ready_tx, ready_rx) = bounded::<anyhow::Result<(Negotiated, Arc<HandleGuard>)>>(1);
-    let (source_tx, source_rx) = bounded::<Option<(pcm::BufferedSource, pcm::RingConsumer)>>(1);
-    let (start_tx, start_rx) = bounded::<anyhow::Result<Arc<AtomicUsize>>>(1);
+    let (source_tx, source_rx) = bounded::<Option<(pcm::PreparedFeeder, pcm::RingConsumer)>>(1);
+    let (start_tx, start_rx) = bounded::<anyhow::Result<(Arc<AtomicUsize>, Option<pcm::FlushHandle>)>>(1);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
     let preferred = preferred.map(str::to_owned);
@@ -233,19 +232,19 @@ pub fn prepare(
             if ready_tx.send(Ok((negotiated.clone(), stop_guard.clone()))).is_err() {
                 return;
             }
-            let Some((feeder, mut ring)) = source_rx.recv().ok().flatten() else {
+            let Some((prepared, mut ring)) = source_rx.recv().ok().flatten() else {
                 return;
             };
 
             let buffer_frames = match unsafe { client.GetBufferSize() } {
                 Ok(f) if f > 0 => f,
                 Ok(_) => {
-                    drop(feeder);
+                    drop(prepared);
                     let _ = start_tx.send(Err(anyhow::anyhow!("WASAPI reported 0 buffer frames")));
                     return;
                 }
                 Err(e) => {
-                    drop(feeder);
+                    drop(prepared);
                     let _ = start_tx.send(Err(anyhow::anyhow!("WASAPI GetBufferSize failed: {e}")));
                     return;
                 }
@@ -258,13 +257,24 @@ pub fn prepare(
                     let _ = render.ReleaseBuffer(buffer_frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
                 }
                 if let Err(e) = client.Start() {
-                    drop(feeder);
+                    drop(prepared);
                     let _ = start_tx.send(Err(anyhow::anyhow!("WASAPI exclusive Start failed: {e}")));
                     return;
                 }
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
             }
-            if start_tx.send(Ok(rendered.clone())).is_err() {
+            let feeder = match prepared.start() {
+                Ok(f) => f,
+                Err(e) => {
+                    unsafe {
+                        let _ = client.Stop();
+                    }
+                    let _ = start_tx.send(Err(e));
+                    return;
+                }
+            };
+            let flusher = feeder.flush_handle();
+            if start_tx.send(Ok((rendered.clone(), flusher))).is_err() {
                 unsafe {
                     let _ = client.Stop();
                 }

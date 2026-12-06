@@ -900,6 +900,10 @@ impl App {
         self.audio.set_output_mode(self.output_mode, self.asio_device.clone());
     }
 
+    pub(super) fn apply_output(&mut self) {
+        self.audio.set_output(self.destination.clone(), self.output_mode, self.asio_device.clone());
+    }
+
     pub(super) fn set_bit_perfect(&mut self) {
         self.audio.set_bit_perfect(self.bit_perfect);
     }

@@ -154,8 +154,9 @@ pub enum AudioCmd {
     /// Play there: a sound card whenever it's connected (Windows' default otherwise), or
     /// network speakers whenever they're found.
     SetDestination(Destination),
-    /// Switch local output mode (Shared, WASAPI Exclusive, ASIO) and optional ASIO driver.
-    SetOutputMode { mode: OutputMode, asio_device: Option<String> },
+    /// Switch local output mode (Shared, WASAPI Exclusive, ASIO), with optional ASIO driver
+    /// and atomic destination change (used when leaving a network speaker straight into ASIO/Exclusive).
+    SetOutputMode { mode: OutputMode, asio_device: Option<String>, destination: Option<Destination> },
     /// Bypass EQ, normalization, limiter, crossfade, and speed while in Exclusive/ASIO mode.
     SetBitPerfect(bool),
     /// Lock digital volume at 100% unity gain while in Exclusive/ASIO mode.
@@ -1031,7 +1032,11 @@ impl AudioHandle {
     }
 
     pub fn set_output_mode(&self, mode: OutputMode, asio_device: Option<String>) {
-        self.send(AudioCmd::SetOutputMode { mode, asio_device });
+        self.send(AudioCmd::SetOutputMode { mode, asio_device, destination: None });
+    }
+
+    pub fn set_output(&self, destination: Destination, mode: OutputMode, asio_device: Option<String>) {
+        self.send(AudioCmd::SetOutputMode { mode, asio_device, destination: Some(destination) });
     }
 
     pub fn set_bit_perfect(&self, on: bool) {
@@ -3013,8 +3018,17 @@ fn run(
                 if (current != 0 && !player.empty()) || fading.iter().any(|f| !f.player.empty()) {
                     output.flush();
                 }
-                natural_drain_until = None;
-                idle_release = None;
+                let draining_natural_tail = !matches!(cmd, AudioCmd::Handoff)
+                    && current == 0
+                    && fading.is_empty()
+                    && output.remote.is_none()
+                    && output.mode.is_exclusive()
+                    && output.has_exclusive_stream()
+                    && natural_drain_until.is_some_and(|at| at > Instant::now());
+                if !draining_natural_tail {
+                    natural_drain_until = None;
+                    idle_release = None;
+                }
                 rewind = None;
                 resume_after_seek = false;
                 held_position = None;
@@ -3050,7 +3064,7 @@ fn run(
                     }
                     clear(&mut player, &output);
                     fading.clear();
-                    if output.remote.is_none() && output.mode.is_exclusive() {
+                    if output.remote.is_none() && output.mode.is_exclusive() && !draining_natural_tail {
                         // Release exclusive DAC/ASIO lock on explicit Stop so other apps regain audio.
                         output.close_local();
                         output.device = None;
@@ -3237,14 +3251,14 @@ fn run(
                 if output.connecting.as_ref().is_some_and(|(k, _)| *k != output.destination.key()) {
                     output.connecting = None;
                 }
-                idle_release = None;
-                natural_drain_until = None;
                 // A device let go while idle opens again with the next song.
                 if !output.is_open() || output.default_changed() {
+                    idle_release = None;
+                    natural_drain_until = None;
                     if current == 0 && fading.is_empty() && output.mode.is_exclusive() && output.remote_target().is_none() {
-                        output.close_local();
+                        output.close();
                         output.device = None;
-                        output.retire_reporter();
+                        status.remote_gone();
                         output.sync_mode_flags(&status);
                     } else {
                         output.open(tx.clone(), &status);
@@ -3256,9 +3270,31 @@ fn run(
                 }
                 wake();
             }
-            Ok(AudioCmd::SetOutputMode { mode, asio_device }) => {
+            Ok(AudioCmd::SetOutputMode { mode, asio_device, destination }) => {
                 let mode = if cfg!(windows) { mode } else { OutputMode::Shared };
                 log::info!("audio: output mode -> {:?} (asio: {:?})", mode, asio_device);
+                let prev_pulled = output.pulled();
+                let prev_latency = status.latency();
+                if let Some(to) = destination {
+                    log::info!("audio: playing on {to:?}");
+                    if to.is_remote() {
+                        destination::discover();
+                    }
+                    if to != output.destination {
+                        *status.remote.lock().unwrap() = RemoteState::Idle;
+                        output.fallback_reason = None;
+                    }
+                    output.destination = to;
+                    output.remote_retry = true;
+                    if output.connecting.as_ref().is_some_and(|(k, _)| *k != output.destination.key()) {
+                        output.connecting = None;
+                    }
+                    if output.remote_target().is_none() && output.remote.take().is_some() {
+                        output.retire_reporter();
+                        status.remote_gone();
+                        held = false;
+                    }
+                }
                 output.mode = mode;
                 output.asio_device = asio_device;
                 output.fallback_reason = None;
@@ -3270,9 +3306,9 @@ fn run(
                     continue 'commands;
                 }
                 if current == 0 && fading.is_empty() {
-                    output.close_local();
+                    output.close();
                     output.device = None;
-                    output.retire_reporter();
+                    status.remote_gone();
                     output.sync_mode_flags(&status);
                     wake();
                     continue 'commands;
@@ -3287,8 +3323,8 @@ fn run(
                     if can_reseek && let Some(s) = shared.clone() {
                         seek_seq += 1;
                         let raw_pos = song_pos(&song_ms);
-                        let pos = if !player.is_paused() && !output.seeking && output.has_local_stream() {
-                            raw_pos.saturating_sub(status.latency())
+                        let pos = if !player.is_paused() && !output.seeking && prev_pulled {
+                            raw_pos.saturating_sub(prev_latency)
                         } else {
                             held_position.or(rewind).unwrap_or(raw_pos)
                         };
@@ -4466,17 +4502,27 @@ mod tests {
             || {},
         );
         if cfg!(windows) {
+            let wait_until = |timeout_ms: u64, cond: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                while Instant::now() < deadline {
+                    if cond() {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                cond()
+            };
             assert!(handle.status.volume_locked());
             assert_eq!(handle.volume(), 1.0);
             assert!(handle.active_output().bit_perfect);
             handle.set_volume(0.1);
-            // Queued direct AudioCmd::Volume commands must also respect volume lock.
+            // Queued direct AudioCmd::Volume commands must also respect volume lock before unlock arrives.
             handle.send(AudioCmd::Volume { value: 0.1, speaker: None, logarithmic: false });
-            std::thread::sleep(Duration::from_millis(50));
-            assert_eq!(handle.volume(), 1.0);
-            // Unlocking restores the user's saved volume cleanly and switches ActiveOutput out of bit-perfect.
-            handle.set_lock_volume(false);
-            std::thread::sleep(Duration::from_millis(50));
+            handle.send(AudioCmd::SetLockVolume(false));
+            assert!(
+                wait_until(1000, &|| !handle.status.volume_locked() && !handle.active_output().bit_perfect),
+                "timed out waiting for SetLockVolume(false) to clear lock state"
+            );
             assert!(!handle.status.volume_locked());
             assert!((handle.own_volume() - 0.35).abs() < 1e-5);
             assert!(handle.status.bit_perfect());

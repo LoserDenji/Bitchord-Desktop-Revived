@@ -7,7 +7,7 @@
 use std::cell::{RefCell, UnsafeCell};
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -82,13 +82,18 @@ enum ControlMsg {
     Stop,
 }
 
+const PANEL_IDLE: u8 = 0;
+const PANEL_OPEN: u8 = 1;
+const PANEL_STOPPING: u8 = 2;
+
 /// Active ASIO playback stream. Dropping it stops the ASIO driver and closes its STA owner thread.
 pub struct Stream {
     pub info: Negotiated,
+    slot: usize,
     ctrl_tx: Sender<ControlMsg>,
     flusher: Option<pcm::FlushHandle>,
     feeder_slot: Arc<Mutex<Option<pcm::BufferedSource>>>,
-    panel_open: Arc<AtomicBool>,
+    panel_state: Arc<AtomicU8>,
     stop_flag: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
@@ -109,22 +114,26 @@ impl Drop for Stream {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
         let _ = self.ctrl_tx.send(ControlMsg::Stop);
-        // If a modal vendor ASIO dialog is open, do not freeze the caller waiting for it
-        // to close: silence callbacks and detach the feeder so Mixer returns immediately.
-        if self.panel_open.load(Ordering::Acquire) {
-            let wait = Instant::now();
-            while self.panel_open.load(Ordering::Acquire) && wait.elapsed() < Duration::from_millis(120) {
-                std::thread::sleep(Duration::from_millis(5));
+        // Atomically race Stop against OpenPanel admission so Stop never joins on a modal dialog.
+        let wait = Instant::now();
+        loop {
+            match self.panel_state.compare_exchange(PANEL_IDLE, PANEL_STOPPING, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) | Err(PANEL_STOPPING) => {
+                    if let Some(join) = self.join.take() {
+                        let _ = join.join();
+                    }
+                    return;
+                }
+                Err(_) => {
+                    if wait.elapsed() >= Duration::from_millis(120) {
+                        deactivate_slot(self.slot);
+                        drop(self.feeder_slot.lock().unwrap().take());
+                        self.join.take();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
-            if self.panel_open.load(Ordering::Acquire) {
-                deactivate_active_ctx();
-                drop(self.feeder_slot.lock().unwrap().take());
-                self.join.take();
-                return;
-            }
-        }
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
         }
     }
 }
@@ -132,34 +141,35 @@ impl Drop for Stream {
 /// Two-phase open matching `wasapi::Pending`.
 pub struct Pending {
     pub info: Negotiated,
-    source_tx: Sender<Option<(pcm::BufferedSource, pcm::RingConsumer)>>,
-    start_rx: crossbeam_channel::Receiver<anyhow::Result<()>>,
+    slot: usize,
+    source_tx: Sender<Option<(pcm::PreparedFeeder, pcm::RingConsumer)>>,
+    start_rx: crossbeam_channel::Receiver<anyhow::Result<Option<pcm::FlushHandle>>>,
     ctrl_tx: Sender<ControlMsg>,
     feeder_slot: Arc<Mutex<Option<pcm::BufferedSource>>>,
-    panel_open: Arc<AtomicBool>,
+    panel_state: Arc<AtomicU8>,
     stop_flag: Arc<AtomicBool>,
     join: JoinHandle<()>,
 }
 
 impl Pending {
     pub fn start(self, source: impl Iterator<Item = f32> + Send + 'static) -> anyhow::Result<Stream> {
-        let (feeder, consumer) = pcm::BufferedSource::start(
+        let (prepared, consumer) = pcm::BufferedSource::prepare(
             Box::new(source),
             self.info.rate,
             self.info.channels,
             self.info.buffer_frames,
-        )?;
-        let flusher = feeder.flush_handle();
-        if self.source_tx.send(Some((feeder, consumer))).is_err() {
+        );
+        if self.source_tx.send(Some((prepared, consumer))).is_err() {
             anyhow::bail!("ASIO driver thread exited before starting");
         }
         match self.start_rx.recv() {
-            Ok(Ok(())) => Ok(Stream {
+            Ok(Ok(flusher)) => Ok(Stream {
                 info: self.info,
+                slot: self.slot,
                 ctrl_tx: self.ctrl_tx,
                 flusher,
                 feeder_slot: self.feeder_slot,
-                panel_open: self.panel_open,
+                panel_state: self.panel_state,
                 stop_flag: self.stop_flag,
                 join: Some(self.join),
             }),
@@ -590,45 +600,85 @@ struct CallbackCtx {
     on_lost: Arc<dyn Fn() + Send + Sync>,
 }
 
-static ACTIVE_CTX: AtomicPtr<CallbackCtx> = AtomicPtr::new(ptr::null_mut());
-static ACTIVE_REFS: AtomicUsize = AtomicUsize::new(0);
+const MAX_SLOTS: usize = 8;
+
+static SLOT_CTXS: [AtomicPtr<CallbackCtx>; MAX_SLOTS] = [const { AtomicPtr::new(ptr::null_mut()) }; MAX_SLOTS];
+static SLOT_REFS: [AtomicUsize; MAX_SLOTS] = [const { AtomicUsize::new(0) }; MAX_SLOTS];
+static SLOT_IN_USE: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
 
 thread_local! {
     // Fallback only if a non-conformant ASIO driver invokes `bufferSwitch` re-entrantly.
     static ASIO_REENTRANT_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
+struct SlotGuard(Option<usize>);
+
+impl SlotGuard {
+    fn index(&self) -> usize {
+        self.0.expect("active ASIO slot")
+    }
+
+    fn disarm(&mut self) -> usize {
+        self.0.take().expect("active ASIO slot")
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0.take() {
+            SLOT_CTXS[slot].store(ptr::null_mut(), Ordering::SeqCst);
+            SLOT_IN_USE[slot].store(false, Ordering::Release);
+        }
+    }
+}
+
+fn acquire_slot() -> anyhow::Result<SlotGuard> {
+    let deadline = Instant::now() + Duration::from_millis(300);
+    loop {
+        for (i, busy) in SLOT_IN_USE.iter().enumerate() {
+            if busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                return Ok(SlotGuard(Some(i)));
+            }
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!("ASIO driver callback slots exhausted");
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 struct CtxRef {
+    slot: usize,
     ptr: *const CallbackCtx,
 }
 
 impl Drop for CtxRef {
     fn drop(&mut self) {
-        ACTIVE_REFS.fetch_sub(1, Ordering::SeqCst);
+        SLOT_REFS[self.slot].fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-/// Acquires a ref-counted handle to the active callback context BEFORE dereferencing it.
-fn acquire_ctx() -> Option<CtxRef> {
-    ACTIVE_REFS.fetch_add(1, Ordering::SeqCst);
-    let ptr = ACTIVE_CTX.load(Ordering::SeqCst);
+/// Acquires a ref-counted handle to a driver instance's own callback context BEFORE dereferencing it.
+fn acquire_ctx(slot: usize) -> Option<CtxRef> {
+    SLOT_REFS[slot].fetch_add(1, Ordering::SeqCst);
+    let ptr = SLOT_CTXS[slot].load(Ordering::SeqCst);
     if ptr.is_null() {
-        ACTIVE_REFS.fetch_sub(1, Ordering::SeqCst);
+        SLOT_REFS[slot].fetch_sub(1, Ordering::SeqCst);
         return None;
     }
-    Some(CtxRef { ptr })
+    Some(CtxRef { slot, ptr })
 }
 
-fn deactivate_active_ctx() {
-    ACTIVE_REFS.fetch_add(1, Ordering::SeqCst);
-    let ptr = ACTIVE_CTX.swap(ptr::null_mut(), Ordering::SeqCst);
+fn deactivate_slot(slot: usize) {
+    SLOT_REFS[slot].fetch_add(1, Ordering::SeqCst);
+    let ptr = SLOT_CTXS[slot].swap(ptr::null_mut(), Ordering::SeqCst);
     if !ptr.is_null() {
         unsafe {
             (*ptr).active.store(false, Ordering::Release);
             (*ptr).iasio_raw.store(0, Ordering::Release);
         }
     }
-    ACTIVE_REFS.fetch_sub(1, Ordering::SeqCst);
+    SLOT_REFS[slot].fetch_sub(1, Ordering::SeqCst);
 }
 
 fn notify_lost(ctx: &CallbackCtx) {
@@ -637,8 +687,8 @@ fn notify_lost(ctx: &CallbackCtx) {
     }
 }
 
-unsafe extern "C" fn cb_buffer_switch(double_buffer_index: i32, _direct_process: i32) {
-    let Some(ctx_ref) = acquire_ctx() else {
+unsafe extern "C" fn cb_buffer_switch<const SLOT: usize>(double_buffer_index: i32, _direct_process: i32) {
+    let Some(ctx_ref) = acquire_ctx(SLOT) else {
         return;
     };
     let ctx = unsafe { &*ctx_ref.ptr };
@@ -707,8 +757,8 @@ unsafe extern "C" fn cb_buffer_switch(double_buffer_index: i32, _direct_process:
     }
 }
 
-unsafe extern "C" fn cb_sample_rate_changed(s_rate: f64) {
-    let Some(ctx_ref) = acquire_ctx() else {
+unsafe extern "C" fn cb_sample_rate_changed<const SLOT: usize>(s_rate: f64) {
+    let Some(ctx_ref) = acquire_ctx(SLOT) else {
         return;
     };
     let ctx = unsafe { &*ctx_ref.ptr };
@@ -718,7 +768,7 @@ unsafe extern "C" fn cb_sample_rate_changed(s_rate: f64) {
     notify_lost(ctx);
 }
 
-unsafe extern "C" fn cb_asio_message(selector: i32, value: i32, _message: *mut c_void, _opt: *mut f64) -> i32 {
+unsafe extern "C" fn cb_asio_message<const SLOT: usize>(selector: i32, value: i32, _message: *mut c_void, _opt: *mut f64) -> i32 {
     match selector {
         K_SELECTOR_SUPPORTED => i32::from(matches!(
             value,
@@ -732,7 +782,7 @@ unsafe extern "C" fn cb_asio_message(selector: i32, value: i32, _message: *mut c
         K_ENGINE_VERSION => 2,
         K_SUPPORTS_TIME_INFO => 1,
         K_RESET_REQUEST | K_BUFFER_SIZE_CHANGE => {
-            if let Some(ctx_ref) = acquire_ctx() {
+            if let Some(ctx_ref) = acquire_ctx(SLOT) {
                 notify_lost(unsafe { &*ctx_ref.ptr });
             }
             1
@@ -742,13 +792,37 @@ unsafe extern "C" fn cb_asio_message(selector: i32, value: i32, _message: *mut c
     }
 }
 
-unsafe extern "C" fn cb_buffer_switch_time_info(
+unsafe extern "C" fn cb_buffer_switch_time_info<const SLOT: usize>(
     params: *mut AsioTime,
     double_buffer_index: i32,
     direct_process: i32,
 ) -> *mut AsioTime {
-    unsafe { cb_buffer_switch(double_buffer_index, direct_process) };
+    unsafe { cb_buffer_switch::<SLOT>(double_buffer_index, direct_process) };
     params
+}
+
+fn make_callbacks(slot: usize) -> AsioCallbacks {
+    macro_rules! slot_cb {
+        ($n:expr) => {
+            AsioCallbacks {
+                buffer_switch: cb_buffer_switch::<$n>,
+                sample_rate_did_change: cb_sample_rate_changed::<$n>,
+                asio_message: cb_asio_message::<$n>,
+                buffer_switch_time_info: cb_buffer_switch_time_info::<$n>,
+            }
+        };
+    }
+    match slot {
+        0 => slot_cb!(0),
+        1 => slot_cb!(1),
+        2 => slot_cb!(2),
+        3 => slot_cb!(3),
+        4 => slot_cb!(4),
+        5 => slot_cb!(5),
+        6 => slot_cb!(6),
+        7 => slot_cb!(7),
+        _ => unreachable!("ASIO slot out of range"),
+    }
 }
 
 /// Opens the picked ASIO driver (or first available) in two phases, matching `want_rate`.
@@ -759,14 +833,14 @@ pub fn prepare(
     on_lost: impl Fn() + Send + Sync + 'static,
 ) -> anyhow::Result<Pending> {
     let driver = find_driver(preferred)?;
-    let (ready_tx, ready_rx) = bounded::<anyhow::Result<Negotiated>>(1);
-    let (source_tx, source_rx) = bounded::<Option<(pcm::BufferedSource, pcm::RingConsumer)>>(1);
-    let (start_tx, start_rx) = bounded::<anyhow::Result<()>>(1);
+    let (ready_tx, ready_rx) = bounded::<anyhow::Result<(Negotiated, usize)>>(1);
+    let (source_tx, source_rx) = bounded::<Option<(pcm::PreparedFeeder, pcm::RingConsumer)>>(1);
+    let (start_tx, start_rx) = bounded::<anyhow::Result<Option<pcm::FlushHandle>>>(1);
     let (ctrl_tx, ctrl_rx) = unbounded::<ControlMsg>();
     let feeder_slot = Arc::new(Mutex::new(None));
     let feeder_w = feeder_slot.clone();
-    let panel_open = Arc::new(AtomicBool::new(false));
-    let panel_w = panel_open.clone();
+    let panel_state = Arc::new(AtomicU8::new(PANEL_IDLE));
+    let panel_w = panel_state.clone();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_w = stop_flag.clone();
     let on_lost: Arc<dyn Fn() + Send + Sync> = Arc::new(on_lost);
@@ -775,7 +849,15 @@ pub fn prepare(
         .name("asio-audio".into())
         .spawn(move || {
             let _com = ComStaGuard::init();
-            let setup = setup_driver(&driver, want_rate, want_channels);
+            let mut slot_guard = match acquire_slot() {
+                Ok(g) => g,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+            let slot = slot_guard.index();
+            let setup = setup_driver(&driver, slot, want_rate, want_channels);
             let (asio, infos, callbacks, negotiated, formats) = match setup {
                 Ok(v) => v,
                 Err(e) => {
@@ -784,35 +866,22 @@ pub fn prepare(
                 }
             };
 
-            if ready_tx.send(Ok(negotiated.clone())).is_err() {
+            if ready_tx.send(Ok((negotiated.clone(), slot))).is_err() {
                 let _ = asio.dispose_buffers();
+                drop(asio);
                 return;
             }
-            let Some((feeder, consumer)) = source_rx.recv().ok().flatten() else {
+            let Some((prepared, consumer)) = source_rx.recv().ok().flatten() else {
                 let _ = asio.dispose_buffers();
+                drop(asio);
                 return;
             };
-            *feeder_w.lock().unwrap() = Some(feeder);
 
             let buffer_ptrs: Vec<[*mut u8; 2]> = infos
                 .iter()
                 .map(|i| [i.buffers[0].cast::<u8>(), i.buffers[1].cast::<u8>()])
                 .collect();
             let buffer_size = negotiated.buffer_frames;
-
-            // Wait briefly if a previous ASIO teardown hasn't cleared ACTIVE_CTX/REFS yet.
-            let ctx_wait = Instant::now();
-            while (!ACTIVE_CTX.load(Ordering::SeqCst).is_null() || ACTIVE_REFS.load(Ordering::SeqCst) > 0)
-                && ctx_wait.elapsed() < Duration::from_millis(300)
-            {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            if !ACTIVE_CTX.load(Ordering::SeqCst).is_null() || ACTIVE_REFS.load(Ordering::SeqCst) > 0 {
-                drop(feeder_w.lock().unwrap().take());
-                let _ = asio.dispose_buffers();
-                let _ = start_tx.send(Err(anyhow::anyhow!("previous ASIO callback did not finish in time")));
-                return;
-            }
 
             let scratch_vec = vec![0.0f32; buffer_size * negotiated.channels as usize];
             let ctx = Box::new(CallbackCtx {
@@ -831,22 +900,37 @@ pub fn prepare(
                 on_lost: on_lost.clone(),
             });
             let ctx_ptr = Box::into_raw(ctx);
-            ACTIVE_CTX.store(ctx_ptr, Ordering::SeqCst);
+            SLOT_CTXS[slot].store(ctx_ptr, Ordering::SeqCst);
 
             let start_err = asio.start();
             if !is_asio_ok(start_err) {
                 let msg = format!("ASIO start failed ({start_err}): {}", asio.error_message());
                 log::warn!("audio: {msg}");
+                let owned_slot = slot_guard.disarm();
                 unsafe {
-                    teardown_asio(&asio, ctx_ptr, infos, callbacks);
+                    teardown_asio(owned_slot, asio, ctx_ptr, infos, callbacks);
                 }
-                drop(feeder_w.lock().unwrap().take());
+                drop(prepared);
                 let _ = start_tx.send(Err(anyhow::anyhow!(msg)));
                 return;
             }
-            if start_tx.send(Ok(())).is_err() {
+            let feeder = match prepared.start() {
+                Ok(f) => f,
+                Err(e) => {
+                    let owned_slot = slot_guard.disarm();
+                    unsafe {
+                        teardown_asio(owned_slot, asio, ctx_ptr, infos, callbacks);
+                    }
+                    let _ = start_tx.send(Err(e));
+                    return;
+                }
+            };
+            let flusher = feeder.flush_handle();
+            *feeder_w.lock().unwrap() = Some(feeder);
+            if start_tx.send(Ok(flusher)).is_err() {
+                let owned_slot = slot_guard.disarm();
                 unsafe {
-                    teardown_asio(&asio, ctx_ptr, infos, callbacks);
+                    teardown_asio(owned_slot, asio, ctx_ptr, infos, callbacks);
                 }
                 drop(feeder_w.lock().unwrap().take());
                 return;
@@ -866,9 +950,11 @@ pub fn prepare(
                 }
                 match ctrl_rx.recv_timeout(Duration::from_millis(25)) {
                     Ok(ControlMsg::OpenPanel) => {
-                        panel_w.store(true, Ordering::Release);
-                        let _ = asio.control_panel();
-                        panel_w.store(false, Ordering::Release);
+                        if panel_w.compare_exchange(PANEL_IDLE, PANEL_OPEN, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                            let _ = asio.control_panel();
+                            // Preserve PANEL_STOPPING if Stream::drop raced while the dialog was open.
+                            let _ = panel_w.compare_exchange(PANEL_OPEN, PANEL_IDLE, Ordering::AcqRel, Ordering::Acquire);
+                        }
                     }
                     Ok(ControlMsg::Stop) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                         break 'wait;
@@ -877,20 +963,22 @@ pub fn prepare(
                 }
             }
 
+            let owned_slot = slot_guard.disarm();
             unsafe {
-                teardown_asio(&asio, ctx_ptr, infos, callbacks);
+                teardown_asio(owned_slot, asio, ctx_ptr, infos, callbacks);
             }
             drop(feeder_w.lock().unwrap().take());
         })?;
 
     match ready_rx.recv() {
-        Ok(Ok(info)) => Ok(Pending {
+        Ok(Ok((info, slot))) => Ok(Pending {
             info,
+            slot,
             source_tx,
             start_rx,
             ctrl_tx,
             feeder_slot,
-            panel_open,
+            panel_state,
             stop_flag,
             join,
         }),
@@ -906,7 +994,8 @@ pub fn prepare(
 }
 
 unsafe fn teardown_asio(
-    asio: &AsioCom,
+    slot: usize,
+    asio: AsioCom,
     ctx_ptr: *mut CallbackCtx,
     infos: Vec<AsioBufferInfo>,
     callbacks: Box<AsioCallbacks>,
@@ -915,22 +1004,25 @@ unsafe fn teardown_asio(
         (*ctx_ptr).active.store(false, Ordering::Release);
         (*ctx_ptr).iasio_raw.store(0, Ordering::Release);
     }
-    ACTIVE_CTX.store(ptr::null_mut(), Ordering::SeqCst);
+    SLOT_CTXS[slot].store(ptr::null_mut(), Ordering::SeqCst);
     let _ = asio.stop();
     let waited = Instant::now();
-    while ACTIVE_REFS.load(Ordering::SeqCst) > 0 && waited.elapsed() < Duration::from_millis(500) {
+    while SLOT_REFS[slot].load(Ordering::SeqCst) > 0 && waited.elapsed() < Duration::from_millis(500) {
         std::thread::sleep(Duration::from_millis(2));
     }
-    if ACTIVE_REFS.load(Ordering::SeqCst) == 0 {
+    if SLOT_REFS[slot].load(Ordering::SeqCst) == 0 {
         let _ = asio.dispose_buffers();
         unsafe {
             drop(Box::from_raw(ctx_ptr));
         }
         drop(infos);
         drop(callbacks);
+        drop(asio);
+        SLOT_IN_USE[slot].store(false, Ordering::Release);
     } else {
-        // Keep buffers and context allocated if a broken third-party callback never returned.
-        log::warn!("audio: ASIO callback stayed active past teardown deadline; retaining allocations");
+        // Keep the COM driver, buffers, callbacks, and slot locked if a third-party callback never returned.
+        log::warn!("audio: ASIO callback stayed active past teardown deadline; retaining driver and allocations");
+        std::mem::forget(asio);
         std::mem::forget(infos);
         std::mem::forget(callbacks);
     }
@@ -938,6 +1030,7 @@ unsafe fn teardown_asio(
 
 fn setup_driver(
     driver: &DriverInfo,
+    slot: usize,
     want_rate: u32,
     want_channels: u16,
 ) -> anyhow::Result<(AsioCom, Vec<AsioBufferInfo>, Box<AsioCallbacks>, Negotiated, Vec<SampleFormat>)> {
@@ -1001,12 +1094,7 @@ fn setup_driver(
         });
     }
 
-    let mut callbacks = Box::new(AsioCallbacks {
-        buffer_switch: cb_buffer_switch,
-        sample_rate_did_change: cb_sample_rate_changed,
-        asio_message: cb_asio_message,
-        buffer_switch_time_info: cb_buffer_switch_time_info,
-    });
+    let mut callbacks = Box::new(make_callbacks(slot));
 
     let mut size_candidates = vec![primary_sz];
     for alt in [pref_sz, min_sz, max_sz] {
@@ -1130,9 +1218,9 @@ mod tests {
         assert_eq!(map_sample_type(99), None);
 
         unsafe {
-            assert_eq!(cb_asio_message(K_SELECTOR_SUPPORTED, K_BUFFER_SIZE_CHANGE, ptr::null_mut(), ptr::null_mut()), 1);
-            assert_eq!(cb_asio_message(K_ENGINE_VERSION, 0, ptr::null_mut(), ptr::null_mut()), 2);
-            assert_eq!(cb_asio_message(K_SUPPORTS_TIME_INFO, 0, ptr::null_mut(), ptr::null_mut()), 1);
+            assert_eq!(cb_asio_message::<0>(K_SELECTOR_SUPPORTED, K_BUFFER_SIZE_CHANGE, ptr::null_mut(), ptr::null_mut()), 1);
+            assert_eq!(cb_asio_message::<0>(K_ENGINE_VERSION, 0, ptr::null_mut(), ptr::null_mut()), 2);
+            assert_eq!(cb_asio_message::<0>(K_SUPPORTS_TIME_INFO, 0, ptr::null_mut(), ptr::null_mut()), 1);
         }
     }
 }
