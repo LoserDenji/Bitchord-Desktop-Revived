@@ -38,11 +38,6 @@ const SWIPE_QUIET: f64 = 0.28;
 const SWIPE_COOLDOWN: f64 = 0.45;
 /// A gacha needs this many songs to roll from.
 const GACHA_MIN_POOL: usize = 4;
-/// The gacha field's colours — Mochy's defaults; its cover-tinted grid has no
-/// counterpart on this fork's textures, so the field keeps the coral wash it wears
-/// while a grid loads.
-const FIELD_LIGHT: [f32; 3] = [0.88, 0.45, 0.56];
-const FIELD_DEEP: [f32; 3] = [0.16, 0.08, 0.14];
 /// The gacha pointer's coral (Mochy's `POINTER_CORAL`).
 const CORAL: Color32 = Color32::from_rgb(0xf0, 0x90, 0x8d);
 /// The frosted pill's ink (Mochy's `.hero-pill-btn`).
@@ -341,8 +336,11 @@ struct Slide {
 }
 
 /// The swipe, between frames: how far the trackpad has travelled this gesture, which
-/// way it went, and whether it has already turned a card — momentum tails must not
-/// turn a second one, and a reversal takes a fresh run (Mochy's `handle_swipe`).
+/// way it went, whether it has already turned a card, and how quiet the gesture's
+/// momentum has fallen — one flick turns one card, however long its tail runs, and
+/// the finger driving again re-arms (Mochy's `handle_swipe`, re-armed: a tail's small
+/// deltas were dropped whole before, and a second flick inside the tail stayed dead
+/// until the tail ran out).
 #[derive(Default)]
 struct Swipe {
     travel: f32,
@@ -350,6 +348,9 @@ struct Swipe {
     spent: bool,
     last: f64,
     fired: f64,
+    /// The quietest delta the momentum has fallen to since the flick: the tail only
+    /// decays, so a delta regrowing well past this floor is the finger again.
+    floor: f32,
 }
 
 impl Swipe {
@@ -358,6 +359,7 @@ impl Swipe {
     fn feed(&mut self, over: bool, dx: f32, dy: f32, now: f64) -> Option<isize> {
         let horiz = dx.abs() > 0.1 && dx.abs() >= dy.abs();
         if !over || !horiz {
+            // a pause re-arms: the quiet between flicks starts a new gesture
             if now - self.last > SWIPE_QUIET {
                 self.travel = 0.0;
                 self.spent = false;
@@ -365,13 +367,17 @@ impl Swipe {
             return None;
         }
         if self.spent {
-            let reversed = dx.signum() != self.dir && dx.abs() >= 14.0 && now - self.fired >= SWIPE_COOLDOWN;
-            if reversed {
+            // momentum only decays: a delta regrowing well past the tail's quietest
+            // frame is the finger driving again, and so is a reversal once the
+            // cooldown has kept a tail's jitter from reading as one — either re-arms
+            let push = dx.abs() > self.floor * 2.0 + 6.0;
+            let reversed = dx.signum() != self.dir && dx.abs() >= 6.0 && now - self.fired >= SWIPE_COOLDOWN;
+            if push || reversed {
+                self.travel = 0.0;
                 self.spent = false;
-                self.travel = 0.0;
             } else {
+                self.floor = self.floor.min(dx.abs());
                 self.last = now;
-                self.travel = 0.0;
                 return None;
             }
         }
@@ -379,7 +385,9 @@ impl Swipe {
             self.travel = 0.0;
         }
         self.last = now;
-        if now - self.fired < SWIPE_COOLDOWN || dx.abs() < 1.5 {
+        // the latch holds one flick to one card, however long its momentum runs; the
+        // cooldown keeps a push just after one from turning two
+        if self.spent || now - self.fired < SWIPE_COOLDOWN {
             return None;
         }
         self.travel += dx;
@@ -388,6 +396,7 @@ impl Swipe {
             self.dir = step as f32;
             self.spent = true;
             self.travel = 0.0;
+            self.floor = dx.abs();
             self.fired = now;
             return Some(step);
         }
@@ -817,40 +826,49 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, now: f64) {
     let fy = ((bleed.bottom() - screen.top()) / screen.height().max(1.0)).clamp(0.0, 1.0);
     let foot = super::shell::page_line_color(app, fy);
     let outer = ui.clip_rect();
-    ui.set_clip_rect(Rect::from_min_max(pos2(bleed.left(), screen.top()), pos2(bleed.right(), clip.bottom())));
-    paint_stage(ui, &app.hero.gacha, bleed, &cards, page, slide, zoom, ty, shell, veil, dim, foot, now);
+    // The foot is the pane's own edge: the scroll drifts the art a fifth of its
+    // height down, and an open clip lets it show past the melt, out over the page —
+    // the gacha's drum hung its lower slots over Recently played the same way.
+    ui.set_clip_rect(Rect::from_min_max(pos2(bleed.left(), screen.top()), pos2(bleed.right(), band.bottom())));
+    let accent = app.accent_color();
+    paint_stage(ui, &app.hero.gacha, bleed, &cards, page, slide, zoom, ty, shell, veil, dim, foot, accent, now);
     if shell > 0.01 {
         let w = band.width();
         if let Some((from, forward, u)) = slide {
             let dir = if forward { 1.0 } else { -1.0 };
+            // the rows melt like the art does: the outgoing ones fade at their place,
+            // the incoming ones arrive as the wipe's feather passes their column — a
+            // slide flies the words, the rows have no width to fly
+            let feather = bleed.width() * FEATHER;
+            let sweep = bleed.width() + feather;
+            let line = if forward { bleed.right() - sweep * u } else { bleed.left() + sweep * u };
+            let melt_at = |rs: &[(Rect, GridRow)]| {
+                let at = rs.first().map(|(r, _)| r.center().x).unwrap_or(0.0);
+                shell * ((at - line) / (if forward { feather } else { -feather })).clamp(0.0, 1.0)
+            };
             if let Some(out_words) = &out_words {
                 let out_kind = cards.get(from);
                 let out_rows = rows_for(app, out_kind, band);
-                paint_overlay(ui, out_kind, out_words, band, bleed, (&out_rows.0, &out_rows.1), vec2(-dir * w * u, ty), shell, None);
+                paint_overlay(ui, out_kind, out_words, band, (&out_rows.0, &out_rows.1), vec2(-dir * w * u, ty), shell, None, vec2(-dir * 28.0 * u, ty), shell * (1.0 - smoothstep(0.0, 0.4, u)));
             }
             let in_rows = rows_for(app, kind.as_ref(), band);
-            paint_overlay(ui, kind.as_ref(), &words, band, bleed, (&in_rows.0, &in_rows.1), vec2(dir * w * (1.0 - u), ty), shell, pill_resp.as_ref());
+            let melt = melt_at(&in_rows.1);
+            paint_overlay(ui, kind.as_ref(), &words, band, (&in_rows.0, &in_rows.1), vec2(dir * w * (1.0 - u), ty), shell, pill_resp.as_ref(), vec2(0.0, ty), melt);
         } else {
-            paint_overlay(ui, kind.as_ref(), &words, band, bleed, (&rows_label, &rows), vec2(0.0, ty), shell, pill_resp.as_ref());
+            paint_overlay(ui, kind.as_ref(), &words, band, (&rows_label, &rows), vec2(0.0, ty), shell, pill_resp.as_ref(), vec2(0.0, ty), shell);
         }
-    }
-    ui.set_clip_rect(outer);
-
-    // --- the dots (Mochy's: the lit one stretched, so the deck reads at a glance)
-    for (_, rect, active, resp) in &dots {
-        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-        let a = (if *active { 0.94 } else { 0.36 + 0.3 * h } * shell).clamp(0.0, 1.0);
-        ui.painter().rect_filled(*rect, rect.height() / 2.0, theme::with_alpha(Color32::WHITE, a));
     }
 
     // The title strip washes in at the window's top edge, pinned there while the art
     // is still under it: the account's circle and the window buttons sit over it and
-    // keep their contrast whatever the wash carries. The strip above the art acts as
-    // the title bar: dragging it moves the window (the old hero's own chrome).
+    // keep their contrast whatever the wash carries. Inside the pane's clip: the
+    // scroll's own clip starts under the title bar, and a wash clipped to it ended a
+    // margin short of the top, leaving the art bare above the line.
     if band.bottom() > screen.top() + super::titlebar::HEIGHT {
         let wash_top = Rect::from_min_max(pos2(bleed.left(), screen.top()), pos2(bleed.right(), screen.top() + super::titlebar::HEIGHT));
         super::shell::vgradient(ui.painter(), wash_top, theme::with_alpha(theme::bg(), 0.92), theme::with_alpha(theme::bg(), 0.0));
     }
+    ui.set_clip_rect(outer);
     if band.bottom() > screen.top() + super::titlebar::HEIGHT {
         let row = Rect::from_min_size(pos2(bleed.left(), screen.top()), vec2(bleed.width(), 44.0));
         // Until where the account's circle shows: the refresh button beside it and the
@@ -858,6 +876,21 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, now: f64) {
         let right = bleed.right() - super::titlebar::right_gap(ui.ctx(), row, 20.0) - 104.0;
         if right > bleed.left() {
             super::titlebar::drag_area(ui, Rect::from_min_max(pos2(bleed.left(), screen.top()), pos2(right, screen.top() + super::titlebar::HEIGHT)), "hero");
+        }
+    }
+
+    // --- the dots (Mochy's: the lit one stretched, so the deck reads at a glance)
+    for (_, rect, active, resp) in &dots {
+        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+        let a = (if *active { 0.94 } else { 0.36 + 0.3 * h } * shell).clamp(0.0, 1.0);
+        let color = theme::with_alpha(Color32::WHITE, a);
+        // a resting dot is square, and a square capsule's arcs meet in a point whose
+        // feathered ends double-cover one pixel — a bright seam at the caps; a circle
+        // tessellates clean
+        if rect.width() > rect.height() + 1.0 {
+            ui.painter().rect_filled(*rect, rect.height() / 2.0, color);
+        } else {
+            ui.painter().circle_filled(rect.center(), rect.height() / 2.0, color);
         }
     }
 
@@ -891,6 +924,7 @@ fn paint_stage(
     veil: f32,
     dim: f32,
     foot: Color32,
+    accent: Color32,
     now: f64,
 ) {
     let outgoing = slide.and_then(|(from, _, _)| cards.get(from));
@@ -899,7 +933,12 @@ fn paint_stage(
     let forward = slide.map(|(_, f, _)| f).unwrap_or(true);
 
     // the quiet underlay while the feed is loading (Mochy's white-06 wash on black)
-    ui.painter().rect_filled(bleed, 0.0, theme::bg());
+    // — cover cards only, and it fades with the art: a foot of flat base colour
+    // hanging past the fade read as the stage never quite leaving, and the gacha's
+    // card wears the app's own background, so there is no stage colour to hold
+    if !matches!(incoming, Some(CardKind::Gacha)) {
+        ui.painter().rect_filled(bleed, 0.0, theme::with_alpha(theme::bg(), shell));
+    }
     if card_thumbs(incoming).is_empty() && !matches!(incoming, Some(CardKind::Gacha)) {
         super::shell::vgradient(ui.painter(), bleed, theme::with_alpha(Color32::WHITE, 0.06 * shell), Color32::TRANSPARENT);
     }
@@ -909,7 +948,7 @@ fn paint_stage(
     if let Some(out) = outgoing {
         let drift = if forward { -1.0 } else { 1.0 } * bleed.width() * 0.16 * u;
         match out {
-            CardKind::Gacha => paint_gacha_stage(ui, gacha, bleed, vec2(drift, ty), zoom * (1.0 + 0.22 * u), None, shell, now),
+            CardKind::Gacha => paint_gacha_stage(ui, accent, gacha, bleed, vec2(drift, ty), zoom * (1.0 + 0.22 * u), None, shell, now),
             _ => paint_cover_stage(ui, bleed, card_thumbs(Some(out)), vec2(drift, ty), zoom * (1.0 + 0.22 * u), None, veil, shell, now),
         }
     }
@@ -925,7 +964,7 @@ fn paint_stage(
             (edge, end)
         });
         match inn {
-            CardKind::Gacha => paint_gacha_stage(ui, gacha, bleed, vec2(drift, ty), zoom * (1.0 + 0.22 * (1.0 - u)), edge, shell, now),
+            CardKind::Gacha => paint_gacha_stage(ui, accent, gacha, bleed, vec2(drift, ty), zoom * (1.0 + 0.22 * (1.0 - u)), edge, shell, now),
             _ => paint_cover_stage(ui, bleed, card_thumbs(Some(inn)), vec2(drift, ty), zoom * (1.0 + 0.22 * (1.0 - u)), edge, veil, shell, now),
         }
     }
@@ -940,13 +979,14 @@ fn paint_stage(
     // the anchored foot fade: the page's own colour over the last stretch, so
     // scrolling never exposes a seam above the rows (Mochy's fade to black, this
     // fork's to its page — the blend the reference is after). A tight second pass
-    // takes the last stretch the rest of the way, and a wash of the same colour
-    // bleeds below the edge, so the stage marries the page under it instead of
-    // ending against it — the artist banner's own two-pass foot.
+    // takes the last stretch the rest of the way; the stage is clipped at its foot,
+    // where the page's own line is that same colour, so the melt reads to the edge
+    // with no wash needed below it. The ramps ride the scroll's fade with everything
+    // else — a foot left holding the page's colour hung at the window's top once the
+    // stage was gone.
     let fade = Rect::from_min_max(pos2(bleed.left(), bleed.bottom() - FOOT_FADE), bleed.right_bottom());
-    super::shell::vgradient(ui.painter(), fade, theme::with_alpha(foot, 0.0), foot);
-    super::shell::vgradient(ui.painter(), Rect::from_min_max(pos2(bleed.left(), bleed.bottom() - 72.0), bleed.right_bottom()), theme::with_alpha(foot, 0.0), foot);
-    super::shell::vgradient(ui.painter(), Rect::from_min_max(bleed.left_bottom(), pos2(bleed.right(), bleed.bottom() + 110.0)), foot, theme::with_alpha(foot, 0.0));
+    super::shell::vgradient(ui.painter(), fade, theme::with_alpha(foot, 0.0), theme::with_alpha(foot, shell));
+    super::shell::vgradient(ui.painter(), Rect::from_min_max(pos2(bleed.left(), bleed.bottom() - 72.0), bleed.right_bottom()), theme::with_alpha(foot, 0.0), theme::with_alpha(foot, shell));
 }
 
 /// The scrim over the stage's art (Mochy's `paint_hero_scrim`): a flat dark, a dark
@@ -1097,19 +1137,19 @@ fn first_frame(ui: &Ui, url: &str) -> f32 {
 // ------------------------------------------------------------------ the gacha stage
 
 /// The gacha's card at the stage (Mochy's `paint_gacha_field` and
-/// `paint_gacha_reel`): the moving colour field, the drum of covers, the frosted band
-/// over the drum's lower half, and the coral pointer beside the focused cover — moved
-/// by the slide and wiped in through `edge` (the drum's pieces wear the ramp at their
-/// own centre; the field's gradients carry it per vertex).
+/// `paint_gacha_reel`): the drum of covers over the app's own background, the frosted
+/// band over the drum's lower half, and the coral pointer beside the focused cover —
+/// moved by the slide and wiped in through `edge` (the drum's pieces wear the ramp at
+/// their own centre; the field's light carries it per vertex).
 #[allow(clippy::too_many_arguments)]
-fn paint_gacha_stage(ui: &Ui, gacha: &Gacha, rect: Rect, drift: Vec2, zoom: f32, edge: Option<(f32, f32)>, shell: f32, now: f64) {
+fn paint_gacha_stage(ui: &Ui, accent: Color32, gacha: &Gacha, rect: Rect, drift: Vec2, zoom: f32, edge: Option<(f32, f32)>, shell: f32, now: f64) {
     let c = rect.center();
     let map = |p: Pos2| c + (p - c) * zoom + drift;
     let wipe = |x: f32| match edge { Some((from, to)) => ((x - from) / (to - from)).clamp(0.0, 1.0), None => 1.0 };
     let t = now as f32;
 
-    // the field
-    paint_field(ui, rect, map, wipe, shell, gacha.speed, gacha.burst, t);
+    // the field's light
+    paint_field(ui, accent, rect, map, wipe, shell, gacha.speed, gacha.burst, t);
 
     // the drum
     let unit = rect.height() / 527.0;
@@ -1146,12 +1186,11 @@ fn paint_gacha_stage(ui: &Ui, gacha: &Gacha, rect: Rect, drift: Vec2, zoom: f32,
     }
 
     // the lower frosted band over the reel, and the top and bottom shading (Mochy's
-    // blur band stands on a live backdrop; this field is already soft, so the frost
-    // is its own colour deepening — the pieces under it keep their rim)
+    // blur band stands on a live backdrop; the field behind is the app's own now, so
+    // the frost is the backdrop deepening — the pieces under it keep their rim)
     let band_h = rect.height() * 0.48;
     let band = Rect::from_min_size(pos2(rect.left(), rect.bottom() - band_h), vec2(rect.width(), band_h));
-    let deep = rgba(FIELD_DEEP, 1.0);
-    band_vgradient(ui.painter(), band, theme::with_alpha(deep, 0.0), theme::with_alpha(deep, 0.45 * shell * wipe(band.center().x)));
+    band_vgradient(ui.painter(), band, theme::with_alpha(Color32::BLACK, 0.0), theme::with_alpha(Color32::BLACK, 0.38 * shell * wipe(band.center().x)));
     let top_h = rect.height() * 0.44;
     band_vgradient(ui.painter(), Rect::from_min_size(rect.left_top(), vec2(rect.width(), top_h)), theme::with_alpha(Color32::BLACK, 0.84 * shell * wipe(rect.left_top().x)), theme::with_alpha(Color32::BLACK, 0.0));
     let bot_y = rect.top() + rect.height() * 0.56;
@@ -1204,44 +1243,16 @@ fn paint_cover_op(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, op: f32) {
     }
 }
 
-/// The moving colour field behind the drum (Mochy's `paint_gacha_field`): a swaying
-/// wash, a wandering warm glow under the left title, a breathing focus glow behind
-/// the focused cover that flares and rings when a roll lands.
+/// The light behind the drum (Mochy's `paint_gacha_field`, its coral field left to
+/// the reference: the card wears the app's own background here, and the light follows
+/// the theme's accent) — a breathing glow behind the focused cover that rushes with
+/// the reel and flares and rings when a roll lands.
 #[allow(clippy::too_many_arguments)]
-fn paint_field(ui: &Ui, rect: Rect, map: impl Fn(Pos2) -> Pos2, wipe: impl Fn(f32) -> f32, shell: f32, speed: f32, burst: f32, t: f32) {
-    let lit = FIELD_LIGHT;
-    let deep = FIELD_DEEP;
-    // the stage's own rect, mapped by the move — the gradients are drawn at the moved
-    // place, their geometry riding the slide
+fn paint_field(ui: &Ui, accent: Color32, rect: Rect, map: impl Fn(Pos2) -> Pos2, wipe: impl Fn(f32) -> f32, shell: f32, speed: f32, burst: f32, t: f32) {
+    // the stage's own rect, mapped by the move — the glow's geometry rides the slide
     let tl = map(rect.left_top());
     let br = map(rect.right_bottom());
     let r = Rect::from_min_max(tl, br);
-
-    // the swaying wash: a diagonal gradient, deep at the bottom-left, the lighter
-    // mix reaching in from the top-right (Mochy's two stops)
-    let sway = (t * 0.35).sin() * r.width() * 0.12;
-    let wash_from = pos2(r.left() + r.width() * 0.85 + sway, r.top());
-    let wash_to = pos2(r.left() + r.width() * 0.15 - sway, r.bottom());
-    let start = rgba(mix(lit, deep, 0.55), 1.0);
-    let end = rgba(deep, 1.0);
-    let len2 = (wash_to - wash_from).dot(wash_to - wash_from).max(1e-3);
-    let grad_at = |p: Pos2| -> Color32 {
-        let d = ((wash_to - wash_from).dot(p - wash_from) / len2).clamp(0.0, 1.0);
-        theme::lerp_color(start, end, d)
-    };
-    let mut mesh = egui::Mesh::default();
-    let corners = [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()];
-    for p in corners {
-        mesh.colored_vertex(p, theme::with_alpha(grad_at(p), (shell * wipe(p.x)).clamp(0.0, 1.0)));
-    }
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 3, 2);
-    ui.painter().add(egui::Shape::mesh(mesh));
-
-    // the wandering warm glow under the left title
-    let wx = r.left() + r.width() * (0.18 + 0.08 * (t * 0.23).sin());
-    let wy = r.top() + r.height() * (0.55 + 0.1 * (t * 0.31 + 1.3).sin());
-    glow(ui, pos2(wx, wy), r.width() * 0.68, theme::with_alpha(rgba(lit, 1.0), 0.32 * shell * wipe(wx)));
 
     // the breathing focus glow behind the focused cover, rushing with the reel and
     // flaring as the win lands
@@ -1253,12 +1264,12 @@ fn paint_field(ui: &Ui, rect: Rect, map: impl Fn(Pos2) -> Pos2, wipe: impl Fn(f3
     let rush = (speed / 30.0).min(1.0);
     let flare = if burst > 0.0 { (burst * std::f32::consts::PI).sin() * 0.55 } else { 0.0 };
     let gr = focus * (1.1 + 0.05 * (t * 1.4).sin() + rush * 0.35 + flare);
-    glow(ui, pos2(gx, gy), gr, theme::with_alpha(rgba(lit, 1.0), (0.75 + rush * 0.2).min(1.0) * shell * wipe(gx)));
+    glow(ui, pos2(gx, gy), gr, theme::with_alpha(accent, (0.65 + rush * 0.2).min(1.0) * shell * wipe(gx)));
 
     // the win's ring, outgrowing the focus as the burst fades
     if burst > 0.0 && burst < 1.0 {
         let ring_r = focus * (0.55 + burst * 1.1);
-        let color = theme::with_alpha(rgba(mix(lit, [1.0, 1.0, 1.0], 0.5), 1.0), (1.0 - burst) * 0.85 * shell);
+        let color = theme::with_alpha(theme::lerp_color(accent, Color32::WHITE, 0.5), (1.0 - burst) * 0.85 * shell);
         ui.painter().circle_stroke(pos2(gx, gy), ring_r, egui::Stroke::new(((1.0 - burst) * 8.0 + 1.5).max(1.5), color));
     }
 }
@@ -1384,19 +1395,22 @@ impl Words {
 /// The overlay for one card: the words at the foot (the greeting's title first, its
 /// label under it; the others' label over the title), the frosted pill, and — this
 /// fork's own — the rows of what's around the card on the right, each behind a pane
-/// of glass. Offset by `by` (the slide's flight and the scroll's drift), faded by
-/// `op`, the pill's hover taken from the response read with the clicks.
+/// of glass. The words fly `by` (the slide's flight and the scroll's drift); the
+/// rows carry their own `rows_by`/`rows_op`, so a slide melts them at their place
+/// while the words fly. The pill's hover comes from the response read with the
+/// clicks.
 #[allow(clippy::too_many_arguments)]
 fn paint_overlay(
     ui: &mut Ui,
     kind: Option<&CardKind>,
     words: &Words,
     band: Rect,
-    bleed: Rect,
     rows: (&str, &[(Rect, GridRow)]),
     by: Vec2,
     op: f32,
     pill_resp: Option<&Response>,
+    rows_by: Vec2,
+    rows_op: f32,
 ) {
     let x = band.left() + by.x;
     let label_size = if words.is_greeting { (band.width() * 0.019).clamp(17.0, 23.0) } else { 15.0 };
@@ -1421,7 +1435,7 @@ fn paint_overlay(
     }
 
     // --- the rows (the fork's own): the songs around this card, each on glass
-    paint_rows(ui, kind, rows, bleed, by, op);
+    paint_rows(ui, kind, rows, rows_by, rows_op);
 }
 
 /// The label line: the reason, the seed's round cover (a discovery names what grew
@@ -1494,13 +1508,12 @@ fn rows_for(app: &App, kind: Option<&CardKind>, band: Rect) -> (String, Vec<(Rec
     (label, out)
 }
 
-/// The rows on their panes of glass: each row's own stretch of the stage's art,
-/// blurred behind it (the haze the scroll's veil runs on, uv-cropped to the row's
-/// place over the stage), frosted over, rimmed — the art reads through the pane, and
-/// the pane reads as glass. The clicks were read ahead of the paint (a row plays on
-/// the frame it's pressed); the hover comes off the same response by its id.
-#[allow(clippy::too_many_arguments)]
-fn paint_rows(ui: &mut Ui, kind: Option<&CardKind>, rows: (&str, &[(Rect, GridRow)]), bleed: Rect, by: Vec2, op: f32) {
+/// The rows on their panes of glass: the stage's art behind them, blurred (the haze
+/// the scroll's veil runs on) — one sheet of the whole art behind the column, each
+/// pane cut from it, darkened under the frost so the words hold over any art. The
+/// clicks were read ahead of the paint (a row plays on the frame it's pressed); the
+/// hover comes off the same response by its id.
+fn paint_rows(ui: &mut Ui, kind: Option<&CardKind>, rows: (&str, &[(Rect, GridRow)]), by: Vec2, op: f32) {
     let (label, row_list) = rows;
     let Some((first, _)) = row_list.first() else { return };
     // the rows' heading (the old hero's own), at the rows' own head
@@ -1519,24 +1532,18 @@ fn paint_rows(ui: &mut Ui, kind: Option<&CardKind>, rows: (&str, &[(Rect, GridRo
             .map(|r| theme::anim_bool(ui.ctx(), r.id.with("h"), r.hovered(), 0.15))
             .unwrap_or(0.0);
 
-        // the pane: the stage's art behind this row, blurred (the haze's own stretch
-        // of it, uv-cropped to the row's place over the stage), frosted and rimmed
+        // the pane: the stage's art behind the rows, blurred — one sheet of the whole
+        // art behind the column, not each row's own stretch (per-row crops read as
+        // mismatched smears over a bright sky) — darkened under the frost, so the
+        // words keep their contrast over any art the deck brings up
         if let Some(handle) = haze(ui, card_thumbs(kind)) {
-            let uv = Rect::from_min_max(
-                pos2(
-                    ((rect.left() - bleed.left()) / bleed.width().max(1.0)).clamp(0.0, 1.0),
-                    ((rect.top() - bleed.top()) / bleed.height().max(1.0)).clamp(0.0, 1.0),
-                ),
-                pos2(
-                    ((rect.right() - bleed.left()) / bleed.width().max(1.0)).clamp(0.0, 1.0),
-                    ((rect.bottom() - bleed.top()) / bleed.height().max(1.0)).clamp(0.0, 1.0),
-                ),
-            );
-            ui.painter().image(handle.id(), rect, uv, theme::with_alpha(Color32::WHITE, op));
+            ui.painter().image(handle.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), theme::with_alpha(Color32::WHITE, op));
         }
-        // the frost and the rim: the house glass fill, a white edge, the hover raising it
-        ui.painter().rect_filled(rect, 12.0, theme::with_alpha(theme::glass(0.12 + 0.10 * h), op));
-        ui.painter().rect_stroke(rect, 12.0, egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, 0.18 * op)), egui::StrokeKind::Inside);
+        // the frost and the rim: a dark glass the art glows through, a hairline edge,
+        // the hover raising it
+        ui.painter().rect_filled(rect, 12.0, theme::with_alpha(Color32::BLACK, 0.40 * op));
+        ui.painter().rect_filled(rect, 12.0, theme::with_alpha(theme::glass(0.10 + 0.08 * h), op));
+        ui.painter().rect_stroke(rect, 12.0, egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, 0.14 * op)), egui::StrokeKind::Inside);
 
         // the cover, the title, the sub — the old hero's row, kept
         let img = Rect::from_center_size(pos2(rect.left() + 26.0, rect.center().y), Vec2::splat(40.0));
@@ -1663,16 +1670,6 @@ fn reel_distance(index: usize, reel: f32, count: usize) -> f32 {
     d
 }
 
-/// `[r, g, b]` (0..1) as a straight colour, `a` its opacity.
-fn rgba(c: [f32; 3], a: f32) -> Color32 {
-    Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8).gamma_multiply(a.clamp(0.0, 1.0))
-}
-
-/// The colour mix Mochy's field runs in `[f32; 3]`s.
-fn mix(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] {
-    [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]
-}
-
 // ------------------------------------------------------------------ the tests
 
 #[cfg(test)]
@@ -1757,6 +1754,73 @@ mod tests {
         swipe.feed(true, 0.0, 0.0, 2.7);
         swipe.feed(true, 30.0, 0.0, 2.72);
         assert!(swipe.feed(true, 30.0, 0.0, 2.74).is_some(), "a second gesture must be able to turn");
+    }
+
+    #[test]
+    fn a_trackpad_whose_deltas_come_small_still_turns() {
+        let mut swipe = Swipe::default();
+        let mut turned = 0;
+        // some precision touchpads report a flick as a stream of 1.2 px deltas —
+        // dropped whole before, they must add up into a turn
+        for step in 0..60 {
+            let t = 1.0 + step as f64 * 0.016;
+            if swipe.feed(true, 1.2, 0.0, t).is_some() {
+                turned += 1;
+            }
+        }
+        assert_eq!(turned, 1, "small deltas must accumulate into a turn");
+    }
+
+    #[test]
+    fn a_second_flick_inside_the_momentum_tail_turns_again() {
+        let mut swipe = Swipe::default();
+        let mut turned = 0;
+        // a flick, its tail still running, then the finger driving harder than the
+        // tail has left — the second flick turns, and the tail after it does not
+        for step in 0..50 {
+            let t = 1.0 + step as f64 * 0.016;
+            let dx = 28.0 * (-step as f32 * 0.045).exp();
+            if swipe.feed(true, dx, 0.0, t).is_some() {
+                turned += 1;
+            }
+        }
+        assert_eq!(turned, 1);
+        // the finger pushes past the tail's dying deltas: a fresh gesture, re-armed
+        for step in 50..80 {
+            let t = 1.0 + step as f64 * 0.016;
+            if swipe.feed(true, 34.0, 0.0, t).is_some() {
+                turned += 1;
+            }
+        }
+        assert_eq!(turned, 2, "a fresh push inside the tail must re-arm");
+        // and the tail it leaves behind stays latched
+        let tail_start = 1.0 + 80.0 * 0.016;
+        for step in 0..40 {
+            let t = tail_start + step as f64 * 0.016;
+            let dx = (10.0 * (-step as f32 * 0.09).exp()).max(0.5);
+            assert!(swipe.feed(true, dx, 0.0, t).is_none(), "the tail must not turn again");
+        }
+    }
+
+    #[test]
+    fn a_gentle_reversal_after_a_flick_turns_back() {
+        let mut swipe = Swipe::default();
+        // a flick forward and its tail
+        for step in 0..30 {
+            let t = 1.0 + step as f64 * 0.016;
+            swipe.feed(true, 28.0 * (-step as f32 * 0.045).exp(), 0.0, t);
+        }
+        // the finger comes back the other way, gently, past the cooldown — the run
+        // re-arms and turns back without needing to out-push the last flick
+        let mut turned_back = false;
+        for step in 0..40 {
+            let t = 1.6 + step as f64 * 0.016;
+            if swipe.feed(true, -6.0 - step as f32 * 0.2, 0.0, t).is_some() {
+                turned_back = true;
+                break;
+            }
+        }
+        assert!(turned_back, "a gentle reversal must be able to turn back");
     }
 
     #[test]
