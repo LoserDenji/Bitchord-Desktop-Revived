@@ -603,11 +603,9 @@ pub fn discover_local_ipv4s() -> Vec<String> {
 #[derive(Clone)]
 enum ServerSignal {
     Broadcast(String),
-    DisconnectClient {
-        client_id: String,
-        /// When replacing a token via re-pairing, keep sessions using the replacement token.
-        keep_token: Option<String>,
-    },
+    /// Disconnects only sessions authenticated with one of the exact tokens invalidated by a
+    /// pairing replacement or Unpair transaction, so delayed cleanup never closes a newer token.
+    DisconnectTokens(Vec<String>),
 }
 
 struct MdnsState {
@@ -771,7 +769,12 @@ impl SharedHost {
             paired_at_ms: now_unix_ms(),
         };
 
-        let replaced = cfg.paired_clients.iter().any(|c| c.client_id == client_id);
+        let revoked_tokens: Vec<String> = cfg
+            .paired_clients
+            .iter()
+            .filter(|c| c.client_id == client_id)
+            .map(|c| c.token.clone())
+            .collect();
         let mut next_cfg = cfg.clone();
         next_cfg.paired_clients.retain(|c| c.client_id != client_id);
         next_cfg.paired_clients.push(client);
@@ -788,22 +791,19 @@ impl SharedHost {
         *cfg = next_cfg;
         failures.remove(&ip);
         let resp = ConnectPairResponse {
-            token: token.clone(),
+            token,
             device_id: cfg.device_id.clone(),
             device_name: cfg.device_name.clone(),
             protocol_version: PROTOCOL_VERSION,
         };
         drop(cfg);
         drop(failures);
-        if replaced {
+        if !revoked_tokens.is_empty() {
             self.connected.lock().unwrap().retain(|s| {
-                s.client.client_id != client_id || constant_time_eq(&s.token, &token)
+                !revoked_tokens.iter().any(|t| constant_time_eq(t, &s.token))
             });
             self.bump_revocation();
-            let _ = self.signal_tx.send(ServerSignal::DisconnectClient {
-                client_id,
-                keep_token: Some(token),
-            });
+            let _ = self.signal_tx.send(ServerSignal::DisconnectTokens(revoked_tokens));
         }
         (self.wake)();
         Ok(resp)
@@ -1177,17 +1177,25 @@ impl ConnectHost {
     /// If saving to disk fails, the client remains blocked for the current run and the error
     /// is returned so the UI can alert the user.
     pub fn revoke_client(&self, client_id: &str) -> Result<(), String> {
-        let save_res = {
+        let (revoked_tokens, save_res) = {
             let mut cfg = self.shared.config.lock().unwrap();
+            let revoked: Vec<String> = cfg
+                .paired_clients
+                .iter()
+                .filter(|c| c.client_id == client_id)
+                .map(|c| c.token.clone())
+                .collect();
             cfg.paired_clients.retain(|c| c.client_id != client_id);
-            cfg.save(&self.shared.data_dir)
+            let res = cfg.save(&self.shared.data_dir);
+            (revoked, res)
         };
-        self.shared.connected.lock().unwrap().retain(|s| s.client.client_id != client_id);
-        self.shared.bump_revocation();
-        let _ = self.shared.signal_tx.send(ServerSignal::DisconnectClient {
-            client_id: client_id.to_owned(),
-            keep_token: None,
-        });
+        if !revoked_tokens.is_empty() {
+            self.shared.connected.lock().unwrap().retain(|s| {
+                !revoked_tokens.iter().any(|t| constant_time_eq(t, &s.token))
+            });
+            self.shared.bump_revocation();
+            let _ = self.shared.signal_tx.send(ServerSignal::DisconnectTokens(revoked_tokens));
+        }
         save_res
     }
 
@@ -1828,14 +1836,14 @@ async fn handle_ws_session(
                             break;
                         }
                     }
-                    Ok(ServerSignal::DisconnectClient { client_id: revoked_id, keep_token })
-                        if revoked_id == client_id
-                            && keep_token.as_deref().is_none_or(|t| !constant_time_eq(t, &client_token)) =>
+                    Ok(ServerSignal::DisconnectTokens(revoked_tokens))
+                        if revoked_tokens.iter().any(|t| constant_time_eq(t, &client_token))
+                            && !shared.is_credential_valid(&client_id, &client_token) =>
                     {
                         close_ws_brief(&mut sink).await;
                         break;
                     }
-                    Ok(ServerSignal::DisconnectClient { .. }) => {}
+                    Ok(ServerSignal::DisconnectTokens(_)) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         if !shared.is_credential_valid(&client_id, &client_token) {
                             close_ws_brief(&mut sink).await;

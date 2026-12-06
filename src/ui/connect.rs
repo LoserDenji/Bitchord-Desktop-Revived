@@ -272,10 +272,27 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
     }
 }
 
+/// Returns `true` only when the live desktop queue still matches the span and ordered IDs
+/// captured in `win`.
+fn window_matches_live(tracks: &[Track], win: &PublishedWindow) -> bool {
+    if win.total_len != tracks.len() {
+        return false;
+    }
+    let Some(win_end) = win.start.checked_add(win.len) else {
+        return false;
+    };
+    if win_end > tracks.len() || win.len != win.window_ids.len() {
+        return false;
+    }
+    tracks[win.start..win_end]
+        .iter()
+        .map(|t| t.id.as_str())
+        .eq(win.window_ids.iter().map(String::as_str))
+}
+
 /// Applies `UpdateUpcoming` strictly to the upcoming span that was advertised to the phone,
-/// preserving any unseen suffix beyond the published window. Returns `false` if the edit
-/// targets a stale revision or if the live queue no longer matches the last advertised window
-/// (caller should resync instead).
+/// preserving any unseen suffix beyond the published window. Requires the echoed `windowRev`
+/// to match the current publication and the live queue to match the advertised window.
 fn apply_upcoming_edit(
     tracks: &mut Vec<Track>,
     cur_idx: usize,
@@ -284,31 +301,18 @@ fn apply_upcoming_edit(
     upcoming: Vec<Track>,
 ) -> bool {
     let Some(win) = window else { return false };
-    if let Some(rev) = expected_rev {
-        if rev != win.revision {
-            return false;
-        }
-    } else if win.start > 0 || win.len < tracks.len() {
-        // On a windowed (> MAX_QUEUE_ITEMS) queue, an edit without a echoed window revision
-        // cannot prove which span the phone displayed; reject and resync to protect unseen rows.
+    if expected_rev != Some(win.revision) {
         return false;
     }
-    if win.total_len != tracks.len() || win.current_index != Some(cur_idx) {
+    if win.current_index != Some(cur_idx) || !window_matches_live(tracks, win) {
         return false;
     }
     let cur_id = tracks.get(cur_idx).map(|t| t.id.as_str());
     if cur_id != win.current_id.as_deref() {
         return false;
     }
-    let win_end = (win.start + win.len).min(tracks.len());
-    if cur_idx < win.start || cur_idx >= win_end || win_end - win.start != win.window_ids.len() {
-        return false;
-    }
-    if !tracks[win.start..win_end]
-        .iter()
-        .map(|t| t.id.as_str())
-        .eq(win.window_ids.iter().map(String::as_str))
-    {
+    let win_end = win.start + win.len;
+    if cur_idx < win.start || cur_idx >= win_end {
         return false;
     }
     tracks.splice((cur_idx + 1)..win_end, upcoming);
@@ -316,8 +320,9 @@ fn apply_upcoming_edit(
 }
 
 /// Resolves a `JumpTo` request whose optional `wire_index` is in the published queue window's
-/// index space. Rejects index-only requests when no published window exists and rejects
-/// requests naming a `video_id` that is no longer present in the queue.
+/// index space. Rejects index-only requests when no published window exists or when the live
+/// queue rows have diverged from that window, and rejects requests naming a `video_id` that is
+/// no longer present in the queue.
 fn resolve_jump_target(
     tracks: &[Track],
     window: Option<&PublishedWindow>,
@@ -338,7 +343,7 @@ fn resolve_jump_target(
     });
 
     if video_id.is_empty() {
-        return mapped;
+        return window_matches_live(tracks, win).then_some(mapped).flatten();
     }
     if let Some(abs) = mapped
         && tracks[abs].id == video_id
@@ -696,10 +701,26 @@ mod tests {
     }
 
     #[test]
-    fn jump_rejects_index_only_without_window_but_keeps_named_lookup() {
-        let tracks = mk_tracks(&["x", "y"]);
+    fn jump_rejects_index_only_without_window_or_after_reorder_but_keeps_named_lookup() {
+        let tracks = mk_tracks(&["x", "y", "z"]);
         assert_eq!(resolve_jump_target(&tracks, None, "", Some(1)), None);
         assert_eq!(resolve_jump_target(&tracks, None, "y", Some(0)), Some(1));
+
+        let win = mk_window(&tracks, 0, 3, 0, 4);
+        let reordered = mk_tracks(&["x", "z", "y"]);
+        assert_eq!(resolve_jump_target(&reordered, Some(&win), "", Some(1)), None);
+        assert_eq!(resolve_jump_target(&reordered, Some(&win), "y", Some(1)), Some(2));
+    }
+
+    #[test]
+    fn upcoming_edit_requires_matching_revision_even_on_full_queue() {
+        let mut tracks = mk_tracks(&["a", "b", "c"]);
+        let win = mk_window(&tracks, 0, 3, 0, 5);
+        assert!(!apply_upcoming_edit(&mut tracks, 0, Some(&win), None, mk_tracks(&["c"])));
+        assert!(!apply_upcoming_edit(&mut tracks, 0, Some(&win), Some(4), mk_tracks(&["c"])));
+        assert!(apply_upcoming_edit(&mut tracks, 0, Some(&win), Some(5), mk_tracks(&["c"])));
+        let ids: Vec<&str> = tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "c"]);
     }
 
     #[test]
