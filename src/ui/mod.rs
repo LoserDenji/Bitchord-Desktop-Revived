@@ -571,14 +571,9 @@ pub struct App {
     reco_asked: Option<f64>,
     /// Home's local rows, off the same listening (rebuilt with the asks).
     home_rows: HomeRows,
-    /// The hero pager: which card is showing, and when it was switched to.
-    hero_page: usize,
-    hero_at: f64,
-    /// A gacha roll under way (see `hero::Gacha`).
-    gacha: Option<hero::Gacha>,
-    /// The song the last gacha roll landed on: the card's cover between rolls, so it
-    /// keeps saying what played instead of showing the pool's first song.
-    last_roll: Option<Track>,
+    /// The hero pager: which card is showing, the slide under way, the swipe, and the
+    /// gacha's reel (see `hero::Hero`).
+    hero: hero::Hero,
     /// The songs a gacha rolls from, rebuilt with the local rows.
     gacha_pool: Vec<Track>,
     /// The hero's discoveries: what each grew from and what it found.
@@ -1308,10 +1303,7 @@ impl App {
             reco: Default::default(),
             reco_asked: None,
             home_rows: Default::default(),
-            hero_page: 0,
-            hero_at: 0.0,
-            gacha: None,
-            last_roll: None,
+            hero: hero::Hero::default(),
             gacha_pool: Vec::new(),
             discover: Vec::new(),
             all_time_hits: Vec::new(),
