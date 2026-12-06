@@ -1,6 +1,5 @@
 //! UI page and per-frame playback bridge for BitChord LAN Connect.
 
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use egui::{Color32, CornerRadius, Rect, RichText, Sense, Ui, pos2, vec2};
@@ -8,9 +7,9 @@ use egui::{Color32, CornerRadius, Rect, RichText, Sense, Ui, pos2, vec2};
 use super::pages::{divider, page_title, section_label, setting_row, settings_card, toggle};
 use super::widgets::pill;
 use super::{App, Repeat};
-use crate::audio::AudioCmd;
 use crate::connect::{
-    ConnectCommand, ConnectHost, ConnectSnapshot, REPEAT_ALL, REPEAT_OFF, REPEAT_ONE,
+    ConnectCommand, ConnectHost, ConnectSnapshot, PublishedWindow, REPEAT_ALL, REPEAT_OFF,
+    REPEAT_ONE,
 };
 use crate::model::Track;
 use crate::theme::{self, icon};
@@ -47,12 +46,18 @@ impl ConnectUi {
 /// Runs once per frame in `App::update`: executes incoming phone commands and broadcasts
 /// local playback/queue changes back to connected Android clients.
 pub fn tick(app: &mut App, ctx: &egui::Context) {
-    let cmds: Vec<ConnectCommand> = app.connect.host.commands().try_iter().collect();
+    if !app.connect.host.is_running() {
+        // Discard any residual commands from a stopped run and skip per-frame sampling.
+        let _ = app.connect.host.take_commands();
+        return;
+    }
+
+    let cmds = app.connect.host.take_commands();
     for cmd in cmds {
         apply_command(app, cmd);
     }
 
-    let snap_connected = !app.connect.host.snapshot().connected_clients.is_empty();
+    let has_clients = app.connect.host.has_connected_clients();
     let is_playing = app.playing();
     let buffering = app.buffering;
     let shown = app.shown().cloned();
@@ -88,7 +93,7 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
         shuffle,
     );
 
-    if snap_connected && (is_playing || buffering) {
+    if has_clients && (is_playing || buffering) {
         ctx.request_repaint_after(Duration::from_secs(2));
     }
 }
@@ -101,20 +106,37 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
             }
         }
         ConnectCommand::Pause => {
-            if app.playing() || app.buffering {
+            if app.playing() {
                 app.toggle();
+            } else if app.buffering {
+                let at = app.resume_at.unwrap_or_else(|| app.audio.status.position());
+                app.hold_paused_at(at);
             }
         }
         ConnectCommand::TogglePlayPause => {
-            app.toggle();
+            if app.buffering && !app.playing() {
+                let at = app.resume_at.unwrap_or_else(|| app.audio.status.position());
+                app.hold_paused_at(at);
+            } else {
+                app.toggle();
+            }
         }
         ConnectCommand::Stop => {
-            if app.playing() || app.buffering {
-                app.audio.send(AudioCmd::Pause);
+            if app.jam.locked() {
+                if app.playing() {
+                    app.toggle();
+                } else if app.buffering {
+                    let at = app.resume_at.unwrap_or_else(|| app.audio.status.position());
+                    app.hold_paused_at(at);
+                }
+                return;
             }
-            app.seek_to(Duration::ZERO);
+            app.hold_paused_at(Duration::ZERO);
         }
         ConnectCommand::Seek(ms) => {
+            if app.jam.locked() {
+                return;
+            }
             app.seek_to(Duration::from_millis(ms.max(0) as u64));
         }
         ConnectCommand::Next => {
@@ -127,6 +149,9 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
             app.audio.set_volume(v.clamp(0.0, 1.0));
         }
         ConnectCommand::SetRepeat(mode) => {
+            if app.jam.locked() {
+                return;
+            }
             app.queue.repeat = match mode.to_ascii_uppercase().as_str() {
                 "ONE" => Repeat::One,
                 "ALL" => Repeat::All,
@@ -139,7 +164,7 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
             }
         }
         ConnectCommand::LoadQueue { tracks, index, position_ms, play, repeat_mode } => {
-            if tracks.is_empty() {
+            if app.jam.locked() || tracks.is_empty() {
                 return;
             }
             let existing: std::collections::HashMap<String, Track> = app
@@ -159,7 +184,9 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
                 })
                 .collect();
             let safe_index = index.min(songs.len().saturating_sub(1));
+            app.drop_pending_play();
             app.queue.adopt(songs, safe_index, None);
+            app.connect.host.invalidate_published_window();
             if let Some(mode) = repeat_mode {
                 app.queue.repeat = match mode.to_ascii_uppercase().as_str() {
                     "ONE" => Repeat::One,
@@ -171,20 +198,13 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
             if play {
                 app.play_current_at(at, true);
             } else {
-                app.audio.send(AudioCmd::Stop);
-                app.buffering = false;
-                app.resume_at = Some(at);
-                app.audio.status.position_ms.store(at.as_millis() as u64, Ordering::Relaxed);
-                if let Some(track) = app.current().cloned() {
-                    app.audio
-                        .status
-                        .duration_ms
-                        .store(track.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
-                    app.request_art();
-                }
+                app.hold_paused_at(at);
             }
         }
         ConnectCommand::UpdateUpcoming(tracks) => {
+            if app.jam.locked() {
+                return;
+            }
             let Some(cur_idx) = app.queue.index else { return };
             let existing: std::collections::HashMap<String, Track> = app
                 .queue
@@ -202,36 +222,100 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
                     }
                 })
                 .collect();
-            app.queue.tracks.truncate(cur_idx + 1);
-            app.queue.tracks.extend(upcoming);
+            if !apply_upcoming_edit(
+                &mut app.queue.tracks,
+                cur_idx,
+                app.connect.host.published_window(),
+                upcoming,
+            ) {
+                app.connect.host.force_resync();
+                return;
+            }
+            app.connect.host.invalidate_published_window();
             app.queue.shuffle_original = None;
             app.prefetch_next();
         }
         ConnectCommand::JumpTo { video_id, index, position_ms, play } => {
-            let target = index
-                .filter(|&i| i < app.queue.tracks.len() && (video_id.is_empty() || app.queue.tracks[i].id == video_id))
-                .or_else(|| {
-                    if video_id.is_empty() {
-                        None
-                    } else {
-                        app.queue.tracks.iter().position(|t| t.id == video_id)
-                    }
-                })
-                .or_else(|| index.filter(|&i| i < app.queue.tracks.len()));
-            let Some(target_idx) = target else { return };
+            if app.jam.locked() {
+                return;
+            }
+            let Some(target_idx) = resolve_jump_target(
+                &app.queue.tracks,
+                app.connect.host.published_window(),
+                &video_id,
+                index,
+            ) else {
+                app.connect.host.force_resync();
+                return;
+            };
+            app.drop_pending_play();
             app.queue.index = Some(target_idx);
             let at = Duration::from_millis(position_ms.max(0) as u64);
             if play {
                 app.play_current_at(at, true);
             } else {
-                app.audio.send(AudioCmd::Stop);
-                app.buffering = false;
-                app.resume_at = Some(at);
-                app.audio.status.position_ms.store(at.as_millis() as u64, Ordering::Relaxed);
-                app.request_art();
+                app.hold_paused_at(at);
             }
         }
     }
+}
+
+/// Applies `UpdateUpcoming` strictly to the upcoming span that was advertised to the phone,
+/// preserving any unseen suffix beyond the published window. Returns `false` if the current
+/// queue no longer matches the advertised window (caller should resync instead).
+fn apply_upcoming_edit(
+    tracks: &mut Vec<Track>,
+    cur_idx: usize,
+    window: Option<&PublishedWindow>,
+    upcoming: Vec<Track>,
+) -> bool {
+    let Some(win) = window else { return false };
+    if win.total_len != tracks.len() {
+        return false;
+    }
+    let cur_id = tracks.get(cur_idx).map(|t| t.id.as_str());
+    if cur_id != win.current_id.as_deref() {
+        return false;
+    }
+    let win_end = (win.start + win.len).min(tracks.len());
+    if cur_idx < win.start || cur_idx >= win_end {
+        return false;
+    }
+    tracks.splice((cur_idx + 1)..win_end, upcoming);
+    true
+}
+
+/// Resolves a `JumpTo` request whose optional `wire_index` is in the published queue window's
+/// index space. Rejects requests naming a `video_id` that is no longer present in the queue.
+fn resolve_jump_target(
+    tracks: &[Track],
+    window: Option<&PublishedWindow>,
+    video_id: &str,
+    wire_index: Option<usize>,
+) -> Option<usize> {
+    let (win_start, win_end) = match window {
+        Some(w) => (w.start.min(tracks.len()), (w.start + w.len).min(tracks.len())),
+        None => (0, tracks.len()),
+    };
+    let mapped = wire_index.and_then(|rel| {
+        let abs = win_start.checked_add(rel)?;
+        (abs < win_end).then_some(abs)
+    });
+
+    if video_id.is_empty() {
+        return mapped;
+    }
+    if let Some(abs) = mapped
+        && tracks[abs].id == video_id
+    {
+        return Some(abs);
+    }
+    // Search within the advertised window first, then the full queue if the track shifted.
+    tracks[win_start..win_end]
+        .iter()
+        .position(|t| t.id == video_id)
+        .map(|rel| win_start + rel)
+        .or_else(|| tracks.iter().position(|t| t.id == video_id))
 }
 
 /// Settings › Connect (LAN Remote) page.
@@ -266,10 +350,10 @@ pub fn page(app: &mut App, ui: &mut Ui) {
 }
 
 fn host_controls_card(app: &mut App, ui: &mut Ui, snap: &ConnectSnapshot) {
-    let status_line = if !snap.enabled {
-        "Remote control is disabled.".to_owned()
-    } else if let Some(err) = &snap.last_error {
+    let status_line = if let Some(err) = &snap.last_error {
         format!("Error: {err}")
+    } else if !snap.enabled {
+        "Remote control is disabled.".to_owned()
     } else if snap.running {
         let host = snap.primary_address().unwrap_or("0.0.0.0");
         let mdns = if snap.mdns_active { "mDNS active" } else { "manual IP only" };
@@ -282,7 +366,15 @@ fn host_controls_card(app: &mut App, ui: &mut Ui, snap: &ConnectSnapshot) {
         let mut enabled = snap.enabled;
         setting_row(ui, "Allow remote control on local network", Some(&status_line), |ui| {
             if toggle(ui, &mut enabled, "Allow remote control on local network").changed() {
-                app.connect.host.set_enabled(enabled, &app.backend);
+                match app.connect.host.set_enabled(enabled, &app.backend) {
+                    Ok(()) => {
+                        let next = app.connect.host.snapshot();
+                        if !next.pin.is_empty() {
+                            app.connect.pin_input = next.pin;
+                        }
+                    }
+                    Err(err) => app.toast(format!("Could not save Connect setting: {err}")),
+                }
             }
         });
         divider(ui);
@@ -296,9 +388,13 @@ fn host_controls_card(app: &mut App, ui: &mut Ui, snap: &ConnectSnapshot) {
                     let changed = app.connect.name_input.trim() != snap.device_name;
                     if pill(ui, "Save", None, changed).clicked() {
                         let name = app.connect.name_input.clone();
-                        app.connect.host.set_device_name(&name);
-                        app.connect.name_input = app.connect.host.snapshot().device_name;
-                        app.toast("Saved PC name");
+                        match app.connect.host.set_device_name(&name) {
+                            Ok(saved) => {
+                                app.connect.name_input = saved;
+                                app.toast("Saved PC name");
+                            }
+                            Err(err) => app.toast(format!("Failed to save PC name: {err}")),
+                        }
                     }
                 });
             },
@@ -344,9 +440,15 @@ fn pairing_card(app: &mut App, ui: &mut Ui, snap: &ConnectSnapshot) {
                         }
                     }
                     if pill(ui, "Random", None, false).clicked() {
-                        let next = app.connect.host.regenerate_pin();
-                        app.connect.pin_input = next;
-                        app.connect.pin_feedback = Some(("Generated new saved PIN".to_owned(), true));
+                        match app.connect.host.regenerate_pin() {
+                            Ok(next) => {
+                                app.connect.pin_input = next;
+                                app.connect.pin_feedback = Some(("Generated new saved PIN".to_owned(), true));
+                            }
+                            Err(msg) => {
+                                app.connect.pin_feedback = Some((msg, false));
+                            }
+                        }
                     }
                 });
 
@@ -441,8 +543,10 @@ fn paired_devices_card(app: &mut App, ui: &mut Ui, snap: &ConnectSnapshot) {
             });
         }
         if let Some(id) = to_revoke {
-            app.connect.host.revoke_client(&id);
-            app.toast("Unpaired device");
+            match app.connect.host.revoke_client(&id) {
+                Ok(()) => app.toast("Unpaired device"),
+                Err(err) => app.toast(format!("Disconnected device, but failed to save unpair: {err}")),
+            }
         }
     });
 }
@@ -450,6 +554,8 @@ fn paired_devices_card(app: &mut App, ui: &mut Ui, snap: &ConnectSnapshot) {
 fn format_pin_display(pin: &str) -> String {
     if pin.len() == 6 {
         format!("{} {}", &pin[..3], &pin[3..])
+    } else if pin.is_empty() {
+        "—".to_owned()
     } else {
         pin.to_owned()
     }
@@ -510,5 +616,62 @@ fn draw_qr_card(ui: &mut Ui, cache: &mut Option<(String, usize, Vec<bool>)>, dat
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_tracks(ids: &[&str]) -> Vec<Track> {
+        ids.iter()
+            .map(|id| Track { id: (*id).to_owned(), title: (*id).to_owned(), ..Track::default() })
+            .collect()
+    }
+
+    #[test]
+    fn jump_resolves_published_window_indices_and_duplicates() {
+        let tracks = mk_tracks(&["a", "b", "c", "b", "d"]);
+        // Published window is desktop rows 2..5 (["c", "b", "d"])
+        let win = PublishedWindow {
+            start: 2,
+            len: 3,
+            total_len: 5,
+            current_id: Some("c".to_owned()),
+        };
+        assert_eq!(resolve_jump_target(&tracks, Some(&win), "b", Some(1)), Some(3));
+        assert_eq!(resolve_jump_target(&tracks, Some(&win), "", Some(2)), Some(4));
+    }
+
+    #[test]
+    fn jump_rejects_missing_named_track() {
+        let tracks = mk_tracks(&["c", "d"]);
+        let win = PublishedWindow {
+            start: 0,
+            len: 2,
+            total_len: 2,
+            current_id: Some("c".to_owned()),
+        };
+        assert_eq!(resolve_jump_target(&tracks, Some(&win), "b", Some(1)), None);
+    }
+
+    #[test]
+    fn upcoming_edit_preserves_unseen_suffix_and_resyncs_when_stale() {
+        let mut tracks = mk_tracks(&["t0", "t1", "t2", "t3", "t4", "t5"]);
+        // Advertised window only showed rows 0..4 (["t0", "t1", "t2", "t3"]); t4..t5 are unseen.
+        let win = PublishedWindow {
+            start: 0,
+            len: 4,
+            total_len: 6,
+            current_id: Some("t0".to_owned()),
+        };
+        // Phone removes "t2" from its visible upcoming list -> sends ["t1", "t3"].
+        assert!(apply_upcoming_edit(&mut tracks, 0, Some(&win), mk_tracks(&["t1", "t3"])));
+        let ids: Vec<&str> = tracks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["t0", "t1", "t3", "t4", "t5"]);
+
+        // Applying again with the now-stale window must fail so the host resyncs instead of
+        // overwriting the unseen suffix.
+        assert!(!apply_upcoming_edit(&mut tracks, 0, Some(&win), mk_tracks(&["t1"])));
     }
 }

@@ -4280,31 +4280,31 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
                     let now = ui.input(|i| i.time);
                     ui.data_mut(|d| d.insert_temp(since, now));
                 }
-                return;
-            }
-            let found = destination::receivers();
-            let state = app.audio.remote_state();
-            for r in &found {
-                if speaker_row(ui, r, app.destination.has(&r.id), &state).clicked() {
-                    pick = Some((Destination::speaker(r), r.name.clone()));
+            } else {
+                let found = destination::receivers();
+                let state = app.audio.remote_state();
+                for r in &found {
+                    if speaker_row(ui, r, app.destination.has(&r.id), &state).clicked() {
+                        pick = Some((Destination::speaker(r), r.name.clone()));
+                    }
                 }
-            }
-            // Looking, for a while after it's opened; then nothing, or that there's none.
-            const LOOKING: f64 = 8.0;
-            let now = ui.input(|i| i.time);
-            let looking = ui.data(|d| d.get_temp::<f64>(since)).is_some_and(|t| now - t < LOOKING);
-            let note = match (looking, found.is_empty()) {
-                (true, true) => Some("Looking for speakers…"),
-                (true, false) => Some("Looking for more speakers…"),
-                (false, true) => Some("No speakers found"),
-                (false, false) => None,
-            };
-            if let Some(note) = note {
-                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-                if looking {
-                    spinner(ui, pos2(r.left() + 20.0, r.center().y), 5.0, theme::text_faint());
+                // Looking, for a while after it's opened; then nothing, or that there's none.
+                const LOOKING: f64 = 8.0;
+                let now = ui.input(|i| i.time);
+                let looking = ui.data(|d| d.get_temp::<f64>(since)).is_some_and(|t| now - t < LOOKING);
+                let note = match (looking, found.is_empty()) {
+                    (true, true) => Some("Looking for speakers…"),
+                    (true, false) => Some("Looking for more speakers…"),
+                    (false, true) => Some("No speakers found"),
+                    (false, false) => None,
+                };
+                if let Some(note) = note {
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+                    if looking {
+                        spinner(ui, pos2(r.left() + 20.0, r.center().y), 5.0, theme::text_faint());
+                    }
+                    widgets::text_at(ui, pos2(r.left() + 38.0, r.center().y - 8.0), note, theme::regular(13.0), theme::text_faint(), r.width() - 50.0);
                 }
-                widgets::text_at(ui, pos2(r.left() + 38.0, r.center().y - 8.0), note, theme::regular(13.0), theme::text_faint(), r.width() - 50.0);
             }
             ui.add_space(4.0);
             divider(ui);

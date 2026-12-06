@@ -745,9 +745,27 @@ impl App {
         self.audio.set_gapless(self.gapless);
     }
 
-    fn alloc_generation(&mut self) -> u64 {
+    pub(super) fn alloc_generation(&mut self) -> u64 {
         self.gen_counter += 1;
         self.gen_counter
+    }
+
+    /// Stops any in-flight decoder for the previous generation and holds the current track
+    /// paused at `at` so pressing Play later resumes cleanly from that spot.
+    pub(super) fn hold_paused_at(&mut self, at: Duration) {
+        self.generation = self.alloc_generation();
+        self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+        self.audio.send(AudioCmd::Stop);
+        self.buffering = false;
+        self.resume_at = Some(at);
+        self.audio.status.position_ms.store(at.as_millis() as u64, Ordering::Relaxed);
+        if let Some(track) = self.current().cloned() {
+            self.audio
+                .status
+                .duration_ms
+                .store(track.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
+            self.request_art();
+        }
     }
 
     /// What track gapless handoff should stage after the current song. Returns `None` at
