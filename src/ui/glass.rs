@@ -10,7 +10,12 @@
 //! pill opaque on the popover colour the way sonora's non-translucent bar stands. GPUI's
 //! own `backdrop_blur` is the priciest thing sonora's renderer does per frame, and it
 //! keeps the same kind of escape hatch.
+//!
+//! The hero's rows wear the same frost as one sheet: a single read of the column they
+//! stand on, no rim of its own — each pane cuts its own rounded window out of the
+//! texture, the way a row of pills would share one blur.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use eframe::glow::HasContext as _;
@@ -46,14 +51,16 @@ struct Grab {
     at: (usize, usize),
 }
 
-/// The pill's blurred backdrop: read back on the GL thread, blurred here, painted back.
+/// A site's blurred backdrop: read back on the GL thread, blurred here, painted back.
+/// The pill and the rows' sheet each keep their own slot, so one site's grab is never
+/// painted into another's frame.
 #[derive(Default)]
 pub struct Glass {
-    /// The last read, waiting for the frame that paints it.
-    slot: Arc<Mutex<Option<Grab>>>,
-    /// The blur as a texture, re-filled in place; `None` until the first read lands,
-    /// so the very first frames stand on the fill alone.
-    tex: Option<egui::TextureHandle>,
+    /// The last read per site, waiting for the frame that paints it.
+    slots: Arc<Mutex<HashMap<egui::Id, Option<Grab>>>>,
+    /// The blur as a texture per site, re-filled in place; a site's first frames
+    /// stand on its fill alone, until its first read lands.
+    tex: HashMap<egui::Id, egui::TextureHandle>,
     /// Whether reads happen at all: OpenGL only, since wgpu gives no read of the
     /// surface it renders into.
     gl: bool,
@@ -69,13 +76,28 @@ impl Glass {
     /// Queue this frame's read and return the frosted texture from the previous read.
     /// Without GL or with heavy blur off, the caller paints the opaque popover surface.
     pub fn prepare(&mut self, ui: &egui::Ui, pill: Rect, on: bool, tint: Color32) -> Option<egui::TextureId> {
-        if !on || !self.gl || pill.any_nan() || pill.width() < 40.0 || pill.height() < 20.0 {
+        self.site(ui, egui::Id::unique("player-pill"), pill, on, tint, true)
+    }
+
+    /// The hero rows' sheet: the same frost with no rim baked in — the texture fills
+    /// the whole rect, and each pane cuts its own rounded window out of it when it
+    /// paints.
+    pub fn prepare_sheet(&mut self, ui: &egui::Ui, rect: Rect, on: bool, tint: Color32) -> Option<egui::TextureId> {
+        self.site(ui, egui::Id::unique("hero-row-glass"), rect, on, tint, false)
+    }
+
+    /// One site's frame of glass: queue the read of `rect` into the site's own slot
+    /// and hand back the frost from its previous read, `rim` whether the rounded rim
+    /// is baked into the texture (the pill's) or the caller rounds the panes itself
+    /// (the rows' sheet).
+    fn site(&mut self, ui: &egui::Ui, id: egui::Id, rect: Rect, on: bool, tint: Color32, rim: bool) -> Option<egui::TextureId> {
+        if !on || !self.gl || rect.any_nan() || rect.width() < 40.0 || rect.height() < 20.0 {
             return None;
         }
-        // Capture only the page, before any of the capsule's own shapes are painted.
-        let rect = pill.expand(REACH);
+        // Capture only the page, before any of the site's own shapes are painted.
+        let read = rect.expand(REACH);
         let ppp = ui.ctx().pixels_per_point();
-        let slot = self.slot.clone();
+        let slots = self.slots.clone();
         let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
             let vp = info.viewport_in_pixels();
             if vp.width_px <= 0 || vp.height_px <= 0 {
@@ -96,60 +118,61 @@ impl Glass {
             // A driver that hands nothing back leaves the slice all zero; keep the
             // frame's fill alone rather than paint a black pill out of it.
             let grab = (rgba.iter().any(|&b| b != 0)).then_some(Grab {
-                // The pill's corner in the read, in the same whole-pixel rounding the
+                // The rect's corner in the read, in the same whole-pixel rounding the
                 // viewport was clamped with, so the crop rides the screen's edges.
                 at: (
-                    ((pill.left() * ppp).round() as i32 - vp.left_px).max(0) as usize,
-                    ((pill.top() * ppp).round() as i32 - vp.top_px).max(0) as usize,
+                    ((rect.left() * ppp).round() as i32 - vp.left_px).max(0) as usize,
+                    ((rect.top() * ppp).round() as i32 - vp.top_px).max(0) as usize,
                 ),
                 rgba,
                 w: vp.width_px as usize,
                 h: vp.height_px as usize,
                 ppp,
             });
-            *slot.lock().unwrap() = grab;
+            *slots.lock().unwrap().entry(id).or_insert(None) = grab;
         });
-        ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(cb) });
-        if let Some(g) = self.slot.lock().unwrap().take()
-            && let Some(img) = blurred(&g, pill, tint)
+        ui.painter().add(egui::PaintCallback { rect: read, callback: Arc::new(cb) });
+        if let Some(g) = self.slots.lock().unwrap().get_mut(&id).and_then(|s| s.take())
+            && let Some(img) = blurred(&g, rect, tint, rim)
         {
-            match &mut self.tex {
+            match self.tex.get_mut(&id) {
                 Some(tex) => tex.set(img, TextureOptions::LINEAR),
-                None => self.tex = Some(ui.ctx().load_texture("player-glass", img, TextureOptions::LINEAR)),
+                None => {
+                    self.tex.insert(id, ui.ctx().load_texture("player-glass", img, TextureOptions::LINEAR));
+                }
             }
-            return self.tex.as_ref().map(egui::TextureHandle::id);
+            return self.tex.get(&id).map(egui::TextureHandle::id);
         }
         None
     }
 }
 
-/// The grab frosted down to the pill's rect: two box passes, the saturation and the
-/// popover tint, then the pill's own rounded rim as the alpha, premultiplied the way
-/// egui's textures blend. `None` when nothing lies under the pill to frost, so the
-/// caller stands the pill on its fill that frame.
-fn blurred(g: &Grab, pill: Rect, tint: Color32) -> Option<ColorImage> {
-    let w = ((pill.width() * g.ppp).round() as usize).max(1);
-    let h = ((pill.height() * g.ppp).round() as usize).max(1);
-    // The room the read still has past the pill on every side: the screen's clamps can
+/// The grab frosted down to the rect: two box passes, the saturation and the popover
+/// tint, then the rim as the alpha — the pill's own rounded edge, or none at all for
+/// the rows' sheet, whose panes round themselves — premultiplied the way egui's
+/// textures blend. `None` when nothing lies under the rect to frost, so the caller
+/// stands its pane on its fill that frame.
+fn blurred(g: &Grab, rect: Rect, tint: Color32, rim: bool) -> Option<ColorImage> {
+    let w = ((rect.width() * g.ppp).round() as usize).max(1);
+    let h = ((rect.height() * g.ppp).round() as usize).max(1);
+    // The room the read still has past the rect on every side: the screen's clamps can
     // eat into `REACH`, and whole-pixel rounding moves the edges by one either way, so
     // the blur may only sample this far past the rim — a kernel wider than the room
-    // clamps at the read's edge and smears what lies beside the pill into it.
+    // clamps at the read's edge and smears what lies beside it into it.
     let (ox, oy) = g.at;
     let room = ox.min(oy).min(g.w.saturating_sub(ox + w)).min(g.h.saturating_sub(oy + h));
     if room == 0 {
-        // Nothing to sample past the pill: stand on the fill this frame.
+        // Nothing to sample past the rect: stand on the fill this frame.
         return None;
     }
     let rad = ((RADIUS * g.ppp).round() as usize).max(1).min(room);
     let mut rgba = g.rgba.clone();
     box_blur(&mut rgba, g.w, g.h, rad);
     box_blur(&mut rgba, g.w, g.h, rad);
-    // The rim's radius rides the pill's height, kept inside it like the fill's own.
-    let r = ((pill.height() / 2.0 * g.ppp).round()).min(w as f32 / 2.0).max(1.0);
     let (tr, tg, tb) = (tint.r() as f32, tint.g() as f32, tint.b() as f32);
     let mut img = ColorImage::new([w, h], vec![Color32::TRANSPARENT; w * h]);
     // The crop's corner came with the read, so a clamp at the screen's foot shifts it
-    // instead of drifting off the pill.
+    // instead of drifting off the rect.
     for y in 0..h {
         // The grab's rows run bottom-up; the image runs top-down.
         let sy = g.h - 1 - (oy + y);
@@ -157,15 +180,22 @@ fn blurred(g: &Grab, pill: Rect, tint: Color32) -> Option<ColorImage> {
             let i = (sy * g.w + ox + x) * 4;
             // Sonora's bar frost: the blurred page's colours are pulled apart around
             // their luma, so they glow through the fill, and the popover surface is
-            // mixed in over them, so the pill keeps its contrast over bright art.
+            // mixed in over them, so the pane keeps its contrast over bright art.
             let (c0, c1, c2) = (rgba[i] as f32, rgba[i + 1] as f32, rgba[i + 2] as f32);
             let luma = 0.299 * c0 + 0.587 * c1 + 0.114 * c2;
             let glow = |c: f32| (luma + (c - luma) * SATURATE).clamp(0.0, 255.0);
             let frost = |c: f32, t: f32| glow(c) * (1.0 - TINT) + t * TINT;
-            let qx = (x as f32 + 0.5 - w as f32 / 2.0).abs() - (w as f32 / 2.0 - r);
-            let qy = (y as f32 + 0.5 - h as f32 / 2.0).abs() - (h as f32 / 2.0 - r);
-            let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
-            let k = ((0.5 - d).clamp(0.0, 1.0) * 255.0).round() as u32;
+            // The rim's alpha is an SDF of the pill's rounded edge, its radius riding
+            // the pill's height; the sheet fills whole and lets the panes round it.
+            let k = if rim {
+                let r = ((rect.height() / 2.0 * g.ppp).round()).min(w as f32 / 2.0).max(1.0);
+                let qx = (x as f32 + 0.5 - w as f32 / 2.0).abs() - (w as f32 / 2.0 - r);
+                let qy = (y as f32 + 0.5 - h as f32 / 2.0).abs() - (h as f32 / 2.0 - r);
+                let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                ((0.5 - d).clamp(0.0, 1.0) * 255.0).round() as u32
+            } else {
+                255
+            };
             let prem = |c: u8| ((c as u32 * k) / 255) as u8;
             img.pixels[y * w + x] = Color32::from_rgba_premultiplied(
                 prem(frost(c0, tr).round() as u8),
