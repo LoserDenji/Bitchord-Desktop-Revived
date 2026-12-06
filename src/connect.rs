@@ -202,6 +202,8 @@ pub struct ConnectQueueState {
     pub seq: i64,
     pub index: i32,
     pub items: Vec<ConnectTrack>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_rev: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -251,6 +253,8 @@ struct ConnectClientFrame {
     video_id: Option<String>,
     #[serde(default)]
     play: Option<bool>,
+    #[serde(default)]
+    window_rev: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,7 +297,10 @@ pub enum ConnectCommand {
         play: bool,
         repeat_mode: Option<String>,
     },
-    UpdateUpcoming(Vec<ConnectTrack>),
+    UpdateUpcoming {
+        tracks: Vec<ConnectTrack>,
+        window_rev: Option<u64>,
+    },
     JumpTo {
         video_id: String,
         /// Index in the published queue window (`ConnectQueueState.items`).
@@ -409,13 +416,10 @@ impl ConnectConfig {
         let json = serde_json::to_string_pretty(self).map_err(|e| format!("Failed to serialize {CONFIG_FILE}: {e}"))?;
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, &json).map_err(|e| format!("Failed to write temporary config: {e}"))?;
-        if let Err(rename_err) = std::fs::rename(&tmp, &path) {
-            // On Windows, replacing an existing file via rename can fail if held briefly;
-            // fall back to writing directly and removing the temp file.
-            let write_res = std::fs::write(&path, &json);
-            let _ = std::fs::remove_file(&tmp);
-            write_res.map_err(|e| format!("Failed to save {CONFIG_FILE}: {rename_err}; {e}"))?;
-        }
+        // Atomic replace on both POSIX (rename) and Windows (MoveFileExW MOVEFILE_REPLACE_EXISTING).
+        // On failure, leave both the existing connect.json and the complete temp copy untouched.
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| format!("Failed to save {CONFIG_FILE}: {e}"))?;
         Ok(())
     }
 }
@@ -599,7 +603,28 @@ pub fn discover_local_ipv4s() -> Vec<String> {
 #[derive(Clone)]
 enum ServerSignal {
     Broadcast(String),
-    DisconnectClient(String),
+    DisconnectClient {
+        client_id: String,
+        /// When replacing a token via re-pairing, keep sessions using the replacement token.
+        keep_token: Option<String>,
+    },
+}
+
+struct MdnsState {
+    epoch: u64,
+    active: bool,
+}
+
+struct ActiveSession {
+    client: ConnectedClient,
+    token: String,
+}
+
+struct QueuedCommand {
+    run_id: u64,
+    client_id: String,
+    token: String,
+    cmd: ConnectCommand,
 }
 
 struct SharedHost {
@@ -607,37 +632,50 @@ struct SharedHost {
     config: Mutex<ConnectConfig>,
     running: AtomicBool,
     run_id: AtomicU64,
-    mdns_active: AtomicBool,
-    mdns_gen: AtomicU64,
+    mdns_state: Mutex<MdnsState>,
     bound_port: Mutex<u16>,
     addresses: Mutex<Vec<String>>,
     last_error: Mutex<Option<String>>,
-    connected: Mutex<Vec<ConnectedClient>>,
+    connected: Mutex<Vec<ActiveSession>>,
     failures: Mutex<HashMap<IpAddr, Vec<Instant>>>,
     latest_state: Mutex<ConnectPlaybackState>,
     latest_queue: Mutex<ConnectQueueState>,
     state_seq: AtomicU64,
     queue_seq: AtomicU64,
     next_session: AtomicU64,
-    cmd_tx: Sender<(u64, ConnectCommand)>,
+    cmd_tx: Sender<QueuedCommand>,
     signal_tx: broadcast::Sender<ServerSignal>,
+    revocation_tx: watch::Sender<u64>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl SharedHost {
+    fn bump_revocation(&self) {
+        let next = self.revocation_tx.borrow().wrapping_add(1);
+        let _ = self.revocation_tx.send(next);
+    }
+
     fn snapshot(&self) -> ConnectSnapshot {
         let cfg = self.config.lock().unwrap().clone();
+        let mdns_active = self.mdns_state.lock().unwrap().active;
+        let connected_clients = self
+            .connected
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.client.clone())
+            .collect();
         ConnectSnapshot {
             enabled: cfg.enabled,
             running: self.running.load(Ordering::Acquire),
-            mdns_active: self.mdns_active.load(Ordering::Acquire),
+            mdns_active,
             port: *self.bound_port.lock().unwrap(),
             device_id: cfg.device_id,
             device_name: cfg.device_name,
             pin: cfg.pin,
             addresses: self.addresses.lock().unwrap().clone(),
             paired_clients: cfg.paired_clients,
-            connected_clients: self.connected.lock().unwrap().clone(),
+            connected_clients,
             last_error: self.last_error.lock().unwrap().clone(),
         }
     }
@@ -733,6 +771,7 @@ impl SharedHost {
             paired_at_ms: now_unix_ms(),
         };
 
+        let replaced = cfg.paired_clients.iter().any(|c| c.client_id == client_id);
         let mut next_cfg = cfg.clone();
         next_cfg.paired_clients.retain(|c| c.client_id != client_id);
         next_cfg.paired_clients.push(client);
@@ -749,13 +788,23 @@ impl SharedHost {
         *cfg = next_cfg;
         failures.remove(&ip);
         let resp = ConnectPairResponse {
-            token,
+            token: token.clone(),
             device_id: cfg.device_id.clone(),
             device_name: cfg.device_name.clone(),
             protocol_version: PROTOCOL_VERSION,
         };
         drop(cfg);
         drop(failures);
+        if replaced {
+            self.connected.lock().unwrap().retain(|s| {
+                s.client.client_id != client_id || constant_time_eq(&s.token, &token)
+            });
+            self.bump_revocation();
+            let _ = self.signal_tx.send(ServerSignal::DisconnectClient {
+                client_id,
+                keep_token: Some(token),
+            });
+        }
         (self.wake)();
         Ok(resp)
     }
@@ -828,16 +877,19 @@ impl SharedHost {
 /// Span of the desktop queue last advertised to connected phones in `ConnectQueueState`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublishedWindow {
+    pub revision: u64,
     pub start: usize,
     pub len: usize,
     pub total_len: usize,
+    pub current_index: Option<usize>,
     pub current_id: Option<String>,
+    pub window_ids: Vec<String>,
 }
 
 /// Owns the running LAN Connect server, mDNS advertiser, and command channel.
 pub struct ConnectHost {
     shared: Arc<SharedHost>,
-    cmd_rx: Receiver<(u64, ConnectCommand)>,
+    cmd_rx: Receiver<QueuedCommand>,
     shutdown_tx: Option<watch::Sender<bool>>,
     server_task: Option<JoinHandle<()>>,
     mdns: Option<mdns_sd::ServiceDaemon>,
@@ -845,6 +897,7 @@ pub struct ConnectHost {
     last_published_state: Option<PublishedFingerprint>,
     last_published_queue: Option<Vec<String>>,
     last_published_queue_index: i32,
+    window_rev: u64,
     published_window: Option<PublishedWindow>,
     last_heartbeat: Instant,
 }
@@ -868,13 +921,13 @@ impl ConnectHost {
         let (config, load_err) = ConnectConfig::load(&data_dir);
         let (cmd_tx, cmd_rx) = unbounded();
         let (signal_tx, _) = broadcast::channel(64);
+        let (revocation_tx, _) = watch::channel(0u64);
         let shared = Arc::new(SharedHost {
             data_dir,
             config: Mutex::new(config),
             running: AtomicBool::new(false),
             run_id: AtomicU64::new(0),
-            mdns_active: AtomicBool::new(false),
-            mdns_gen: AtomicU64::new(0),
+            mdns_state: Mutex::new(MdnsState { epoch: 0, active: false }),
             bound_port: Mutex::new(DEFAULT_PORT),
             addresses: Mutex::new(discover_local_ipv4s()),
             last_error: Mutex::new(load_err),
@@ -890,12 +943,14 @@ impl ConnectHost {
                 seq: 0,
                 index: -1,
                 items: Vec::new(),
+                window_rev: None,
             }),
             state_seq: AtomicU64::new(0),
             queue_seq: AtomicU64::new(0),
             next_session: AtomicU64::new(1),
             cmd_tx,
             signal_tx,
+            revocation_tx,
             wake,
         });
         Self {
@@ -908,6 +963,7 @@ impl ConnectHost {
             last_published_state: None,
             last_published_queue: None,
             last_published_queue_index: -1,
+            window_rev: 0,
             published_window: None,
             last_heartbeat: Instant::now(),
         }
@@ -943,15 +999,28 @@ impl ConnectHost {
         self.last_published_state = None;
     }
 
-    /// Drains commands belonging only to the currently active server run; commands queued by
-    /// a stopped run are discarded.
+    /// Drains commands belonging only to the currently active server run whose originating
+    /// pairing credential is still valid; commands from stopped runs or revoked/replaced
+    /// pairings are discarded.
     pub fn take_commands(&self) -> Vec<ConnectCommand> {
         let active = self.shared.running.load(Ordering::Acquire);
         let current_run = self.shared.run_id.load(Ordering::Acquire);
-        let mut out = Vec::new();
-        for (run_id, cmd) in self.cmd_rx.try_iter() {
-            if active && run_id == current_run {
-                out.push(cmd);
+        let mut pending: Vec<QueuedCommand> = self.cmd_rx.try_iter().collect();
+        if !active || pending.is_empty() {
+            return Vec::new();
+        }
+        let cfg = self.shared.config.lock().unwrap();
+        let mut out = Vec::with_capacity(pending.len());
+        for item in pending.drain(..) {
+            if item.run_id != current_run {
+                continue;
+            }
+            let valid = cfg
+                .paired_clients
+                .iter()
+                .any(|c| c.client_id == item.client_id && constant_time_eq(&c.token, &item.token));
+            if valid {
+                out.push(item.cmd);
             }
         }
         out
@@ -1113,8 +1182,12 @@ impl ConnectHost {
             cfg.paired_clients.retain(|c| c.client_id != client_id);
             cfg.save(&self.shared.data_dir)
         };
-        let _ = self.shared.signal_tx.send(ServerSignal::DisconnectClient(client_id.to_owned()));
-        self.shared.connected.lock().unwrap().retain(|c| c.client_id != client_id);
+        self.shared.connected.lock().unwrap().retain(|s| s.client.client_id != client_id);
+        self.shared.bump_revocation();
+        let _ = self.shared.signal_tx.send(ServerSignal::DisconnectClient {
+            client_id: client_id.to_owned(),
+            keep_token: None,
+        });
         save_res
     }
 
@@ -1143,19 +1216,40 @@ impl ConnectHost {
             (start, slice, rel)
         };
         let window_len = limited_tracks.len();
-        self.published_window = if window_len > 0 {
-            Some(PublishedWindow {
-                start: window_start,
-                len: window_len,
-                total_len: tracks.len(),
-                current_id: queue_index.and_then(|i| tracks.get(i)).map(|t| t.id.clone()),
-            })
+        let queue_ids: Vec<String> = limited_tracks.iter().map(|t| t.id.clone()).collect();
+        let current_id = queue_index.and_then(|i| tracks.get(i)).map(|t| t.id.clone());
+        let next_window = if window_len > 0 {
+            let unchanged = self.published_window.as_ref().is_some_and(|prev| {
+                prev.start == window_start
+                    && prev.len == window_len
+                    && prev.total_len == tracks.len()
+                    && prev.current_index == queue_index
+                    && prev.current_id == current_id
+                    && prev.window_ids == queue_ids
+            });
+            if unchanged {
+                self.published_window.clone()
+            } else {
+                self.window_rev += 1;
+                Some(PublishedWindow {
+                    revision: self.window_rev,
+                    start: window_start,
+                    len: window_len,
+                    total_len: tracks.len(),
+                    current_index: queue_index,
+                    current_id,
+                    window_ids: queue_ids.clone(),
+                })
+            }
         } else {
             None
         };
+        let window_changed = next_window != self.published_window;
+        self.published_window = next_window;
+        let published_rev = self.published_window.as_ref().map(|w| w.revision);
 
-        let queue_ids: Vec<String> = limited_tracks.iter().map(|t| t.id.clone()).collect();
-        let queue_changed = self.last_published_queue.as_ref() != Some(&queue_ids)
+        let queue_changed = window_changed
+            || self.last_published_queue.as_ref() != Some(&queue_ids)
             || self.last_published_queue_index != adjusted_index;
 
         if queue_changed {
@@ -1165,6 +1259,7 @@ impl ConnectHost {
                 seq: q_seq,
                 index: adjusted_index,
                 items,
+                window_rev: published_rev,
             };
             self.last_published_queue = Some(queue_ids);
             self.last_published_queue_index = adjusted_index;
@@ -1243,8 +1338,12 @@ impl ConnectHost {
     }
 
     fn start_mdns(&mut self, port: u16) {
-        let mdns_epoch = self.shared.mdns_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        self.shared.mdns_active.store(false, Ordering::Release);
+        let mdns_epoch = {
+            let mut st = self.shared.mdns_state.lock().unwrap();
+            st.epoch = st.epoch.wrapping_add(1);
+            st.active = false;
+            st.epoch
+        };
 
         let cfg = self.shared.config.lock().unwrap().clone();
         let short_id: String = cfg.device_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(6).collect();
@@ -1293,42 +1392,73 @@ impl ConnectHost {
                     .name("connect-mdns-monitor".into())
                     .spawn(move || {
                         while let Ok(ev) = monitor.recv() {
-                            if shared.mdns_gen.load(Ordering::Acquire) != mdns_epoch {
-                                break;
-                            }
                             match ev {
                                 mdns_sd::DaemonEvent::Announce(name, _)
                                     if name == fullname || name.ends_with(MDNS_SERVICE_TYPE) =>
                                 {
-                                    if !shared.mdns_active.swap(true, Ordering::AcqRel) {
+                                    let (stale, became_active) = {
+                                        let mut st = shared.mdns_state.lock().unwrap();
+                                        if st.epoch != mdns_epoch {
+                                            (true, false)
+                                        } else {
+                                            let prev = st.active;
+                                            st.active = true;
+                                            (false, !prev)
+                                        }
+                                    };
+                                    if stale {
+                                        break;
+                                    }
+                                    if became_active {
                                         log::info!("connect: mDNS announced {name} on port {port}");
                                         (shared.wake)();
                                     }
                                 }
                                 mdns_sd::DaemonEvent::Error(e) => {
-                                    shared.mdns_active.store(false, Ordering::Release);
+                                    let stale = {
+                                        let mut st = shared.mdns_state.lock().unwrap();
+                                        if st.epoch != mdns_epoch {
+                                            true
+                                        } else {
+                                            st.active = false;
+                                            false
+                                        }
+                                    };
+                                    if stale {
+                                        break;
+                                    }
                                     log::warn!("connect: mDNS daemon rejected registration: {e}");
                                     (shared.wake)();
                                 }
-                                _ => {}
+                                _ => {
+                                    if shared.mdns_state.lock().unwrap().epoch != mdns_epoch {
+                                        break;
+                                    }
+                                }
                             }
                         }
                     });
             }
             Err(e) => {
-                self.shared.mdns_active.store(false, Ordering::Release);
+                let mut st = self.shared.mdns_state.lock().unwrap();
+                if st.epoch == mdns_epoch {
+                    st.active = false;
+                }
                 log::warn!("connect: mDNS advertisement unavailable: {e}");
             }
         }
     }
 
     fn stop_mdns(&mut self) {
-        self.shared.mdns_gen.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut st = self.shared.mdns_state.lock().unwrap();
+            st.epoch = st.epoch.wrapping_add(1);
+            st.active = false;
+        }
         if let (Some(daemon), Some(fullname)) = (self.mdns.take(), self.mdns_fullname.take()) {
             let _ = daemon.unregister(&fullname);
             let _ = daemon.shutdown();
         }
-        self.shared.mdns_active.store(false, Ordering::Release);
     }
 }
 
@@ -1498,8 +1628,9 @@ async fn handle_connection(
                 }).await;
                 return;
             };
-            // Subscribe before the async handshake so a concurrent Unpair or stop cannot be missed.
+            // Subscribe before the async handshake so a concurrent Unpair, re-pair, or stop cannot be missed.
             let signal_rx = shared.signal_tx.subscribe();
+            let revocation_rx = shared.revocation_tx.subscribe();
             if *shutdown.borrow() {
                 return;
             }
@@ -1514,7 +1645,7 @@ async fn handle_connection(
                     }
                 }
             };
-            handle_ws_session(ws, peer, paired, shared, run_id, signal_rx, shutdown).await;
+            handle_ws_session(ws, peer, paired, shared, run_id, signal_rx, revocation_rx, shutdown).await;
         }
         _ => {
             let _ = write_http_json(&mut stream, 404, &ConnectApiError {
@@ -1525,6 +1656,56 @@ async fn handle_connection(
     }
 }
 
+type WsSink = futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<PrefixedStream>, Message>;
+
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Sends a WebSocket frame while racing against host shutdown, credential revocation, and a
+/// bounded write timeout so a stalled peer cannot hold a session alive past stop or Unpair.
+async fn send_ws_guarded(
+    sink: &mut WsSink,
+    msg: Message,
+    shared: &SharedHost,
+    run_id: u64,
+    client_id: &str,
+    client_token: &str,
+    shutdown: &mut watch::Receiver<bool>,
+    revocation: &mut watch::Receiver<u64>,
+) -> bool {
+    if *shutdown.borrow()
+        || !shared.running.load(Ordering::Acquire)
+        || shared.run_id.load(Ordering::Acquire) != run_id
+        || !shared.is_credential_valid(client_id, client_token)
+    {
+        return false;
+    }
+    let send_fut = tokio::time::timeout(WS_SEND_TIMEOUT, sink.send(msg));
+    tokio::pin!(send_fut);
+    loop {
+        tokio::select! {
+            res = &mut send_fut => {
+                return matches!(res, Ok(Ok(())));
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return false;
+                }
+            }
+            changed = revocation.changed() => {
+                if changed.is_err() || !shared.is_credential_valid(client_id, client_token) {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+async fn close_ws_brief(sink: &mut WsSink) {
+    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, sink.send(Message::Close(None))).await;
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_ws_session(
     mut ws: tokio_tungstenite::WebSocketStream<PrefixedStream>,
     peer: SocketAddr,
@@ -1532,16 +1713,17 @@ async fn handle_ws_session(
     shared: Arc<SharedHost>,
     run_id: u64,
     mut signal_rx: broadcast::Receiver<ServerSignal>,
+    mut revocation_rx: watch::Receiver<u64>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     // Re-check both server run liveness and credential validity after subscribing and upgrading,
-    // closing any Unpair/stop race window during the handshake.
+    // closing any Unpair/re-pair/stop race window during the handshake.
     if *shutdown.borrow()
         || !shared.running.load(Ordering::Acquire)
         || shared.run_id.load(Ordering::Acquire) != run_id
         || !shared.is_credential_valid(&paired.client_id, &paired.token)
     {
-        let _ = ws.close(None).await;
+        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws.close(None)).await;
         return;
     }
 
@@ -1556,23 +1738,37 @@ async fn handle_ws_session(
             || !shared.is_credential_valid(&client_id, &client_token)
         {
             drop(list);
-            let _ = ws.close(None).await;
+            let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws.close(None)).await;
             return;
         }
-        list.push(ConnectedClient {
-            session_id,
-            client_id: paired.client_id.clone(),
-            client_name: paired.client_name.clone(),
-            platform: paired.platform.clone(),
-            remote_address: peer.ip().to_string(),
-            connected_at_ms: now_unix_ms(),
+        list.push(ActiveSession {
+            client: ConnectedClient {
+                session_id,
+                client_id: paired.client_id.clone(),
+                client_name: paired.client_name.clone(),
+                platform: paired.platform.clone(),
+                remote_address: peer.ip().to_string(),
+                connected_at_ms: now_unix_ms(),
+            },
+            token: client_token.clone(),
         });
     }
     (shared.wake)();
 
     let (mut sink, mut stream) = ws.split();
 
-    if sink.send(Message::Text(shared.welcome_frame().into())).await.is_err() {
+    if !send_ws_guarded(
+        &mut sink,
+        Message::Text(shared.welcome_frame().into()),
+        &shared,
+        run_id,
+        &client_id,
+        &client_token,
+        &mut shutdown,
+        &mut revocation_rx,
+    )
+    .await
+    {
         cleanup_session(&shared, session_id);
         return;
     }
@@ -1584,40 +1780,89 @@ async fn handle_ws_session(
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    let _ = sink.send(Message::Close(None)).await;
+                    close_ws_brief(&mut sink).await;
+                    break;
+                }
+            }
+            changed = revocation_rx.changed() => {
+                if changed.is_err() || !shared.is_credential_valid(&client_id, &client_token) {
+                    close_ws_brief(&mut sink).await;
                     break;
                 }
             }
             _ = ping_interval.tick() => {
                 if !shared.is_credential_valid(&client_id, &client_token) {
-                    let _ = sink.send(Message::Close(None)).await;
+                    close_ws_brief(&mut sink).await;
                     break;
                 }
-                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                if !send_ws_guarded(
+                    &mut sink,
+                    Message::Ping(Vec::new().into()),
+                    &shared,
+                    run_id,
+                    &client_id,
+                    &client_token,
+                    &mut shutdown,
+                    &mut revocation_rx,
+                ).await {
                     break;
                 }
             }
             sig = signal_rx.recv() => {
                 match sig {
                     Ok(ServerSignal::Broadcast(text)) => {
-                        if sink.send(Message::Text(text.into())).await.is_err() {
+                        if !shared.is_credential_valid(&client_id, &client_token) {
+                            close_ws_brief(&mut sink).await;
+                            break;
+                        }
+                        if !send_ws_guarded(
+                            &mut sink,
+                            Message::Text(text.into()),
+                            &shared,
+                            run_id,
+                            &client_id,
+                            &client_token,
+                            &mut shutdown,
+                            &mut revocation_rx,
+                        ).await {
                             break;
                         }
                     }
-                    Ok(ServerSignal::DisconnectClient(revoked_id)) if revoked_id == client_id => {
-                        let _ = sink.send(Message::Close(None)).await;
+                    Ok(ServerSignal::DisconnectClient { client_id: revoked_id, keep_token })
+                        if revoked_id == client_id
+                            && keep_token.as_deref().is_none_or(|t| !constant_time_eq(t, &client_token)) =>
+                    {
+                        close_ws_brief(&mut sink).await;
                         break;
                     }
-                    Ok(ServerSignal::DisconnectClient(_)) => {}
+                    Ok(ServerSignal::DisconnectClient { .. }) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         if !shared.is_credential_valid(&client_id, &client_token) {
-                            let _ = sink.send(Message::Close(None)).await;
+                            close_ws_brief(&mut sink).await;
                             break;
                         }
-                        if sink.send(Message::Text(shared.state_frame().into())).await.is_err() {
+                        if !send_ws_guarded(
+                            &mut sink,
+                            Message::Text(shared.state_frame().into()),
+                            &shared,
+                            run_id,
+                            &client_id,
+                            &client_token,
+                            &mut shutdown,
+                            &mut revocation_rx,
+                        ).await {
                             break;
                         }
-                        if sink.send(Message::Text(shared.queue_frame().into())).await.is_err() {
+                        if !send_ws_guarded(
+                            &mut sink,
+                            Message::Text(shared.queue_frame().into()),
+                            &shared,
+                            run_id,
+                            &client_id,
+                            &client_token,
+                            &mut shutdown,
+                            &mut revocation_rx,
+                        ).await {
                             break;
                         }
                     }
@@ -1631,7 +1876,7 @@ async fn handle_ws_session(
                             || shared.run_id.load(Ordering::Acquire) != run_id
                             || !shared.is_credential_valid(&client_id, &client_token)
                         {
-                            let _ = sink.send(Message::Close(None)).await;
+                            close_ws_brief(&mut sink).await;
                             break;
                         }
                         if let Ok(frame) = serde_json::from_str::<ConnectClientFrame>(&text) {
@@ -1649,22 +1894,54 @@ async fn handle_ws_session(
                                         message: None,
                                     };
                                     if let Ok(encoded) = serde_json::to_string(&pong)
-                                        && sink.send(Message::Text(encoded.into())).await.is_err()
+                                        && !send_ws_guarded(
+                                            &mut sink,
+                                            Message::Text(encoded.into()),
+                                            &shared,
+                                            run_id,
+                                            &client_id,
+                                            &client_token,
+                                            &mut shutdown,
+                                            &mut revocation_rx,
+                                        ).await
                                     {
                                         break;
                                     }
                                 }
                                 FRAME_SYNC => {
-                                    if sink.send(Message::Text(shared.state_frame().into())).await.is_err() {
+                                    if !send_ws_guarded(
+                                        &mut sink,
+                                        Message::Text(shared.state_frame().into()),
+                                        &shared,
+                                        run_id,
+                                        &client_id,
+                                        &client_token,
+                                        &mut shutdown,
+                                        &mut revocation_rx,
+                                    ).await {
                                         break;
                                     }
-                                    if sink.send(Message::Text(shared.queue_frame().into())).await.is_err() {
+                                    if !send_ws_guarded(
+                                        &mut sink,
+                                        Message::Text(shared.queue_frame().into()),
+                                        &shared,
+                                        run_id,
+                                        &client_id,
+                                        &client_token,
+                                        &mut shutdown,
+                                        &mut revocation_rx,
+                                    ).await {
                                         break;
                                     }
                                 }
                                 FRAME_CONTROL => {
                                     if let Some(cmd) = parse_control_frame(frame) {
-                                        let _ = shared.cmd_tx.send((run_id, cmd));
+                                        let _ = shared.cmd_tx.send(QueuedCommand {
+                                            run_id,
+                                            client_id: client_id.clone(),
+                                            token: client_token.clone(),
+                                            cmd,
+                                        });
                                         (shared.wake)();
                                     }
                                 }
@@ -1673,7 +1950,16 @@ async fn handle_ws_session(
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        if sink.send(Message::Pong(payload)).await.is_err() {
+                        if !send_ws_guarded(
+                            &mut sink,
+                            Message::Pong(payload),
+                            &shared,
+                            run_id,
+                            &client_id,
+                            &client_token,
+                            &mut shutdown,
+                            &mut revocation_rx,
+                        ).await {
                             break;
                         }
                     }
@@ -1689,7 +1975,7 @@ async fn handle_ws_session(
 }
 
 fn cleanup_session(shared: &SharedHost, session_id: u64) {
-    shared.connected.lock().unwrap().retain(|c| c.session_id != session_id);
+    shared.connected.lock().unwrap().retain(|s| s.client.session_id != session_id);
     (shared.wake)();
 }
 
@@ -1719,7 +2005,10 @@ fn parse_control_frame(frame: ConnectClientFrame) -> Option<ConnectCommand> {
                 repeat_mode: frame.repeat_mode,
             })
         }
-        ACTION_UPDATE_UPCOMING => Some(ConnectCommand::UpdateUpcoming(frame.tracks.unwrap_or_default())),
+        ACTION_UPDATE_UPCOMING => Some(ConnectCommand::UpdateUpcoming {
+            tracks: frame.tracks.unwrap_or_default(),
+            window_rev: frame.window_rev,
+        }),
         ACTION_JUMP_TO => {
             let video_id = frame.video_id.unwrap_or_default();
             if video_id.is_empty() && frame.index.is_none() {
@@ -1998,5 +2287,137 @@ mod tests {
         }
         assert_eq!(unauthorized, MAX_PAIR_FAILURES);
         assert_eq!(limited, 12 - MAX_PAIR_FAILURES);
+    }
+
+    #[test]
+    fn take_commands_drops_revoked_client_but_keeps_other_paired_clients() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = ConnectHost::new(tmp.path().to_path_buf(), Arc::new(|| {}));
+        host.set_custom_pin("112233").unwrap();
+        let run_id = host.shared.run_id.fetch_add(1, Ordering::AcqRel) + 1;
+        host.shared.running.store(true, Ordering::Release);
+
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let p1 = host
+            .shared
+            .pair_client(
+                ip,
+                ConnectPairRequest {
+                    pin: "112233".to_owned(),
+                    client_id: "phone-a".to_owned(),
+                    client_name: "Phone A".to_owned(),
+                    platform: "android".to_owned(),
+                },
+            )
+            .unwrap();
+        let p2 = host
+            .shared
+            .pair_client(
+                ip,
+                ConnectPairRequest {
+                    pin: "112233".to_owned(),
+                    client_id: "phone-b".to_owned(),
+                    client_name: "Phone B".to_owned(),
+                    platform: "android".to_owned(),
+                },
+            )
+            .unwrap();
+
+        let _ = host.shared.cmd_tx.send(QueuedCommand {
+            run_id,
+            client_id: "phone-a".to_owned(),
+            token: p1.token.clone(),
+            cmd: ConnectCommand::SetVolume(0.25),
+        });
+        let _ = host.shared.cmd_tx.send(QueuedCommand {
+            run_id,
+            client_id: "phone-b".to_owned(),
+            token: p2.token.clone(),
+            cmd: ConnectCommand::SetVolume(0.75),
+        });
+
+        // Unpair phone-a before UI drains the command channel.
+        host.revoke_client("phone-a").unwrap();
+
+        let cmds = host.take_commands();
+        assert_eq!(cmds.len(), 1);
+        match cmds[0] {
+            ConnectCommand::SetVolume(v) => assert!((v - 0.75).abs() < 0.001),
+            ref other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn repairing_same_client_id_closes_old_token_socket_and_keeps_new_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut host = ConnectHost::new(tmp.path().to_path_buf(), Arc::new(|| {}));
+        host.set_custom_pin("135790").unwrap();
+
+        let std_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let port = std_listener.local_addr().unwrap().port();
+        *host.shared.bound_port.lock().unwrap() = port;
+        let run_id = host.shared.run_id.fetch_add(1, Ordering::AcqRel) + 1;
+        host.shared.running.store(true, Ordering::Release);
+
+        let (tx, rx) = watch::channel(false);
+        host.shutdown_tx = Some(tx);
+        let shared = Arc::clone(&host.shared);
+        host.server_task = Some(tokio::spawn(async move {
+            run_server(std_listener, shared, run_id, rx).await;
+        }));
+
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let pair1 = host
+            .shared
+            .pair_client(
+                ip,
+                ConnectPairRequest {
+                    pin: "135790".to_owned(),
+                    client_id: "phone-1".to_owned(),
+                    client_name: "Phone 1".to_owned(),
+                    platform: "android".to_owned(),
+                },
+            )
+            .unwrap();
+
+        let (mut ws_old, _) = tokio_tungstenite::connect_async(format!(
+            "ws://127.0.0.1:{port}/connect/ws?token={}",
+            pair1.token
+        ))
+        .await
+        .unwrap();
+        let _ = ws_old.next().await.unwrap().unwrap(); // welcome
+
+        // Re-pair same clientId -> mints replacement token and closes old socket.
+        let pair2 = host
+            .shared
+            .pair_client(
+                ip,
+                ConnectPairRequest {
+                    pin: "135790".to_owned(),
+                    client_id: "phone-1".to_owned(),
+                    client_name: "Phone 1".to_owned(),
+                    platform: "android".to_owned(),
+                },
+            )
+            .unwrap();
+        assert_ne!(pair1.token, pair2.token);
+
+        let old_next = tokio::time::timeout(Duration::from_secs(2), ws_old.next()).await.unwrap();
+        assert!(matches!(old_next, None | Some(Ok(Message::Close(_))) | Some(Err(_))));
+
+        // New socket using replacement token connects and receives welcome cleanly.
+        let (mut ws_new, _) = tokio_tungstenite::connect_async(format!(
+            "ws://127.0.0.1:{port}/connect/ws?token={}",
+            pair2.token
+        ))
+        .await
+        .unwrap();
+        let welcome_msg = ws_new.next().await.unwrap().unwrap();
+        let welcome: ConnectServerFrame = serde_json::from_str(welcome_msg.to_text().unwrap()).unwrap();
+        assert_eq!(welcome.frame_type, FRAME_WELCOME);
+
+        host.stop();
     }
 }

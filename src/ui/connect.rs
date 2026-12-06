@@ -109,14 +109,20 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
             if app.playing() {
                 app.toggle();
             } else if app.buffering {
+                if app.jam.active() {
+                    app.jam.intent = Some(false);
+                }
                 let at = app.resume_at.unwrap_or_else(|| app.audio.status.position());
-                app.hold_paused_at(at);
+                app.hold_paused_at(at, true);
             }
         }
         ConnectCommand::TogglePlayPause => {
             if app.buffering && !app.playing() {
+                if app.jam.active() {
+                    app.jam.intent = Some(false);
+                }
                 let at = app.resume_at.unwrap_or_else(|| app.audio.status.position());
-                app.hold_paused_at(at);
+                app.hold_paused_at(at, true);
             } else {
                 app.toggle();
             }
@@ -126,12 +132,17 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
                 if app.playing() {
                     app.toggle();
                 } else if app.buffering {
+                    app.jam.intent = Some(false);
                     let at = app.resume_at.unwrap_or_else(|| app.audio.status.position());
-                    app.hold_paused_at(at);
+                    app.hold_paused_at(at, true);
                 }
                 return;
             }
-            app.hold_paused_at(Duration::ZERO);
+            if app.jam.active() {
+                app.jam.intent = Some(false);
+                app.jam.pending_seek = Some(0);
+            }
+            app.hold_paused_at(Duration::ZERO, true);
         }
         ConnectCommand::Seek(ms) => {
             if app.jam.locked() {
@@ -198,10 +209,10 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
             if play {
                 app.play_current_at(at, true);
             } else {
-                app.hold_paused_at(at);
+                app.hold_paused_at(at, false);
             }
         }
-        ConnectCommand::UpdateUpcoming(tracks) => {
+        ConnectCommand::UpdateUpcoming { tracks, window_rev } => {
             if app.jam.locked() {
                 return;
             }
@@ -226,6 +237,7 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
                 &mut app.queue.tracks,
                 cur_idx,
                 app.connect.host.published_window(),
+                window_rev,
                 upcoming,
             ) {
                 app.connect.host.force_resync();
@@ -254,23 +266,34 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
             if play {
                 app.play_current_at(at, true);
             } else {
-                app.hold_paused_at(at);
+                app.hold_paused_at(at, false);
             }
         }
     }
 }
 
 /// Applies `UpdateUpcoming` strictly to the upcoming span that was advertised to the phone,
-/// preserving any unseen suffix beyond the published window. Returns `false` if the current
-/// queue no longer matches the advertised window (caller should resync instead).
+/// preserving any unseen suffix beyond the published window. Returns `false` if the edit
+/// targets a stale revision or if the live queue no longer matches the last advertised window
+/// (caller should resync instead).
 fn apply_upcoming_edit(
     tracks: &mut Vec<Track>,
     cur_idx: usize,
     window: Option<&PublishedWindow>,
+    expected_rev: Option<u64>,
     upcoming: Vec<Track>,
 ) -> bool {
     let Some(win) = window else { return false };
-    if win.total_len != tracks.len() {
+    if let Some(rev) = expected_rev {
+        if rev != win.revision {
+            return false;
+        }
+    } else if win.start > 0 || win.len < tracks.len() {
+        // On a windowed (> MAX_QUEUE_ITEMS) queue, an edit without a echoed window revision
+        // cannot prove which span the phone displayed; reject and resync to protect unseen rows.
+        return false;
+    }
+    if win.total_len != tracks.len() || win.current_index != Some(cur_idx) {
         return false;
     }
     let cur_id = tracks.get(cur_idx).map(|t| t.id.as_str());
@@ -278,7 +301,14 @@ fn apply_upcoming_edit(
         return false;
     }
     let win_end = (win.start + win.len).min(tracks.len());
-    if cur_idx < win.start || cur_idx >= win_end {
+    if cur_idx < win.start || cur_idx >= win_end || win_end - win.start != win.window_ids.len() {
+        return false;
+    }
+    if !tracks[win.start..win_end]
+        .iter()
+        .map(|t| t.id.as_str())
+        .eq(win.window_ids.iter().map(String::as_str))
+    {
         return false;
     }
     tracks.splice((cur_idx + 1)..win_end, upcoming);
@@ -286,17 +316,22 @@ fn apply_upcoming_edit(
 }
 
 /// Resolves a `JumpTo` request whose optional `wire_index` is in the published queue window's
-/// index space. Rejects requests naming a `video_id` that is no longer present in the queue.
+/// index space. Rejects index-only requests when no published window exists and rejects
+/// requests naming a `video_id` that is no longer present in the queue.
 fn resolve_jump_target(
     tracks: &[Track],
     window: Option<&PublishedWindow>,
     video_id: &str,
     wire_index: Option<usize>,
 ) -> Option<usize> {
-    let (win_start, win_end) = match window {
-        Some(w) => (w.start.min(tracks.len()), (w.start + w.len).min(tracks.len())),
-        None => (0, tracks.len()),
+    let Some(win) = window else {
+        if video_id.is_empty() {
+            return None;
+        }
+        return tracks.iter().position(|t| t.id == video_id);
     };
+    let win_start = win.start.min(tracks.len());
+    let win_end = (win.start + win.len).min(tracks.len());
     let mapped = wire_index.and_then(|rel| {
         let abs = win_start.checked_add(rel)?;
         (abs < win_end).then_some(abs)
@@ -629,49 +664,76 @@ mod tests {
             .collect()
     }
 
+    fn mk_window(tracks: &[Track], start: usize, len: usize, cur: usize, rev: u64) -> PublishedWindow {
+        let end = (start + len).min(tracks.len());
+        PublishedWindow {
+            revision: rev,
+            start,
+            len: end - start,
+            total_len: tracks.len(),
+            current_index: Some(cur),
+            current_id: tracks.get(cur).map(|t| t.id.clone()),
+            window_ids: tracks[start..end].iter().map(|t| t.id.clone()).collect(),
+        }
+    }
+
     #[test]
     fn jump_resolves_published_window_indices_and_duplicates() {
-        let tracks = mk_tracks(&["a", "b", "c", "b", "d"]);
-        // Published window is desktop rows 2..5 (["c", "b", "d"])
-        let win = PublishedWindow {
-            start: 2,
-            len: 3,
-            total_len: 5,
-            current_id: Some("c".to_owned()),
-        };
-        assert_eq!(resolve_jump_target(&tracks, Some(&win), "b", Some(1)), Some(3));
-        assert_eq!(resolve_jump_target(&tracks, Some(&win), "", Some(2)), Some(4));
+        let tracks = mk_tracks(&["a", "b", "c", "b", "d", "b"]);
+        // Published window is desktop rows 1..6 (["b", "c", "b", "d", "b"]) containing three "b"s.
+        let win = mk_window(&tracks, 1, 5, 2, 1);
+        // Selecting the 2nd and 3rd "b" inside the window by relative index resolves to their exact slots.
+        assert_eq!(resolve_jump_target(&tracks, Some(&win), "b", Some(2)), Some(3));
+        assert_eq!(resolve_jump_target(&tracks, Some(&win), "b", Some(4)), Some(5));
+        assert_eq!(resolve_jump_target(&tracks, Some(&win), "", Some(3)), Some(4));
     }
 
     #[test]
     fn jump_rejects_missing_named_track() {
         let tracks = mk_tracks(&["c", "d"]);
-        let win = PublishedWindow {
-            start: 0,
-            len: 2,
-            total_len: 2,
-            current_id: Some("c".to_owned()),
-        };
+        let win = mk_window(&tracks, 0, 2, 0, 1);
         assert_eq!(resolve_jump_target(&tracks, Some(&win), "b", Some(1)), None);
     }
 
     #[test]
-    fn upcoming_edit_preserves_unseen_suffix_and_resyncs_when_stale() {
+    fn jump_rejects_index_only_without_window_but_keeps_named_lookup() {
+        let tracks = mk_tracks(&["x", "y"]);
+        assert_eq!(resolve_jump_target(&tracks, None, "", Some(1)), None);
+        assert_eq!(resolve_jump_target(&tracks, None, "y", Some(0)), Some(1));
+    }
+
+    #[test]
+    fn upcoming_edit_preserves_unseen_suffix_and_validates_window() {
         let mut tracks = mk_tracks(&["t0", "t1", "t2", "t3", "t4", "t5"]);
         // Advertised window only showed rows 0..4 (["t0", "t1", "t2", "t3"]); t4..t5 are unseen.
-        let win = PublishedWindow {
-            start: 0,
-            len: 4,
-            total_len: 6,
-            current_id: Some("t0".to_owned()),
-        };
-        // Phone removes "t2" from its visible upcoming list -> sends ["t1", "t3"].
-        assert!(apply_upcoming_edit(&mut tracks, 0, Some(&win), mk_tracks(&["t1", "t3"])));
+        let win = mk_window(&tracks, 0, 4, 0, 7);
+
+        // Unversioned edit on a windowed/truncated queue must be rejected.
+        assert!(!apply_upcoming_edit(&mut tracks, 0, Some(&win), None, mk_tracks(&["t1", "t3"])));
+        // Mismatched revision must be rejected.
+        assert!(!apply_upcoming_edit(&mut tracks, 0, Some(&win), Some(6), mk_tracks(&["t1", "t3"])));
+
+        // Local drag moving unseen "t5" into row 1 while keeping length/current track unchanged must be rejected.
+        let mut reordered = tracks.clone();
+        let moved = reordered.remove(5);
+        reordered.insert(1, moved);
+        assert!(!apply_upcoming_edit(&mut reordered, 0, Some(&win), Some(7), mk_tracks(&["t1", "t3"])));
+
+        // Matching revision on unchanged live window splices strictly rows 1..4, preserving t4..t5.
+        assert!(apply_upcoming_edit(&mut tracks, 0, Some(&win), Some(7), mk_tracks(&["t1", "t3"])));
         let ids: Vec<&str> = tracks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["t0", "t1", "t3", "t4", "t5"]);
 
         // Applying again with the now-stale window must fail so the host resyncs instead of
         // overwriting the unseen suffix.
-        assert!(!apply_upcoming_edit(&mut tracks, 0, Some(&win), mk_tracks(&["t1"])));
+        assert!(!apply_upcoming_edit(&mut tracks, 0, Some(&win), Some(7), mk_tracks(&["t1"])));
+    }
+
+    #[test]
+    fn upcoming_edit_rejects_changed_current_row_even_with_duplicate_id() {
+        let mut tracks = mk_tracks(&["a", "a", "b", "c"]);
+        let win = mk_window(&tracks, 0, 4, 0, 2);
+        // Current row shifted from 0 to 1 (both have ID "a"): must reject instead of inserting duplicate.
+        assert!(!apply_upcoming_edit(&mut tracks, 1, Some(&win), Some(2), mk_tracks(&["a", "b"])));
     }
 }

@@ -752,14 +752,25 @@ impl App {
 
     /// Stops any in-flight decoder for the previous generation and holds the current track
     /// paused at `at` so pressing Play later resumes cleanly from that spot.
-    pub(super) fn hold_paused_at(&mut self, at: Duration) {
+    /// When `preserve_upload` is true (holding the same selection), carries any selected
+    /// alternate upload (`playing_as`) into the new generation; when false (selecting a
+    /// different track), clears `playing_as`.
+    pub(super) fn hold_paused_at(&mut self, at: Duration, preserve_upload: bool) {
+        let keep_version = preserve_upload && self.playing_as().is_some();
         self.generation = self.alloc_generation();
+        if keep_version {
+            if let Some(version) = self.playing_as.as_mut() {
+                version.generation = self.generation;
+            }
+        } else {
+            self.playing_as = None;
+        }
         self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
-        self.audio.send(AudioCmd::Stop);
+        self.audio.send(AudioCmd::HoldAt(at));
         self.buffering = false;
         self.resume_at = Some(at);
-        self.audio.status.position_ms.store(at.as_millis() as u64, Ordering::Relaxed);
-        if let Some(track) = self.current().cloned() {
+        self.audio.status.set_position(at.as_millis() as u64);
+        if let Some(track) = self.shown().cloned() {
             self.audio
                 .status
                 .duration_ms
@@ -1064,7 +1075,8 @@ impl App {
         if self.resume_at.is_some() {
             // Restored but not loaded yet (nothing for the player to seek): move the start point instead.
             self.resume_at = Some(at);
-            self.audio.status.position_ms.store(at.as_millis() as u64, Ordering::Relaxed);
+            self.audio.status.set_position(at.as_millis() as u64);
+            self.audio.send(AudioCmd::HoldAt(at));
         } else {
             self.audio.send(AudioCmd::Seek(at));
         }
