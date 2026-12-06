@@ -1,0 +1,451 @@
+//! Hardware sample packing for exclusive Windows output (WASAPI Exclusive and ASIO).
+//!
+//! Decoded audio inside the engine is normalized `f32` in `[-1.0, 1.0]`, which encodes
+//! 16-bit and 24-bit integer audio without loss. Converting back with symmetric power-of-two
+//! scaling (`* 32768.0` for 16-bit, `* 8388608.0` for 24-bit) recovers the exact integer
+//! samples produced by Symphonia and `PcmSource`.
+
+/// Sample representation accepted by an exclusive hardware endpoint or ASIO driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleFormat {
+    I16,
+    I24,
+    /// 24-bit PCM MSB-aligned inside a 32-bit little-endian container (low 8 bits zero).
+    I24In32,
+    I32,
+    F32,
+    F64,
+    // ASIO right-aligned 32-bit integer bus layouts.
+    I32Lsb16,
+    I32Lsb18,
+    I32Lsb20,
+    I32Lsb24,
+    // Big-endian ASIO driver formats.
+    I16Be,
+    I24Be,
+    I32Be,
+    F32Be,
+    F64Be,
+}
+
+impl SampleFormat {
+    /// Bytes per single-channel sample in the hardware buffer.
+    pub fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::I16 | Self::I16Be => 2,
+            Self::I24 | Self::I24Be => 3,
+            Self::I24In32
+            | Self::I32
+            | Self::F32
+            | Self::I32Lsb16
+            | Self::I32Lsb18
+            | Self::I32Lsb20
+            | Self::I32Lsb24
+            | Self::I32Be
+            | Self::F32Be => 4,
+            Self::F64 | Self::F64Be => 8,
+        }
+    }
+
+    /// Short human label for Settings and Stats for nerds.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::I16 | Self::I16Be | Self::I32Lsb16 => "16-bit",
+            Self::I32Lsb18 => "18-bit",
+            Self::I32Lsb20 => "20-bit",
+            Self::I24 | Self::I24In32 | Self::I32Lsb24 | Self::I24Be => "24-bit",
+            Self::I32 | Self::I32Be => "32-bit",
+            Self::F32 | Self::F32Be => "32-bit float",
+            Self::F64 | Self::F64Be => "64-bit float",
+        }
+    }
+}
+
+#[inline]
+fn to_i16(s: f32) -> i16 {
+    (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+}
+
+#[inline]
+fn to_i24(s: f32) -> i32 {
+    (s * 8_388_608.0).round().clamp(-8_388_608.0, 8_388_607.0) as i32
+}
+
+#[inline]
+fn to_i18(s: f32) -> i32 {
+    (s * 131_072.0).round().clamp(-131_072.0, 131_071.0) as i32
+}
+
+#[inline]
+fn to_i20(s: f32) -> i32 {
+    (s * 524_288.0).round().clamp(-524_288.0, 524_287.0) as i32
+}
+
+#[inline]
+fn to_i32(s: f32) -> i32 {
+    ((s as f64) * 2_147_483_648.0).round().clamp(-2_147_483_648.0, 2_147_483_647.0) as i32
+}
+
+#[inline]
+fn write_one(s: f32, dst: &mut [u8], format: SampleFormat) {
+    let s = if s.is_finite() { s } else { 0.0 };
+    match format {
+        SampleFormat::I16 => dst[..2].copy_from_slice(&to_i16(s).to_le_bytes()),
+        SampleFormat::I16Be => dst[..2].copy_from_slice(&to_i16(s).to_be_bytes()),
+        SampleFormat::I24 => {
+            let b = to_i24(s).to_le_bytes();
+            dst[..3].copy_from_slice(&b[..3]);
+        }
+        SampleFormat::I24Be => {
+            let b = to_i24(s).to_be_bytes();
+            dst[..3].copy_from_slice(&b[1..4]);
+        }
+        SampleFormat::I24In32 => {
+            let shifted = to_i24(s) << 8;
+            dst[..4].copy_from_slice(&shifted.to_le_bytes());
+        }
+        SampleFormat::I32 => dst[..4].copy_from_slice(&to_i32(s).to_le_bytes()),
+        SampleFormat::I32Be => dst[..4].copy_from_slice(&to_i32(s).to_be_bytes()),
+        SampleFormat::I32Lsb16 => dst[..4].copy_from_slice(&(to_i16(s) as i32).to_le_bytes()),
+        SampleFormat::I32Lsb18 => dst[..4].copy_from_slice(&to_i18(s).to_le_bytes()),
+        SampleFormat::I32Lsb20 => dst[..4].copy_from_slice(&to_i20(s).to_le_bytes()),
+        SampleFormat::I32Lsb24 => dst[..4].copy_from_slice(&to_i24(s).to_le_bytes()),
+        SampleFormat::F32 => dst[..4].copy_from_slice(&s.clamp(-1.0, 1.0).to_le_bytes()),
+        SampleFormat::F32Be => dst[..4].copy_from_slice(&s.clamp(-1.0, 1.0).to_be_bytes()),
+        SampleFormat::F64 => dst[..8].copy_from_slice(&(s.clamp(-1.0, 1.0) as f64).to_le_bytes()),
+        SampleFormat::F64Be => dst[..8].copy_from_slice(&(s.clamp(-1.0, 1.0) as f64).to_be_bytes()),
+    }
+}
+
+/// Packs interleaved `f32` samples into an endpoint byte slice (WASAPI Exclusive).
+pub fn write_interleaved(samples: &[f32], out: &mut [u8], format: SampleFormat) {
+    let step = format.bytes_per_sample();
+    for (s, dst) in samples.iter().copied().zip(out.chunks_exact_mut(step)) {
+        write_one(s, dst, format);
+    }
+}
+
+/// Packs one channel of interleaved `f32` samples into a planar ASIO buffer.
+///
+/// # Safety
+/// `out` must point to at least `frames * format.bytes_per_sample()` writable bytes.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub unsafe fn write_planar_channel(samples: &[f32], channel: usize, channels: usize, frames: usize, out: *mut u8, format: SampleFormat) {
+    let step = format.bytes_per_sample();
+    let buf = unsafe { std::slice::from_raw_parts_mut(out, frames * step) };
+    for frame in 0..frames {
+        let s = samples.get(frame * channels + channel).copied().unwrap_or(0.0);
+        write_one(s, &mut buf[frame * step..(frame + 1) * step], format);
+    }
+}
+
+/// Pulls `count` samples from `source`, padding with `0.0` if the source ends early.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn pull_samples(source: &mut (impl Iterator<Item = f32> + ?Sized), dst: &mut Vec<f32>, count: usize) {
+    dst.clear();
+    dst.reserve(count);
+    for _ in 0..count {
+        dst.push(source.next().unwrap_or(0.0));
+    }
+}
+
+/// Lock-free single-producer single-consumer ring buffer isolating real-time WASAPI/ASIO
+/// callbacks from decoder work and mixer mutexes.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct SampleRing {
+    buf: Box<[std::cell::UnsafeCell<f32>]>,
+    mask: usize,
+    read: std::sync::atomic::AtomicUsize,
+    write: std::sync::atomic::AtomicUsize,
+}
+
+// Safety: `push` writes strictly within unconsumed slots and publishes via Release before `pop` reads them.
+unsafe impl Send for SampleRing {}
+unsafe impl Sync for SampleRing {}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl SampleRing {
+    pub fn with_capacity(min_samples: usize) -> Self {
+        let cap = min_samples.max(2).next_power_of_two();
+        let buf = (0..cap).map(|_| std::cell::UnsafeCell::new(0.0)).collect::<Vec<_>>().into_boxed_slice();
+        Self {
+            buf,
+            mask: cap - 1,
+            read: std::sync::atomic::AtomicUsize::new(0),
+            write: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn capacity(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn readable(&self) -> usize {
+        let w = self.write.load(std::sync::atomic::Ordering::Acquire);
+        let r = self.read.load(std::sync::atomic::Ordering::Acquire);
+        w.wrapping_sub(r)
+    }
+
+    pub fn writable(&self) -> usize {
+        self.buf.len().saturating_sub(self.readable())
+    }
+
+    pub fn push(&self, samples: &[f32]) -> usize {
+        let w = self.write.load(std::sync::atomic::Ordering::Relaxed);
+        let r = self.read.load(std::sync::atomic::Ordering::Acquire);
+        let avail = self.buf.len().saturating_sub(w.wrapping_sub(r));
+        let n = samples.len().min(avail);
+        if n == 0 {
+            return 0;
+        }
+        let start = w & self.mask;
+        let first = n.min(self.buf.len() - start);
+        unsafe {
+            for (i, &v) in samples[..first].iter().enumerate() {
+                *self.buf[start + i].get() = v;
+            }
+            for (i, &v) in samples[first..n].iter().enumerate() {
+                *self.buf[i].get() = v;
+            }
+        }
+        self.write.store(w.wrapping_add(n), std::sync::atomic::Ordering::Release);
+        n
+    }
+
+    /// Reads up to `out.len()` samples lock-free; pads any shortfall with silence.
+    pub fn pop_or_zero(&self, out: &mut [f32]) -> usize {
+        let r = self.read.load(std::sync::atomic::Ordering::Relaxed);
+        let w = self.write.load(std::sync::atomic::Ordering::Acquire);
+        let avail = w.wrapping_sub(r);
+        let n = out.len().min(avail);
+        if n > 0 {
+            let start = r & self.mask;
+            let first = n.min(self.buf.len() - start);
+            unsafe {
+                for (i, dst) in out[..first].iter_mut().enumerate() {
+                    *dst = *self.buf[start + i].get();
+                }
+                for (i, dst) in out[first..n].iter_mut().enumerate() {
+                    *dst = *self.buf[i].get();
+                }
+            }
+            self.read.store(r.wrapping_add(n), std::sync::atomic::Ordering::Release);
+        }
+        out[n..].fill(0.0);
+        n
+    }
+}
+
+/// Producer thread continuously pre-buffering `SampleRing` so real-time audio callbacks
+/// only copy memory and never block on decoders or stream mutexes.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct BufferedSource {
+    ring: std::sync::Arc<SampleRing>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Frames buffered ahead of real-time WASAPI/ASIO hardware callbacks (~125 ms, and at
+/// least three hardware periods so decoder spikes cannot underrun DMA).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn ring_target_frames(rate: u32, period_frames: usize) -> usize {
+    let rate = rate.max(8_000) as usize;
+    (rate / 8).max(period_frames.saturating_mul(3)).max(2048)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn ring_latency_ms(rate: u32, period_frames: usize) -> u32 {
+    let target = ring_target_frames(rate, period_frames);
+    (target as u64 * 1000 / rate.max(8_000) as u64) as u32
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl BufferedSource {
+    pub fn start(
+        mut source: Box<dyn Iterator<Item = f32> + Send>,
+        rate: u32,
+        channels: u16,
+        period_frames: usize,
+    ) -> anyhow::Result<Self> {
+        let ch = (channels as usize).max(1);
+        let min_frames = ring_target_frames(rate, period_frames);
+        let target_samples = min_frames * ch;
+        let ring = std::sync::Arc::new(SampleRing::with_capacity(target_samples.saturating_mul(2)));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let ring_w = ring.clone();
+        let stop_w = stop.clone();
+        let join = std::thread::Builder::new()
+            .name("audio-feeder".into())
+            .spawn(move || {
+                let chunk_samples = 512 * ch;
+                let mut scratch = Vec::with_capacity(chunk_samples);
+                while !stop_w.load(std::sync::atomic::Ordering::Acquire) {
+                    let readable = ring_w.readable();
+                    if readable < target_samples {
+                        let space = target_samples - readable;
+                        let mut want = space.min(chunk_samples);
+                        want -= want % ch;
+                        if want > 0 && ring_w.writable() >= want {
+                            pull_samples(&mut *source, &mut scratch, want);
+                            ring_w.push(&scratch[..want]);
+                            continue;
+                        }
+                    }
+                    std::thread::park_timeout(std::time::Duration::from_millis(2));
+                }
+                drop(source);
+            })?;
+
+        // Briefly prefill before hardware Start() so initial periods contain live samples.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
+        while ring.readable() < target_samples && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        Ok(Self {
+            ring,
+            stop,
+            join: Some(join),
+        })
+    }
+
+    pub fn ring(&self) -> std::sync::Arc<SampleRing> {
+        self.ring.clone()
+    }
+}
+
+impl Drop for BufferedSource {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(join) = self.join.take() {
+            join.thread().unpark();
+            let _ = join.join();
+        }
+    }
+}
+
+/// Candidate sample rates to fall back to when a DAC refuses the track's native rate.
+/// Integer multiples of `want` come first so any unavoidable resampling stays cleanest.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn fallback_rates(want: u32) -> Vec<u32> {
+    let mut rates = Vec::with_capacity(8);
+    let mut push = |r: u32| {
+        if r > 0 && !rates.contains(&r) {
+            rates.push(r);
+        }
+    };
+    push(want);
+    push(want.saturating_mul(2));
+    if want.is_multiple_of(2) {
+        push(want / 2);
+    }
+    for r in [48_000, 44_100, 96_000, 88_200, 192_000, 176_400] {
+        push(r);
+    }
+    rates
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sixteen_bit_pcm_round_trips_every_boundary() {
+        for raw in [i16::MIN, -16384, -1, 0, 1, 16384, i16::MAX] {
+            let f = raw as f32 / 32768.0;
+            let mut bytes = [0u8; 2];
+            write_interleaved(&[f], &mut bytes, SampleFormat::I16);
+            assert_eq!(i16::from_le_bytes(bytes), raw);
+        }
+    }
+
+    #[test]
+    fn twenty_four_bit_packed_and_container_round_trip_with_clean_low_byte() {
+        for raw in [-8_388_608i32, -123_456, -1, 0, 1, 123_456, 8_388_607] {
+            let f = raw as f32 / 8_388_608.0;
+            let mut packed = [0u8; 3];
+            write_interleaved(&[f], &mut packed, SampleFormat::I24);
+            let mut sign_ext = [packed[0], packed[1], packed[2], if packed[2] & 0x80 != 0 { 0xff } else { 0x00 }];
+            assert_eq!(i32::from_le_bytes(sign_ext), raw);
+
+            let mut container = [0xffu8; 4];
+            write_interleaved(&[f], &mut container, SampleFormat::I24In32);
+            assert_eq!(container[0], 0, "low 8 bits must be zeroed");
+            sign_ext = [container[1], container[2], container[3], if container[3] & 0x80 != 0 { 0xff } else { 0x00 }];
+            assert_eq!(i32::from_le_bytes(sign_ext), raw);
+        }
+    }
+
+    #[test]
+    fn clipping_and_non_finite_samples_clamp_cleanly() {
+        let mut out = [0u8; 8];
+        write_interleaved(&[2.5, -2.5, f32::NAN, f32::INFINITY], &mut out, SampleFormat::I16);
+        assert_eq!(i16::from_le_bytes([out[0], out[1]]), i16::MAX);
+        assert_eq!(i16::from_le_bytes([out[2], out[3]]), i16::MIN);
+        assert_eq!(i16::from_le_bytes([out[4], out[5]]), 0);
+        assert_eq!(i16::from_le_bytes([out[6], out[7]]), 0);
+    }
+
+    #[test]
+    fn planar_asio_deinterleaves_stereo_channels() {
+        let interleaved = [0.25f32, -0.5f32, 0.75f32, -0.25f32];
+        let mut left = [0u8; 8];
+        let mut right = [0u8; 8];
+        unsafe {
+            write_planar_channel(&interleaved, 0, 2, 2, left.as_mut_ptr(), SampleFormat::F32);
+            write_planar_channel(&interleaved, 1, 2, 2, right.as_mut_ptr(), SampleFormat::F32);
+        }
+        assert_eq!(f32::from_le_bytes(left[0..4].try_into().unwrap()), 0.25);
+        assert_eq!(f32::from_le_bytes(left[4..8].try_into().unwrap()), 0.75);
+        assert_eq!(f32::from_le_bytes(right[0..4].try_into().unwrap()), -0.5);
+        assert_eq!(f32::from_le_bytes(right[4..8].try_into().unwrap()), -0.25);
+    }
+
+    #[test]
+    fn fallback_rates_put_native_and_integer_multiples_first() {
+        let rates = fallback_rates(44_100);
+        assert_eq!(&rates[..2], &[44_100, 88_200]);
+        let rates_96 = fallback_rates(96_000);
+        assert_eq!(&rates_96[..3], &[96_000, 192_000, 48_000]);
+    }
+
+    #[test]
+    fn sample_ring_wraps_and_pads_underruns_without_losing_samples() {
+        let ring = SampleRing::with_capacity(8);
+        assert_eq!(ring.capacity(), 8);
+        assert_eq!(ring.push(&[1.0, 2.0, 3.0, 4.0, 5.0]), 5);
+        let mut out = [99.0; 3];
+        assert_eq!(ring.pop_or_zero(&mut out), 3);
+        assert_eq!(out, [1.0, 2.0, 3.0]);
+
+        // Pushing past end wraps cleanly into freed slots without overwriting unread samples.
+        assert_eq!(ring.push(&[6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]), 6);
+        let mut rest = [99.0; 10];
+        assert_eq!(ring.pop_or_zero(&mut rest), 8);
+        assert_eq!(&rest[..8], &[4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]);
+        assert_eq!(&rest[8..], &[0.0, 0.0]);
+    }
+
+    #[test]
+    fn buffered_source_prefills_and_delivers_contiguous_samples() {
+        let seq = (1..=30_000).map(|i| (i % 1000) as f32 * 0.001);
+        let feeder = BufferedSource::start(Box::new(seq), 48_000, 2, 480).unwrap();
+        let ring = feeder.ring();
+        assert!(ring_latency_ms(48_000, 480) >= 100);
+        let mut chunk = vec![0.0; 960];
+        let mut received = Vec::new();
+        for _ in 0..10 {
+            let n = ring.pop_or_zero(&mut chunk);
+            received.extend_from_slice(&chunk[..n]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(received.len() >= 4800, "received only {}", received.len());
+        for (idx, &val) in received.iter().enumerate() {
+            let expected = ((idx + 1) % 1000) as f32 * 0.001;
+            assert!((val - expected).abs() < 1e-6, "mismatch at {idx}");
+        }
+        drop(feeder);
+    }
+}
