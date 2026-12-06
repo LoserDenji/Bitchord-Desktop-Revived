@@ -15,6 +15,7 @@ mod audio;
 mod backend;
 mod bidi;
 mod cache;
+mod connect;
 mod deeplink;
 mod destination;
 mod discord;

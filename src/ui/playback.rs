@@ -745,9 +745,47 @@ impl App {
         self.audio.set_gapless(self.gapless);
     }
 
-    fn alloc_generation(&mut self) -> u64 {
+    pub(super) fn alloc_generation(&mut self) -> u64 {
         self.gen_counter += 1;
         self.gen_counter
+    }
+
+    /// Stops any in-flight decoder for the previous generation and holds the current track
+    /// paused at `at` so pressing Play later resumes cleanly from that spot.
+    /// When `preserve_upload` is true (holding the same selection), carries any selected
+    /// alternate upload (`playing_as`) into the new generation; when false (selecting a
+    /// different track), clears `playing_as` and updates desktop media metadata and lyrics.
+    pub(super) fn hold_paused_at(&mut self, at: Duration, preserve_upload: bool) {
+        let cleared_mix = self.mix_from.take().is_some();
+        self.clear_staged();
+        let keep_version = preserve_upload && self.playing_as().is_some();
+        self.generation = self.alloc_generation();
+        if keep_version {
+            if let Some(version) = self.playing_as.as_mut() {
+                version.generation = self.generation;
+            }
+        } else {
+            self.playing_as = None;
+        }
+        self.audio.status.wanted_gen.store(self.generation, Ordering::Relaxed);
+        self.audio.send(AudioCmd::HoldAt(at));
+        self.buffering = false;
+        self.resume_at = Some(at);
+        if !preserve_upload {
+            self.resume_counts = at.is_zero();
+        }
+        self.audio.status.set_position(at.as_millis() as u64);
+        if let Some(track) = self.playing_track().cloned() {
+            self.audio
+                .status
+                .duration_ms
+                .store(track.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
+            self.request_art();
+            if !preserve_upload || cleared_mix {
+                self.show_in_media(&track);
+                self.refresh_lyrics(track);
+            }
+        }
     }
 
     /// What track gapless handoff should stage after the current song. Returns `None` at
@@ -1046,7 +1084,8 @@ impl App {
         if self.resume_at.is_some() {
             // Restored but not loaded yet (nothing for the player to seek): move the start point instead.
             self.resume_at = Some(at);
-            self.audio.status.position_ms.store(at.as_millis() as u64, Ordering::Relaxed);
+            self.audio.status.set_position(at.as_millis() as u64);
+            self.audio.send(AudioCmd::HoldAt(at));
         } else {
             self.audio.send(AudioCmd::Seek(at));
         }
