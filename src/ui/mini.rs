@@ -24,7 +24,7 @@ use egui::{Color32, Pos2, Rect, Sense, Ui, Vec2, ViewportCommand, WindowLevel, p
 use serde::{Deserialize, Serialize};
 
 use super::widgets::{self, icon_at, named, paint_cover, text_at};
-use super::{Action, App, fmt_time, glyphs, titlebar};
+use super::{Action, App, fmt_time, glass, glyphs, titlebar};
 use crate::theme::{self, icon};
 
 // Decisions that are easy to change.
@@ -1085,6 +1085,9 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
         app.actions.push(Action::Mini(false));
     }
     ui.painter().rect_filled(r, theme::thumb_radius() + 1.0, theme::panel(0.62));
+    // The strip is its own window's backdrop — there is nothing behind it to frost — so
+    // it wears the glass language's hairline rim rather than a blur.
+    ui.painter().rect_stroke(r, theme::thumb_radius() + 1.0, egui::Stroke::new(1.0, theme::glass(0.12)), egui::StrokeKind::Inside);
 
     // An Automix handoff keeps the outgoing song here until the next one is louder.
     let hold = app.mix_hold().is_some();
@@ -2012,11 +2015,12 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
         // The same capsule as the collapsed pill, sliding out the bottom of the card.
         if chrome > 0.001 {
             let bar = bar.translate(vec2(0.0, (1.0 - chrome) * (bar.height() + 16.0)));
-            ui.painter().rect_filled(bar, bar.height() / 2.0, theme::panel(0.4).gamma_multiply(chrome));
-            ui.painter().rect_stroke(bar, bar.height() / 2.0, egui::Stroke::new(1.0, theme::glass(0.16).gamma_multiply(chrome)), egui::StrokeKind::Inside);
             let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar));
             bar_ui.set_clip_rect(bar.intersect(ui.clip_rect()));
             bar_ui.multiply_opacity(chrome);
+            // The frosted capsule the full window's island wears, frosted over the card's
+            // own art (the glass rides the child UI's opacity, so it fades with `chrome`).
+            glass::paint(&bar_ui, bar, &glass::Material::island(app.accent_color(), bar.height() / 2.0));
             // Faded out, its buttons mustn't take clicks meant for the lyrics.
             if chrome < 0.5 {
                 bar_ui.visuals_mut().disabled_alpha = 1.0;
