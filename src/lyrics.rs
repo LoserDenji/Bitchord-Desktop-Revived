@@ -286,13 +286,18 @@ fn derive_sync(lines: &[Line]) -> Sync {
             continue;
         }
         timed = true;
-        // Words are separated by the parts' own spaces; a word split across parts
-        // carries none between its pieces, so more parts than words is
-        // finer-than-word timing.
-        let words = l.parts.iter().filter(|p| !p.bg).map(|p| p.text.as_str()).collect::<String>();
-        let parts = l.parts.iter().filter(|p| !p.bg && !p.text.trim().is_empty()).count();
-        if parts > 1 && parts > words.split_whitespace().count() {
-            syllable = true;
+        // Keep whitespace parts as separators, but only timed pieces on both
+        // sides of a boundary can split a word. TTML keeps untimed punctuation too.
+        let parts = l.parts.iter().filter(|p| !p.bg && !p.text.is_empty());
+        let mut previous = None::<&Part>;
+        for part in parts {
+            if part.dur > 0 && !part.text.starts_with(char::is_whitespace)
+                && previous.is_some_and(|p| p.dur > 0 && !p.text.ends_with(char::is_whitespace))
+            {
+                syllable = true;
+                break;
+            }
+            previous = Some(part);
         }
     }
     if syllable {
@@ -2582,7 +2587,7 @@ mod tests {
 
     #[test]
     fn syllable_timing_is_read_off_the_lines() {
-        // One span a syllable: more parts than the words they spell.
+        // One span a syllable: the timed boundaries split the written word.
         let t = parse_ttml(
             r#"<tt xmlns="http://www.w3.org/ns/ttml"><body dur="10.0"><div><p begin="1.0" end="3.0"><span begin="1.0" end="1.5">な</span><span begin="1.5" end="2.0">ん</span><span begin="2.0" end="3.0">で</span></p></div></body></tt>"#,
             0,
@@ -2599,6 +2604,19 @@ mod tests {
         // A line a part: line timing.
         let l = parse_lrc("[00:01.00]Get Lucky\n[00:04.00]x", 10_000);
         assert_eq!(Lyrics::new(Provider::MusixmatchSynced, l, None, vec![]).unwrap().sync, Sync::Line);
+    }
+
+    #[test]
+    fn ttml_sync_depends_on_where_timed_parts_meet() {
+        let classify = |spans| {
+            let xml = format!(r#"<tt><body><div><p begin="1.0" end="4.0">{spans}</p></div></body></tt>"#);
+            derive_sync(&parse_ttml(&xml, 4_000).lines)
+        };
+        // The comma remains a part, but has no time of its own.
+        assert_eq!(classify(r#"<span begin="1.0" end="2.0">Hello</span>, <span begin="2.0" end="4.0">world</span>!"#), Sync::Word);
+        // A multiword span can hide a split when only the totals are compared.
+        assert_eq!(classify(r#"<span begin="1.0" end="2.0">Hel</span><span begin="2.0" end="4.0">lo to the world</span>"#), Sync::Syllable);
+        assert_eq!(classify(r#"<span begin="1.0" end="2.0">Hello to </span><span begin="2.0" end="4.0">the world</span>"#), Sync::Word);
     }
 
     #[test]
