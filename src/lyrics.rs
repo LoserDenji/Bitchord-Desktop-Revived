@@ -148,10 +148,12 @@ impl Provider {
         }
     }
 
+    /// How finely a provider's lyrics are *usually* timed — the Settings labels. A
+    /// song's own lyrics say their timing themselves (`Lyrics::sync_kind`).
     pub fn sync(self) -> SyncKind {
         match self {
-            Provider::BLyricsRich | Provider::UnisonRich | Provider::BinimumRich | Provider::LyricsPlusRich => SyncKind::Syllable,
-            Provider::UnisonWord | Provider::PortatoRich | Provider::PaxsenixRich | Provider::MusixmatchRich | Provider::LrcredRich => SyncKind::Word,
+            Provider::BLyricsRich | Provider::UnisonRich | Provider::BinimumRich | Provider::LyricsPlusRich | Provider::PortatoRich | Provider::PaxsenixRich => SyncKind::Syllable,
+            Provider::UnisonWord | Provider::MusixmatchRich | Provider::LrcredRich => SyncKind::Word,
             Provider::BLyricsSynced
             | Provider::UnisonSynced
             | Provider::BinimumSynced
@@ -171,6 +173,25 @@ pub enum Sync {
     None,
     Line,
     Word,
+    Syllable,
+}
+
+impl Sync {
+    /// The extension's `richsync`: timing finer than a line, so words — or their
+    /// syllables — light up as they're sung.
+    pub fn richsync(self) -> bool {
+        matches!(self, Sync::Word | Sync::Syllable)
+    }
+
+    /// The picker's name for it.
+    pub fn kind(self) -> SyncKind {
+        match self {
+            Sync::None => SyncKind::Unsynced,
+            Sync::Line => SyncKind::Line,
+            Sync::Word => SyncKind::Word,
+            Sync::Syllable => SyncKind::Syllable,
+        }
+    }
 }
 
 /// A timed piece of a line: a syllable, a word or several words.
@@ -245,11 +266,37 @@ impl Lyrics {
         let sync = derive_sync(&lines);
         Some(Self { lines, sync, provider, language, songwriters, unison: None })
     }
+
+    /// How finely this source's lyrics are timed — read off the lines, not off the
+    /// provider: a source usually syllable-timed can still answer line-timed.
+    pub fn sync_kind(&self) -> SyncKind {
+        self.sync.kind()
+    }
 }
 
-/// `deriveSyncType`: richsync if any sung line has a part with a duration.
+/// `deriveSyncType`, sharpened to tell syllables from words: a sung line with a
+/// timed part makes karaoke, and one whose parts are finer than the words they
+/// spell — a part per character, or a word split across two — makes syllables.
 fn derive_sync(lines: &[Line]) -> Sync {
-    if lines.iter().any(|l| !l.instrumental && l.parts.iter().any(|p| p.dur != 0)) {
+    let mut timed = false;
+    let mut syllable = false;
+    for l in lines.iter().filter(|l| !l.instrumental) {
+        if !l.parts.iter().any(|p| p.dur != 0) {
+            continue;
+        }
+        timed = true;
+        // Words are separated by the parts' own spaces; a word split across parts
+        // carries none between its pieces, so more parts than words is
+        // finer-than-word timing.
+        let words = l.parts.iter().filter(|p| !p.bg).map(|p| p.text.as_str()).collect::<String>();
+        let parts = l.parts.iter().filter(|p| !p.bg && !p.text.trim().is_empty()).count();
+        if parts > 1 && parts > words.split_whitespace().count() {
+            syllable = true;
+        }
+    }
+    if syllable {
+        Sync::Syllable
+    } else if timed {
         Sync::Word
     } else if lines.iter().all(|l| l.start == 0) {
         Sync::None
@@ -2492,6 +2539,27 @@ mod tests {
     }
 
     #[test]
+    fn syllable_timing_is_read_off_the_lines() {
+        // One span a syllable: more parts than the words they spell.
+        let t = parse_ttml(
+            r#"<tt xmlns="http://www.w3.org/ns/ttml"><body dur="10.0"><div><p begin="1.0" end="3.0"><span begin="1.0" end="1.5">な</span><span begin="1.5" end="2.0">ん</span><span begin="2.0" end="3.0">で</span></p></div></body></tt>"#,
+            0,
+        );
+        let l = Lyrics::new(Provider::BLyricsRich, t.lines, None, vec![]).unwrap();
+        assert_eq!(l.sync, Sync::Syllable);
+        assert_eq!(l.sync_kind(), SyncKind::Syllable);
+        // A word split across two parts is syllable timing too.
+        let q = parse_qrc("[1000,2000]Get(1000,500)Luc(1500,300)ky(1800,200)", 10_000, None);
+        assert_eq!(Lyrics::new(Provider::PortatoRich, q, None, vec![]).unwrap().sync, Sync::Syllable);
+        // A part a word, however many it holds: word timing.
+        let l = parse_lrc("[00:01.00]<00:01.00>Get <00:02.00>Lucky\n[00:04.00]x", 10_000);
+        assert_eq!(Lyrics::new(Provider::MusixmatchRich, l, None, vec![]).unwrap().sync, Sync::Word);
+        // A line a part: line timing.
+        let l = parse_lrc("[00:01.00]Get Lucky\n[00:04.00]x", 10_000);
+        assert_eq!(Lyrics::new(Provider::MusixmatchSynced, l, None, vec![]).unwrap().sync, Sync::Line);
+    }
+
+    #[test]
     fn ttml_times() {
         assert_eq!(ttml_time("1:02.345"), 62345);
         assert_eq!(ttml_time("12.5s"), 12500);
@@ -2523,7 +2591,8 @@ mod tests {
         let keys: Vec<&str> = got.iter().map(|l| l.provider.key()).collect();
         assert!(keys.contains(&"bLyrics-richsynced"), "{keys:?}");
         let bl = got.iter().find(|l| l.provider == Provider::BLyricsRich).unwrap();
-        assert_eq!(bl.sync, Sync::Word);
+        // Apple's spans are one syllable each; the lines say so themselves.
+        assert_eq!(bl.sync, Sync::Syllable);
         assert!(bl.lines.iter().any(|l| l.timed_roman.len() > 3));
         assert_eq!(bl.songwriters, vec!["野田洋次郎"]);
     }
