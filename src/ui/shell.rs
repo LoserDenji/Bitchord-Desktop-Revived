@@ -36,6 +36,31 @@ fn gradient(painter: &egui::Painter, rect: Rect, c: [Color32; 4]) {
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// A theme's soft light: an ellipse of colour fading out. Six triangles' worth of rings,
+/// so it costs next to nothing to draw. The stock lyrics' column overlays, from ytm-rs.
+pub fn overlay_light(painter: &egui::Painter, area: Rect, o: &crate::stock_style::Overlay, accent: Color32) {
+    const STEPS: usize = 40;
+    const RINGS: [(f32, f32); 4] = [(0.0, 1.0), (0.4, 0.55), (0.72, 0.18), (1.0, 0.0)];
+    let color = theme::with_alpha(crate::preset::paint(&o.color, accent), o.alpha);
+    let c = area.min + vec2(area.width() * o.x, area.height() * o.y);
+    let (rx, ry) = (area.width() * o.rx, area.height() * o.ry);
+    let mut m = egui::Mesh::default();
+    for &(t, a) in &RINGS {
+        for i in 0..STEPS {
+            let (sin, cos) = (i as f32 / STEPS as f32 * std::f32::consts::TAU).sin_cos();
+            m.colored_vertex(c + vec2(cos * rx, sin * ry) * t, color.gamma_multiply(a));
+        }
+    }
+    let at = |ring: usize, i: usize| (ring * STEPS + i % STEPS) as u32;
+    for ring in 0..RINGS.len() - 1 {
+        for i in 0..STEPS {
+            m.add_triangle(at(ring, i), at(ring, i + 1), at(ring + 1, i));
+            m.add_triangle(at(ring, i + 1), at(ring + 1, i + 1), at(ring + 1, i));
+        }
+    }
+    painter.add(m);
+}
+
 /// The background mode browse pages use: the theme's own choice, else whatever now
 /// playing uses.
 fn page_mode(look: &crate::preset::Preset) -> crate::preset::BgMode {

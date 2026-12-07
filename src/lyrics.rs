@@ -247,6 +247,26 @@ impl Lyrics {
     }
 }
 
+// The stock lyrics' copy menu reads these: wired up by the fade-lyrics switch, next commit.
+#[allow(dead_code)]
+/// A line's words as shown: its timed words joined, then the background vocals sung under
+/// it. Lines without timed words are their text. Line breaks and indents between timed
+/// words (formatted TTML) show as one space, and copy as one.
+pub fn line_words(l: &Line) -> String {
+    let joined = |bg: bool| l.parts.iter().filter(|p| p.bg == bg).map(|p| p.text.as_str()).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    let main = joined(false);
+    if main.is_empty() {
+        return l.text.trim().to_owned();
+    }
+    let bg = joined(true);
+    if bg.is_empty() { main } else { format!("{main} {bg}") }
+}
+
+/// The lyrics to copy: a line each as shown, without times or the breaks nobody sings over.
+pub fn copy_text(l: &Lyrics) -> String {
+    l.lines.iter().filter(|l| !l.instrumental).map(line_words).collect::<Vec<_>>().join("\n").trim().to_owned()
+}
+
 /// `deriveSyncType`: richsync if any sung line has a part with a duration.
 fn derive_sync(lines: &[Line]) -> Sync {
     if lines.iter().any(|l| !l.instrumental && l.parts.iter().any(|p| p.dur != 0)) {

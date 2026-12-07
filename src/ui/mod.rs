@@ -37,6 +37,9 @@ mod row_drag;
 mod seek_wheel;
 mod shell;
 mod sorts;
+// ytm-rs's own lyrics renderer: wired up by the fade-lyrics switch, next commit.
+#[allow(dead_code)]
+mod stock_lyrics;
 mod storage;
 mod titlebar;
 pub use mini::{init_pill, set_hwnd as set_mini_hwnd};
