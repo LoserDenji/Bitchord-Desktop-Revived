@@ -205,7 +205,7 @@ pub struct Part {
     pub bg: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Line {
     pub start: i32,
     pub dur: i32,
@@ -229,7 +229,7 @@ impl Line {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Lyrics {
     pub lines: Vec<Line>,
     pub sync: Sync,
@@ -312,7 +312,7 @@ fn derive_sync(lines: &[Line]) -> Sync {
 }
 
 /// Every source that had lyrics for a song, in the order they're picked.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LyricsSet {
     pub sources: Vec<Lyrics>,
 }

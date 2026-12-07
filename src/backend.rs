@@ -2158,67 +2158,54 @@ impl Backend {
         // the whole set goes out.
         enum Landed { Client(anyhow::Result<std::sync::Arc<LyricsSet>>), Youtube(Vec<lyrics::Lyrics>) }
         type Race<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Landed> + Send + 'a>>;
-        // What has landed so far, and the size of the last set that went out: a land
-        // that leaves it unchanged doesn't send again.
-        let so_far = std::sync::Arc::new(std::sync::Mutex::new((std::sync::Arc::new(LyricsSet::default()), Vec::<lyrics::Lyrics>::new(), 0usize)));
-        let on_client_land = {
-            let state = so_far.clone();
-            move |set: std::sync::Arc<LyricsSet>| {
-                let mut s = state.lock().unwrap();
-                s.0 = set;
-                let out = youtube_folded(&s.0, &s.1);
-                s.2 = out.sources.len();
-                drop(s);
-                land(without_failed_sources(out));
-            }
-        };
-        let mut racing = futures_util::stream::FuturesUnordered::<Race<'_>>::default();
-        racing.push(Box::pin(async move { Landed::Client(self.lyrics.fetch_with(&query, on_client_land).await) }));
-        racing.push(Box::pin(async move {
-            let (caps, tab) = tokio::join!(crate::ytm::captions(&self.api, &t.id), crate::ytm::lyrics_tab(&self.api, &t.id));
-            let mut youtube = caps;
-            youtube.extend(tab);
-            Landed::Youtube(youtube)
-        }));
-        loop {
-            let Some(landed) = racing.next().await else { break };
+        let so_far = std::sync::Mutex::new((std::sync::Arc::new(LyricsSet::default()), Vec::<lyrics::Lyrics>::new(), None));
+        let update = |landed| {
+            let mut s = so_far.lock().unwrap();
             match landed {
-                // The round's own lands sent each of its sources as it arrived; its
-                // answer only settles what the still-racing side lands against.
                 Landed::Client(res) => {
-                    so_far.lock().unwrap().0 = res.unwrap_or_else(|e| {
+                    s.0 = res.unwrap_or_else(|e| {
                         log::warn!("lyrics failed: {e:#}");
                         std::sync::Arc::new(LyricsSet::default())
                     });
                 }
                 Landed::Youtube(mut youtube) => {
-                    let mut s = so_far.lock().unwrap();
                     youtube.retain(|l| !s.1.iter().any(|x| x.provider == l.provider));
                     s.1.extend(youtube);
-                    let out = youtube_folded(&s.0, &s.1);
-                    let send = out.sources.len() != s.2;
-                    s.2 = out.sources.len();
-                    drop(s);
-                    if send {
-                        land(without_failed_sources(out));
-                    }
                 }
             }
+            let out = without_failed_sources(youtube_folded(&s.0, &s.1));
+            // A cache hit or shared round only reports through the return value.
+            // The owner also returns its final set, which may already be showing.
+            if s.2.as_ref() == Some(&out) || (s.2.is_none() && out.sources.is_empty()) {
+                return;
+            }
+            s.2 = Some(out.clone());
+            drop(s);
+            land(out);
+        };
+        let mut racing = futures_util::stream::FuturesUnordered::<Race<'_>>::default();
+        racing.push(Box::pin(async {
+            let on_client_land = |set| update(Landed::Client(Ok(set)));
+            Landed::Client(self.lyrics.fetch_with(&query, on_client_land).await)
+        }));
+        racing.push(Box::pin(async { Landed::Youtube(crate::ytm::captions(&self.api, &t.id).await) }));
+        racing.push(Box::pin(async { Landed::Youtube(crate::ytm::lyrics_tab(&self.api, &t.id).await) }));
+        while let Some(landed) = racing.next().await {
+            update(landed);
         }
-        let (set, youtube, sent) = { let s = so_far.lock().unwrap(); (s.0.clone(), s.1.clone(), s.2) };
+        let (set, youtube, sent) = { let s = so_far.lock().unwrap(); (s.0.clone(), s.1.clone(), s.2.is_some()) };
         let full = youtube_folded(&set, &youtube);
         if !youtube.is_empty() {
             // YouTube's sources arrived after `fetch` cached the song: the grown set
             // replaces the cached one, so replays keep them.
             self.lyrics.replace_cached(&t.id, full.clone());
         }
-        // A round that landed nothing — nobody has the song — still reaches the player,
-        // and so does an answer the last land that went out never showed whole (a
-        // round shared with another ask hears none of its lands).
-        if full.sources.is_empty() || full.sources.len() != sent {
-            land(without_failed_sources(full.clone()));
+        // A round with no visible lyrics still clears the player's loading state.
+        let full = without_failed_sources(full);
+        if !sent {
+            land(full.clone());
         }
-        without_failed_sources(full)
+        full
     }
 
     /// The song's length from its stream, for a track listed without one (some home,
