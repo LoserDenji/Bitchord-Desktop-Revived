@@ -191,6 +191,7 @@ impl App {
             Action::Seek(secs) => {
                 self.seek_to(Duration::from_secs_f32(secs.max(0.0)));
                 self.lyric_view.resume();
+                self.stock_view.resume();
             }
             Action::Like(t, like) => {
                 if !self.logged_in {

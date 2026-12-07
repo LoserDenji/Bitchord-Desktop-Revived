@@ -53,27 +53,6 @@ pub enum Weight {
     ExtraBold,
 }
 
-impl Weight {
-    /// Lightest first, as Settings › Lyrics › Line weight lists them.
-    pub const ALL: [Weight; 6] = [Weight::Light, Weight::Regular, Weight::Medium, Weight::Semibold, Weight::Bold, Weight::ExtraBold];
-
-    /// Its name in the theme files, and in the settings.
-    pub fn key(self) -> &'static str {
-        match self {
-            Weight::Light => "light",
-            Weight::Regular => "regular",
-            Weight::Medium => "medium",
-            Weight::Semibold => "semibold",
-            Weight::Bold => "bold",
-            Weight::ExtraBold => "extra_bold",
-        }
-    }
-
-    pub fn from_key(key: &str) -> Option<Weight> {
-        Weight::ALL.into_iter().find(|w| w.key() == key)
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Fill {
@@ -557,13 +536,6 @@ impl Default for LyricStyle {
             scroll_offset: 0.5,
             early_scroll: 0.54,
         }
-    }
-}
-
-impl LyricStyle {
-    /// The size of unsynced lyrics: a little under the synced ones.
-    pub fn plain_size(&self) -> f32 {
-        self.font_rem.first().map_or(3.0, |s| s[1]) * self.rem * 0.66
     }
 }
 

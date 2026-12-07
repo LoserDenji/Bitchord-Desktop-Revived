@@ -247,8 +247,6 @@ impl Lyrics {
     }
 }
 
-// The stock lyrics' copy menu reads these: wired up by the fade-lyrics switch, next commit.
-#[allow(dead_code)]
 /// A line's words as shown: its timed words joined, then the background vocals sung under
 /// it. Lines without timed words are their text. Line breaks and indents between timed
 /// words (formatted TTML) show as one space, and copy as one.

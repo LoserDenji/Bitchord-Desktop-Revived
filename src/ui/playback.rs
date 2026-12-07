@@ -681,6 +681,7 @@ impl App {
         self.lyrics_extras = None;
         self.extras_asked = None;
         self.lyric_view.reset();
+        self.stock_view.reset();
         self.backend.request(Req::Lyrics(playing));
         self.segments = None;
         self.request_segments();

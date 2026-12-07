@@ -1332,7 +1332,9 @@ pub struct Out {
     pub animating: bool,
     /// The reader scrolled away; a "resume" control can bring the view back.
     pub user_scrolling: bool,
-    /// The line being sung's block height, for a one-line mini viewport.
+    /// The line being sung's block height, for a one-line mini viewport. ytm-rs's mini
+    /// card reads it; this app's mini keeps its own view, so nothing here does.
+    #[allow(dead_code)]
     pub active_h: f32,
     /// Something was copied from a line's right-click menu.
     pub copied: Option<Copied>,

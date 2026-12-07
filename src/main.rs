@@ -47,8 +47,6 @@ mod recommend;
 mod shader;
 mod sources;
 mod sponsorblock;
-// The stock lyrics' style types: wired up by the fade-lyrics switch, next commit.
-#[allow(dead_code)]
 mod stock_style;
 mod stream;
 mod theme;

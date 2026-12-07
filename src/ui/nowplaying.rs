@@ -5,7 +5,7 @@
 use egui::{Color32, Pos2, Rect, Sense, Ui, Vec2, pos2, vec2};
 
 use super::widgets::{self, named, text_at};
-use super::{Action, App, NpTab, Repeat, Sleep, glyphs, karaoke};
+use super::{Action, App, NpTab, Repeat, Sleep, glyphs, karaoke, stock_lyrics};
 use crate::lyrics::{Lyrics, Sync, SyncKind};
 use crate::shader::Params;
 use crate::theme::{self, icon};
@@ -1528,17 +1528,32 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
             key
         }
     };
-    let glow_boost = if app.lyric_prefs.glow_boost { app.lyric_prefs.glow_strength } else { 0.0 };
-    let own = karaoke::Own { scale: app.lyric_prefs.text_scale, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false };
-    let frame = karaoke::Frame { lyrics, key, roman, trans, t, playing, now, rect, style, accent, centered, own, glow_boost, light: app.lyric_light, soft: false };
-    // The view lives in `app`; the frame borrows `app` for decorations, so swap it out.
-    let mut view = std::mem::take(&mut app.lyric_view);
-    let out = if karaoke::dev_off("view") { karaoke::Out { seek: None, animating: true, user_scrolling: false, active_h: 0.0 } } else { view.show(ui, frame) };
-    app.lyric_view = view;
-    if let Some(s) = out.seek {
+    let out = if app.lyric_fade {
+        let glow_boost = if app.lyric_prefs.glow_boost { app.lyric_prefs.glow_strength } else { 0.0 };
+        let own = karaoke::Own { scale: app.lyric_prefs.text_scale, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false };
+        let frame = karaoke::Frame { lyrics, key, roman, trans, t, playing, now, rect, style, accent, centered, own, glow_boost, light: app.lyric_light, soft: false };
+        // The view lives in `app`; the frame borrows `app` for decorations, so swap it out.
+        let mut view = std::mem::take(&mut app.lyric_view);
+        let out = if karaoke::dev_off("view") { karaoke::Out { seek: None, animating: true, user_scrolling: false, active_h: 0.0 } } else { view.show(ui, frame) };
+        app.lyric_view = view;
+        (out.seek, out.animating, out.user_scrolling, None, false)
+    } else {
+        // The stock lyrics: ytm-rs's default theme, its own renderer. The text size rides
+        // from the stock look's own neutral point (this look starts at 70 % of a bigger
+        // sheet), so the setting's default reads it exactly as ytm-rs lays it out.
+        let own = stock_lyrics::Own { scale: (app.lyric_prefs.text_scale / 0.7).clamp(0.6, 2.6), weight: None, deco_scale: 1.0, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false };
+        let roman = roman.into_iter().map(|r| r.map(|r| match r { karaoke::Roman::Text(t) => stock_lyrics::Roman::Text(t), karaoke::Roman::Timed(parts, t) => stock_lyrics::Roman::Timed(parts, t) })).collect();
+        let frame = stock_lyrics::Frame { lyrics, key, roman, trans, t, playing, now, rect, style: &crate::stock_style::STOCK, accent, centered: narrow, own, fullscreen: app.fullscreen, quick_scroll: false, soft: false, copy_menu: true };
+        let mut view = std::mem::take(&mut app.stock_view);
+        let out = if karaoke::dev_off("view") { stock_lyrics::Out { seek: None, animating: true, user_scrolling: false, active_h: 0.0, copied: None } } else { view.show(ui, frame) };
+        app.stock_view = view;
+        (out.seek, out.animating, out.user_scrolling, out.copied, true)
+    };
+    let (seek, animating, user_scrolling, copied, stock) = out;
+    if let Some(s) = seek {
         app.actions.push(Action::Seek(s as f32));
     }
-    if out.animating {
+    if animating {
         if app.lyrics_full_rate {
             // As fast as the screen shows them: vsync, or `pace::frame`, sets the rate.
             ui.ctx().request_repaint();
@@ -1552,26 +1567,26 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     // white 5% fill, 1px white 10% border, radius 1rem, over a 5px backdrop blur (which
     // reads as about twice those on screen). It slides down from -3em to 2em as it fades
     // in, and its text glows on hover.
-    let shown = theme::anim_bool(ui.ctx(), "lyr-resume", out.user_scrolling, 0.2);
+    let shown = theme::anim_bool(ui.ctx(), "lyr-resume", user_scrolling, 0.2);
     if shown > 0.0 {
-        let font = theme::lyric_font(&style.font, crate::preset::Weight::Semibold, 17.5);
+        let font = if stock { theme::lyric_font("inter", crate::preset::Weight::Semibold, 17.5) } else { theme::lyric_font(&style.font, crate::preset::Weight::Semibold, 17.5) };
         let g = widgets::galley(ui, "Resume Autoscroll", font, Color32::WHITE, rect.width() - 40.0);
         let size = g.size() + vec2(20.0, 10.0) + Vec2::splat(2.0);
         let em = 17.5;
         let y = rect.top() + 8.0 + egui::lerp(-3.0 * em..=0.5 * em, theme::ease_out(shown));
         let r = Rect::from_min_size(pos2(rect.center().x - size.x / 2.0, y), size);
-        let resp = ui.interact(r, ui.scope_id().with("lyr-resume-btn"), if out.user_scrolling { Sense::click() } else { Sense::hover() });
+        let resp = ui.interact(r, ui.scope_id().with("lyr-resume-btn"), if user_scrolling { Sense::click() } else { Sense::hover() });
         let resp = named(resp, "Resume Autoscroll").on_hover_cursor(egui::CursorIcon::PointingHand);
-        let hover = theme::anim_bool(ui.ctx(), "lyr-resume-h", resp.hovered() && out.user_scrolling, 0.25);
+        let hover = theme::anim_bool(ui.ctx(), "lyr-resume-h", resp.hovered() && user_scrolling, 0.25);
         let p = ui.painter().with_clip_rect(rect.expand2(vec2(0.0, 4.0)));
         p.rect_filled(r, 10.0, theme::with_alpha(Color32::WHITE, 0.10 * shown));
         p.rect_stroke(r, 10.0, egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, 0.2 * shown)), egui::StrokeKind::Inside);
         let at = r.center() - g.size() / 2.0;
         if hover > 0.0
-            && let Some((tex, glow_rect, uv)) = app.lyric_view.text_glow(ui.ctx(), g.clone(), at, 15.0)
+            && let Some((tex, glow_rect, uv)) = if stock { app.stock_view.text_glow(ui.ctx(), g.clone(), at, 15.0) } else { app.lyric_view.text_glow(ui.ctx(), g.clone(), at, 15.0) }
         {
             // `text-shadow: 0 0 1.5rem var(--blyrics-glow-color)`: a real blur of the letters.
-            let glow = crate::preset::paint(&style.glow_color, accent);
+            let glow = if stock { Color32::WHITE } else { crate::preset::paint(&style.glow_color, accent) };
             p.image(tex, glow_rect, uv, theme::with_alpha(glow, hover * shown));
         }
         p.galley_with_override_text_color(at, g, theme::with_alpha(Color32::WHITE, shown));
@@ -1579,8 +1594,11 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
             ui.ctx().request_repaint();
         }
         if resp.clicked() {
-            app.lyric_view.resume();
+            if stock { app.stock_view.resume(); } else { app.lyric_view.resume(); }
         }
+    }
+    if let Some(c) = copied {
+        app.toast(match c { stock_lyrics::Copied::Line => "Line copied", stock_lyrics::Copied::Lyrics => "Lyrics copied" });
     }
 }
 
@@ -1845,6 +1863,7 @@ fn lyric_options(app: &mut App, ui: &mut Ui) {
         app.lyric_prefs.pick(&id, set, p);
         log::info!("lyrics: showing {} ({}/{}) by choice", p.key(), available.iter().position(|x| *x == p).map_or(0, |i| i + 1), n);
         app.lyric_view.reset();
+        app.stock_view.reset();
     }
 }
 
