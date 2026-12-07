@@ -105,6 +105,14 @@ impl App {
         }
         while let Ok(ev) = self.ch.audio_rx.try_recv() {
             match ev {
+                // A-B repeat comes before the next song: a song that ran out inside its
+                // loop goes back to the loop's start.
+                AudioEvent::Finished { generation } if generation == self.generation && self.ab_stretch().is_some() => {
+                    if let Some((start, _)) = self.ab_stretch() {
+                        self.loop_sought = now;
+                        self.play_current_at(Duration::from_secs_f64(start), false);
+                    }
+                }
                 AudioEvent::Finished { generation } if generation == self.generation => {
                     // The queue keeps the last song selected even when its stream has ended.
                     self.finished_generation = Some(generation);
@@ -132,6 +140,15 @@ impl App {
                 // Crossfade into the next song, or into the song again on Repeat one; the
                 // end of the queue waits for the end. With the sleep timer set to the
                 // song's end, it plays out instead (`Finished`).
+                AudioEvent::Ending { generation } if generation == self.generation
+                    && !self.jam.follows() && self.sleep != Some(Sleep::SongEnd)
+                    && !timed_sleep_blocks_advance(generation, self.sleep_blocked_generation, self.sleep, std::time::Instant::now())
+                    && self.ab_stretch().is_some() =>
+                {
+                    if let Some((start, _)) = self.ab_stretch() {
+                        self.loop_back(start, now);
+                    }
+                }
                 AudioEvent::Ending { generation } if generation == self.generation
                     && !self.jam.follows() && self.sleep != Some(Sleep::SongEnd)
                     && !timed_sleep_blocks_advance(generation, self.sleep_blocked_generation, self.sleep, std::time::Instant::now()) =>

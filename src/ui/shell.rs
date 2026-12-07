@@ -1300,6 +1300,44 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         ui.painter().rect_filled(Rect::from_min_size(line_r.min, vec2(line_r.width() * frac, thick)), thick / 2.0, accent);
     }
     let at = |p: Pos2| (((p.x - sx0) / (sx1 - sx0)).clamp(0.0, 1.0) * total).max(0.0);
+    // A-B repeat's stretch: lit along the line, with a tick at each end it has.
+    if let Some(l) = app.ab_loop().filter(|_| total > 0.0) {
+        let x = |s: f64| line_r.left() + line_r.width() * (s as f32 / total).clamp(0.0, 1.0);
+        let mark = theme::with_alpha(theme::text(), 0.9);
+        let tick = |at: f32| Rect::from_center_size(pos2(at, line_r.center().y), vec2(2.0, thick + 8.0));
+        // The end it goes back from, kept clear of a crossfade.
+        if let Some((_, end)) = app.ab_stretch() {
+            let band = Rect::from_min_max(pos2(x(l.start), line_r.top()), pos2(x(end), line_r.bottom()));
+            ui.painter().rect_filled(band, thick / 2.0, theme::with_alpha(theme::text(), 0.35));
+            ui.painter().rect_filled(tick(x(end)), 1.0, mark);
+        }
+        ui.painter().rect_filled(tick(x(l.start)), 1.0, mark);
+    }
+    // Right-click: A-B repeat, from or to the point clicked. Not for a jam's guests, whose
+    // playback is the host's.
+    if total > 0.0 && !held && !app.jam.follows() {
+        // The point clicked, kept for the song it was clicked on.
+        let at_id = ui.scope_id().with(("loop-at", app.current_id()));
+        if sresp.secondary_clicked()
+            && let Some(p) = sresp.interact_pointer_pos()
+        {
+            let t = at(p);
+            ui.ctx().data_mut(|d| d.insert_temp(at_id, t));
+        }
+        let looping = app.ab_loop().is_some();
+        widgets::right_click_menu(&sresp).show(|ui| {
+            let t = ui.ctx().data(|d| d.get_temp::<f32>(at_id)).unwrap_or(pos);
+            if widgets::menu_action(ui, Some(icon::REPEAT), "Start loop here") {
+                app.actions.push(Action::LoopStart(t));
+            }
+            if widgets::menu_action(ui, Some(icon::REPEAT), "End loop here") {
+                app.actions.push(Action::LoopEnd(t));
+            }
+            if looping && widgets::menu_action(ui, Some(icon::X), "Stop looping") {
+                app.actions.push(Action::LoopClear);
+            }
+        });
+    }
 
     // Sleeve: the mark when nothing is playing; a click goes up into the player.
     match &track {
