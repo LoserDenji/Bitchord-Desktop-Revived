@@ -825,6 +825,8 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
     let filled = Rect::from_min_size(track_r.min, vec2(track_r.width() * frac, thick));
     let accent = app.accent_color();
     ui.painter().rect_filled(filled, thick / 2.0, accent);
+    super::ab_loop::paint_loop(app, ui, track_r, total, pos, thick / 2.0, Color32::WHITE);
+    super::ab_loop::loop_menu(app, ui, &seek, track_r, total, pos);
     if lit > 0.0 && total > 0.0 {
         ui.painter().circle_filled(pos2(filled.right(), line_y), 6.5 * lit, accent);
         if let Some(p) = seek.hover_pos() {
@@ -839,10 +841,11 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
         && let Some(p) = seek.interact_pointer_pos()
     {
         let t = ((p.x - track_r.left()) / track_r.width()).clamp(0.0, 1.0) * total;
-        if seek.dragged() {
+        // Dragged with the left button: a right-click held or moved a little is the menu's.
+        if seek.dragged_by(egui::PointerButton::Primary) {
             app.seek_drag = Some(t);
         }
-        if seek.drag_stopped() || seek.clicked() {
+        if seek.drag_stopped_by(egui::PointerButton::Primary) || seek.clicked() {
             app.seek_drag = None;
             app.actions.push(Action::Seek(t));
         }
@@ -1233,6 +1236,8 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
         let fill = theme::lerp_color(Color32::from_white_alpha(163), Color32::from_white_alpha(240), focus);
         ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac, thick)), thick / 2.0, fill);
     }
+    super::ab_loop::paint_loop(app, ui, bar, total, pos, thick / 2.0, Color32::WHITE);
+    super::ab_loop::loop_menu(app, ui, &sresp, bar, total, pos);
     let at = |p: egui::Pos2| (((p.x - x0) / w.max(1.0)).clamp(0.0, 1.0) * total).max(0.0);
     let tc = theme::with_alpha(Color32::WHITE, 0.62);
     let g = widgets::time_galley(ui, &super::fmt_time(pos as u32), theme::semibold(11.0), tc);
@@ -1264,10 +1269,11 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     if total > 0.0
         && let Some(p) = sresp.interact_pointer_pos()
     {
-        if sresp.dragged() {
+        // Dragged with the left button: a right-click held or moved a little is the menu's.
+        if sresp.dragged_by(egui::PointerButton::Primary) {
             app.seek_drag = Some(at(p));
         }
-        if sresp.drag_stopped() || sresp.clicked() {
+        if sresp.drag_stopped_by(egui::PointerButton::Primary) || sresp.clicked() {
             app.seek_drag = None;
             app.actions.push(Action::Seek(at(p)));
         }

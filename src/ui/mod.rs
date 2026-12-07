@@ -911,7 +911,7 @@ pub struct App {
     segment_skipped: f64,
     /// A-B repeat's stretch, and when it last went back to its start.
     ab_loop: Option<ab_loop::AbLoop>,
-    loop_sought: f64,
+    loop_sought: Option<std::time::Instant>,
     /// Background animation clock: advances only while music plays, so pausing
     /// freezes the motion instead of jumping when resumed.
     bg_time: f64,
@@ -1548,7 +1548,7 @@ impl App {
             segments: None,
             segment_skipped: f64::NEG_INFINITY,
             ab_loop: None,
-            loop_sought: f64::NEG_INFINITY,
+            loop_sought: None,
             bg_time: 0.0,
             last_frame: 0.0,
             search_rect: None,
@@ -2256,7 +2256,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_secs_f64((t - now).max(0.0)));
         }
         self.skip_segments(ctx, now);
-        self.keep_looping(ctx, now);
+        self.keep_looping(ctx);
         // System media controls and taskbar buttons follow the player however it changed.
         let playing = self.playing() || self.buffering;
         if let Some(m) = &mut self.media {
