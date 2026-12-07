@@ -162,6 +162,10 @@ pub struct AudioStatus {
     pub stop_at_end: AtomicBool,
     /// Chain consecutive songs sample-accurately without a gap (Settings › Playback).
     gapless: AtomicBool,
+    /// The UI's say that the next song chains gaplessly into this one (the transition
+    /// stands aside for the same album's songs): no `Ending` blend preempts the chain,
+    /// and `PrepareNext` stages in spite of a mix window.
+    chain_next: AtomicBool,
     /// Paused, or on the way there: songs fade to silence, and back up when it's cleared
     /// (see `Meter`).
     hushed: AtomicBool,
@@ -174,6 +178,11 @@ pub struct AudioStatus {
     silenced: AtomicU32,
     /// Pausing and playing again are instant, with no fade (Settings › Sound).
     instant_pause: AtomicBool,
+    /// The pause, play and skip fade's length in ms (the Transition section); 0 (as in a
+    /// bare status) stands in for the fifth of a second the fade always was.
+    fade_ms: AtomicU32,
+    /// Blend skips' fade length in ms; 0 = a skip cuts over.
+    skip_fade_ms: AtomicU32,
     /// A song ends where it goes silent for good (Settings › Playback).
     skip_silence: AtomicBool,
     /// The equalizer's settings, applied to everything on its way to the device.
@@ -494,10 +503,9 @@ struct Meter<S> {
     ramp: Option<Ramp>,
     gate: Option<GaplessGate>,
     aborted: bool,
-    /// The pause fade's gain, how far it moves each sample (with the fade on, and off),
-    /// and `silenced` as last seen.
+    /// The pause fade's gain and `silenced` as last seen. The fade's length is read from
+    /// the status as the glide goes, so the setting can retarget it mid-fade.
     pause: f32,
-    pause_step: f32,
     instant_step: f32,
     seen_silenced: u32,
     /// Automix's handoff curves rather than the straight-line fade.
@@ -612,9 +620,8 @@ impl<S: rodio::Source> Meter<S> {
         let mut m = Self {
             inner, status, norm: Arc::new(AtomicU32::new(1f32.to_bits())), cur_norm: 1.0, norm_alpha: 1.0,
             fade_out, seen_out: 0, ramp: None, gate: None, aborted: false,
-            pause, pause_step: 0.0, instant_step: 0.0, seen_silenced, mix, acc: 0.0, n: 0, smooth: 0.0, tempo, analysis, analysis_acc: 0.0, fx,
+            pause, instant_step: 0.0, seen_silenced, mix, acc: 0.0, n: 0, smooth: 0.0, tempo, analysis, analysis_acc: 0.0, fx,
         };
-        m.pause_step = 1.0 / m.samples(PAUSE_FADE_MS) as f32;
         m.instant_step = 1.0 / m.samples(INSTANT_FADE_MS) as f32;
         m.norm_alpha = 1.0 - (-1.0 / m.samples(NORM_GLIDE_TAU_MS) as f32).exp();
         if fade_in_ms > 0 {
@@ -714,7 +721,11 @@ impl<S: rodio::Source> Iterator for Meter<S> {
         }
         let target = if self.status.hushed.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
         if self.pause != target {
-            let step = if self.status.instant_pause.load(Ordering::Relaxed) { self.instant_step } else { self.pause_step };
+            let step = if self.status.instant_pause.load(Ordering::Relaxed) {
+                self.instant_step
+            } else {
+                1.0 / self.samples(self.status.fade_ms.load(Ordering::Relaxed).max(PAUSE_FADE_MS)) as f32
+            };
             self.pause = if target > self.pause { (self.pause + step).min(1.0) } else { (self.pause - step).max(0.0) };
             // Not a song fading out: the playing one is what a new decoder follows.
             if self.seen_out == 0 {
@@ -858,8 +869,10 @@ impl AudioHandle {
     }
 
     pub fn set_crossfade(&self, secs: u32) {
-        self.status.crossfade_ms.store(secs * 1000, Ordering::Relaxed);
-        if secs > 0 {
+        // A blend turning on overtakes a staged gapless next track; the same length again
+        // leaves whatever is under way alone, so a frame's re-sync sends nothing.
+        let was = self.status.crossfade_ms.swap(secs * 1000, Ordering::Relaxed);
+        if secs > 0 && was == 0 {
             self.send(AudioCmd::ClearNext);
         }
     }
@@ -872,11 +885,28 @@ impl AudioHandle {
         }
     }
 
+    /// Whether the next song chains gaplessly into the playing one, the transition
+    /// standing aside for it (see `AudioStatus::chain_next`).
+    pub fn set_chain_next(&self, on: bool) {
+        self.status.chain_next.store(on, Ordering::Relaxed);
+    }
+
     /// Whether pausing fades out and playing again fades back in; off, both are instant.
     pub fn set_pause_fade(&self, on: bool) {
         self.status.instant_pause.store(!on, Ordering::Relaxed);
         // Wakes the audio thread: a pause fading out now finishes quickly.
         self.send(AudioCmd::Refresh);
+    }
+
+    /// The pause, play and skip fade's length, in seconds (Settings › Playback's Transition
+    /// section). Read as the glide goes, so a change retargets a fade under way.
+    pub fn set_fade_secs(&self, secs: f32) {
+        self.status.fade_ms.store((secs * 1000.0) as u32, Ordering::Relaxed);
+    }
+
+    /// Blend skips' fade length in seconds; 0 = a skip cuts over (the Transition section).
+    pub fn set_skip_fade_secs(&self, secs: f32) {
+        self.status.skip_fade_ms.store((secs * 1000.0) as u32, Ordering::Relaxed);
     }
 
     pub fn set_skip_silence(&self, on: bool) {
@@ -1078,16 +1108,17 @@ struct GaplessGate {
 }
 
 /// How long after a pause the players really pause: once the fade has gone through the
-/// device's buffer.
-const PAUSE_AFTER: Duration = Duration::from_millis(PAUSE_FADE_MS as u64 + 60);
-/// The same with the fade off.
-const INSTANT_PAUSE_AFTER: Duration = Duration::from_millis(INSTANT_FADE_MS as u64 + 60);
+/// device's buffer. The fade's length is the Transition section's, or the fifth of a
+/// second it always was when nothing has set one.
+fn pause_after(fade_ms: u32) -> Duration {
+    Duration::from_millis(fade_ms as u64 + 60)
+}
 
 /// When a pause due at `pause_at` really pauses the players: with the fade turned off
 /// on the way (`instant`), once the rest of it has gone the quick way.
 fn pause_due(pause_at: Option<Instant>, instant: bool, now: Instant) -> Option<Instant> {
     match instant {
-        true => pause_at.map(|at| at.min(now + INSTANT_PAUSE_AFTER)),
+        true => pause_at.map(|at| at.min(now + pause_after(INSTANT_FADE_MS))),
         false => pause_at,
     }
 }
@@ -1949,7 +1980,10 @@ fn run(
                         true
                     }
                 });
-                let skip_len = status.crossfade_ms.load(Ordering::Relaxed);
+                // Blend skips cross over in the transport fade's own length; without them,
+                // a skip that hands off (a song ending into the next) uses the crossfade's.
+                let skip_fade = status.skip_fade_ms.load(Ordering::Relaxed);
+                let skip_len = if skip_fade > 0 { skip_fade } else { status.crossfade_ms.load(Ordering::Relaxed) };
                 let natural_len = mix_ms(&status, length);
                 let mut fade_in = 0;
                 for f in fading.iter_mut().filter(|f| f.waiting.is_some()) {
@@ -2181,7 +2215,11 @@ fn run(
                 // With the fade off, it's over in a few ms.
                 status.hushed.store(true, Ordering::Relaxed);
                 if !player.is_paused() && pause_at.is_none() {
-                    let after = if status.instant_pause.load(Ordering::Relaxed) { INSTANT_PAUSE_AFTER } else { PAUSE_AFTER };
+                    let after = pause_after(if status.instant_pause.load(Ordering::Relaxed) {
+                        INSTANT_FADE_MS
+                    } else {
+                        status.fade_ms.load(Ordering::Relaxed).max(PAUSE_FADE_MS)
+                    });
                     pause_at = Some(Instant::now() + after);
                 }
                 status.playing.store(false, Ordering::Relaxed);
@@ -2189,9 +2227,10 @@ fn run(
                 wake();
             }
             // One crossfade at a time: skipping again mid-fade cuts over (below) instead
-            // of piling a third song on.
+            // of piling a third song on. Blend skips hand off with no crossfade set, so
+            // their own fade length counts here too.
             Ok(AudioCmd::Handoff)
-                if mix_ms(&status, length) > 0
+                if (mix_ms(&status, length) > 0 || status.skip_fade_ms.load(Ordering::Relaxed) > 0)
                     && current != 0
                     && !player.is_paused()
                     && !player.empty()
@@ -2595,6 +2634,7 @@ fn run(
             let crossfade = Duration::from_millis(mix_ms(&status, length) as u64).mul_f32(status.speed());
             if !ending_sent
                 && !crossfade.is_zero()
+                && !status.chain_next.load(Ordering::Relaxed)
                 && !status.hushed.load(Ordering::Relaxed)
                 && !status.stop_at_end.load(Ordering::Relaxed)
                 && let Some(d) = length
@@ -2614,7 +2654,7 @@ fn run(
             let stage_before = GAPLESS_STAGE_BEFORE.mul_f32(status.speed());
             if !prepare_sent
                 && queued.is_none()
-                && crossfade.is_zero()
+                && (crossfade.is_zero() || status.chain_next.load(Ordering::Relaxed))
                 && status.gapless.load(Ordering::Relaxed)
                 && !status.stop_at_end.load(Ordering::Relaxed)
                 && !status.hushed.load(Ordering::Relaxed)
@@ -2962,9 +3002,9 @@ mod tests {
 
         // And the audio thread pauses the players once that's through, not the long fade.
         let now = Instant::now();
-        let long = Some(now + PAUSE_AFTER);
+        let long = Some(now + pause_after(PAUSE_FADE_MS));
         assert_eq!(pause_due(long, false, now), long);
-        assert_eq!(pause_due(long, true, now), Some(now + INSTANT_PAUSE_AFTER));
+        assert_eq!(pause_due(long, true, now), Some(now + pause_after(INSTANT_FADE_MS)));
         // One due sooner stays as it is; none stays none.
         let soon = Some(now + Duration::from_millis(1));
         assert_eq!(pause_due(soon, true, now), soon);

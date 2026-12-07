@@ -611,9 +611,10 @@ impl App {
         self.upgrade_asked = false;
         let shown = carried.clone().unwrap_or_else(|| track.clone());
         self.audio.status.duration_ms.store(shown.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
-        // A song running into the next crossfades (so does Next, when that's switched
-        // on); going back or picking a song cuts over.
-        self.audio.send(if self.handoff && at.is_zero() { AudioCmd::Handoff } else { AudioCmd::Stop });
+        // A song running into the next crossfades, and so does a skip when blend skips is
+        // on (the Transition section); going back or picking a song cuts over.
+        let blend = (self.handoff || self.transition.blend_skips) && at.is_zero();
+        self.audio.send(if blend { AudioCmd::Handoff } else { AudioCmd::Stop });
         self.audio.send(AudioCmd::Warm);
         self.buffering = true;
         self.seek_drag = None;
@@ -729,20 +730,51 @@ impl App {
         self.audio.set_keep_pitch(self.keep_pitch);
     }
 
-    pub(crate) fn set_crossfade(&mut self) {
-        // Automix is a crossfade with its own shape, so it needs the length too.
-        if self.crossfade || self.automix {
+    /// Apply the transition settings to the engine: the mode's crossfade length and
+    /// DJ-style handoff, the gapless chain, and the pause, play and skip fades.
+    pub(crate) fn set_transition(&mut self) {
+        let mode = self.transition.mode;
+        // Any blend overlaps songs rather than chaining them, so a staged next track
+        // would be overtaken by it.
+        if mode != crate::transition::Mode::Off {
             self.clear_staged();
         }
-        self.audio.set_automix(self.automix);
-        self.audio.set_crossfade(if self.crossfade || self.automix { self.crossfade_secs } else { 0 });
+        self.audio.set_automix(mode == crate::transition::Mode::CrossMix);
+        self.audio.set_gapless(self.transition.keep_gapless);
+        self.audio.set_pause_fade(self.transition.fade);
+        self.audio.set_fade_secs(self.transition.fade_secs);
+        self.audio.set_skip_fade_secs(if self.transition.blend_skips { self.transition.fade_secs } else { 0.0 });
+        self.sync_transition();
     }
 
-    pub(crate) fn set_gapless(&mut self) {
-        if !self.gapless {
-            self.clear_staged();
+    /// The crossfade in force for the song after this one, rethought every frame so a
+    /// queue change retargets it: none while the next song chains gaplessly into this one
+    /// (the transition off, or the same album's and the listener keeps those intact),
+    /// otherwise the mode's own length.
+    pub(super) fn sync_transition(&self) {
+        let chains = self.chains_next();
+        self.audio.set_chain_next(chains);
+        self.audio.set_crossfade(if chains { 0 } else { self.transition.blend_secs() });
+    }
+
+    /// Whether the next song chains sample-accurately into this one: the transition is
+    /// off, or it's the same album's next song and gapless albums are kept intact.
+    fn chains_next(&self) -> bool {
+        if self.transition.mode == crate::transition::Mode::Off {
+            return self.transition.keep_gapless;
         }
-        self.audio.set_gapless(self.gapless);
+        self.transition.keep_gapless
+            && self.current().zip(self.gapless_next(self.repeats_one())).is_some_and(|(a, b)| {
+                // The browse id when either album has one, else the name under the same
+                // lead artist, so an album's songs line up without linking unrelated ones.
+                match (a.album.as_ref(), b.album.as_ref()) {
+                    (Some(x), Some(y)) if x.id.is_some() || y.id.is_some() => x.id == y.id,
+                    (Some(x), Some(y)) => {
+                        x.name == y.name && a.artists.first().zip(b.artists.first()).is_some_and(|(p, q)| p.id == q.id && p.name == q.name)
+                    }
+                    _ => false,
+                }
+            })
     }
 
     pub(super) fn alloc_generation(&mut self) -> u64 {
@@ -804,8 +836,8 @@ impl App {
 
     /// Stage the next track's decoder ahead of the current song's end for gapless handoff.
     pub(super) fn stage_next(&mut self, after: u64) {
-        // Not while Automix runs: it hands the player over its own way, overlapping songs.
-        if after != self.generation || !self.gapless || self.crossfade || self.automix || self.jam.active() || !self.audio.status.started(after) {
+        // Not while a blend runs: it hands the player over its own way, overlapping songs.
+        if after != self.generation || !self.chains_next() || self.jam.active() || !self.audio.status.started(after) {
             return;
         }
         let repeat_one = self.repeats_one();
@@ -833,9 +865,7 @@ impl App {
         let Some(staged) = &self.staged else { return };
         let repeat_one = self.repeats_one();
         let expected = self.gapless_next(repeat_one);
-        let matches = self.gapless
-            && !self.crossfade
-            && !self.automix
+        let matches = self.chains_next()
             && !self.jam.active()
             && staged.after == self.generation
             && staged.repeat_one == repeat_one

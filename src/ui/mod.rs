@@ -48,6 +48,7 @@ pub use macos_menu::init as init_macos_menu;
 #[cfg(target_os = "macos")]
 pub use titlebar::set_view as set_titlebar_view;
 mod transfer;
+mod transition;
 mod recognize;
 mod undo;
 mod visualizer;
@@ -690,8 +691,6 @@ pub struct App {
     /// The level volume normalization brings songs to.
     normalize: crate::audio::Normalize,
     log_volume: bool,
-    /// Pausing and playing again fade, rather than cut off and start at once.
-    pause_fade: bool,
     /// Songs end where they go silent for good.
     skip_silence: bool,
     high_quality: bool,
@@ -872,13 +871,9 @@ pub struct App {
     time_left: bool,
     /// Skip the parts of music videos SponsorBlock marks as not music.
     sponsorblock: bool,
-    /// Play consecutive songs without a pause between them (Settings › Playback).
-    gapless: bool,
-    /// Crossfade between songs, and over how many seconds.
-    crossfade: bool,
-    /// DJ-style handoff: the next song eases in under the last one (see `audio::Ramp`).
-    automix: bool,
-    crossfade_secs: u32,
+    /// How songs run into each other, and how pausing, playing and skipping fade
+    /// (Settings › Playback's Transition section; see `crate::transition`).
+    transition: crate::transition::Settings,
     /// The equalizer: whether it's on, its bands (dB) and whether it keeps clear of clipping.
     eq_on: bool,
     eq_gains: crate::audio::eq::Gains,
@@ -1112,9 +1107,6 @@ pub struct App {
     /// The one part of egui's memory that's saved (see `save`).
     zoom: f32,
 }
-
-/// Longest crossfade offered, in seconds.
-pub(super) const CROSSFADE_MAX: u32 = 12;
 
 /// The equalizer's bands as saved: ten comma-separated dB values.
 fn parse_gains(s: &str) -> Option<crate::audio::eq::Gains> {
@@ -1376,7 +1368,6 @@ impl App {
             watched_frame: 0.0,
             normalize: get("normalize").map_or_else(Default::default, |v| crate::audio::Normalize::from_key(&v)),
             log_volume: get("log_volume").is_none_or(|v| v == "1"),
-            pause_fade: get("pause_fade").is_none_or(|v| v == "1"),
             skip_silence: get("skip_silence").is_some_and(|v| v == "1"),
             high_quality: get("high_quality").is_none_or(|v| v == "1"),
             backup_stream,
@@ -1523,14 +1514,11 @@ impl App {
             disable_blur: get("disable_blur").is_some_and(|v| v == "1"),
             time_left: get("time_left").is_some_and(|v| v == "1"),
             sponsorblock: get("sponsorblock").is_some_and(|v| v == "1"),
-            gapless: get("gapless").is_none_or(|v| v == "1"),
-            crossfade: get("crossfade").is_some_and(|v| v == "1"),
-            automix: get("automix").is_some_and(|v| v == "1"),
+            transition: crate::transition::Settings::load(&get),
             handoff: false,
             pending_mix: None,
             mix_from: None,
             sleep: None,
-            crossfade_secs: get("crossfade_secs").and_then(|v| v.parse().ok()).unwrap_or(5).clamp(1, CROSSFADE_MAX),
             eq_on: get("eq").is_some_and(|v| v == "1"),
             eq_gains: get("eq_gains").and_then(|v| parse_gains(&v)).unwrap_or_default(),
             eq_no_clip: get("eq_no_clip").is_none_or(|v| v == "1"),
@@ -1707,9 +1695,7 @@ impl App {
         }
         app.rebuild_home_rows();
         app.audio.set_normalize(app.normalize);
-        app.set_gapless();
-        app.set_crossfade();
-        app.audio.set_pause_fade(app.pause_fade);
+        app.set_transition();
         app.audio.set_skip_silence(app.skip_silence);
         app.set_eq();
         // The saved repeat goes out now, not on the first frame: a widget can ask as soon
@@ -2241,6 +2227,8 @@ impl eframe::App for App {
         self.pump(ctx, now);
         self.sync_sleep();
         self.sync_staged();
+        // The queue may have turned onto the same album's songs or away from them.
+        self.sync_transition();
         // A sorted playlist that loads again in a while, for its new order.
         if let Some(t) = self.sorting.values().filter_map(lists::SortWait::due).reduce(f64::min) {
             ctx.request_repaint_after(Duration::from_secs_f64((t - now).max(0.0)));
@@ -2753,7 +2741,6 @@ impl eframe::App for App {
         storage.set_string("account_cache", cache.and_then(|c| serde_json::to_string(&c).ok()).unwrap_or_default());
         storage.set_string("normalize", self.normalize.key().to_owned());
         storage.set_string("log_volume", b(self.log_volume));
-        storage.set_string("pause_fade", b(self.pause_fade));
         storage.set_string("skip_silence", b(self.skip_silence));
         storage.set_string("high_quality", b(self.high_quality));
         storage.set_string("backup_stream", b(self.backup_stream));
@@ -2857,10 +2844,7 @@ impl eframe::App for App {
         storage.set_string("source_priority", self.source_order.iter().map(|k| k.key()).collect::<Vec<_>>().join("\n"));
         storage.set_string("sponsorblock", b(self.sponsorblock));
         storage.set_string("time_left", b(self.time_left));
-        storage.set_string("gapless", b(self.gapless));
-        storage.set_string("crossfade", b(self.crossfade));
-        storage.set_string("automix", b(self.automix));
-        storage.set_string("crossfade_secs", self.crossfade_secs.to_string());
+        self.transition.save(storage);
         storage.set_string("eq", b(self.eq_on));
         storage.set_string("eq_gains", self.eq_gains.map(|g| g.to_string()).join(","));
         storage.set_string("eq_no_clip", b(self.eq_no_clip));
