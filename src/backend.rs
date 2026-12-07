@@ -882,7 +882,7 @@ type SongCell = Arc<tokio::sync::OnceCell<Option<Track>>>;
 struct EarlyVideo(Option<tokio::task::JoinHandle<anyhow::Result<Opened>>>);
 
 type DeferredAddons = Option<(Vec<Arc<hires::Client>>, Track)>;
-type Opened = (Arc<Shared>, DeferredAddons);
+type Opened = (Arc<Shared>, Source, DeferredAddons);
 type PrefetchSlot = Arc<std::sync::Mutex<Option<(String, Opened)>>>;
 
 impl Drop for EarlyVideo {
@@ -891,7 +891,7 @@ impl Drop for EarlyVideo {
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
             rt.spawn(async move {
-                if let Ok(Ok((s, _))) = open.await {
+                if let Ok(Ok((s, _, _))) = open.await {
                     s.cancel();
                 }
             });
@@ -2100,8 +2100,8 @@ impl Backend {
         }
         log::debug!("prefetch {video_id}");
         let (found, deferred_addons) = found?;
-        let shared = self.start_stream(&video_id, found, true);
-        if let Some((_, (old, _))) = prefetched.replace((video_id, (shared, deferred_addons))) {
+        let opened = self.start_stream(&video_id, found, true, deferred_addons);
+        if let Some((_, (old, _, _))) = prefetched.replace((video_id, opened)) {
             old.cancel();
         }
         Ok(())
@@ -2243,15 +2243,15 @@ impl Backend {
             match prefetched.take() {
                 // Not one whose download failed (refused, say): that opens afresh.
                 // Nor a file stream fetched before file streams turned out to be cut off.
-                Some((id, (s, deferred))) if id == video_id && self.stream_usable(&s) => Some((s, deferred)),
+                Some((id, (s, source, deferred))) if id == video_id && self.stream_usable(&s) => Some((s, source, deferred)),
                 // Replaying the current song keeps the next one's prefetch.
                 other if replay.is_some() => {
                     *prefetched = other;
-                    replay.map(|s| (s, None))
+                    replay.map(|s| (s, Source::Feed, None))
                 }
                 // Playback went elsewhere: that prefetch is moot.
                 other => {
-                    if let Some((_, (s, _))) = other {
+                    if let Some((_, (s, _, _))) = other {
                         s.cancel();
                     }
                     None
@@ -2260,18 +2260,18 @@ impl Backend {
         };
         // The staged stream, for the same song and only if nothing fresher came in.
         let (ready, staged_reader) = match (ready, staged) {
-            (Some((r, d)), Some(st)) if !Arc::ptr_eq(&r, &st.shared) => {
+            (Some((r, d, f)), Some(st)) if !Arc::ptr_eq(&r, &st.shared) => {
                 self.cancel_if_not_current(&st.shared);
-                (Some((r, d)), None)
+                (Some((r, d, f)), None)
             }
             (Some(r), st) => (Some(r), st.map(|s| s.reader)),
-            (None, Some(st)) => (Some((st.shared, None)), Some(st.reader)),
+            (None, Some(st)) => (Some((st.shared, Source::Feed, None)), Some(st.reader)),
             (None, None) => (None, None),
         };
-        let (shared, deferred_addons) = match ready {
-            Some(s) => {
+        let (shared, stream_source, mut deferred_addons) = match ready {
+            Some(opened) => {
                 log::debug!("play {video_id} (gen {generation}): using buffered stream");
-                s
+                opened
             }
             None => {
                 if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
@@ -2286,7 +2286,7 @@ impl Backend {
                     None => self.open_stream(&video_id, false, meta.as_ref()).await,
                 };
                 match opened {
-                    Ok(s) => s,
+                    Ok(opened) => opened,
                     // The song won't play: the music video still does.
                     Err(e) if song.is_some() => {
                         log::warn!("{listed}'s song {video_id} won't play ({e:#}); playing the music video");
@@ -2300,7 +2300,7 @@ impl Backend {
                             None => None,
                         };
                         match opened {
-                            Some(s) => s,
+                            Some(opened) => opened,
                             None => self.open_stream(listed, false, None).await?,
                         }
                     }
@@ -2333,21 +2333,62 @@ impl Backend {
         let local = crate::local::is_local(listed);
         let report = (report && !local && self.is_logged_in() && reports_plays()).then(|| (self.clone(), video_id.clone()));
         // The background swap is gated on a strictly higher tier.
-        let upgrade = (!local).then(|| (self.clone(), video_id.clone(), meta));
+        let upgrade = (!local).then(|| (self.clone(), video_id.clone(), meta.clone()));
+        // What a hi-res source would be re-asked for, should the copy it gave fail to play.
+        let re_resolve = (!local).then(|| meta.clone()).flatten();
         let this = self.clone();
         self.rt.spawn(async move {
             let mut shared2 = shared;
+            let source2 = stream_source;
             let mut decoded = playback_decoder(shared2.clone(), at).await;
             // The new decoder has taken over as a reader; dropping the staged reader is safe.
             drop(staged_reader);
+            // A stream that came from an addon or a provider never fell through to the
+            // sources under it. When its bytes refuse to decode (issue #84: an addon's
+            // link answering 32 bytes, then 403s, then a 401 after every refresh),
+            // re-resolve the song with that source stood aside and let the next rung —
+            // JioSaavn, another provider, YouTube — play it. Reverted is exactly that
+            // marking, and the background upgrade stays able to better the copy later.
+            if decoded.is_err()
+                && matches!(source2, Source::HiRes | Source::Provider)
+                && fallback.is_none()
+                && audio.status.wanted_gen.load(Ordering::Relaxed) == generation
+                && !this.reverted.lock().unwrap().contains(&video_id)
+            {
+                shared2.cancel();
+                this.revert_quality(&video_id);
+                log::warn!("{video_id}: the {} stream it opened won't play; re-resolving from the sources under it", match source2 { Source::HiRes => "addon", _ => "provider" });
+                if let Ok(opened) = this.open_stream(&video_id, false, re_resolve.as_ref()).await {
+                    let (retry, _, retry_deferred) = opened;
+                    if audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
+                        retry.cancel();
+                        return;
+                    }
+                    {
+                        let mut current = this.current.lock().unwrap();
+                        if !current.as_ref().is_some_and(|(_, active)| Arc::ptr_eq(active, &shared2)) {
+                            retry.cancel();
+                            return;
+                        }
+                        *current = Some((video_id.clone(), retry.clone()));
+                    }
+                    shared2 = retry;
+                    deferred_addons = retry_deferred;
+                    decoded = playback_decoder(shared2.clone(), at).await;
+                }
+            }
+            // The deferred addons' rendition is the last copy the play path can try
+            // before the song is given up on; only a stream that already fell to
+            // YouTube (or never had a provider) reaches it.
             if decoded.is_err()
                 && fallback.is_none()
                 && audio.status.wanted_gen.load(Ordering::Relaxed) == generation
-                && let Some(deferred) = deferred_addons
+                && let Some(deferred) = deferred_addons.take()
+                && !matches!(source2, Source::HiRes | Source::Provider)
             {
                 shared2.cancel();
                 if let Some(found) = this.startup_addon(&video_id, &deferred).await {
-                    let retry = this.start_stream(&video_id, found, false);
+                    let (retry, _, _) = this.start_stream(&video_id, found, false, None);
                     {
                         let mut current = this.current.lock().unwrap();
                         if audio.status.wanted_gen.load(Ordering::Relaxed) != generation
@@ -2450,7 +2491,7 @@ impl Backend {
             // Taking the prefetch also takes its deferred addons with it: a song the
             // gapless handoff plays straight from the buffer doesn't get that fallback,
             // and a failed stage leaves the normal play path to open the stream afresh.
-            slot.as_ref().is_some_and(|(id, (s, _))| *id == video_id && self.stream_usable(s)).then(|| slot.take().map(|(_, (s, _))| s)).flatten()
+            slot.as_ref().is_some_and(|(id, (s, _, _))| *id == video_id && self.stream_usable(s)).then(|| slot.take().map(|(_, (s, _, _))| s)).flatten()
         }
         .or_else(|| self.current.lock().unwrap().as_ref().filter(|(id, s)| *id == video_id && s.is_complete()).map(|(_, s)| s.clone()))
         // Staged before a pause or seek near the end let it go: the same stream again.
@@ -2708,7 +2749,7 @@ impl Backend {
 
     async fn open_stream(&self, video_id: &str, prefetch: bool, track: Option<&Track>) -> anyhow::Result<Opened> {
         let (found, deferred) = self.find_stream(video_id, track, prefetch).await?;
-        Ok((self.start_stream(video_id, found, prefetch), deferred))
+        Ok(self.start_stream(video_id, found, prefetch, deferred))
     }
 
     /// The saved download, a file of this computer's, or a stream URL to download from.
@@ -2735,14 +2776,14 @@ impl Backend {
         self.from_hires(sources, track, hires::Lookup::Startup).await.map(|s| Found::Url(Source::HiRes, s))
     }
 
-    fn start_stream(&self, video_id: &str, found: Found, prefetch: bool) -> Arc<Shared> {
+    fn start_stream(&self, video_id: &str, found: Found, prefetch: bool, deferred: DeferredAddons) -> Opened {
         let (source, s) = match found {
-            Found::Saved(shared) => return shared,
+            Found::Saved(shared) => return (shared, Source::Feed, None),
             Found::Url(source, s) => (source, s),
         };
         // Atmos arrives already decoded: a complete buffer, no download to run.
         if let Some(data) = s.data {
-            return Shared::from_bytes_with_format(data, s.duration_ms, s.loudness_db, s.format, s.info);
+            return (Shared::from_bytes_with_format(data, s.duration_ms, s.loudness_db, s.format, s.info), source, deferred);
         }
         match (&s.starts, &s.media) {
             (Some(starts), _) => log::info!("stream {video_id}: {} HLS segments from {source:?}", starts.len()),
@@ -2763,7 +2804,7 @@ impl Backend {
                 log::warn!("visionOS file streams are refused here past 1 MiB; playing HLS from now on");
             }
         });
-        shared
+        (shared, source, deferred)
     }
 
     /// Resolves a fresh URL from the same source and format, for a download that got a 403.
@@ -3366,7 +3407,7 @@ impl Backend {
         let mut prefetched = self.prefetched.lock().unwrap();
         if self.backup_stream.swap(on, Ordering::Relaxed) != on {
             self.backup_stream_revision.fetch_add(1, Ordering::Relaxed);
-            if let Some((_, (stream, _))) = prefetched.take() {
+            if let Some((_, (stream, _, _))) = prefetched.take() {
                 stream.cancel();
             }
             drop(prefetched);

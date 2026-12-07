@@ -75,6 +75,11 @@ const ATMOS_GRACE: Duration = Duration::from_secs(5);
 /// The size given a stream whose addon and server don't say how big it is: room enough
 /// for ranged reads while the download finds the real end.
 pub const UNKNOWN_SIZE: u64 = 512 * 1024 * 1024;
+/// A copy claimed lossless that comes back smaller than this can't hold what it claims
+/// (a two-channel CD FLAC minute is ~10 MB): the stream behind it is dead or guarded,
+/// as the one in issue #84 was — 32 bytes off a Cloudflare mirror — so the sources after
+/// the addon are asked instead of the song being skipped for its failure.
+pub const SUSPICIOUS_SIZE: u64 = 1024;
 
 /// What the player says about the stream it is playing.
 #[derive(Clone, Debug, PartialEq)]
@@ -582,6 +587,13 @@ impl Client {
             size,
             duration_ms,
         };
+        // A lossless copy too small to be one is a dead or guarded URL the probe answered
+        // anyway (issue #84: 32 bytes off a Cloudflare mirror, then 403s, then a 401).
+        // Treat it as a fault, not a find, so the next row — or the sources after the
+        // addon — gets asked instead of the song skipping on its failure.
+        if info.lossless() && size < SUSPICIOUS_SIZE {
+            anyhow::bail!("the addon's lossless copy is only {size} bytes, too small to be real");
+        }
         let stream = Stream { url: stated_url, size, duration_ms, format, info, data: None, selection };
         Ok(Some(stream))
     }
@@ -1566,6 +1578,42 @@ mod tests {
         assert!(stream.is_none(), "the rendition never answers");
         server.abort();
         media_server.abort();
+    }
+
+    /// A lossless row whose file answers only a handful of bytes (issue #84: a dead
+    /// Cloudflare mirror behind the addon) is a fault, not a find: the addon is passed
+    /// over for that track, so the next row — or the source after the addon — plays.
+    #[tokio::test]
+    async fn a_suspiciously_small_lossless_copy_is_a_fault_not_a_find() {
+        let (base, server) = serve(move |path, origin| {
+            let dead = format!("{origin}/dead.flac");
+            let whole = format!("{origin}/whole.flac");
+            async move {
+                let body = match path.as_str() {
+                    "/manifest.json" => r#"{"id":"test"}"#.to_owned(),
+                    "/search" => r#"{"tracks":[{"id":"dead","title":"Test Song","artist":"Test Artist","quality":"Lossless"},{"id":"whole","title":"Test Song","artist":"Test Artist","quality":"Lossless"}]}"#.to_owned(),
+                    // The dead row's `/stream` answers as well as anything: the file
+                    // behind its URL is what refuses to be a song.
+                    "/stream/dead" => serde_json::json!({"url":dead,"format":"flac","size":32}).to_string(),
+                    "/stream/whole" => serde_json::json!({"url":whole,"format":"flac","size":4096,"bitDepth":16}).to_string(),
+                    "/dead.flac" => "x".repeat(32),
+                    "/whole.flac" => "y".repeat(4096),
+                    _ => panic!("unexpected addon request: {path}"),
+                };
+                (200, body)
+            }
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let track = crate::model::Track {
+            title: "Test Song".into(),
+            artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let stream = find(&http, std::slice::from_ref(&client), &track, false, deadline, Lookup::Playback).await.unwrap();
+        assert_eq!(stream.url, format!("{base}/whole.flac"), "the dead row's copy must be passed over for the live one");
+        server.abort();
     }
 
     #[tokio::test]
