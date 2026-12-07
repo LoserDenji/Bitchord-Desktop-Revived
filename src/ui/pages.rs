@@ -3523,10 +3523,11 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
             });
             divider(ui);
         }
-        // Source order: the first enabled source with lyrics for a song is shown; the
-        // lyrics toolbar can pick another for that song. The row and the order rows
-        // with their arrows are one unit in a search.
-        let desc = "Tried in this order. Switch one off to skip it; the toolbar under the lyrics picks a different one for a single song.";
+        // Source order: the finest-timed enabled source with lyrics for a song is
+        // shown, this order the tiebreak within a timing; the lyrics toolbar can pick
+        // another for that song. The row and the order rows with their arrows are one
+        // unit in a search.
+        let desc = "The finest timing shows first — syllable, then word, line and plain — this order is the tiebreak within a timing. Switch one off to skip it; the toolbar under the lyrics picks a different one for a single song.";
         let names = app.lyric_prefs.order.iter().map(|(p, _)| p.name()).collect::<Vec<_>>().join(" ");
         if filter_show(ui, &format!("Lyrics sources {desc} {names} order arrows")) {
             setting_row_shown(ui, "Lyrics sources", Some(desc), 210.0, |_| {});

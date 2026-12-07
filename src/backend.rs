@@ -2147,8 +2147,7 @@ impl Backend {
             // replaces the cached one, so replays keep them.
             let mut sources = set.sources.clone();
             sources.extend(extra.iter().cloned());
-            sources.sort_by_key(|l| lyrics::Provider::ALL.iter().position(|p| *p == l.provider));
-            let grown = std::sync::Arc::new(LyricsSet { sources });
+            let grown = std::sync::Arc::new(LyricsSet { sources: lyrics::ranked(sources) });
             self.lyrics.replace_cached(&t.id, grown.clone());
             grown
         };

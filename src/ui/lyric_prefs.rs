@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use crate::lyrics::{Line, Lyrics, LyricsSet, Provider};
+use crate::lyrics::{Line, Lyrics, LyricsSet, Provider, Sync};
 
 /// Offsets are seconds taken off the lyrics clock: positive shows lyrics later.
 pub struct Prefs {
@@ -121,14 +121,20 @@ impl Prefs {
         storage.set_string("lyric_pins", serde_json::to_string(&pins).unwrap_or_default());
     }
 
-    /// Sources that have lyrics for this song, in the listener's order (switched-off ones
-    /// left out). This is what the source counter counts through.
+    /// Sources that have lyrics for this song, finest timing first — syllable, then
+    /// word, line and plain — the listener's order within each (switched-off ones
+    /// left out). This is what the source counter counts through and what shows.
     pub fn available(&self, set: &LyricsSet) -> Vec<Provider> {
-        self.order.iter().filter(|(p, on)| *on && set.get(*p).is_some_and(usable)).map(|(p, _)| *p).collect()
+        let mut out: Vec<Provider> = self.order.iter().filter(|(p, on)| *on && set.get(*p).is_some_and(usable)).map(|(p, _)| *p).collect();
+        // What shows follows the timing each source's own lyrics have: a finer-timed
+        // one sitting below it in the order still outranks it.
+        out.sort_by_key(|p| std::cmp::Reverse(set.get(*p).map_or(Sync::None, |l| l.sync)));
+        out
     }
 
-    /// The source to show: the song's pick when it has lyrics, else the first in the
-    /// listener's order that does (`orderByPin`, then fall through on failure).
+    /// The source to show: the song's pick when it has lyrics, else the finest-timed
+    /// one that has any — the listener's order between equals (`orderByPin`, then
+    /// fall through on failure).
     pub fn choose(&self, video_id: &str, set: &LyricsSet) -> Option<Provider> {
         let available = self.available(set);
         self.pins.get(video_id).filter(|p| available.contains(p)).copied().or_else(|| available.first().copied())
@@ -225,7 +231,6 @@ mod tests {
     }
 
     fn set(of: &[Provider]) -> LyricsSet {
-        use crate::lyrics::Sync;
         let line = Line { start: 1000, dur: 1000, text: "la".into(), ..Default::default() };
         LyricsSet { sources: of.iter().map(|p| Lyrics { lines: vec![line.clone()], sync: Sync::Line, provider: *p, language: None, songwriters: vec![], unison: None }).collect() }
     }
@@ -260,6 +265,31 @@ mod tests {
         p.pick("v", &s, Provider::MusixmatchSynced);
         let without = set(&[Provider::BLyricsRich, Provider::LrclibSynced]);
         assert_eq!(p.choose("v", &without), Some(Provider::BLyricsRich));
+    }
+
+    #[test]
+    fn the_finest_timing_shows_first() {
+        // The word-timed source sits last in the listener's order and still shows first.
+        let mut p = Prefs::load(&|_| None);
+        let at = p.order.iter().position(|(q, _)| *q == Provider::MusixmatchRich).unwrap();
+        let last = p.order.remove(at);
+        p.order.push(last);
+        let mut s = set(&[Provider::LrclibSynced, Provider::MusixmatchRich]);
+        s.sources[1].sync = Sync::Word;
+        assert_eq!(p.choose("v", &s), Some(Provider::MusixmatchRich));
+        // ... and a syllable-timed one above a word-timed one.
+        let mut p = Prefs::load(&|_| None);
+        let at = p.order.iter().position(|(q, _)| *q == Provider::BLyricsRich).unwrap();
+        let last = p.order.remove(at);
+        p.order.push(last);
+        let mut s = set(&[Provider::MusixmatchRich, Provider::BLyricsRich]);
+        s.sources[0].sync = Sync::Word;
+        s.sources[1].sync = Sync::Syllable;
+        assert_eq!(p.available(&s), [Provider::BLyricsRich, Provider::MusixmatchRich]);
+        assert_eq!(p.choose("v", &s), Some(Provider::BLyricsRich));
+        // The listener's own pick for a song still wins over the timing.
+        p.pick("v", &s, Provider::MusixmatchRich);
+        assert_eq!(p.choose("v", &s), Some(Provider::MusixmatchRich));
     }
 
     #[test]

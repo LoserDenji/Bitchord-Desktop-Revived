@@ -305,7 +305,7 @@ fn derive_sync(lines: &[Line]) -> Sync {
     }
 }
 
-/// Every source that had lyrics for a song, in default priority order.
+/// Every source that had lyrics for a song, in the order they're picked.
 #[derive(Clone, Debug, Default)]
 pub struct LyricsSet {
     pub sources: Vec<Lyrics>,
@@ -315,6 +315,14 @@ impl LyricsSet {
     pub fn get(&self, p: Provider) -> Option<&Lyrics> {
         self.sources.iter().find(|l| l.provider == p)
     }
+}
+
+/// The sources in the order they're picked: the finer their timing the higher they
+/// stand — syllable over word over line over plain — and the extension's own order
+/// of the providers within each.
+pub fn ranked(mut sources: Vec<Lyrics>) -> Vec<Lyrics> {
+    sources.sort_by_key(|l| (std::cmp::Reverse(l.sync), Provider::ALL.iter().position(|p| *p == l.provider)));
+    sources
 }
 
 // ------------------------------------------------------------------- API client
@@ -455,8 +463,7 @@ impl Client {
         if sources.is_empty() {
             return Ok(std::sync::Arc::new(LyricsSet::default()));
         }
-        sources.sort_by_key(|l| Provider::ALL.iter().position(|p| *p == l.provider));
-        let set = std::sync::Arc::new(LyricsSet { sources });
+        let set = std::sync::Arc::new(LyricsSet { sources: ranked(sources) });
         let mut recent = self.recent.lock().unwrap();
         if recent.len() == RECENT {
             recent.pop_front();
@@ -2536,6 +2543,16 @@ mod tests {
         assert_eq!(got[0].lines.iter().find(|l| !l.instrumental).unwrap().text, "synced");
         // Nothing within 3 s: nothing, rather than another song's lyrics.
         assert!(from_lrclib(&hits, 120_000).is_empty());
+    }
+
+    #[test]
+    fn the_set_sorts_finest_timing_first() {
+        let one = |p: Provider, sync: Sync| Lyrics { lines: vec![Line { start: 1000, dur: 1000, text: "la".into(), ..Default::default() }], sync, provider: p, language: None, songwriters: vec![], unison: None };
+        // Word over line over plain, whatever order they arrive in; the provider
+        // order between equals.
+        let got = ranked(vec![one(Provider::GeniusPlain, Sync::None), one(Provider::MusixmatchSynced, Sync::Line), one(Provider::MusixmatchRich, Sync::Word), one(Provider::BLyricsSynced, Sync::Line)]);
+        let providers: Vec<Provider> = got.iter().map(|l| l.provider).collect();
+        assert_eq!(providers, [Provider::MusixmatchRich, Provider::BLyricsSynced, Provider::MusixmatchSynced, Provider::GeniusPlain]);
     }
 
     #[test]
