@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use futures_util::StreamExt as _;
 use regex::Regex;
 use serde_json::Value;
 
@@ -388,6 +389,13 @@ impl Client {
     /// and the app's own providers (PaxSenix, LyricsPlus, Genius), together. Two asks
     /// for the same song share one round.
     pub async fn fetch(&self, q: &Query<'_>) -> anyhow::Result<std::sync::Arc<LyricsSet>> {
+        self.fetch_with(q, |_| {}).await
+    }
+
+    /// `fetch`, and every source handed over as it lands: the best-timed source so far
+    /// can show while the slower providers load. An ask sharing another's round still
+    /// gets the complete set — only the round's own ask hears the lands.
+    pub async fn fetch_with(&self, q: &Query<'_>, on_land: impl FnMut(std::sync::Arc<LyricsSet>) + Send) -> anyhow::Result<std::sync::Arc<LyricsSet>> {
         if let Some(set) = self.cached_for(q.video_id) {
             return Ok(set);
         }
@@ -412,7 +420,7 @@ impl Client {
         let (tx, rx) = tokio::sync::watch::channel(None);
         in_flight.insert(q.video_id.to_owned(), std::sync::Arc::new(rx));
         drop(in_flight);
-        let res = self.fetch_all(q).await;
+        let res = self.fetch_all(q, on_land).await;
         self.in_flight.lock().await.remove(q.video_id);
         match res {
             Ok(set) => {
@@ -427,37 +435,54 @@ impl Client {
         }
     }
 
-    async fn fetch_all(&self, q: &Query<'_>) -> anyhow::Result<std::sync::Arc<LyricsSet>> {
-        let (stream, unison, lrcred, paxsenix, lyricsplus, genius) = tokio::join!(
-            self.fetch_stream(q),
-            self.fetch_unison(q),
-            self.fetch_lrcred(q),
-            self.fetch_paxsenix(q),
-            self.fetch_lyricsplus(q),
-            self.fetch_genius(q)
-        );
+    /// The providers race, and each answer lands as it comes: the sources it brought
+    /// are ranked in and handed over, so the best-timed source so far can show while
+    /// the slower providers load. The return is the complete set.
+    async fn fetch_all(&self, q: &Query<'_>, mut on_land: impl FnMut(std::sync::Arc<LyricsSet>) + Send) -> anyhow::Result<std::sync::Arc<LyricsSet>> {
+        enum Answer { Stream, Unison, Lrcred, Paxsenix, LyricsPlus, Genius, Lrclib }
+        type Race<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = (Answer, anyhow::Result<Vec<Lyrics>>)> + Send + 'a>>;
+        let mut racing = futures_util::stream::FuturesUnordered::<Race<'_>>::default();
+        racing.push(Box::pin(async { (Answer::Stream, self.fetch_stream(q).await) }));
+        racing.push(Box::pin(async { (Answer::Unison, self.fetch_unison(q).await) }));
+        racing.push(Box::pin(async { (Answer::Lrcred, self.fetch_lrcred(q).await) }));
+        // These three log their own failures and answer `Ok` with what they got.
+        racing.push(Box::pin(async { (Answer::Paxsenix, Ok(self.fetch_paxsenix(q).await)) }));
+        racing.push(Box::pin(async { (Answer::LyricsPlus, Ok(self.fetch_lyricsplus(q).await)) }));
+        racing.push(Box::pin(async { (Answer::Genius, Ok(self.fetch_genius(q).await)) }));
         let mut sources = Vec::new();
-        match stream {
-            Ok(s) => sources.extend(s),
-            Err(e) => log::warn!("better lyrics failed: {e:#}"),
-        }
-        match unison {
-            Ok(s) => sources.extend(s),
-            Err(e) => log::info!("unison: {e:#}"),
-        }
-        match lrcred {
-            Ok(s) => sources.extend(s),
-            Err(e) => log::info!("lrc.red: {e:#}"),
-        }
-        sources.extend(paxsenix);
-        sources.extend(lyricsplus);
-        sources.extend(genius);
-        // The stream asks LRCLib by YouTube's own title, which misses "Song (Official
-        // Video)" and "Artist - Song"; and when the stream fails, LRCLib still answers.
-        if !sources.iter().any(|l| matches!(l.provider, Provider::LrclibSynced | Provider::LrclibPlain)) {
-            match self.fetch_lrclib(q).await {
-                Ok(s) => sources.extend(s),
-                Err(e) => log::info!("lrclib: {e:#}"),
+        loop {
+            let Some((which, landed)) = racing.next().await else { break };
+            let before = sources.len();
+            match which {
+                Answer::Stream => {
+                    match landed {
+                        Ok(s) => sources.extend(s),
+                        Err(e) => log::warn!("better lyrics failed: {e:#}"),
+                    }
+                    // The stream asks LRCLib by YouTube's own title, which misses "Song
+                    // (Official Video)" and "Artist - Song"; and when the stream fails,
+                    // LRCLib still answers. Only the stream carries Lrclib sources, so
+                    // once it has landed it is known whether it did.
+                    if !sources.iter().any(|l| matches!(l.provider, Provider::LrclibSynced | Provider::LrclibPlain)) {
+                        racing.push(Box::pin(async { (Answer::Lrclib, self.fetch_lrclib(q).await) }));
+                    }
+                }
+                Answer::Unison => match landed {
+                    Ok(s) => sources.extend(s),
+                    Err(e) => log::info!("unison: {e:#}"),
+                },
+                Answer::Lrcred => match landed {
+                    Ok(s) => sources.extend(s),
+                    Err(e) => log::info!("lrc.red: {e:#}"),
+                },
+                Answer::Lrclib => match landed {
+                    Ok(s) => sources.extend(s),
+                    Err(e) => log::info!("lrclib: {e:#}"),
+                },
+                Answer::Paxsenix | Answer::LyricsPlus | Answer::Genius => sources.extend(landed.unwrap_or_default()),
+            }
+            if sources.len() > before {
+                on_land(std::sync::Arc::new(LyricsSet { sources: ranked(sources.clone()) }));
             }
         }
         if sources.is_empty() {
