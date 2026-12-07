@@ -8,7 +8,7 @@ use egui::{Align2, Color32, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
 use super::arrive;
 use super::row_drag;
 use super::widgets::{self, RowOpts, card, chip, h_scroll, named, paint_cover, pill, shelf_header, shelf_header_ext, track_row, video_card};
-use super::{Action, App, Dialog, HomeRows, LibTab, Page, ProviderVerdicts, Selection};
+use super::{Action, App, Dialog, HomeRows, LibTab, Page, ProviderVerdicts, Selection, glass};
 use crate::backend::{PlaylistSort, compact};
 use crate::model::{Card, ShelfKind, Target, Track};
 use crate::theme::{self, icon};
@@ -474,12 +474,7 @@ fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
         .pivot(Align2::CENTER_BOTTOM)
         .fixed_pos(pos2(area.center().x, area.bottom() - 18.0))
         .show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(theme::menu_fill())
-                .corner_radius(14)
-                .inner_margin(egui::Margin { left: 20, right: 10, top: 8, bottom: 8 })
-                .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: theme::shade(0.45) })
-                .show(ui, |ui| {
+            glass::framed(ui, egui::Margin { left: 20, right: 10, top: 8, bottom: 8 }, &glass::Material::card(glass::ambient(ctx)), |ui| {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let count = if picked.is_empty() { "Select songs".to_owned() } else { format!("{} selected", picked.len()) };

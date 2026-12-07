@@ -8,7 +8,7 @@
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, Margin, Sense, Stroke, Ui, vec2};
 
-use super::{App, widgets};
+use super::{App, glass, widgets};
 use crate::theme::{self, icon};
 
 /// Where the lightbox's image lives between frames: `ctx` data, keyed once.
@@ -1114,12 +1114,11 @@ fn rule_color() -> Color32 {
     if theme::light() { Color32::from_gray(222) } else { Color32::from_gray(44) }
 }
 
+/// The frame every modal wears. See-through on purpose: the frosted glass itself is
+/// painted first inside each modal's closure (ui/glass.rs), at the rect this frame's
+/// margins leave — the frame only clips.
 pub(super) fn surface() -> egui::Frame {
     egui::Frame::new()
-        .fill(if theme::light() { theme::surface_fill() } else { Color32::from_gray(28) })
-        .stroke(Stroke::new(1.0, rule_color()))
-        .corner_radius(16)
-        .shadow(egui::epaint::Shadow { offset: [0, 24], blur: 70, spread: 0, color: theme::shade(0.55) })
 }
 
 fn hline(ui: &mut Ui) {
@@ -1154,10 +1153,10 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
     let (mut close, mut restart) = (false, false);
     let accent = app.accent_color();
     let modal = egui::Modal::new(egui::Id::unique("release-notes")).frame(surface()).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
+        glass::framed(ui, Margin { left: 28, right: 28, top: 24, bottom: 18 }, &glass::Material::dialog(glass::ambient(ctx)), |ui| {
         let w = 540.0_f32.min(ctx.content_rect().width() - 48.0);
         ui.set_width(w);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        egui::Frame::new().inner_margin(Margin { left: 28, right: 28, top: 24, bottom: 18 }).show(ui, |ui| {
             ui.horizontal(|ui| {
                 widgets::icon_at(ui, ui.cursor().min + vec2(8.0, 8.0), icon::SPARKLES, 15.0, accent);
                 ui.add_space(22.0);
@@ -1260,7 +1259,7 @@ pub fn card(app: &mut App, ctx: &egui::Context) {
         .fixed_pos(at + vec2(0.0, 16.0 * (1.0 - t)))
         .show(ctx, |ui| {
             ui.multiply_opacity(t);
-            surface().corner_radius(14).inner_margin(Margin { left: 18, right: 12, top: 14, bottom: 16 }).show(ui, |ui| {
+            glass::framed(ui, Margin { left: 18, right: 12, top: 14, bottom: 16 }, &glass::Material::card(glass::ambient(ctx)), |ui| {
                 ui.set_width(330.0);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 ui.horizontal_top(|ui| {

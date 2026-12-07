@@ -45,6 +45,13 @@ fn blur_enabled() -> bool {
     BLUR.load(Ordering::Relaxed)
 }
 
+/// The playing cover's accent, as the app publishes it each frame for surfaces that have
+/// no `App` at hand (the modals take a bare `Context`). The app's own pink until one
+/// arrives.
+pub fn ambient(ctx: &egui::Context) -> Color32 {
+    ctx.data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(crate::theme::RED)
+}
+
 /// The blur providers, held for what sits outside a frame's lifetime: the glow one owns
 /// GPU programs and framebuffers that must be freed while the GL context is current, and
 /// the wgpu one takes the playing cover for its backdrop. Both register themselves in the
@@ -214,12 +221,29 @@ pub fn paint(ui: &Ui, rect: Rect, m: &Material) {
     }
 }
 
-/// The glass behind a framed surface — a modal's card, a panel's frosted side — painted
-/// first inside its closure, at the rect the frame's margins leave around the content.
-/// `margin` is every margin the frame applies: inner plus outer, where it has both.
+/// The glass behind a framed surface — a panel's frosted side — painted first inside its
+/// closure, at the rect the frame's margins leave around the content. `margin` is every
+/// margin the frame applies: inner plus outer, where it has both. Only for surfaces whose
+/// rect is already settled (panels have exact sizes); content-sized ones take [`framed`].
 pub fn frame_glass(ui: &Ui, margin: egui::Margin, m: &Material) {
     let rect = ui.max_rect().expand2(vec2((margin.left + margin.right) as f32, (margin.top + margin.bottom) as f32));
     paint(ui, rect, m);
+}
+
+/// The glass behind a surface that sizes to its content — a modal's card, a toast:
+/// `content` runs in a see-through frame with `margin`, and the frosted glass, reserved
+/// ahead of the content's shapes before any of it is laid out, is filled at the rect the
+/// frame measures. The reservation is what keeps a modal's first frame the right size
+/// and its blur off its own content: the slot sits behind everything the content draws,
+/// wherever the content ends up.
+pub fn framed<R>(ui: &mut Ui, margin: egui::Margin, m: &Material, content: impl FnOnce(&mut Ui) -> R) -> R {
+    let at = ui.painter().add(egui::Shape::Noop);
+    let resp = egui::Frame::new().inner_margin(margin).show(ui, content);
+    let shapes = shapes(ui, resp.response.rect, m);
+    if !shapes.is_empty() {
+        ui.painter().set(at, egui::Shape::Vec(shapes));
+    }
+    resp.inner
 }
 
 /// The surface's shapes: real GPU blur where a provider is installed and blur is on,
@@ -249,10 +273,9 @@ fn shapes(ui: &Ui, rect: Rect, m: &Material) -> Vec<Shape> {
             return s;
         }
     }
-    // The fallback frosts with shapes alone, which know nothing of `presence`: fade a
-    // surface by scaling the film's own alphas instead.
-    let faded = ui.opacity() < 0.999;
-    let tokens = if faded { faded_tokens(&m, ui.opacity()) } else { tokens };
+    // The fallback frosts with shapes alone. It needs no fade of its own: the painter
+    // already carries the surface's opacity into every shape it adds, and the provider
+    // path above took it as `presence` instead.
     glass_surface_shapes_with_ctx(ctx, rect, &tokens)
 }
 
@@ -291,21 +314,6 @@ fn tokens(m: &Material) -> GlassSurfaceTokens {
     }
 }
 
-/// The fallback tokens with every translucent alpha scaled by the surface's fade, so a
-/// fading toast or drawer drops its glass with it.
-fn faded_tokens(m: &Material, opacity: f32) -> GlassSurfaceTokens {
-    let scale = |c: Color32| crate::theme::with_alpha(c, c.a() as f32 / 255.0 * opacity);
-    let mut t = tokens(m);
-    t.tint = scale(t.tint);
-    t.gradient_top = scale(t.gradient_top);
-    t.gradient_bottom = scale(t.gradient_bottom);
-    t.border = scale(t.border);
-    t.specular_top = scale(t.specular_top);
-    t.specular_accent = scale(t.specular_accent);
-    t.inner_glow = scale(t.inner_glow);
-    t
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,16 +325,25 @@ mod tests {
         assert_eq!(m_blur(400.0), MAX_BLUR);
     }
 
-    /// The fill fades with the surface, for the toast and drawer animations.
+    /// `framed` fills the slot it reserved ahead of the content with the glass, at the
+    /// rect the content measures — so a modal's first frame is already the right size,
+    /// and the glass sits behind its own surface's shapes.
     #[test]
-    fn faded_tokens_scale_the_film_only() {
-        crate::theme::set_mode(&egui::Context::default(), false);
-        let m = Material::card(Color32::WHITE);
-        let t = faded_tokens(&m, 0.5);
-        assert_eq!(t.tint.a(), m.tint.a() / 2);
-        assert_eq!(t.corner_radius, m.radius);
-        // Shadows keep their own alpha: the fallback paints them under the film, and a
-        // half-faded surface with a full shadow would look heavier as it goes.
-        assert_eq!(t.shadow.color, m.shadow.color);
+    fn framed_paints_behind_the_content_at_the_measured_rect() {
+        let ctx = egui::Context::default();
+        crate::theme::set_mode(&ctx, false);
+        let out = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                glass::framed(ui, egui::Margin::same(10), &Material::card(crate::theme::RED), |ui| {
+                    ui.set_width(200.0);
+                    ui.allocate_exact_size(egui::vec2(100.0, 40.0), egui::Sense::hover());
+                });
+            });
+        })
+        .drop_without_applying_deltas();
+        // The glass's own shapes come ahead of anything the content drew.
+        let shapes: Vec<_> = out.shapes.into_iter().map(|c| c.rect).collect();
+        assert_eq!(shapes[0].width(), 220.0, "the glass measured the frame's rect, margins in");
+        assert!(shapes.len() > 1, "the content's own shapes follow it");
     }
 }

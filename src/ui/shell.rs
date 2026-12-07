@@ -850,12 +850,7 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
         .fixed_pos(rect.left_bottom() + vec2(0.0, 6.0 - 6.0 * (1.0 - t)))
         .show(ctx, |ui| {
             ui.set_opacity(t);
-            egui::Frame::new()
-                .fill(theme::menu_fill())
-                .corner_radius(14)
-                .inner_margin(6)
-                .shadow(egui::epaint::Shadow { offset: [0, 10], blur: 30, spread: 0, color: theme::shade(0.5) })
-                .show(ui, |ui| {
+            glass::framed(ui, egui::Margin::same(6), &glass::Material::card(glass::ambient(ctx)), |ui| {
                     ui.set_width(rect.width() - 12.0);
                     if !ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
                         app.forget_held = false;
@@ -1857,12 +1852,7 @@ pub fn toast(app: &mut App, ctx: &egui::Context, now: f64) {
         .fixed_pos(Pos2::new(screen.center().x, if screen.height() < 200.0 { screen.center().y + 22.0 } else { screen.bottom() - 104.0 } + 14.0 * (1.0 - t)))
         .show(ctx, |ui| {
             ui.set_opacity(t);
-            egui::Frame::new()
-                .fill(theme::menu_fill())
-                .corner_radius(12)
-                .inner_margin(egui::Margin::symmetric(18, 12))
-                .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: theme::shade(0.45) })
-                .show(ui, |ui| {
+            glass::framed(ui, egui::Margin::symmetric(18, 12), &glass::Material::card(glass::ambient(&ctx)), |ui| {
                     ui.set_max_width(520.0);
                     let color = theme::text();
                     ui.horizontal(|ui| {
