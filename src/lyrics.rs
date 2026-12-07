@@ -344,9 +344,9 @@ pub struct Client {
     /// The last few songs' lyrics, for replays and going back. Shared, so a replay or
     /// a racing second ask hands out the same set instead of a copy of it.
     recent: std::sync::Mutex<std::collections::VecDeque<(String, std::sync::Arc<LyricsSet>)>>,
-    /// Fetches under way, so two asks for the same song (a restored session racing the
-    /// one that's playing) share one round of providers instead of each fanning out.
-    in_flight: tokio::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::watch::Receiver<Option<FetchResult>>>>>,
+    /// Fetches under way, so two asks for the same song share one round of providers.
+    /// Keep weak references so an abandoned round doesn't leave its lyrics in the map.
+    in_flight: tokio::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::watch::Receiver<FetchRound>>>>,
     /// Apple's web-player token, scraped once per session for PaxSenix's Apple
     /// lyrics (cleared when it stops working, so the next song tries again).
     apple_jwt: tokio::sync::Mutex<Option<String>>,
@@ -354,6 +354,14 @@ pub struct Client {
 
 /// What a shared fetch came back with, handed to the asks that waited on it.
 type FetchResult = Result<std::sync::Arc<LyricsSet>, String>;
+
+#[derive(Default)]
+struct FetchRound {
+    // A provider round is short and finite. Keep its snapshots so a waiting ask
+    // doesn't miss a land when watch combines several notifications into one.
+    snapshots: Vec<std::sync::Arc<LyricsSet>>,
+    result: Option<FetchResult>,
+}
 
 const CHALLENGE_RETRY: Duration = Duration::from_secs(15 * 60);
 const RECENT: usize = 8;
@@ -398,9 +406,8 @@ impl Client {
     }
 
     /// `fetch`, and every source handed over as it lands: the best-timed source so far
-    /// can show while the slower providers load. An ask sharing another's round still
-    /// gets the complete set — only the round's own ask hears the lands.
-    pub async fn fetch_with(&self, q: &Query<'_>, on_land: impl FnMut(std::sync::Arc<LyricsSet>) + Send) -> anyhow::Result<std::sync::Arc<LyricsSet>> {
+    /// can show while the slower providers load, even when sharing another ask's round.
+    pub async fn fetch_with(&self, q: &Query<'_>, mut on_land: impl FnMut(std::sync::Arc<LyricsSet>) + Send) -> anyhow::Result<std::sync::Arc<LyricsSet>> {
         if let Some(set) = self.cached_for(q.video_id) {
             return Ok(set);
         }
@@ -408,36 +415,36 @@ impl Client {
         if let Some(set) = self.cached_for(q.video_id) {
             return Ok(set);
         }
-        if let Some(waiting) = in_flight.get(q.video_id).cloned() {
+        if let Some(mut rx) = in_flight.get(q.video_id).and_then(std::sync::Weak::upgrade).map(|rx| (*rx).clone()) {
+            // Start with the latest set, then deliver every snapshot from here on.
+            let mut seen = rx.borrow().snapshots.len().saturating_sub(1);
             drop(in_flight);
-            let mut rx = (*waiting).clone();
-            return match rx.wait_for(|v| v.is_some()).await {
-                Ok(answer) => match answer.clone() {
-                    Some(Ok(set)) => Ok(set),
-                    Some(Err(e)) => Err(anyhow::anyhow!(e)),
-                    None => unreachable!("wait_for only returns when the predicate holds"),
-                },
-                // The ask that was fetching died without an answer (a panic is the only
-                // way out without one); this one doesn't follow it.
-                Err(_) => Err(anyhow::anyhow!("the lyrics fetch was abandoned")),
-            };
+            loop {
+                let (snapshots, result) = {
+                    let round = rx.borrow_and_update();
+                    (round.snapshots[seen..].to_vec(), round.result.clone())
+                };
+                seen += snapshots.len();
+                for set in snapshots {
+                    on_land(set);
+                }
+                if let Some(result) = result {
+                    return result.map_err(anyhow::Error::msg);
+                }
+                rx.changed().await.map_err(|_| anyhow::anyhow!("the lyrics fetch was abandoned"))?;
+            }
         }
-        let (tx, rx) = tokio::sync::watch::channel(None);
-        in_flight.insert(q.video_id.to_owned(), std::sync::Arc::new(rx));
+        let (tx, rx) = tokio::sync::watch::channel(FetchRound::default());
+        let round = std::sync::Arc::new(rx);
+        in_flight.insert(q.video_id.to_owned(), std::sync::Arc::downgrade(&round));
         drop(in_flight);
-        let res = self.fetch_all(q, on_land).await;
+        let result = self.fetch_all(q, |set| {
+            tx.send_modify(|round| round.snapshots.push(set.clone()));
+            on_land(set);
+        }).await.map_err(|e| format!("{e:#}"));
         self.in_flight.lock().await.remove(q.video_id);
-        match res {
-            Ok(set) => {
-                tx.send_replace(Some(Ok(set.clone())));
-                Ok(set)
-            }
-            Err(e) => {
-                let msg = format!("{e:#}");
-                tx.send_replace(Some(Err(msg.clone())));
-                Err(anyhow::anyhow!(msg))
-            }
-        }
+        tx.send_modify(|round| round.result = Some(result.clone()));
+        result.map_err(anyhow::Error::msg)
     }
 
     /// The providers race, and each answer lands as it comes: the sources it brought
@@ -2460,6 +2467,55 @@ pub fn parse_ttml(text: &str, song_ms: i32) -> Ttml {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shared_round_delivers_each_snapshot_before_returning_final_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::new(reqwest::Client::new(), dir.path());
+        let query = Query {
+            video_id: "shared-song",
+            song: "Song",
+            artist: "Artist",
+            album: None,
+            duration: Some(60),
+            bare_song: "Song",
+            main_artist: "Artist",
+        };
+        let (tx, rx) = tokio::sync::watch::channel(FetchRound::default());
+        let round = std::sync::Arc::new(rx);
+        client.in_flight.lock().await.insert(query.video_id.to_owned(), std::sync::Arc::downgrade(&round));
+
+        let (first_tx, mut first_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (second_tx, mut second_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut first = std::pin::pin!(client.fetch_with(&query, |set| first_tx.send(set).unwrap()));
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+
+        let snapshot = |providers: &[Provider]| std::sync::Arc::new(LyricsSet {
+            sources: providers.iter().map(|&provider| {
+                Lyrics::new(provider, parse_lrc("[00:01.00]Words", 60_000), None, Vec::new()).unwrap()
+            }).collect(),
+        });
+        let early = snapshot(&[Provider::LrclibSynced]);
+        tx.send_modify(|round| round.snapshots.push(early.clone()));
+        let mut second = std::pin::pin!(client.fetch_with(&query, |set| second_tx.send(set).unwrap()));
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
+        assert_eq!(second_rx.try_recv().unwrap(), early);
+
+        let next = snapshot(&[Provider::LrclibSynced, Provider::YoutubePlain]);
+        tx.send_modify(|round| round.snapshots.push(next.clone()));
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
+        assert_eq!(first_rx.try_recv().unwrap(), early);
+        assert_eq!(first_rx.try_recv().unwrap(), next);
+        assert_eq!(second_rx.try_recv().unwrap(), next);
+
+        let final_set = std::sync::Arc::new((*next).clone());
+        tx.send_modify(|round| round.result = Some(Ok(final_set.clone())));
+        assert!(std::sync::Arc::ptr_eq(&first.await.unwrap(), &final_set));
+        assert!(std::sync::Arc::ptr_eq(&second.await.unwrap(), &final_set));
+        assert!(first_rx.try_recv().is_err());
+        assert!(second_rx.try_recv().is_err());
+    }
 
     #[test]
     fn enhanced_lrc_parts() {

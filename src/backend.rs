@@ -2174,8 +2174,7 @@ impl Backend {
                 }
             }
             let out = without_failed_sources(youtube_folded(&s.0, &s.1));
-            // A cache hit or shared round only reports through the return value.
-            // The owner also returns its final set, which may already be showing.
+            // The provider round returns its final set, which may already be showing.
             if s.2.as_ref() == Some(&out) || (s.2.is_none() && out.sources.is_empty()) {
                 return;
             }

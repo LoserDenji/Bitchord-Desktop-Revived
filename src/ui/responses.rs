@@ -560,7 +560,12 @@ impl App {
                 }
             }
             Resp::LyricsExtras { video_id, source, target, extras } => {
-                if self.shown().is_some_and(|t| t.id == video_id) {
+                // A better source can take over while another source's extras are loading.
+                if self.shown().is_some_and(|t| t.id == video_id)
+                    && self.lyrics.as_ref().is_some_and(|(id, _)| *id == video_id)
+                    && self.lyric_choice().is_some_and(|l| l.provider.key() == source)
+                    && self.lyric_prefs.target == target
+                {
                     self.lyrics_extras = Some(std::sync::Arc::new((video_id, source, target, extras)));
                 }
             }
