@@ -2,6 +2,7 @@
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, Vec2, pos2, vec2};
 
+use super::glass;
 use super::row_drag;
 use super::widgets::{self, icon_at, icon_button, named, paint_cover, text_at};
 use super::{Action, App, LibTab, NpTab, Page, Repeat, fmt_time, glyphs};
@@ -1123,21 +1124,19 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     let cap = Rect::from_min_size(pos2(centre - w / 2.0, full.bottom() - BAR_FOOT - BAR_H), vec2(w, BAR_H));
     ui.ctx().data_mut(|d| d.insert_temp(band_id, cap.expand(10.0)));
     let ctx = ui.ctx().clone();
-    let fill = theme::surface_fill();
-    // Read the bare page before the shadow; the glass covers the shadow's interior.
-    let glass = if frosted { app.glass.prepare(ui, cap, !app.disable_blur, fill) } else { None };
-    widgets::soft_shadow(ui, cap, BAR_H / 2.0, 14.0, 0.3);
-    if let Some(tex) = glass {
-        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-        ui.painter().image(tex, cap, uv, egui::Color32::WHITE);
+    let accent = app.accent_color();
+    if frosted {
+        // The island's glass: the page frosted under the pill, blurred on the GPU. The
+        // material paints ahead of the island's own shapes, so the blur reads the page as
+        // it stands — never the pill's contents — and the rim, bevel and shadow come with
+        // it.
+        glass::paint(ui, cap, &glass::Material::island(accent, BAR_H / 2.0));
     } else {
-        // Without a frame of glass (or with blur off), the pill stands opaque.
-        ui.painter().rect_filled(cap, BAR_H / 2.0, fill);
+        // Under now playing the pill hasn't a page to frost — the overlay draws after it —
+        // so it stands opaque, the way a surface with nothing behind it does.
+        ui.painter().rect_filled(cap, BAR_H / 2.0, theme::surface_fill());
+        ui.painter().rect_stroke(cap, BAR_H / 2.0, egui::Stroke::new(1.0, theme::glass(0.2)), egui::StrokeKind::Inside);
     }
-    // Sonora's island edge: one hairline border and the shadow, no lit top half — the
-    // sheen rect stood half the pill tall, so egui clamped its corner arc to the rect's
-    // own half-height and the wash spilled past the pill's rim onto the page.
-    ui.painter().rect_stroke(cap, BAR_H / 2.0, egui::Stroke::new(1.0, theme::glass(0.2)), egui::StrokeKind::Inside);
 
     let status = app.audio.status.clone();
     // An Automix handoff keeps the outgoing song on this strip until the next one is
@@ -1149,7 +1148,6 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     };
     let enabled = track.is_some();
     let playing = app.playing();
-    let accent = app.accent_color();
     let cy = cap.center().y;
     let narrow = cap.width() < 550.0;
     let pad = 16.0;

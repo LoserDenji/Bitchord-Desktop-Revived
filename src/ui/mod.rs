@@ -12,7 +12,7 @@ mod comments;
 mod connect;
 mod dev;
 mod dialogs;
-mod glass;
+pub(crate) mod glass;
 mod glyphs;
 mod hero;
 mod integrations;
@@ -530,7 +530,8 @@ pub struct App {
     /// The last song link in the search box that was looked up: its song, or why there's none.
     link_preview: Option<(Link, Result<Track, String>)>,
     bg: Option<Background>,
-    /// The island player's glass: the page blurred under the pill (glass.rs).
+    /// The glass surfaces' blur backend, for its GPU resources' teardown and the cover
+    /// feed (glass.rs).
     glass: glass::Glass,
 
     // navigation
@@ -1149,6 +1150,7 @@ impl App {
         ch: Channels,
         media: Option<Media>,
         bg: Option<Background>,
+        glass: glass::Glass,
         no_tray: bool,
         storage: Option<&dyn eframe::Storage>,
     ) -> Self {
@@ -1291,7 +1293,7 @@ impl App {
             link_pending: None,
             link_preview: None,
             bg,
-            glass: glass::Glass::new(crate::renderer::active() == crate::renderer::Renderer::OpenGl),
+            glass,
             page: Page::Home,
             back: Vec::new(),
             forward: Vec::new(),
@@ -2085,8 +2087,10 @@ impl App {
         let Some(art) = self.cover_colours().cloned() else { return };
         self.accent = art.accent;
         if let Some(bg) = &self.bg {
-            bg.set_art(art);
+            bg.set_art(art.clone());
         }
+        // The wgpu blur frosts this cover, so its glass surfaces change with the track.
+        self.glass.feed_art(&art);
         self.art_changed = now;
     }
 
@@ -2479,6 +2483,9 @@ impl eframe::App for App {
 
         self.sync_ratings(&ctx, now);
         self.sync_look();
+        // The glass materials read this off the static, not off the app: the widgets that
+        // draw surfaces can't see `self` (glass.rs).
+        glass::set_blur_enabled(!self.disable_blur);
         let look = self.look();
         // Now playing is dark; once it's most of the way up, so is the player bar under it.
         let np = theme::anim_bool_timed(&ctx, "np-open", self.np_open && self.current().is_some(), 0.42);
@@ -2903,6 +2910,10 @@ impl eframe::App for App {
         self.settle_now();
         if let (Some(bg), Some(gl)) = (&self.bg, gl) {
             bg.destroy(gl);
+        }
+        // The glass blur's programs and framebuffers go while the GL context is current.
+        if let Some(gl) = gl {
+            self.glass.destroy(gl);
         }
         // Presence doesn't come down with the app on its own — Discord keeps showing
         // it for a while after the app behind it goes — so the card goes here, before

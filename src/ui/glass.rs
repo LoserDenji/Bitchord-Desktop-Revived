@@ -1,255 +1,332 @@
-//! The island player's glass: the page blurred under the pill, frost already mixed in —
-//! sonora's bar surface blurs what is behind it, pulls the blur's colours apart around
-//! their luma so they come through the fill as a glow, and mixes most of the way toward
-//! the popover colour. egui paints flat shapes and cannot re-filter what it has already
-//! drawn, so on the OpenGL renderer (the one the app starts with) the pill's rect is read
-//! back from the framebuffer once a frame, blurred on the CPU the way art.rs spreads
-//! covers, frosted here, and painted back the next frame — one frame behind, which a blur
-//! hides. wgpu draws through eframe's own render pass and offers no read of its target,
-//! and Settings › Appearance's heavy-blur switch turns the read off, so both leave the
-//! pill opaque on the popover colour the way sonora's non-translucent bar stands. GPUI's
-//! own `backdrop_blur` is the priciest thing sonora's renderer does per frame, and it
-//! keeps the same kind of escape hatch.
+//! The Liquid Glass material system: every floating surface — the player island, the
+//! sidebar, the queue drawer, dialogs, toasts — takes its material from here, so blur
+//! depth, tints, rims, bevels and shadows are tuned in one place instead of scattered
+//! across the files that draw them.
+//!
+//! Rendering: egui paints flat shapes and cannot re-filter what it has already drawn, so
+//! a real backdrop blur needs a hook into the renderer's own pass. egui-prismglass
+//! provides one per backend: on OpenGL — the renderer the app starts with — its glow
+//! provider grabs each surface's rect from the live framebuffer and frosts it on the GPU
+//! (dual-Kawase, no CPU readback); on wgpu, whose render target can't be read back
+//! mid-pass, the same provider blurs a supplied backdrop image instead, which here is the
+//! playing cover — the thing the background itself is made of, fed as it changes
+//! ([`Glass::feed_art`]). Where no provider is installed (a GL context that couldn't
+//! start the blur, some future backend) surfaces fall back to prismglass's pure-egui
+//! frost: a translucent gradient film, micro-grain and a machined bevel, all ordinary
+//! shapes every renderer can draw. With Settings › Appearance's blur switch off the
+//! surfaces stand opaque on their tint, as they did before the glass.
+//!
+//! A surface's own shapes never reach its blur: the grab runs as a paint callback placed
+//! ahead of everything the caller draws into the rect, and the frost composite only
+//! samples the framebuffer as of that moment — the background and the page, not the glass.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use eframe::glow::HasContext as _;
-use egui::{Color32, ColorImage, Rect, TextureOptions};
+use egui::{Color32, Rect, Shape, Ui, vec2};
 
-/// How far the read reaches beyond the pill's edge, points: the kernel samples this
-/// far around it, so its rim never has to smear whatever lies beside the pill — and
-/// a patch past the frost's radius, so the full blur has room to run at any zoom.
-const REACH: f32 = 24.0;
-/// The blur's radius in points — sonora's bar frost (`BAR_BLUR`).
-const RADIUS: f32 = 18.0;
-/// How hard the frost pulls the blur's colours apart around their luma — sonora's
-/// `BAR_SATURATION`: the saturation lets the colours under the fill come through as a
-/// glow, so the bar still reads as glass.
-const SATURATE: f32 = 1.8;
-/// How far the frost mixes what passes under it toward the popover surface — sonora's
-/// `BAR_FILL`, pulled in from seven tenths since this pill sits over the page raw (the
-/// fork's window is never see-through at the OS, so no second wash runs under it).
-const TINT: f32 = 0.5;
+use egui_prismglass::blur::{BackdropRequest, BlurCapability};
+use egui_prismglass::tokens::GlassSurfaceTokens;
+use egui_prismglass::{ThemeMode, blur_provider, glass_surface_shapes_with_ctx};
 
-/// One framebuffer read from under the pill.
-struct Grab {
-    /// RGBA, rows bottom-up the way GL reads them, the pill's rect expanded by
-    /// [`REACH`].
-    rgba: Vec<u8>,
-    w: usize,
-    h: usize,
-    /// The scale the read ran at, so the crop and the radius ride the same zoom the
-    /// window draws with.
-    ppp: f32,
-    /// The pill's top-left pixel within the read, so the crop follows it even where
-    /// the screen's edges ate into the [`REACH`].
-    at: (usize, usize),
+/// The far side a blur reaches, points. egui-prismglass clamps internally per backend,
+/// and 48 is where its dual-Kawase pyramid reads as a full frost rather than a smear.
+const MAX_BLUR: f32 = 48.0;
+
+/// Whether surfaces may blur at all: Settings › Appearance's blur switch, mirrored here
+/// every frame (`set_blur_enabled`), so a flag the widgets can't see still reaches the
+/// material, the way `theme::light` reaches every colour.
+static BLUR: AtomicBool = AtomicBool::new(true);
+
+pub fn set_blur_enabled(on: bool) {
+    BLUR.store(on, Ordering::Relaxed);
 }
 
-/// The pill's blurred backdrop: read back on the GL thread, blurred here, painted back.
-#[derive(Default)]
+fn blur_enabled() -> bool {
+    BLUR.load(Ordering::Relaxed)
+}
+
+/// The blur providers, held for what sits outside a frame's lifetime: the glow one owns
+/// GPU programs and framebuffers that must be freed while the GL context is current, and
+/// the wgpu one takes the playing cover for its backdrop. Both register themselves in the
+/// egui context ([`egui_prismglass::blur_glow::install`]), which is where the surfaces
+/// find them.
 pub struct Glass {
-    /// The last read, waiting for the frame that paints it.
-    slot: Arc<Mutex<Option<Grab>>>,
-    /// The blur as a texture, re-filled in place; `None` until the first read lands,
-    /// so the very first frames stand on the fill alone.
-    tex: Option<egui::TextureHandle>,
-    /// Whether reads happen at all: OpenGL only, since wgpu gives no read of the
-    /// surface it renders into.
-    gl: bool,
+    glow: Option<std::sync::Arc<egui_prismglass::blur_glow::GlowBlurProvider>>,
+    wgpu: Option<std::sync::Arc<egui_prismglass::blur_wgpu::WgpuBlurProvider>>,
 }
 
 impl Glass {
-    /// `gl` says this run draws through OpenGL, the only renderer that can hand the
-    /// framebuffer's own pixels back.
-    pub fn new(gl: bool) -> Self {
-        Self { gl, ..Default::default() }
-    }
-
-    /// Queue this frame's read and return the frosted texture from the previous read.
-    /// Without GL or with heavy blur off, the caller paints the opaque popover surface.
-    pub fn prepare(&mut self, ui: &egui::Ui, pill: Rect, on: bool, tint: Color32) -> Option<egui::TextureId> {
-        if !on || !self.gl || pill.any_nan() || pill.width() < 40.0 || pill.height() < 20.0 {
-            return None;
-        }
-        // Capture only the page, before any of the capsule's own shapes are painted.
-        let rect = pill.expand(REACH);
-        let ppp = ui.ctx().pixels_per_point();
-        let slot = self.slot.clone();
-        let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
-            let vp = info.viewport_in_pixels();
-            if vp.width_px <= 0 || vp.height_px <= 0 {
-                return;
+    /// Install the blur backend that matches the run's renderer. A failure is a log line,
+    /// never a crash: the surfaces drop to the frosted fallback on their own.
+    pub fn install(ctx: &egui::Context, gl: Option<&eframe::glow::Context>, rs: Option<&eframe::egui_wgpu::RenderState>) -> Self {
+        let glow = gl.and_then(|gl| match egui_prismglass::blur_glow::install(ctx, gl) {
+            Ok(p) => {
+                log::info!("glass: OpenGL backdrop blur ready");
+                Some(p)
             }
-            let mut rgba = vec![0u8; vp.width_px as usize * vp.height_px as usize * 4];
-            unsafe {
-                painter.gl().read_pixels(
-                    vp.left_px,
-                    vp.from_bottom_px,
-                    vp.width_px,
-                    vp.height_px,
-                    eframe::glow::RGBA,
-                    eframe::glow::UNSIGNED_BYTE,
-                    eframe::glow::PixelPackData::Slice(Some(&mut rgba)),
-                );
+            Err(e) => {
+                log::warn!("glass: no OpenGL backdrop blur ({e:#}); surfaces frost without it");
+                None
             }
-            // A driver that hands nothing back leaves the slice all zero; keep the
-            // frame's fill alone rather than paint a black pill out of it.
-            let grab = (rgba.iter().any(|&b| b != 0)).then_some(Grab {
-                // The pill's corner in the read, in the same whole-pixel rounding the
-                // viewport was clamped with, so the crop rides the screen's edges.
-                at: (
-                    ((pill.left() * ppp).round() as i32 - vp.left_px).max(0) as usize,
-                    ((pill.top() * ppp).round() as i32 - vp.top_px).max(0) as usize,
-                ),
-                rgba,
-                w: vp.width_px as usize,
-                h: vp.height_px as usize,
-                ppp,
-            });
-            *slot.lock().unwrap() = grab;
         });
-        ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(cb) });
-        if let Some(g) = self.slot.lock().unwrap().take()
-            && let Some(img) = blurred(&g, pill, tint)
-        {
-            match &mut self.tex {
-                Some(tex) => tex.set(img, TextureOptions::LINEAR),
-                None => self.tex = Some(ui.ctx().load_texture("player-glass", img, TextureOptions::LINEAR)),
+        let wgpu = rs.map(|rs| {
+            let p = egui_prismglass::blur_wgpu::install(ctx, rs);
+            // wgpu's screen pass can't be read back mid-draw, so its blur runs over a
+            // supplied backdrop: the idle art, until the first cover arrives.
+            p.set_external_backdrop_rgba8(crate::art::SIZE, crate::art::SIZE, crate::art::idle().rgba.clone());
+            log::info!("glass: {} backdrop blur over the playing cover", crate::renderer::api_name());
+            p
+        });
+        Self { glow, wgpu }
+    }
+
+    /// Hand the playing cover to the wgpu blur: its backdrop image is what its glass
+    /// surfaces frost, so a track change re-frosts them into the new colours. No-ops on
+    /// OpenGL, where the grab pass frosts whatever is really under each surface.
+    pub fn feed_art(&self, art: &crate::art::Art) {
+        if let Some(p) = &self.wgpu {
+            p.set_external_backdrop_rgba8(crate::art::SIZE, crate::art::SIZE, art.rgba.clone());
+        }
+    }
+
+    /// Free the glow provider's GPU resources. eframe hands the GL context back here
+    /// while it's still current — the one moment the delete calls are legal.
+    pub fn destroy(&self, gl: &eframe::glow::Context) {
+        if let Some(p) = &self.glow {
+            p.destroy(gl);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ materials
+
+/// How a glass surface is built. Constructors carry the app's design tokens (the theme's
+/// fills, the preset's chrome and radius) rather than raw numbers, so a theme preset
+/// tunes every surface at once and light mode follows the pages.
+#[derive(Clone)]
+pub struct Material {
+    /// Backdrop blur radius, points; `0` stands the surface opaque on its tint.
+    blur: f32,
+    /// The fill's tint, unmultiplied sRGBA. Reaches the GPU composite and the fallback
+    /// film alike.
+    tint: Color32,
+    /// Corner radius, points — the island's capsule half-height, the preset's panel
+    /// radius for dialogs, 0 where a surface hugs the window's edge.
+    radius: f32,
+    /// The playing cover's accent, for the prismatic tint the bevel picks up.
+    ambient: Color32,
+    /// How much edge light the bevel carries, 0–1, scaled again by the preset's chrome
+    /// glass multiplier.
+    sheen: f32,
+    shadow: egui::epaint::Shadow,
+    contact: egui::epaint::Shadow,
+}
+
+impl Material {
+    /// The player island: the window's one deliberately loud surface — a deep frost, a
+    /// wide soft shadow and a bright rim, floating over the page's foot.
+    pub fn island(ambient: Color32, radius: f32) -> Self {
+        Self {
+            blur: 30.0,
+            tint: tint(0.62),
+            radius,
+            ambient,
+            sheen: 1.0,
+            shadow: egui::epaint::Shadow { offset: [0, 16], blur: 44, spread: 0, color: crate::theme::shade(0.42) },
+            contact: egui::epaint::Shadow { offset: [0, 4], blur: 12, spread: 0, color: crate::theme::shade(0.30) },
+        }
+    }
+
+    /// A frosted navigation panel beside the page (the sidebar, the queue drawer). `alpha`
+    /// is the theme's own sidebar weight — the heavier a theme wants its panel, the more
+    /// the film carries. `radius` 0 where the panel meets the window's edges.
+    pub fn panel(ambient: Color32, alpha: f32, radius: f32) -> Self {
+        Self {
+            blur: 24.0,
+            tint: tint((0.42 + 0.28 * alpha.clamp(0.0, 1.0)).min(0.8)),
+            radius,
+            ambient,
+            sheen: 0.55,
+            shadow: egui::epaint::Shadow::NONE,
+            contact: egui::epaint::Shadow::NONE,
+        }
+    }
+
+    /// Dialogs, the command palette, everything that floats over a dimmed page: a deep
+    /// blur so the page behind reads only as coloured light.
+    pub fn dialog(ambient: Color32) -> Self {
+        Self {
+            blur: 36.0,
+            tint: tint(0.78),
+            radius: (crate::theme::panel_radius() as f32 + 2.0).min(20.0),
+            ambient,
+            sheen: 0.8,
+            shadow: egui::epaint::Shadow { offset: [0, 24], blur: 64, spread: 0, color: crate::theme::shade(0.5) },
+            contact: egui::epaint::Shadow { offset: [0, 6], blur: 16, spread: 0, color: crate::theme::shade(0.34) },
+        }
+    }
+
+    /// Small floating cards — toasts, hover cards. A quiet frost, a modest shadow.
+    pub fn card(ambient: Color32) -> Self {
+        Self {
+            blur: 22.0,
+            tint: tint(0.72),
+            radius: 14.0,
+            ambient,
+            sheen: 0.5,
+            shadow: egui::epaint::Shadow { offset: [0, 10], blur: 28, spread: 0, color: crate::theme::shade(0.42) },
+            contact: egui::epaint::Shadow { offset: [0, 3], blur: 8, spread: 0, color: crate::theme::shade(0.26) },
+        }
+    }
+
+    fn resolved(self, rect: Rect) -> Self {
+        let max_r = rect.width().min(rect.height()) / 2.0;
+        Self {
+            blur: m_blur(self.blur),
+            radius: self.radius.min(max_r).max(0.0),
+            ..self
+        }
+    }
+}
+
+/// The surface tint: the theme's own surface colour, leaned a touch toward the ambient
+/// accent so glass picks up the sleeve's temperature without going neon. A share of it
+/// scales with the preset's chrome glass multiplier, so a quiet theme quiets the glass.
+fn tint(a: f32) -> Color32 {
+    let base = crate::theme::surface_fill();
+    let k = crate::theme::glass_multiplier().clamp(0.0, 2.5);
+    crate::theme::with_alpha(base, (a * (0.35 + 0.65 * k)).clamp(0.0, 1.0))
+}
+
+/// Blur radii ride the chrome multiplier too, so Barebones-leaning presets don't blur
+/// harder than they meant to — and nothing blurs past what the GPU pass can carry.
+fn m_blur(b: f32) -> f32 {
+    (b * crate::theme::glass_multiplier().clamp(0.4, 1.5)).min(MAX_BLUR)
+}
+
+// ------------------------------------------------------------------ painting
+
+/// Paint a glass surface's backdrop into `ui`, ahead of whatever the caller draws into
+/// `rect`. Never draws the surface's own content — that stays with the caller.
+pub fn paint(ui: &Ui, rect: Rect, m: &Material) {
+    for s in shapes(ui, rect, m) {
+        ui.painter().add(s);
+    }
+}
+
+/// The glass behind a framed surface — a modal's card, a panel's frosted side — painted
+/// first inside its closure, at the rect the frame's margins leave around the content.
+/// `margin` is every margin the frame applies: inner plus outer, where it has both.
+pub fn frame_glass(ui: &Ui, margin: egui::Margin, m: &Material) {
+    let rect = ui.max_rect().expand2(vec2((margin.left + margin.right) as f32, (margin.top + margin.bottom) as f32));
+    paint(ui, rect, m);
+}
+
+/// The surface's shapes: real GPU blur where a provider is installed and blur is on,
+/// prismglass's frosted film otherwise. An empty or fully transparent rect paints nothing.
+fn shapes(ui: &Ui, rect: Rect, m: &Material) -> Vec<Shape> {
+    if !rect.is_positive() || ui.opacity() <= 0.001 {
+        return Vec::new();
+    }
+    let m = m.clone().resolved(rect);
+    let ctx = ui.ctx();
+    let tokens = tokens(&m);
+    if m.blur > 0.1
+        && blur_enabled()
+        && let Some(p) = blur_provider(ctx)
+    {
+        // `presence` carries a fading surface's opacity to the GPU composite and the
+        // grab pass; the tokens' `blur_radius` is already the material's.
+        let req = BackdropRequest::from_tokens_with_mode(rect, &tokens, mode()).with_presence(ui.opacity());
+        if let Some(s) = p.render_glass_surface(ui, egui::Id::NULL, &req) {
+            // The grab pass composites its own frost and bevel, but its elevation shadow
+            // is two hairline strokes — a glass sheet needs a soft shade to sit in. One
+            // wide, quiet band outside the silhouette grounds it without touching it.
+            if matches!(p.capability(), BlurCapability::RealBackdrop { backend: "glow-grab-pass" }) {
+                let r = egui::CornerRadius::same(m.radius.round().clamp(0.0, 255.0) as u8);
+                return [vec![Shape::rect_stroke(rect, r, egui::Stroke::new(9.0, crate::theme::shade(0.10)), egui::StrokeKind::Outside)], s].concat();
             }
-            return self.tex.as_ref().map(egui::TextureHandle::id);
+            return s;
         }
-        None
+    }
+    // The fallback frosts with shapes alone, which know nothing of `presence`: fade a
+    // surface by scaling the film's own alphas instead.
+    let faded = ui.opacity() < 0.999;
+    let tokens = if faded { faded_tokens(&m, ui.opacity()) } else { tokens };
+    glass_surface_shapes_with_ctx(ctx, rect, &tokens)
+}
+
+fn mode() -> ThemeMode {
+    if crate::theme::light() { ThemeMode::Light } else { ThemeMode::Dark }
+}
+
+/// The material as prismglass tokens. The hairline rim and the bevel's light run through
+/// the theme's `glass()` and the chrome multiplier, so a preset tunes the whole system;
+/// the ambient accent reaches only the prismatic tint, and only as far as the sheen
+/// allows.
+fn tokens(m: &Material) -> GlassSurfaceTokens {
+    let sheen = m.sheen * 0.5 * crate::theme::glass_multiplier().clamp(0.0, 2.0);
+    GlassSurfaceTokens {
+        tint: m.tint,
+        // Vertical depth: the top catches the light a touch, the foot keeps the weight.
+        gradient_top: crate::theme::lift(m.tint, 0.05),
+        gradient_bottom: crate::theme::lift(m.tint, -0.05),
+        border: crate::theme::glass(0.16 + 0.10 * m.sheen),
+        specular_top: Color32::from_white_alpha((sheen * 140.0).round().clamp(0.0, 120.0) as u8),
+        specular_accent: crate::theme::with_alpha(m.ambient, (sheen * 110.0).round().clamp(0.0, 110.0) / 255.0),
+        inner_glow: Color32::from_white_alpha((sheen * 50.0).round().clamp(0.0, 50.0) as u8),
+        shadow: m.shadow,
+        contact_shadow: m.contact,
+        corner_radius: m.radius,
+        blur_radius: m.blur,
+        border_width: 1.0,
+        prism_intensity: (0.30 * sheen).clamp(0.0, 1.0),
+        vibrancy: 1.14,
+        refraction_strength: (0.30 * sheen).clamp(0.0, 1.0),
+        chromatic_dispersion: 0.12,
+        grain_intensity: 0.02,
+        // Real blur frosts for the film; the fallback carries its own weight, so it keeps
+        // the tint's full alpha.
+        blur_tint_alpha: 0.86,
     }
 }
 
-/// The grab frosted down to the pill's rect: two box passes, the saturation and the
-/// popover tint, then the pill's own rounded rim as the alpha, premultiplied the way
-/// egui's textures blend. `None` when nothing lies under the pill to frost, so the
-/// caller stands the pill on its fill that frame.
-fn blurred(g: &Grab, pill: Rect, tint: Color32) -> Option<ColorImage> {
-    let w = ((pill.width() * g.ppp).round() as usize).max(1);
-    let h = ((pill.height() * g.ppp).round() as usize).max(1);
-    // The room the read still has past the pill on every side: the screen's clamps can
-    // eat into `REACH`, and whole-pixel rounding moves the edges by one either way, so
-    // the blur may only sample this far past the rim — a kernel wider than the room
-    // clamps at the read's edge and smears what lies beside the pill into it.
-    let (ox, oy) = g.at;
-    let room = ox.min(oy).min(g.w.saturating_sub(ox + w)).min(g.h.saturating_sub(oy + h));
-    if room == 0 {
-        // Nothing to sample past the pill: stand on the fill this frame.
-        return None;
-    }
-    let rad = ((RADIUS * g.ppp).round() as usize).max(1).min(room);
-    let mut rgba = g.rgba.clone();
-    box_blur(&mut rgba, g.w, g.h, rad);
-    box_blur(&mut rgba, g.w, g.h, rad);
-    // The rim's radius rides the pill's height, kept inside it like the fill's own.
-    let r = ((pill.height() / 2.0 * g.ppp).round()).min(w as f32 / 2.0).max(1.0);
-    let (tr, tg, tb) = (tint.r() as f32, tint.g() as f32, tint.b() as f32);
-    let mut img = ColorImage::new([w, h], vec![Color32::TRANSPARENT; w * h]);
-    // The crop's corner came with the read, so a clamp at the screen's foot shifts it
-    // instead of drifting off the pill.
-    for y in 0..h {
-        // The grab's rows run bottom-up; the image runs top-down.
-        let sy = g.h - 1 - (oy + y);
-        for x in 0..w {
-            let i = (sy * g.w + ox + x) * 4;
-            // Sonora's bar frost: the blurred page's colours are pulled apart around
-            // their luma, so they glow through the fill, and the popover surface is
-            // mixed in over them, so the pill keeps its contrast over bright art.
-            let (c0, c1, c2) = (rgba[i] as f32, rgba[i + 1] as f32, rgba[i + 2] as f32);
-            let luma = 0.299 * c0 + 0.587 * c1 + 0.114 * c2;
-            let glow = |c: f32| (luma + (c - luma) * SATURATE).clamp(0.0, 255.0);
-            let frost = |c: f32, t: f32| glow(c) * (1.0 - TINT) + t * TINT;
-            let qx = (x as f32 + 0.5 - w as f32 / 2.0).abs() - (w as f32 / 2.0 - r);
-            let qy = (y as f32 + 0.5 - h as f32 / 2.0).abs() - (h as f32 / 2.0 - r);
-            let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
-            let k = ((0.5 - d).clamp(0.0, 1.0) * 255.0).round() as u32;
-            let prem = |c: u8| ((c as u32 * k) / 255) as u8;
-            img.pixels[y * w + x] = Color32::from_rgba_premultiplied(
-                prem(frost(c0, tr).round() as u8),
-                prem(frost(c1, tg).round() as u8),
-                prem(frost(c2, tb).round() as u8),
-                k as u8,
-            );
-        }
-    }
-    Some(img)
+/// The fallback tokens with every translucent alpha scaled by the surface's fade, so a
+/// fading toast or drawer drops its glass with it.
+fn faded_tokens(m: &Material, opacity: f32) -> GlassSurfaceTokens {
+    let scale = |c: Color32| crate::theme::with_alpha(c, c.a() as f32 / 255.0 * opacity);
+    let mut t = tokens(m);
+    t.tint = scale(t.tint);
+    t.gradient_top = scale(t.gradient_top);
+    t.gradient_bottom = scale(t.gradient_bottom);
+    t.border = scale(t.border);
+    t.specular_top = scale(t.specular_top);
+    t.specular_accent = scale(t.specular_accent);
+    t.inner_glow = scale(t.inner_glow);
+    t
 }
 
-/// One box-blur pass, horizontal then vertical over RGBA with edge-clamped windows,
-/// a running sum per line so a frame's cost doesn't scale with the radius — art.rs
-/// blurs a cover once per track, this runs every frame. Two passes read as the wide
-/// Gaussian the glass asks for.
-fn box_blur(px: &mut [u8], w: usize, h: usize, r: usize) {
-    if w < 2 || h < 2 {
-        return;
-    }
-    let n = (2 * r + 1) as u32;
-    let mut tmp = vec![0u8; px.len()];
-    let mut line = vec![0u8; (w.max(h) + 2 * r) * 4];
-    let mut out = vec![0u8; h * 4];
-    for y in 0..h {
-        // A row padded with its own edge pixels, summed as the window slides.
-        pad(&mut line, &px[y * w * 4..(y + 1) * w * 4], r);
-        slide(&mut tmp[y * w * 4..(y + 1) * w * 4], &line, w, r, n);
-    }
-    for x in 0..w {
-        // The same pass down the columns the horizontal one wrote.
-        pad_col(&mut line, &tmp, w, h, x, r);
-        slide(&mut out, &line, h, r, n);
-        for i in 0..h {
-            let d = (i * w + x) * 4;
-            px[d..d + 4].copy_from_slice(&out[i * 4..i * 4 + 4]);
-        }
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// A line of `count` pixels into the middle of the padded buffer, its first and last
-/// pixel repeated to either side, so windows clamp at the edges.
-fn pad(line: &mut [u8], src: &[u8], r: usize) {
-    line[r * 4..r * 4 + src.len()].copy_from_slice(src);
-    let count = src.len() / 4;
-    for i in 0..r {
-        line[i * 4..i * 4 + 4].copy_from_slice(&src[..4]);
-        line[(r + count + i) * 4..(r + count + i) * 4 + 4].copy_from_slice(&src[src.len() - 4..]);
+    /// A surface never blurs past what the GPU pass carries, whatever a preset asks for.
+    #[test]
+    fn blur_stays_within_the_gpu_pass() {
+        assert_eq!(m_blur(30.0), 30.0);
+        assert_eq!(m_blur(400.0), MAX_BLUR);
     }
-}
 
-/// The same padding for a column of `tmp`, read out strided.
-fn pad_col(line: &mut [u8], tmp: &[u8], w: usize, h: usize, x: usize, r: usize) {
-    for i in 0..h {
-        let s = (i * w + x) * 4;
-        line[(r + i) * 4..(r + i) * 4 + 4].copy_from_slice(&tmp[s..s + 4]);
-    }
-    for i in 0..r {
-        let first = x * 4;
-        line[i * 4..i * 4 + 4].copy_from_slice(&tmp[first..first + 4]);
-        let last = ((h - 1) * w + x) * 4;
-        line[(r + h + i) * 4..(r + h + i) * 4 + 4].copy_from_slice(&tmp[last..last + 4]);
-    }
-}
-
-/// The running-sum walk over one padded line: output `x` averages the window at it,
-/// then the window slides one over by adding the pixel past its end and dropping its
-/// first.
-fn slide(out: &mut [u8], line: &[u8], count: usize, r: usize, n: u32) {
-    let mut sum = [0u32; 4];
-    for x in 0..2 * r + 1 {
-        for c in 0..4 {
-            sum[c] += line[x * 4 + c] as u32;
-        }
-    }
-    for x in 0..count {
-        for c in 0..4 {
-            out[x * 4 + c] = (sum[c] / n) as u8;
-        }
-        if x + 1 < count {
-            for c in 0..4 {
-                sum[c] += line[(x + 2 * r + 1) * 4 + c] as u32;
-                sum[c] -= line[x * 4 + c] as u32;
-            }
-        }
+    /// The fill fades with the surface, for the toast and drawer animations.
+    #[test]
+    fn faded_tokens_scale_the_film_only() {
+        crate::theme::set_mode(&egui::Context::default(), false);
+        let m = Material::card(Color32::WHITE);
+        let t = faded_tokens(&m, 0.5);
+        assert_eq!(t.tint.a(), m.tint.a() / 2);
+        assert_eq!(t.corner_radius, m.radius);
+        // Shadows keep their own alpha: the fallback paints them under the film, and a
+        // half-faded surface with a full shadow would look heavier as it goes.
+        assert_eq!(t.shadow.color, m.shadow.color);
     }
 }

@@ -93,11 +93,24 @@ pub fn surface_fill() -> Color32 {
 /// Theme preset multiplier for every glass surface (f32 bits; 1.0 by default).
 static GLASS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
 
+/// The preset's glass multiplier itself, for the parts of a glass surface that aren't a
+/// plain fill — the blur's depth and the bevel's light, which `glass` can't carry.
+pub fn glass_multiplier() -> f32 {
+    f32::from_bits(GLASS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// White at `a` opacity, for glassy surfaces over the background (black in light mode).
 pub fn glass(a: f32) -> Color32 {
     let k = f32::from_bits(GLASS.load(std::sync::atomic::Ordering::Relaxed));
     let a = ((a * k).min(1.0) * 255.0) as u8;
     if light() { Color32::from_black_alpha(a) } else { Color32::from_white_alpha(a) }
+}
+
+/// `c` lightened by `k` (negative darkens), keeping its alpha: the gradient stops a glass
+/// film is built from, where the film's own colour must move without losing its weight.
+pub fn lift(c: Color32, k: f32) -> Color32 {
+    let go = |v: u8| (v as f32 * (1.0 + k)).clamp(0.0, 255.0).round() as u8;
+    Color32::from_rgba_unmultiplied(go(c.r()), go(c.g()), go(c.b()), c.a())
 }
 
 /// A panel over the background (sidebar, player bar, queue): darker than the page at
