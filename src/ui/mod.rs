@@ -50,6 +50,7 @@ pub use titlebar::set_view as set_titlebar_view;
 mod transfer;
 mod recognize;
 mod undo;
+mod vector;
 mod visualizer;
 mod wheel;
 mod widgets;
