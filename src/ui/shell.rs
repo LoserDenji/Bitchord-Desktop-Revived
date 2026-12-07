@@ -112,8 +112,11 @@ pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Opti
     if light {
         painter.rect_filled(screen, 0.0, Color32::from_white_alpha(212));
     } else if mode != BgMode::Solid {
-        // Keep text readable: darken toward the bottom and under the sidebar.
-        vgradient(&painter, screen, theme::shade(0.12), theme::shade(0.55));
+        // Keep text readable: darken toward the bottom and under the sidebar. A gentler
+        // curve than the flat washes of the old theme — the glass surfaces carry their
+        // own contrast now, so the background can afford to stay luminous instead of
+        // sinking to black at the foot of the window.
+        vgradient(&painter, screen, theme::shade(0.06), theme::shade(0.42));
     }
 }
 
@@ -182,7 +185,7 @@ pub fn page_line_color(app: &App, fy: f32) -> Color32 {
     if light {
         c = theme::lerp_color(c, Color32::WHITE, 212.0 / 255.0);
     } else {
-        c = theme::lerp_color(c, Color32::BLACK, 0.12 + (0.55 - 0.12) * fy);
+        c = theme::lerp_color(c, Color32::BLACK, 0.06 + (0.42 - 0.06) * fy);
     }
     c
 }

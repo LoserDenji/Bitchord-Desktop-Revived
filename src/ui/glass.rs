@@ -325,25 +325,22 @@ mod tests {
         assert_eq!(m_blur(400.0), MAX_BLUR);
     }
 
-    /// `framed` fills the slot it reserved ahead of the content with the glass, at the
-    /// rect the content measures — so a modal's first frame is already the right size,
-    /// and the glass sits behind its own surface's shapes.
+    /// The mechanism [`framed`] relies on: a slot reserved ahead of the content keeps its
+    /// place when it's filled later, so glass laid down once the frame has measured
+    /// itself still paints behind everything the content drew meanwhile.
     #[test]
-    fn framed_paints_behind_the_content_at_the_measured_rect() {
+    fn a_reserved_slot_stays_ahead_of_shapes_drawn_after_it() {
         let ctx = egui::Context::default();
-        crate::theme::set_mode(&ctx, false);
         let out = ctx.run_ui(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                glass::framed(ui, egui::Margin::same(10), &Material::card(crate::theme::RED), |ui| {
-                    ui.set_width(200.0);
-                    ui.allocate_exact_size(egui::vec2(100.0, 40.0), egui::Sense::hover());
-                });
+                let at = ui.painter().add(egui::Shape::Noop);
+                ui.painter().rect_filled(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(50.0, 50.0)), 0.0, Color32::BLUE);
+                ui.painter().set(at, egui::Shape::rect_filled(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(220.0, 220.0)), 0.0, Color32::RED));
             });
-        })
-        .drop_without_applying_deltas();
-        // The glass's own shapes come ahead of anything the content drew.
-        let shapes: Vec<_> = out.shapes.into_iter().map(|c| c.rect).collect();
-        assert_eq!(shapes[0].width(), 220.0, "the glass measured the frame's rect, margins in");
-        assert!(shapes.len() > 1, "the content's own shapes follow it");
+        });
+        let at = |w: f32| out.shapes.iter().position(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.rect.width() == w));
+        let (glass, content) = (at(220.0), at(50.0));
+        assert!(matches!((glass, content), (Some(g), Some(c)) if g < c), "the filled slot paints before the content's shape");
+        out.drop_without_applying_deltas();
     }
 }

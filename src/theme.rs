@@ -6,8 +6,10 @@ use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId};
 
 // ------------------------------------------------------------------ colours
 
-/// Base surface under the animated background (seen while it fades in).
-const BG: Color32 = Color32::from_rgb(12, 10, 14);
+/// Base surface under the animated background (seen while it fades in). A plum-charcoal
+/// a step off pure black: the window never reads as an unlit slab before the first cover
+/// arrives, and its colour leans into the ambient washes the background builds from.
+const BG: Color32 = Color32::from_rgb(16, 13, 20);
 const TEXT: Color32 = Color32::from_rgb(242, 240, 245);
 const TEXT_DIM: Color32 = Color32::from_rgb(178, 172, 186);
 const TEXT_FAINT: Color32 = Color32::from_rgb(130, 124, 140);
@@ -1309,14 +1311,16 @@ fn visuals() -> egui::Visuals {
     let pr = egui::CornerRadius::same(p.app.panel_radius.clamp(0.0, 32.0) as u8);
     v.window_corner_radius = pr;
     v.menu_corner_radius = pr;
-    v.window_stroke = egui::Stroke::new(1.0, glass(0.08));
-    v.popup_shadow = egui::epaint::Shadow { offset: [0, 8], blur: 28, spread: 0, color: shade(if light() { 0.16 } else { 0.5 }) };
+    // egui's own popups (context menus, combo lists) sit on the glass language's hairline
+    // and a shadow that starts wide and quiet, not a hard drop.
+    v.window_stroke = egui::Stroke::new(1.0, glass(0.10));
+    v.popup_shadow = egui::epaint::Shadow { offset: [0, 14], blur: 40, spread: 0, color: shade(if light() { 0.14 } else { 0.46 }) };
     let r = egui::CornerRadius::same(p.chrome.radius.clamp(2.0, 28.0) as u8);
     for (w, fill) in [
-        (&mut v.widgets.inactive, glass(0.08)),
-        (&mut v.widgets.hovered, glass(0.14)),
-        (&mut v.widgets.active, glass(0.2)),
-        (&mut v.widgets.open, glass(0.14)),
+        (&mut v.widgets.inactive, glass(0.06)),
+        (&mut v.widgets.hovered, glass(0.10)),
+        (&mut v.widgets.active, glass(0.16)),
+        (&mut v.widgets.open, glass(0.10)),
     ] {
         w.bg_fill = fill;
         w.weak_bg_fill = fill;
