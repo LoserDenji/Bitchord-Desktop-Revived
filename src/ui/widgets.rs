@@ -922,6 +922,22 @@ fn scrim(ui: &Ui, rect: Rect, radius: f32, strength: f32) {
     ui.painter().add(egui::Shape::mesh(mesh));
 }
 
+/// Room the download mark takes at the start of a line, its gap after included.
+pub const DOWNLOAD_MARK_W: f32 = 18.0;
+
+/// The mark of a downloaded song, at the start of a line whose middle is `y`: an arrow
+/// down in a filled circle, as other music apps show it. `alpha` fades it with the
+/// line it's on.
+pub fn download_mark(ui: &Ui, x: f32, y: f32, alpha: f32) {
+    let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
+    let c = pos2(x + 6.5, y);
+    ui.painter().circle_filled(c, 6.5, theme::with_alpha(accent, alpha));
+    // Dark or white, whichever reads better on the accent.
+    let ink = egui::Stroke::new(1.4, theme::with_alpha(theme::on_fill(accent), alpha));
+    ui.painter().line_segment([c + vec2(0.0, -3.5), c + vec2(0.0, 3.2)], ink);
+    ui.painter().line(vec![c + vec2(-2.8, 0.6), c + vec2(0.0, 3.4), c + vec2(2.8, 0.6)], ink);
+}
+
 /// While the album or playlist `id` downloads, its whole cover darkens, then the darkness
 /// recedes from the bottom with the progress, so more and more of the picture shows in its
 /// true colours. When the download ends what's left of it fades away.
@@ -1129,7 +1145,7 @@ pub fn song_actions(ui: &mut Ui, t: &Track, liked: bool, remove: Option<usize>, 
     {
         acts.push(Action::RemoveFromPlaylist(vec![i]));
     }
-    match crate::downloads::path(&t.id) {
+    match crate::downloads::file_for(t) {
         Some(path) => {
             if menu_action(ui, Some(icon::FOLDER_OPEN), "Show in folder") {
                 crate::downloads::show_file(&path);
@@ -1189,7 +1205,7 @@ pub fn song_action_icons(ui: &mut Ui, t: &Track, acts: &mut Vec<Action>) {
         if icon(ui, icon::LIST_PLUS, "Add to playlist") {
             acts.push(Action::AddToPlaylist(vec![t.clone()]));
         }
-        match crate::downloads::path(&t.id) {
+        match crate::downloads::file_for(t) {
             Some(path) => {
                 if icon(ui, icon::FOLDER_OPEN, "Show in folder") {
                     crate::downloads::show_file(&path);
@@ -1459,9 +1475,16 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
         (sub, _) => sub,
     };
     let title_y = if sub.is_some() { cy - 18.0 } else { cy - 9.0 };
-    title_at(ui, pos2(x, title_y), &t.title, t.explicit, theme::semibold(14.5), title_col, title_w);
+    // A downloaded song is marked at the start of its second line (of its only one, with none).
+    let marked = crate::downloads::is_listed(t);
+    let mark_w = if marked { DOWNLOAD_MARK_W } else { 0.0 };
+    let (title_x, title_room) = if sub.is_none() { (x + mark_w, title_w - mark_w) } else { (x, title_w) };
+    if marked {
+        download_mark(ui, x, if sub.is_some() { cy + 10.0 } else { cy }, 1.0);
+    }
+    title_at(ui, pos2(title_x, title_y), &t.title, t.explicit, theme::semibold(14.5), title_col, title_room);
     if let Some(sub) = &sub {
-        linked_text(ui, pos2(x, cy + 2.0), sub, &t.artists, theme::regular(13.0), theme::text_dim(), title_w, acts);
+        linked_text(ui, pos2(x + mark_w, cy + 2.0), sub, &t.artists, theme::regular(13.0), theme::text_dim(), title_w - mark_w, acts);
     }
     if let (Some(px), Some(p)) = (plays_x, &plays) {
         ui.painter().text(pos2(px, cy), Align2::LEFT_CENTER, p, theme::regular(13.5), theme::text_dim());

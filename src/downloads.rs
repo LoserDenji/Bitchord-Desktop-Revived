@@ -42,10 +42,25 @@ struct State {
     /// The songs saved this session, in the order they were: the Downloads page takes
     /// on the new ones (`saved_since`) without looking at every file again.
     saved: Vec<String>,
+    /// The music videos the files are song versions of, with the songs that stand in for
+    /// them: rows look a music video up each frame without going through every download.
+    by_video: HashMap<String, Vec<String>>,
+}
+
+impl State {
+    /// Work out `by_video` again, after the index changed.
+    fn relink(&mut self) {
+        self.by_video.clear();
+        for (id, e) in &self.index {
+            for v in e.stands_for.iter().chain(&e.videos) {
+                self.by_video.entry(v.clone()).or_default().push(id.clone());
+            }
+        }
+    }
 }
 
 static STATE: LazyLock<RwLock<State>> =
-    LazyLock::new(|| RwLock::new(State { index: HashMap::new(), file: PathBuf::new(), folder: default_folder(), gone: HashSet::new(), saved: Vec::new() }));
+    LazyLock::new(|| RwLock::new(State { index: HashMap::new(), file: PathBuf::new(), folder: default_folder(), gone: HashSet::new(), saved: Vec::new(), by_video: HashMap::new() }));
 
 /// Music\BitChord.
 pub fn default_folder() -> PathBuf {
@@ -61,20 +76,27 @@ pub fn init(data_dir: &Path, folder: &str) {
     let index = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let mut st = STATE.write().unwrap();
     st.index = index;
+    st.relink();
     st.file = file;
     st.folder = if folder.is_empty() { default_folder() } else { PathBuf::from(folder) };
     drop(st);
     // Which files are gone: disk work, off the UI thread.
     std::thread::spawn(|| {
-        let entries: Vec<(String, PathBuf)> = STATE.read().unwrap().index.iter().map(|(id, e)| (id.clone(), e.path.clone())).collect();
-        set_gone(entries.into_iter().filter(|(_, p)| !p.is_file()).collect());
+        let (entries, since) = {
+            let st = STATE.read().unwrap();
+            (st.index.iter().map(|(id, e)| (id.clone(), e.path.clone())).collect::<Vec<_>>(), st.saved.len())
+        };
+        set_gone(entries.into_iter().filter(|(_, p)| !p.is_file()).collect(), since);
     });
 }
 
-/// Remember these songs' files as gone (unless one's been saved again meanwhile).
-fn set_gone(missing: Vec<(String, PathBuf)>) {
+/// Remember these songs' files as gone, from a look begun when `since` songs had been
+/// saved this session: not one saved again meanwhile. No disk work here, with the lock
+/// held that every row's mark reads.
+fn set_gone(missing: Vec<(String, PathBuf)>, since: usize) {
     let mut st = STATE.write().unwrap();
-    let gone = missing.into_iter().filter(|(id, p)| st.index.get(id).is_some_and(|e| &e.path == p && !p.is_file())).map(|(id, _)| id).collect();
+    let saved_since = st.saved.get(since..).unwrap_or_default();
+    let gone = missing.into_iter().filter(|(id, p)| !saved_since.contains(id) && st.index.get(id).is_some_and(|e| &e.path == p)).map(|(id, _)| id).collect();
     st.gone = gone;
     LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -166,6 +188,31 @@ pub fn path(video_id: &str) -> Option<PathBuf> {
     STATE.read().unwrap().index.get(video_id).map(|e| e.path.clone()).filter(|p| p.is_file())
 }
 
+/// The file of a downloaded song, or of a music video's song version: what its menu
+/// shows in the folder. Disk work.
+pub fn file_for(t: &Track) -> Option<PathBuf> {
+    path(&t.id).or_else(|| {
+        let p = entry_for(&STATE.read().unwrap(), t).map(|e| e.path.clone());
+        p.filter(|p| p.is_file())
+    })
+}
+
+/// Whether this song is downloaded (or, a music video, its song version), as last looked
+/// (see `all_listed`): for the mark on its row.
+pub fn is_listed(t: &Track) -> bool {
+    entry_for(&STATE.read().unwrap(), t).is_some()
+}
+
+/// The entry of a song's file, or of a music video's song version, unless it was gone
+/// when last looked.
+fn entry_for<'a>(st: &'a State, t: &Track) -> Option<&'a Entry> {
+    let here = |(id, e): (&String, &'a Entry)| (!st.gone.contains(id)).then_some(e);
+    st.index.get_key_value(&t.id).and_then(here).or_else(|| match t.music_video {
+        true => st.by_video.get(&t.id).into_iter().flatten().filter_map(|id| st.index.get_key_value(id)).find_map(here),
+        false => None,
+    })
+}
+
 /// Whether all these songs are downloaded, as last looked (no look at the files now, so
 /// it's quick enough for the UI thread; startup and the Downloads page look).
 /// A music video counts when its song version is.
@@ -181,7 +228,10 @@ pub fn all_listed(tracks: &[Track]) -> bool {
 /// The downloaded songs still on disk, newest first: the Downloads page. A song
 /// version is listed as the song (its file plays for the music video too).
 pub fn list() -> Vec<Track> {
-    let entries: Vec<(String, Entry)> = STATE.read().unwrap().index.iter().map(|(id, e)| (id.clone(), e.clone())).collect();
+    let (entries, since) = {
+        let st = STATE.read().unwrap();
+        (st.index.iter().map(|(id, e)| (id.clone(), e.clone())).collect::<Vec<_>>(), st.saved.len())
+    };
     let mut missing = Vec::new();
     let mut found: Vec<(std::time::SystemTime, Track)> = entries
         .into_iter()
@@ -194,7 +244,7 @@ pub fn list() -> Vec<Track> {
             Some((modified, listed(id, e)))
         })
         .collect();
-    set_gone(missing);
+    set_gone(missing, since);
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
     found.into_iter().map(|(_, t)| t).collect()
 }
@@ -312,6 +362,7 @@ pub fn link_video(song_id: &str, video_id: &str) {
         if !add_video(&mut e.stands_for, &mut e.videos, video_id) {
             return;
         }
+        st.relink();
     }
     write_index();
 }
@@ -389,6 +440,7 @@ pub fn save(t: &Track, audio: &[u8], duration_ms: u64, loudness_db: Option<f32>,
         st.gone.remove(&t.id);
         st.index.insert(t.id.clone(), Entry { path: path.clone(), duration_ms, loudness_db, stands_for: first, videos, song });
         st.saved.push(t.id.clone());
+        st.relink();
     }
     write_index();
     Ok(path)
@@ -505,6 +557,11 @@ mod tests {
         std::fs::remove_file(&a).unwrap();
         assert_eq!(file_of("vc"), None, "a file that's gone isn't played from");
         std::fs::write(&a, b"not mp4").unwrap();
+
+        // A row's mark: the song itself, or a music video whose song version is downloaded.
+        let video = |id: &str| Track { music_video: true, ..song(id, "V") };
+        assert!(is_listed(&song("a", "Same")) && is_listed(&video("vc")));
+        assert!(!is_listed(&song("x", "X")) && !is_listed(&video("vx")));
 
         // Written to disk with every change, read back whole.
         let written: HashMap<String, Entry> = serde_json::from_slice(&std::fs::read(dir.join("downloads.json")).unwrap()).unwrap();
