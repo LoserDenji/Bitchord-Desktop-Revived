@@ -885,7 +885,7 @@ pub struct App {
     /// Speed changes the tempo only, not the pitch (saved; on unless switched off).
     keep_pitch: bool,
     /// The next song starts because this one is ending: crossfade into it.
-    handoff: bool,
+    handoff: Option<crate::audio::Blend>,
     /// The handoff just begun, for the play that starts the next song to pick up.
     pending_mix: Option<MixFrom>,
     /// The song an Automix handoff came from, shown until the next one is louder.
@@ -1515,7 +1515,7 @@ impl App {
             time_left: get("time_left").is_some_and(|v| v == "1"),
             sponsorblock: get("sponsorblock").is_some_and(|v| v == "1"),
             transition: crate::transition::Settings::load(&get),
-            handoff: false,
+            handoff: None,
             pending_mix: None,
             mix_from: None,
             sleep: None,

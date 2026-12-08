@@ -51,16 +51,17 @@ pub(super) fn settings(app: &mut App, ui: &mut Ui) {
         });
         divider(ui);
         mode_grid(app, ui);
-        // Only while a blend is picked: with the transition off, songs just play one
-        // after another (Mochy's `LabCollapsible(selectedMode != OFF)`).
-        if app.transition.mode != Mode::Off {
-            divider(ui);
-            setting_row(ui, "Keep gapless albums intact", Some("With a blend on, one album's songs chain into each other with no pause rather than running into each other, the way live sets and gapless albums were pressed."), |ui| {
-                if toggle(ui, &mut app.transition.keep_gapless, "Keep gapless albums intact").changed() {
-                    app.set_transition();
-                }
-            });
-        }
+        divider(ui);
+        let (label, detail) = if app.transition.mode == Mode::Off {
+            ("Gapless playback", "Play consecutive songs without a pause between them.")
+        } else {
+            ("Keep gapless albums intact", "With a blend on, one album's songs chain into each other with no pause rather than running into each other, the way live sets and gapless albums were pressed.")
+        };
+        setting_row(ui, label, Some(detail), |ui| {
+            if toggle(ui, &mut app.transition.keep_gapless, label).changed() {
+                app.set_transition();
+            }
+        });
     });
     transport(app, ui);
 }
@@ -309,21 +310,25 @@ fn style_select(app: &mut App, ui: &mut Ui) {
     let value = app.transition.style.map_or("Let BitChord choose", |s| s.label());
     let btn = dropdown_button(ui, value, 230.0, "Crossmix style");
     let mut pick = None;
-    egui::Popup::menu(&btn).show(|ui| {
+    egui::Popup::menu(&btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.set_width(250.0);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        ui.add_space(4.0);
-        if option_row(ui, "Let BitChord choose", app.transition.style.is_none()).clicked() {
-            pick = Some(None);
+        let max_height = (ui.ctx().content_rect().height() * 0.6).min(360.0);
+        egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
+            ui.add_space(4.0);
+            if option_row(ui, "Let BitChord choose", app.transition.style.is_none()).clicked() {
+                pick = Some(None);
+            }
+            for style in crate::transition::Style::PINNABLE {
+                if option_row(ui, style.label(), app.transition.style == Some(style)).clicked() {
+                    pick = Some(Some(style));
+                }
+            }
+            ui.add_space(4.0);
+        });
+        if pick.is_some() {
             ui.close();
         }
-        for style in crate::transition::Style::PINNABLE {
-            if option_row(ui, style.label(), app.transition.style == Some(style)).clicked() {
-                pick = Some(Some(style));
-                ui.close();
-            }
-        }
-        ui.add_space(4.0);
     });
     if let Some(style) = pick {
         app.transition.style = style;
@@ -393,7 +398,7 @@ fn transport(app: &mut App, ui: &mut Ui) {
         });
         if app.transition.blend_skips {
             divider(ui);
-            setting_row(ui, "Songs loaded ahead", Some("More songs ahead keeps the fade smooth when you skip a few in a row. It uses a little more data."), |ui| {
+            setting_row(ui, "Songs loaded ahead", Some("Saved for future use. Changing this value does not preload songs."), |ui| {
                 let mut ahead = app.transition.blend_ahead as f32;
                 if step_slider(ui, &mut ahead, (1.0, transition::AHEAD_MAX as f32, 1.0), None, |v| if v < 1.5 { "1 song".to_owned() } else { format!("{} songs", v as u8) }, "Songs loaded ahead").changed() {
                     app.transition.blend_ahead = ahead as u8;
@@ -413,7 +418,7 @@ fn transport(app: &mut App, ui: &mut Ui) {
         }
         if app.transition.fade {
             divider(ui);
-            setting_row(ui, "Layered effect", Some("A CrossMix effect over the fade, like an echo trail or the record spinning back."), |ui| {
+            setting_row(ui, "Layered effect", Some("Saved with your settings and shown in the fade preview. It does not affect playback."), |ui| {
                 let btn = dropdown_button(ui, app.transition.effect.label(), 150.0, "Layered effect");
                 let mut pick = None;
                 egui::Popup::menu(&btn).show(|ui| {
@@ -456,17 +461,15 @@ fn fade_curve_picture(app: &App, ui: &Ui, rect: Rect) {
     let red_on = theme::anim(ui.ctx(), scope.with("red"), if app.transition.effect != Effect::None { 1.0 } else { 0.0 }, 0.38);
     // A new effect draws its red line in over the old one.
     let shown = app.transition.effect;
-    let previous = ui.ctx().data(|d| d.get_temp::<(Effect, f64)>(scope.with("shown"))).filter(|(e, _)| *e != shown);
-    if app.transition.effect != Effect::None {
-        if previous.is_some() {
-            // The effect just changed: the old red line is still drawn, this fades the
-            // new one in over it.
-            ui.ctx().data_mut(|d| d.insert_temp(scope.with("swap"), ui.ctx().time()));
-        }
-        ui.ctx().data_mut(|d| d.insert_temp(scope.with("shown"), (shown, ui.ctx().time())));
-    }
-    let swap_from = ui.ctx().data(|d| d.get_temp::<f64>(scope.with("swap")));
-    let swap = swap_from.map_or(1.0, |from| ((ui.ctx().time() - from) / (0.42 * theme::speed() as f64)).clamp(0.0, 1.0) as f32);
+    let now = ui.ctx().time();
+    let (previous, swap) = ui.ctx().data_mut(|d| {
+        let (last, outgoing) = d.get_temp::<(Effect, Option<(Effect, f64)>)>(scope.with("shown")).unwrap_or((shown, None));
+        let outgoing = if last != shown { Some((last, now)) } else { outgoing };
+        let swap = outgoing.map_or(1.0, |(_, from)| ((now - from) / (0.42 * theme::speed() as f64)).clamp(0.0, 1.0) as f32);
+        let outgoing = outgoing.filter(|_| swap < 1.0);
+        d.insert_temp(scope.with("shown"), (shown, outgoing));
+        (outgoing.map(|(effect, _)| effect), swap)
+    });
     if swap < 1.0 {
         ui.ctx().request_repaint();
     }
@@ -492,14 +495,12 @@ fn fade_curve_picture(app: &App, ui: &Ui, rect: Rect) {
     let nudge = vec2(7.0 * red_on, -10.0 * red_on);
 
     // The red line first, so the white volume line reads on top where they meet.
-    if red_on > 0.01 {
-        if let Some((old, _)) = previous.filter(|(e, _)| *e != Effect::None) {
-            let old_alpha = (1.0 - swap) * red_on;
-            if old_alpha > 0.01 {
-                draw_curve(&p, left, right, nudge, theme::with_alpha(theme::RED, old_alpha), stroke, |x| y_of(red_shape(old, u(x), white(x))));
-            }
-        }
-        draw_curve(&p, left, right, nudge, theme::with_alpha(theme::RED, red_on * swap), stroke, |x| y_of(red_shape(shown, u(x), white(x))));
+    if let Some(old) = previous.filter(|&effect| effect != Effect::None) {
+        draw_curve(&p, left, right, nudge, theme::with_alpha(theme::RED, 1.0 - swap), stroke, |x| y_of(red_shape(old, u(x), white(x))));
+    }
+    if shown != Effect::None {
+        let alpha = if previous.is_some() { swap } else { red_on };
+        draw_curve(&p, left, right, nudge, theme::with_alpha(theme::RED, alpha), stroke, |x| y_of(red_shape(shown, u(x), white(x))));
     }
     draw_curve(&p, left, right, vec2(0.0, 0.0), Color32::WHITE, stroke, |x| y_of(white(x)));
 

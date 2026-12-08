@@ -132,14 +132,14 @@ impl App {
                 // Crossfade into the next song, or into the song again on Repeat one; the
                 // end of the queue waits for the end. With the sleep timer set to the
                 // song's end, it plays out instead (`Finished`).
-                AudioEvent::Ending { generation } if generation == self.generation
+                AudioEvent::Ending { generation, blend } if generation == self.generation
                     && !self.jam.follows() && self.sleep != Some(Sleep::SongEnd)
                     && !timed_sleep_blocks_advance(generation, self.sleep_blocked_generation, self.sleep, std::time::Instant::now()) =>
                 {
                     // Automix: the next song eases in under this one, which keeps the
                     // player until the blend has given the next song the louder half
                     // (see `MixFrom`).
-                    if let Some(from) = self.playing_track().cloned() {
+                    if blend.automix && let Some(from) = self.playing_track().cloned() {
                         let total = self
                             .audio
                             .status
@@ -147,19 +147,19 @@ impl App {
                             .map(|d| d.as_secs_f32())
                             .or_else(|| from.duration.map(|d| d as f32))
                             .unwrap_or(0.0);
-                        let mix = self.audio.status.mix_secs(Some(std::time::Duration::from_secs_f32(total)));
+                        let mix = blend.ms as f32 / 1000.0;
                         if total > 0.0 && mix > 0.5 {
                             self.pending_mix = Some(MixFrom { track: from, total, mix, started: false, released: false });
                         }
                     }
                     let before = self.playing_id().map(str::to_owned);
-                    self.handoff = true;
+                    self.handoff = Some(blend);
                     if self.repeats_one() {
                         self.play_current();
                     } else {
                         self.next();
                     }
-                    self.handoff = false;
+                    self.handoff = None;
                     if self.playing_id().map(str::to_owned) != before {
                         self.mix_from = self.pending_mix.take();
                     } else {

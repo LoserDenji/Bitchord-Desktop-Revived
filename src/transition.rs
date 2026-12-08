@@ -423,12 +423,13 @@ impl Settings {
             // People upgrading from the old switches land on the equivalent mode: automix
             // was the DJ-style handoff, crossfade the plain blend.
             .unwrap_or_else(|| {
-                if get("automix").is_some_and(|v| v == "1") {
-                    Mode::CrossMix
-                } else if get("crossfade").is_some_and(|v| v == "1") {
-                    Mode::Manual
-                } else {
-                    Mode::DEFAULT
+                let automix = get("automix");
+                let crossfade = get("crossfade");
+                match (automix.as_deref(), crossfade.as_deref()) {
+                    (Some("1"), _) => Mode::CrossMix,
+                    (_, Some("1")) => Mode::Manual,
+                    (Some("0"), _) | (_, Some("0")) => Mode::Off,
+                    _ => Mode::DEFAULT,
                 }
             });
         Self {
@@ -509,7 +510,10 @@ mod tests {
         assert_eq!(loaded(&[("crossfade", "1")]).mode, Mode::Manual);
         // An automix pick wins over a crossfade flag left on behind it.
         assert_eq!(loaded(&[("automix", "1"), ("crossfade", "1")]).mode, Mode::CrossMix);
-        assert_eq!(loaded(&[("crossfade", "0")]).mode, Mode::CrossMix);
+        assert_eq!(loaded(&[("crossfade", "0")]).mode, Mode::Off);
+        assert_eq!(loaded(&[("automix", "0")]).mode, Mode::Off);
+        assert_eq!(loaded(&[("crossfade", "0"), ("automix", "0")]).mode, Mode::Off);
+        assert_eq!(loaded(&[]).mode, Mode::DEFAULT);
         // A saved mode is the mode, whatever the old switches say.
         assert_eq!(loaded(&[("transition_mode", "manual"), ("automix", "1")]).mode, Mode::Manual);
     }

@@ -613,8 +613,8 @@ impl App {
         self.audio.status.duration_ms.store(shown.duration.map_or(0, |d| d as u64 * 1000), Ordering::Relaxed);
         // A song running into the next crossfades, and so does a skip when blend skips is
         // on (the Transition section); going back or picking a song cuts over.
-        let blend = (self.handoff || self.transition.blend_skips) && at.is_zero();
-        self.audio.send(if blend { AudioCmd::Handoff } else { AudioCmd::Stop });
+        let blend = (self.handoff.is_some() || self.transition.blend_skips) && at.is_zero();
+        self.audio.send(if blend { AudioCmd::Handoff { natural: self.handoff } } else { AudioCmd::Stop });
         self.audio.send(AudioCmd::Warm);
         self.buffering = true;
         self.seek_drag = None;
