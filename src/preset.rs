@@ -187,6 +187,19 @@ pub struct ThemeCss {
     pub padding_inline: Option<[f32; 2]>,
 }
 
+/// An icon as SVG path data, filled or drawn as a stroke, for `ui::vector`.
+#[derive(Clone)]
+pub struct VectorIcon {
+    /// `[width, height]` of the path's box, and `[x, y]` of its corner when that isn't zero.
+    pub view: [f32; 2],
+    pub origin: [f32; 2],
+    pub d: String,
+    /// Mirrored left to right.
+    pub flip: bool,
+    /// Drawn as a line this wide with round ends, in the path's units, instead of filled.
+    pub stroke: f32,
+}
+
 impl Default for LyricStyle {
     fn default() -> Self {
         Self {
