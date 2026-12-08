@@ -186,6 +186,16 @@ impl Material {
         }
     }
 
+    /// Menus — the right-click ones and the button popups that open the same rows: a
+    /// card's quiet frost, at the corner radius egui's menus wear (the preset's panel
+    /// radius, by the dialogs' rule).
+    pub fn menu(ambient: Color32) -> Self {
+        Self {
+            radius: (crate::theme::panel_radius() as f32 + 2.0).min(20.0),
+            ..Self::card(ambient)
+        }
+    }
+
     fn resolved(self, rect: Rect) -> Self {
         let max_r = rect.width().min(rect.height()) / 2.0;
         Self {
@@ -244,6 +254,41 @@ pub fn framed<R>(ui: &mut Ui, margin: egui::Margin, m: &Material, content: impl 
         ui.painter().set(at, egui::Shape::Vec(shapes));
     }
     resp.inner
+}
+
+/// egui's menu shell, stood down to nothing. [`popup`] gives its popup `Frame::NONE`, so
+/// the flat fill, hairline and shadow never paint anyway; a `SubMenu`'s flyout can't take
+/// a frame, only a style, and for it this is what stands the shell down instead — its
+/// margin with it, since the glass carries its own. egui's menu tweaks stay, so rows keep
+/// the geometry they had.
+pub fn menu_shell(style: &mut egui::Style) {
+    egui::containers::menu::menu_style(style);
+    style.spacing.menu_margin = egui::Margin::ZERO;
+    style.visuals.window_fill = Color32::TRANSPARENT;
+    style.visuals.window_stroke = egui::Stroke::NONE;
+    style.visuals.popup_shadow = egui::epaint::Shadow::NONE;
+}
+
+/// A menu popup — `Popup::menu`, `Popup::context_menu`, `right_click_menu` — on the same
+/// glass as every floating surface: the popup's shell stands down and the frosted card is
+/// painted around the contents at the rect the frame measures, so the blur never frosts
+/// the menu's own rows. The 6 pt takes the margin `Frame::popup` carried, so nothing
+/// moves or resizes — only the material changes.
+pub fn popup<R>(menu: egui::Popup<'_>, contents: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    menu.frame(egui::Frame::NONE)
+        .style(menu_shell)
+        .show(|ui| framed(ui, egui::Margin::same(6), &Material::menu(ambient(ui.ctx())), contents))
+        .map(|r| r.inner)
+}
+
+/// A `SubMenu`'s flyout — its row in a menu opens it — on the same glass as its parent.
+/// The shell is stood down by style alone (`MenuConfig` takes no frame), the card painted
+/// around the contents as in [`popup`].
+pub fn sub_menu<R>(ui: &Ui, resp: &egui::Response, contents: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    egui::containers::menu::SubMenu::new()
+        .config(egui::containers::menu::MenuConfig::default().style(menu_shell))
+        .show(ui, resp, |ui| framed(ui, egui::Margin::same(6), &Material::menu(ambient(ui.ctx())), contents))
+        .map(|r| r.inner)
 }
 
 /// The surface's shapes: real GPU blur where a provider is installed and blur is on,

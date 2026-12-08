@@ -494,7 +494,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     text_at(ui, pos2(img.right() + 10.0, rect.top() + 7.0), &c.title, theme::semibold(13.5), theme::with_alpha(theme::text(), a), w);
                     text_at(ui, pos2(img.right() + 10.0, rect.top() + 26.0), &c.subtitle, theme::regular(12.0), theme::with_alpha(theme::text_dim(), a), w);
                 }
-                egui::Popup::context_menu(&resp).show(|ui| {
+                glass::popup(egui::Popup::context_menu(&resp), |ui| {
                     ui.set_min_width(190.0);
                     if ui.button(if pinned { "Unpin playlist" } else { "Pin playlist" }).clicked() {
                         app.actions.push(Action::Pin(id.clone(), !pinned));
@@ -1531,7 +1531,7 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
         ui.painter().circle_filled(pos2(r.center().x, (r.bottom() + 3.0).min(dot_floor)), 2.0, accent);
     }
     // A small card over the button: the speed, its slider under it.
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+    glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| {
         use crate::audio::tempo::{MAX_SPEED, MIN_SPEED};
         ui.set_width(248.0);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
