@@ -92,7 +92,7 @@ struct Entry {
 
 /// Settings' categories and sections, by their titles. One named as its category opens
 /// that; any other is looked for with Settings' own search.
-const SECTIONS: [(&str, SettingsTab); 35] = {
+const SECTIONS: [(&str, SettingsTab); 37] = {
     use SettingsTab::*;
     [
         ("Account", Account),
@@ -111,6 +111,8 @@ const SECTIONS: [(&str, SettingsTab); 35] = {
         ("Playback speed", Playback),
         ("Equalizer", Playback),
         ("Song ratings", Playback),
+        ("Transition", Playback),
+        ("Blend skips", Playback),
         ("Music sources", Sources),
         ("How songs play", Sources),
         ("Source priority", Sources),
@@ -524,7 +526,7 @@ mod tests {
     #[test]
     fn sections_are_in_settings() {
         // A renamed section would else turn into a plain search for its old name.
-        let code = [include_str!("pages.rs"), include_str!("keybinds.rs"), include_str!("presence.rs"), include_str!("storage.rs"), include_str!("transfer.rs")].concat();
+        let code = [include_str!("pages.rs"), include_str!("keybinds.rs"), include_str!("presence.rs"), include_str!("storage.rs"), include_str!("transfer.rs"), include_str!("transition.rs")].concat();
         // Every tab is listed as itself, so running it opens the tab.
         for tab in SettingsTab::ALL {
             assert!(SECTIONS.iter().any(|&(name, t)| t == tab && name == tab.label()), "{:?} isn't listed as its own tab", tab.label());

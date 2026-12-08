@@ -51,6 +51,7 @@ mod stream;
 mod theme;
 mod transfer;
 mod translate;
+mod transition;
 mod tray;
 mod turnstile;
 mod ui;
