@@ -2411,8 +2411,11 @@ fn channel_picker(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// Settings › Playback, and below it the equalizer in its own section.
+/// Settings › Playback: the Transition section (how songs run into each other, and how
+/// pausing, playing and skipping fade), and below it the playback rows and the equalizer
+/// in its own section.
 fn settings_playback(app: &mut App, ui: &mut Ui) {
+    super::transition::settings(app, ui);
     settings_section(ui, "Playback", None, None, |ui| {
         setting_row(ui, "Autoplay", Some("Keep playing similar songs when the queue ends."), |ui| {
             toggle(ui, &mut app.autoplay, "Autoplay");
@@ -2440,12 +2443,6 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
         setting_row(ui, "Logarithmic volume", Some("Space the volume slider out the way ears hear loudness, so quiet levels aren't squeezed into its first few pixels."), |ui| {
             if toggle(ui, &mut app.log_volume, "Logarithmic volume").changed() {
                 app.audio.set_log_volume(app.log_volume);
-            }
-        });
-        divider(ui);
-        setting_row(ui, "Fade when pausing", Some("Turn the music down when you pause, and back up when you play again, over a fifth of a second. Off, it stops and starts right away."), |ui| {
-            if toggle(ui, &mut app.pause_fade, "Fade when pausing").changed() {
-                app.audio.set_pause_fade(app.pause_fade);
             }
         });
         divider(ui);
@@ -2496,39 +2493,6 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
                 app.np_tab = super::NpTab::Art;
             }
         });
-        divider(ui);
-        setting_row(ui, "Automix", Some("Slide from one song into the next the way a DJ would: both hold their level for a moment, then swap in one smooth move, instead of a straight fade. The mix picks its own length, in phrases of 8 or 16 bars (16 on long songs), following the beat it hears."), |ui| {
-            if toggle(ui, &mut app.automix, "Automix").changed() {
-                app.set_crossfade();
-            }
-        });
-        if !app.automix {
-            divider(ui);
-            // Off (and shown off) while crossfade is on: songs overlap rather than chaining end to end.
-            ui.add_enabled_ui(!app.crossfade, |ui| {
-                setting_row(ui, "Gapless playback", Some("Play consecutive songs without a pause between them, for albums and live sets that run together."), |ui| {
-                    let mut on = !app.crossfade && app.gapless;
-                    if toggle(ui, &mut on, "Gapless playback").changed() {
-                        app.gapless = on;
-                        app.set_gapless();
-                    }
-                });
-            });
-            divider(ui);
-            setting_row(ui, "Crossfade songs", Some("Blend the end of each song into the start of the next."), |ui| {
-                if toggle(ui, &mut app.crossfade, "Crossfade songs").changed() {
-                    app.set_crossfade();
-                }
-            });
-            if app.crossfade {
-                divider(ui);
-                setting_row(ui, "Crossfade length", None, |ui| {
-                    if seconds_slider(ui, &mut app.crossfade_secs, 1..=super::CROSSFADE_MAX, "Crossfade length").changed() {
-                        app.set_crossfade();
-                    }
-                });
-            }
-        }
         divider(ui);
         setting_row(ui, "Skip silence at the end", Some("When a song goes quiet for a few seconds in its second half, go on to the next one. Skips long silent endings and the hidden tracks after them."), |ui| {
             if toggle(ui, &mut app.skip_silence, "Skip silence at the end").changed() {
@@ -4655,18 +4619,9 @@ pub(super) fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> egui::Response {
     resp
 }
 
-/// Whole seconds on a track like the volume slider's, with the ends labelled and the
-/// value beside it: click or drag to set (scrolling over it scrolls the page).
-fn seconds_slider(ui: &mut Ui, v: &mut u32, range: std::ops::RangeInclusive<u32>, name: &str) -> egui::Response {
-    let mut f = *v as f32;
-    let resp = step_slider(ui, &mut f, (*range.start() as f32, *range.end() as f32, 1.0), None, |v| format!("{v} s"), name);
-    *v = f as u32;
-    resp
-}
-
 /// A slider over `lo..=hi` in steps of `step`, for a settings row: the value, then the
 /// track between its ends. It fills from `from` (`lo` when none) to the knob.
-fn step_slider(ui: &mut Ui, v: &mut f32, range: (f32, f32, f32), from: Option<f32>, text: impl Fn(f32) -> String, name: &str) -> egui::Response {
+pub(super) fn step_slider(ui: &mut Ui, v: &mut f32, range: (f32, f32, f32), from: Option<f32>, text: impl Fn(f32) -> String, name: &str) -> egui::Response {
     step_slider_home(ui, v, range, from, None, text, name)
 }
 
