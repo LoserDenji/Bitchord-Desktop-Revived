@@ -231,11 +231,20 @@ pub enum Action {
     NotRecommended(Track),
 }
 
+/// Edit playlist's picture, changed.
+enum NewCover {
+    /// A picture picked, with its image URI and the JPEG to send.
+    Picked(String, Arc<[u8]>),
+    /// Back to YouTube Music's own cover.
+    Removed,
+}
+
 enum Dialog {
     /// `query` narrows the list down to the playlists whose names have its words.
     PickPlaylist { tracks: Vec<Track>, query: String },
     NewPlaylist { title: String, tracks: Vec<Track> },
-    EditPlaylist { id: String, title: String, description: String, privacy: Option<String> },
+    /// `thumbs`: its cover now; `cover`: what Save does to it.
+    EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, thumbs: Vec<crate::model::Thumb>, cover: Option<NewCover>, pending_cover: Option<Receiver<anyhow::Result<Vec<u8>>>> },
     ConfirmDelete { id: String, title: String },
     /// Clearing the cache (Settings › Storage), asked about first.
     ConfirmClearCache,

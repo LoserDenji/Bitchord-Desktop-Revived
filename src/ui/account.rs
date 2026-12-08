@@ -20,6 +20,24 @@ impl App {
         });
     }
 
+    /// Pick and convert a picture off the UI thread. Each pick has its own receiver
+    /// so the dialog can discard a result it no longer wants.
+    pub(super) fn pick_cover(ctx: &egui::Context) -> crossbeam_channel::Receiver<anyhow::Result<Vec<u8>>> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let file = rfd::FileDialog::new().set_title("Change picture").add_filter("Images", &["jpg", "jpeg", "png", "webp"]).pick_file();
+            if let Some(file) = file {
+                let result = std::fs::read(file).map_err(Into::into).and_then(|b| crate::art::playlist_cover(&b));
+                let _ = tx.send(result);
+            }
+            // Close the channel before repainting so the dialog also sees cancellation.
+            drop(tx);
+            ctx.request_repaint();
+        });
+        rx
+    }
+
     pub(super) fn upload_files(&mut self, files: Vec<std::path::PathBuf>) {
         let (ok, skipped): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| {
             f.extension().and_then(|e| e.to_str()).is_some_and(|e| UPLOAD_EXTS.contains(&e.to_ascii_lowercase().as_str()))

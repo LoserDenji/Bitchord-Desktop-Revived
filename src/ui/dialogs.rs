@@ -2,11 +2,11 @@
 
 use egui::{Color32, Rect, Ui};
 
-use crate::backend::Req;
+use crate::backend::{CoverChange, Req};
 use crate::model::Target;
 use crate::theme;
 
-use super::{Action, App, BackupPrompt, Dialog, Page, notes, pages, widgets};
+use super::{Action, App, BackupPrompt, Dialog, NewCover, Page, notes, pages, widgets};
 
 impl App {
     pub(super) fn draw_dialog(&mut self, ctx: &egui::Context) {
@@ -153,7 +153,31 @@ impl App {
                         }
                         done |= cancel;
                     }
-                    Dialog::EditPlaylist { id, title, description, privacy } => {
+                    Dialog::EditPlaylist { id, title, description, privacy, thumbs, cover, pending_cover } => {
+                        use crossbeam_channel::{Receiver, TryRecvError};
+                        match pending_cover.as_ref().map(Receiver::try_recv) {
+                            Some(Ok(Ok(jpeg))) => {
+                                *pending_cover = None;
+                                let uri = format!("bytes://playlist-cover-{}.jpg", PICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+                                if let Some(NewCover::Picked(old, _)) = cover.replace(NewCover::Picked(uri, jpeg.into())) { ui.ctx().forget_image(&old); }
+                            }
+                            Some(Ok(Err(e))) => {
+                                *pending_cover = None;
+                                log::warn!("playlist picture: {e:#}");
+                                self.toast("Couldn't read that picture. Try a JPEG, PNG or WebP.");
+                            }
+                            Some(Err(TryRecvError::Disconnected)) => *pending_cover = None,
+                            Some(Err(TryRecvError::Empty)) | None => {}
+                        }
+                        match cover_picker(ui, thumbs, cover.as_ref(), pending_cover.is_some()) {
+                            Some(CoverPick::Change) => *pending_cover = Some(Self::pick_cover(ui.ctx())),
+                            Some(CoverPick::Remove) => {
+                                *pending_cover = None;
+                                if let Some(NewCover::Picked(old, _)) = cover.replace(NewCover::Removed) { ui.ctx().forget_image(&old); }
+                            }
+                            None => {}
+                        }
+                        ui.add_space(16.0);
                         text_field(ui, "Name", title, false, "Playlist name");
                         ui.add_space(16.0);
                         text_field(ui, "Description", description, true, "Add an optional description");
@@ -161,9 +185,14 @@ impl App {
                         field_label(ui, "Visibility");
                         privacy_picker(ui, privacy);
                         ui.add_space(26.0);
-                        let (ok, _, cancel) = dialog_buttons(ui, "Save", None, !title.trim().is_empty(), accent);
-                        if ok {
-                            self.backend.request(Req::EditPlaylist { id: id.clone(), title: title.trim().to_owned(), description: description.clone(), privacy: privacy.clone() });
+                        let can_save = pending_cover.is_none() && !title.trim().is_empty();
+                        let (ok, _, cancel) = dialog_buttons(ui, "Save", None, can_save, accent);
+                        if ok && can_save {
+                            let cover = cover.as_ref().map(|c| match c {
+                                NewCover::Picked(_, jpeg) => CoverChange::Set(jpeg.to_vec()),
+                                NewCover::Removed => CoverChange::Remove,
+                            });
+                            self.backend.request(Req::EditPlaylist { id: id.clone(), title: title.trim().to_owned(), description: description.clone(), privacy: privacy.clone(), cover });
                             done = true;
                         }
                         done |= cancel;
@@ -203,7 +232,11 @@ impl App {
             });
         });
         let dismissed = modal.should_close() || ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        if !done && !dismissed { self.dialog = Some(dialog); }
+        if !done && !dismissed {
+            self.dialog = Some(dialog);
+        } else if let Dialog::EditPlaylist { cover: Some(NewCover::Picked(uri, _)), .. } = &dialog {
+            ctx.forget_image(uri);
+        }
     }
 
     /// The prompt a refused bot-checked stream opens: turn the backup stream on (and
@@ -358,6 +391,44 @@ impl App {
         }
         false
     }
+}
+
+/// Pictures picked for Edit playlist so far: each gets an image URI of its own, so the
+/// one shown is never a picture picked before it.
+static PICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A button under Edit playlist's picture.
+enum CoverPick {
+    Change,
+    Remove,
+}
+
+/// Edit playlist's picture: the cover now, the one picked to replace it, or none once
+/// it's to be removed; and the buttons to pick one or remove it.
+fn cover_picker(ui: &mut Ui, thumbs: &[crate::model::Thumb], change: Option<&NewCover>, pending: bool) -> Option<CoverPick> {
+    use egui::{Sense, pos2, vec2};
+    field_label(ui, "Picture");
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 88.0), Sense::hover());
+    let art = egui::Rect::from_min_size(row.min, vec2(88.0, 88.0));
+    match change {
+        Some(NewCover::Picked(uri, jpeg)) => {
+            egui::Image::from_bytes(uri.clone(), egui::load::Bytes::Shared(jpeg.clone())).corner_radius(8).paint_at(ui, art);
+        }
+        // YouTube Music picks its own once Save is done; until then, no picture.
+        Some(NewCover::Removed) => widgets::paint_cover(ui, art, &[], 8.0, 1.0),
+        None => widgets::paint_cover(ui, art, thumbs, 8.0, 1.0),
+    }
+    let buttons = egui::Rect::from_min_max(pos2(art.right() + 18.0, row.top()), row.max);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(buttons).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    child.spacing_mut().item_spacing.x = 8.0;
+    let mut pick = None;
+    if widgets::pill(&mut child, "Change picture", Some(theme::icon::UPLOAD), false).clicked() {
+        pick = Some(CoverPick::Change);
+    }
+    if (pending || !matches!(change, Some(NewCover::Removed))) && widgets::pill(&mut child, "Remove", None, false).clicked() {
+        pick = Some(CoverPick::Remove);
+    }
+    pick
 }
 
 fn field_label(ui: &mut Ui, label: &str) {
