@@ -244,7 +244,7 @@ enum Dialog {
     PickPlaylist { tracks: Vec<Track>, query: String },
     NewPlaylist { title: String, tracks: Vec<Track> },
     /// `thumbs`: its cover now; `cover`: what Save does to it.
-    EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, thumbs: Vec<crate::model::Thumb>, cover: Option<NewCover> },
+    EditPlaylist { id: String, title: String, description: String, privacy: Option<String>, thumbs: Vec<crate::model::Thumb>, cover: Option<NewCover>, pending_cover: Option<Receiver<anyhow::Result<Vec<u8>>>> },
     ConfirmDelete { id: String, title: String },
     /// Clearing the cache (Settings › Storage), asked about first.
     ConfirmClearCache,
@@ -395,7 +395,6 @@ pub struct Channels {
 /// Settings › Network's connection test: not run (`None`), running (`Some(None)`), or
 /// its answer (works, message).
 type ProxyTest = Option<Option<(bool, String)>>;
-type PickedCover = (String, anyhow::Result<Vec<u8>>);
 
 /// A hi-res source's Test: the same shape as a [`ProxyTest`], with the probe's verdict
 /// (there and usable, or the reason it isn't) once it's in.
@@ -649,9 +648,6 @@ pub struct App {
     all_downloaded: HashMap<String, (u64, bool)>,
     /// Files chosen in the upload dialog, handed over from its thread.
     picked_uploads: Arc<std::sync::Mutex<Option<Vec<std::path::PathBuf>>>>,
-    /// A picture chosen for Edit playlist, made a cover (`art::playlist_cover`) on the
-    /// picker's thread, with the playlist it's for.
-    picked_cover: Arc<std::sync::Mutex<Option<PickedCover>>>,
     liked: HashSet<String>,
     ratings: ratings::Ratings,
     rating_settings: ratings::Settings,
@@ -1361,7 +1357,6 @@ impl App {
             download_runs: Vec::new(),
             all_downloaded: HashMap::new(),
             picked_uploads: Default::default(),
-            picked_cover: Default::default(),
             liked: HashSet::new(),
             ratings: Default::default(),
             rating_settings: ratings::Settings::load(get),

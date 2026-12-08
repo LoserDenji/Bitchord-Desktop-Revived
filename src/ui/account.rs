@@ -20,18 +20,22 @@ impl App {
         });
     }
 
-    /// Open the system file picker for a playlist's new picture; it runs on its own thread,
-    /// which also makes the picture a cover, for Edit playlist to show and send. Marked
-    /// with the playlist it's for, so it never lands in another one's dialog.
-    pub(super) fn pick_cover(&self, ctx: &egui::Context, playlist: String) {
-        let (slot, ctx) = (self.picked_cover.clone(), ctx.clone());
+    /// Pick and convert a picture off the UI thread. Each pick has its own receiver
+    /// so the dialog can discard a result it no longer wants.
+    pub(super) fn pick_cover(ctx: &egui::Context) -> crossbeam_channel::Receiver<anyhow::Result<Vec<u8>>> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let ctx = ctx.clone();
         std::thread::spawn(move || {
             let file = rfd::FileDialog::new().set_title("Change picture").add_filter("Images", &["jpg", "jpeg", "png", "webp"]).pick_file();
             if let Some(file) = file {
-                *slot.lock().unwrap() = Some((playlist, std::fs::read(file).map_err(Into::into).and_then(|b| crate::art::playlist_cover(&b))));
-                ctx.request_repaint();
+                let result = std::fs::read(file).map_err(Into::into).and_then(|b| crate::art::playlist_cover(&b));
+                let _ = tx.send(result);
             }
+            // Close the channel before repainting so the dialog also sees cancellation.
+            drop(tx);
+            ctx.request_repaint();
         });
+        rx
     }
 
     pub(super) fn upload_files(&mut self, files: Vec<std::path::PathBuf>) {

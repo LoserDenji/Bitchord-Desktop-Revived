@@ -153,25 +153,26 @@ impl App {
                         }
                         done |= cancel;
                     }
-                    Dialog::EditPlaylist { id, title, description, privacy, thumbs, cover } => {
-                        let picked = {
-                            let mut slot = self.picked_cover.lock().unwrap();
-                            if slot.as_ref().is_some_and(|(of, _)| of == id) { slot.take().map(|(_, r)| r) } else { None }
-                        };
-                        match picked {
-                            Some(Ok(jpeg)) => {
+                    Dialog::EditPlaylist { id, title, description, privacy, thumbs, cover, pending_cover } => {
+                        use crossbeam_channel::{Receiver, TryRecvError};
+                        match pending_cover.as_ref().map(Receiver::try_recv) {
+                            Some(Ok(Ok(jpeg))) => {
+                                *pending_cover = None;
                                 let uri = format!("bytes://playlist-cover-{}.jpg", PICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
                                 if let Some(NewCover::Picked(old, _)) = cover.replace(NewCover::Picked(uri, jpeg.into())) { ui.ctx().forget_image(&old); }
                             }
-                            Some(Err(e)) => {
+                            Some(Ok(Err(e))) => {
+                                *pending_cover = None;
                                 log::warn!("playlist picture: {e:#}");
                                 self.toast("Couldn't read that picture. Try a JPEG, PNG or WebP.");
                             }
-                            None => {}
+                            Some(Err(TryRecvError::Disconnected)) => *pending_cover = None,
+                            Some(Err(TryRecvError::Empty)) | None => {}
                         }
-                        match cover_picker(ui, thumbs, cover.as_ref()) {
-                            Some(CoverPick::Change) => self.pick_cover(ui.ctx(), id.clone()),
+                        match cover_picker(ui, thumbs, cover.as_ref(), pending_cover.is_some()) {
+                            Some(CoverPick::Change) => *pending_cover = Some(Self::pick_cover(ui.ctx())),
                             Some(CoverPick::Remove) => {
+                                *pending_cover = None;
                                 if let Some(NewCover::Picked(old, _)) = cover.replace(NewCover::Removed) { ui.ctx().forget_image(&old); }
                             }
                             None => {}
@@ -184,8 +185,9 @@ impl App {
                         field_label(ui, "Visibility");
                         privacy_picker(ui, privacy);
                         ui.add_space(26.0);
-                        let (ok, _, cancel) = dialog_buttons(ui, "Save", None, !title.trim().is_empty(), accent);
-                        if ok {
+                        let can_save = pending_cover.is_none() && !title.trim().is_empty();
+                        let (ok, _, cancel) = dialog_buttons(ui, "Save", None, can_save, accent);
+                        if ok && can_save {
                             let cover = cover.as_ref().map(|c| match c {
                                 NewCover::Picked(_, jpeg) => CoverChange::Set(jpeg.to_vec()),
                                 NewCover::Removed => CoverChange::Remove,
@@ -403,7 +405,7 @@ enum CoverPick {
 
 /// Edit playlist's picture: the cover now, the one picked to replace it, or none once
 /// it's to be removed; and the buttons to pick one or remove it.
-fn cover_picker(ui: &mut Ui, thumbs: &[crate::model::Thumb], change: Option<&NewCover>) -> Option<CoverPick> {
+fn cover_picker(ui: &mut Ui, thumbs: &[crate::model::Thumb], change: Option<&NewCover>, pending: bool) -> Option<CoverPick> {
     use egui::{Sense, pos2, vec2};
     field_label(ui, "Picture");
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 88.0), Sense::hover());
@@ -423,7 +425,7 @@ fn cover_picker(ui: &mut Ui, thumbs: &[crate::model::Thumb], change: Option<&New
     if widgets::pill(&mut child, "Change picture", Some(theme::icon::UPLOAD), false).clicked() {
         pick = Some(CoverPick::Change);
     }
-    if !matches!(change, Some(NewCover::Removed)) && widgets::pill(&mut child, "Remove", None, false).clicked() {
+    if (pending || !matches!(change, Some(NewCover::Removed))) && widgets::pill(&mut child, "Remove", None, false).clicked() {
         pick = Some(CoverPick::Remove);
     }
     pick
