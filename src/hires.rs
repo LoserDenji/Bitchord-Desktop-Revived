@@ -1666,7 +1666,7 @@ mod tests {
                 let body = match path.as_str() {
                     "/manifest.json" => r#"{"id":"test"}"#,
                     "/search" => r#"{"tracks":[{"id":"first","title":"Test Song","artist":"Test Artist"},{"id":"slow","title":"Test Song","artist":"Test Artist"}]}"#,
-                    "/stream/first" => r#"{"url":"https://example.invalid/first.flac","format":"flac","size":100}"#,
+                    "/stream/first" => r#"{"url":"https://example.invalid/first.flac","format":"flac","size":4096}"#,
                     "/stream/slow" => {
                         asked.send(()).unwrap();
                         return std::future::pending().await;
@@ -1706,8 +1706,8 @@ mod tests {
             let body = match path.as_str() {
                 "/manifest.json" => r#"{"id":"test"}"#,
                 "/stream/slow" => return std::future::pending().await,
-                "/stream/cd" => r#"{"url":"https://example.invalid/cd.flac","size":100,"bitDepth":16}"#,
-                "/stream/hires" => r#"{"url":"https://example.invalid/hires.flac","size":100,"bitDepth":24}"#,
+                "/stream/cd" => r#"{"url":"https://example.invalid/cd.flac","size":4096,"bitDepth":16}"#,
+                "/stream/hires" => r#"{"url":"https://example.invalid/hires.flac","size":4096,"bitDepth":24}"#,
                 _ => panic!("unexpected addon request: {path}"),
             };
             (200, body.to_owned())
@@ -1733,7 +1733,7 @@ mod tests {
             "/manifest.json" => (200, r#"{"id":"test"}"#.to_owned()),
             "/stream/first" => {
                 sent.send(tokio::time::Instant::now()).unwrap();
-                (200, r#"{"url":"https://example.invalid/first.flac","size":100}"#.to_owned())
+                (200, r#"{"url":"https://example.invalid/first.flac","size":4096}"#.to_owned())
             }
             "/stream/second" | "/stream/third" => (404, String::new()),
             _ => panic!("unexpected addon request: {path}"),
@@ -1810,6 +1810,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         use crate::stream::{self, Media, Ranging, Refresh, Shared};
 
+        let size = SUSPICIOUS_SIZE + 1;
         let mints = Arc::new(AtomicUsize::new(0));
         let old_requests = Arc::new(AtomicUsize::new(0));
         let (base, server) = serve({
@@ -1823,10 +1824,10 @@ mod tests {
                             1 => format!("{origin}/old.flac"),
                             _ => format!("{origin}/fresh.flac"),
                         };
-                        (200, serde_json::json!({"url":url,"size":4}).to_string())
+                        (200, serde_json::json!({"url":url,"size":size}).to_string())
                     }
                     "/old.flac" if old_requests.fetch_add(1, Ordering::SeqCst) > 0 => (403, String::new()),
-                    "/old.flac" | "/fresh.flac" => (200, "data".to_owned()),
+                    "/old.flac" | "/fresh.flac" => (200, "x".repeat(size as usize)),
                     _ => panic!("unexpected addon request: {path}"),
                 })
             }
@@ -1839,7 +1840,8 @@ mod tests {
         let cached = client.open(&http, &row, false, Lookup::Playback).await.unwrap().unwrap();
         assert_eq!(first.url, cached.url);
         assert_eq!(mints.load(Ordering::SeqCst), 2);
-        let shared = Shared::new(cached.size, 0, None, cached.format, None, false);
+        assert_eq!(cached.size, size);
+        let shared = Shared::new(size, 0, None, cached.format, None, false);
         let refresh = Refresh { once: true, callback: Arc::new({
             let http = http.clone();
             move || {
@@ -1911,16 +1913,16 @@ mod tests {
                 let body = match path.as_str() {
                     "/fast/manifest.json" | "/fine/manifest.json" => r#"{"id":"test"}"#,
                     "/fast/search" => return (200, serde_json::json!({"tracks":[{"id":"song","title":"Test Song","artist":"Test Artist","streamURL":direct}]}).to_string()),
-                    "/fast.flac" => "test audio",
+                    "/fast.flac" => return (200, "x".repeat((SUSPICIOUS_SIZE + 1) as usize)),
                     "/fine/search" => r#"{"tracks":[{"id":"song","title":"Test Song","artist":"Test Artist"}]}"#,
                     "/fast/stream/song" => return (404, String::new()),
                     "/fine/stream/song" => {
                         let stage = *fine_ready.wait_for(|stage| *stage > 0).await.unwrap();
                         tokio::time::sleep(Duration::from_millis(150)).await;
                         match stage {
-                            1 => r#"{"url":"https://example.invalid/fine.flac","format":"flac","size":200,"bitDepth":24}"#,
-                            2 => r#"{"url":"https://example.invalid/fine.flac?refreshed","format":"flac","size":200,"bitDepth":24}"#,
-                            _ => r#"{"url":"https://example.invalid/atmos.m4a","format":"m4a","size":300,"audioMode":"Atmos"}"#,
+                            1 => r#"{"url":"https://example.invalid/fine.flac","format":"flac","size":4096,"bitDepth":24}"#,
+                            2 => r#"{"url":"https://example.invalid/fine.flac?refreshed","format":"flac","size":4096,"bitDepth":24}"#,
+                            _ => r#"{"url":"https://example.invalid/atmos.m4a","format":"m4a","size":4096,"audioMode":"Atmos"}"#,
                         }
                     }
                     _ => panic!("unexpected addon request: {path}"),

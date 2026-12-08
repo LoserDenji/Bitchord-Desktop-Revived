@@ -2243,7 +2243,7 @@ impl Backend {
             match prefetched.take() {
                 // Not one whose download failed (refused, say): that opens afresh.
                 // Nor a file stream fetched before file streams turned out to be cut off.
-                Some((id, (s, source, deferred))) if id == video_id && self.stream_usable(&s) => Some((s, source, deferred)),
+                Some((id, (s, source, deferred))) if id == video_id && self.stream_usable(&s) && (!reverted || source.music_source().is_none()) => Some((s, source, deferred)),
                 // Replaying the current song keeps the next one's prefetch.
                 other if replay.is_some() => {
                     *prefetched = other;
@@ -2339,52 +2339,49 @@ impl Backend {
         let this = self.clone();
         self.rt.spawn(async move {
             let mut shared2 = shared;
-            let source2 = stream_source;
+            let mut source2 = stream_source;
             let mut decoded = playback_decoder(shared2.clone(), at).await;
             // The new decoder has taken over as a reader; dropping the staged reader is safe.
             drop(staged_reader);
-            // A stream that came from an addon or a provider never fell through to the
-            // sources under it. When its bytes refuse to decode (issue #84: an addon's
-            // link answering 32 bytes, then 403s, then a 401 after every refresh),
-            // re-resolve the song with that source stood aside and let the next rung —
-            // JioSaavn, another provider, YouTube — play it. Reverted is exactly that
-            // marking, and the background upgrade stays able to better the copy later.
-            if decoded.is_err()
-                && matches!(source2, Source::HiRes | Source::Provider)
+            // Keep decode failures local to this playback attempt. A broken copy
+            // should let the other sources play and still allow a later upgrade.
+            let mut failed = Vec::new();
+            while decoded.is_err()
                 && fallback.is_none()
                 && audio.status.wanted_gen.load(Ordering::Relaxed) == generation
                 && !this.reverted.lock().unwrap().contains(&video_id)
+                && let Some(kind) = source2.music_source()
             {
+                failed.push(kind);
                 shared2.cancel();
-                this.revert_quality(&video_id);
-                log::warn!("{video_id}: the {} stream it opened won't play; re-resolving from the sources under it", match source2 { Source::HiRes => "addon", _ => "provider" });
-                if let Ok(opened) = this.open_stream(&video_id, false, re_resolve.as_ref()).await {
-                    let (retry, _, retry_deferred) = opened;
-                    if audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
+                log::warn!("{video_id}: the {} stream it opened won't play; trying the remaining sources", kind.label());
+                let Ok((source, stream)) = this.resolve(
+                    &video_id, false, re_resolve.as_ref(), !this.disable_direct.load(Ordering::Relaxed),
+                    false, &failed, &mut deferred_addons,
+                ).await else { break };
+                let (retry, _, deferred) = this.start_stream(&video_id, Found::Url(source, stream), false, deferred_addons);
+                {
+                    let mut current = this.current.lock().unwrap();
+                    if audio.status.wanted_gen.load(Ordering::Relaxed) != generation
+                        || !current.as_ref().is_some_and(|(_, active)| Arc::ptr_eq(active, &shared2))
+                    {
                         retry.cancel();
                         return;
                     }
-                    {
-                        let mut current = this.current.lock().unwrap();
-                        if !current.as_ref().is_some_and(|(_, active)| Arc::ptr_eq(active, &shared2)) {
-                            retry.cancel();
-                            return;
-                        }
-                        *current = Some((video_id.clone(), retry.clone()));
-                    }
-                    shared2 = retry;
-                    deferred_addons = retry_deferred;
-                    decoded = playback_decoder(shared2.clone(), at).await;
+                    *current = Some((video_id.clone(), retry.clone()));
                 }
+                shared2 = retry;
+                source2 = source;
+                deferred_addons = deferred;
+                decoded = playback_decoder(shared2.clone(), at).await;
             }
-            // The deferred addons' rendition is the last copy the play path can try
-            // before the song is given up on; only a stream that already fell to
-            // YouTube (or never had a provider) reaches it.
+            // A deferred DASH rendition is the last copy worth trying after the
+            // other sources fail to resolve or decode.
             if decoded.is_err()
                 && fallback.is_none()
                 && audio.status.wanted_gen.load(Ordering::Relaxed) == generation
                 && let Some(deferred) = deferred_addons.take()
-                && !matches!(source2, Source::HiRes | Source::Provider)
+                && !failed.contains(&MusicSource::Addons)
             {
                 shared2.cancel();
                 if let Some(found) = this.startup_addon(&video_id, &deferred).await {
@@ -2764,7 +2761,7 @@ impl Backend {
         // instead of the play path.
         let allow_hires = !self.disable_direct.load(Ordering::Relaxed);
         let mut deferred = None;
-        let (source, s) = self.resolve(video_id, false, track, allow_hires, prefetch, &mut deferred).await?;
+        let (source, s) = self.resolve(video_id, false, track, allow_hires, prefetch, &[], &mut deferred).await?;
         Ok((Found::Url(source, s), deferred))
     }
 
@@ -2855,7 +2852,7 @@ impl Backend {
         if let Some(path) = reuse_download(&t.id, for_video.clone()).await {
             return Ok((path, false));
         }
-        let (source, s) = self.resolve(&t.id, true, Some(t), false, false, &mut None).await?;
+        let (source, s) = self.resolve(&t.id, true, Some(t), false, false, &[], &mut None).await?;
         log::info!("download {}: {} bytes from {source:?}", t.id, s.size);
         // Downloads stay on the file stream: they're saved as the .m4a it is.
         anyhow::ensure!(s.starts.is_none(), "downloads need the file stream");
@@ -2995,7 +2992,8 @@ impl Backend {
     /// is one (Premium's 774 at ~256 kbps, else 251); downloads stay AAC, which saves
     /// as a tagged .m4a.
     /// `allow_hires`: the sources before YouTube are tried (playback only).
-    async fn resolve(&self, video_id: &str, best: bool, track: Option<&Track>, allow_hires: bool, prefetch: bool, deferred_addons: &mut DeferredAddons) -> anyhow::Result<(Source, ResolvedStream)> {
+    /// `failed`: sources whose streams already failed to decode on this play.
+    async fn resolve(&self, video_id: &str, best: bool, track: Option<&Track>, allow_hires: bool, prefetch: bool, failed: &[MusicSource], deferred_addons: &mut DeferredAddons) -> anyhow::Result<(Source, ResolvedStream)> {
         let youtube = best || self.source_on(MusicSource::Youtube);
         let reverted = self.reverted.lock().unwrap().contains(video_id);
         if allow_hires
@@ -3005,13 +3003,14 @@ impl Backend {
             // Snapshotted first: the read guard must not live across the awaits below.
             let sources = self.sources.read().unwrap().clone();
             let has_fallback = youtube || sources.iter().any(|&(kind, on)| on && !matches!(kind, MusicSource::Addons | MusicSource::Youtube));
-            let lookup = if prefetch { hires::Lookup::Prefetch } else if has_fallback { hires::Lookup::Playback } else { hires::Lookup::Startup };
+            let lookup = if prefetch { hires::Lookup::Prefetch } else if has_fallback || !failed.is_empty() { hires::Lookup::Playback } else { hires::Lookup::Startup };
             for (kind, on) in sources {
-                if !on || kind == MusicSource::Youtube {
+                if !on || kind == MusicSource::Youtube || failed.contains(&kind) {
                     continue;
                 }
                 let started = std::time::Instant::now();
                 let found = match kind {
+                    MusicSource::Addons if deferred_addons.is_some() => continue,
                     MusicSource::Addons => {
                         let sources = self.hires.read().unwrap().clone();
                         if sources.is_empty() {
@@ -3023,9 +3022,9 @@ impl Backend {
                         }
                         found
                     }
-                    MusicSource::MonoServers => tokio::time::timeout(HIRES_WAIT, self.from_mono(providers::Which::Added, track)).await.ok().flatten().map(|s| (Source::Provider, s)),
-                    MusicSource::Monochrome => tokio::time::timeout(HIRES_WAIT, self.from_mono(providers::Which::Builtin, track)).await.ok().flatten().map(|s| (Source::Provider, s)),
-                    MusicSource::JioSaavn => tokio::time::timeout(HIRES_WAIT, self.from_jiosaavn(track)).await.ok().flatten().map(|s| (Source::Provider, s)),
+                    MusicSource::MonoServers => tokio::time::timeout(HIRES_WAIT, self.from_mono(providers::Which::Added, track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
+                    MusicSource::Monochrome => tokio::time::timeout(HIRES_WAIT, self.from_mono(providers::Which::Builtin, track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
+                    MusicSource::JioSaavn => tokio::time::timeout(HIRES_WAIT, self.from_jiosaavn(track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
                     MusicSource::Youtube => continue,
                 };
                 if let Some((source, s)) = found {
@@ -3047,6 +3046,7 @@ impl Backend {
         };
         if result.is_err()
             && !prefetch
+            && failed.is_empty()
             && let Some((sources, track)) = deferred_addons.take()
             && let Some(stream) = self.from_hires(&sources, &track, hires::Lookup::Startup).await
         {
@@ -3211,7 +3211,7 @@ impl Backend {
                     ResolvedStream { media: stream::Media::File(s.url), starts: None, size: s.size, duration_ms: s.duration_ms, user_agent: s.user_agent, loudness_db: None, format: stream::Format::Aac, info: None, ranging: stream::Ranging::Query, data: None, selection: None }
                 }
             }
-            Source::HiRes | Source::Provider => anyhow::bail!("no source selection to refresh"),
+            Source::HiRes | Source::Provider(_) => anyhow::bail!("no source selection to refresh"),
         })
     }
 
@@ -3516,9 +3516,9 @@ impl Backend {
                         }
                         this.from_hires(&clients, &track, hires::Lookup::Upgrade { fresh }).await.map(|s| (Source::HiRes, s))
                     }
-                    MusicSource::MonoServers => tokio::time::timeout(UPGRADE_WAIT, this.from_mono(providers::Which::Added, &track)).await.ok().flatten().map(|s| (Source::Provider, s)),
-                    MusicSource::Monochrome => tokio::time::timeout(UPGRADE_WAIT, this.from_mono(providers::Which::Builtin, &track)).await.ok().flatten().map(|s| (Source::Provider, s)),
-                    MusicSource::JioSaavn => tokio::time::timeout(UPGRADE_WAIT, this.from_jiosaavn(&track)).await.ok().flatten().map(|s| (Source::Provider, s)),
+                    MusicSource::MonoServers => tokio::time::timeout(UPGRADE_WAIT, this.from_mono(providers::Which::Added, &track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
+                    MusicSource::Monochrome => tokio::time::timeout(UPGRADE_WAIT, this.from_mono(providers::Which::Builtin, &track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
+                    MusicSource::JioSaavn => tokio::time::timeout(UPGRADE_WAIT, this.from_jiosaavn(&track)).await.ok().flatten().map(|s| (Source::Provider(kind), s)),
                     MusicSource::Youtube => return None,
                 };
                 found.map(|s| (kind, s))
@@ -3812,7 +3812,17 @@ enum Source {
     /// The listener's own addon server (see `hires`).
     HiRes,
     /// A music provider (see `providers`): Monochrome or JioSaavn.
-    Provider,
+    Provider(MusicSource),
+}
+
+impl Source {
+    fn music_source(self) -> Option<MusicSource> {
+        match self {
+            Self::HiRes => Some(MusicSource::Addons),
+            Self::Provider(kind) => Some(kind),
+            _ => None,
+        }
+    }
 }
 
 async fn playback_decoder(shared: Arc<Shared>, at: std::time::Duration) -> anyhow::Result<crate::audio::TrackDecoder> {
