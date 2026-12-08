@@ -42,7 +42,7 @@ impl App {
     }
 
     /// The lyrics shown for the current song: the song's pick, then the listener's order.
-    fn lyric_choice(&self) -> Option<&Lyrics> {
+    pub(super) fn lyric_choice(&self) -> Option<&Lyrics> {
         let (id, set) = self.lyrics.as_ref()?;
         set.get(self.lyric_prefs.choose(id, set)?)
     }

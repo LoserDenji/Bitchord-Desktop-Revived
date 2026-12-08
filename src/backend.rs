@@ -10,6 +10,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::Context;
 use crossbeam_channel::Sender;
+use futures_util::StreamExt as _;
 use tokio::runtime::Runtime;
 
 use crate::art::Art;
@@ -1562,8 +1563,16 @@ impl Backend {
                 }
                 Req::Upload(files) => self.upload(&files).await?,
                 Req::Lyrics(track) => {
+                    // Each source goes out as it lands (`Resp::Lyrics`, sent from
+                    // inside), the finest-timed one so far showing while the slower
+                    // providers load; the complete set is the last of them.
                     let video_id = track.id.clone();
-                    Resp::Lyrics { lyrics: self.lyrics_for(&track).await, video_id }
+                    let land = move |set: std::sync::Arc<LyricsSet>| {
+                        let _ = self.tx.send(Resp::Lyrics { video_id: video_id.clone(), lyrics: set });
+                        self.wake();
+                    };
+                    let _ = self.lyrics_for(&track, &land).await;
+                    return Ok(None);
                 }
                 Req::Comments { video_id } => {
                     let page = ytm::comments(api, &video_id, me).await.map(|p| p.unwrap_or_else(|| serde_json::json!({ "commentsOff": true })));
@@ -2135,7 +2144,12 @@ impl Backend {
         Ok(())
     }
 
-    async fn lyrics_for(&self, t: &Track) -> std::sync::Arc<LyricsSet> {
+    /// Every source's lyrics for a song (empty when nobody has them). Each source that
+    /// lands goes out to `land` as the set so far — the client's providers as they
+    /// answer, the playing video's own when its calls come back — so the player shows
+    /// the best-timed source without waiting for the slowest provider. The return is
+    /// the complete set.
+    async fn lyrics_for(&self, t: &Track, land: &(dyn Fn(std::sync::Arc<LyricsSet>) + Send + Sync)) -> std::sync::Arc<LyricsSet> {
         let artist = t.artist_line();
         let (bare_song, main_artist) = crate::ytm::lyrics_names(t);
         // The playing video's own sources, alongside the outside ones: its captions
@@ -2156,37 +2170,69 @@ impl Backend {
             bare_song: &bare_song,
             main_artist: &main_artist,
         };
-        let (res, caps, tab) = if have_ytm {
-            (self.lyrics.fetch(&query).await, Vec::new(), Vec::new())
-        } else {
-            tokio::join!(self.lyrics.fetch(&query), crate::ytm::captions(&self.api, &t.id), crate::ytm::lyrics_tab(&self.api, &t.id))
+        if have_ytm {
+            // A replay: one whole answer, nothing lands on its own.
+            let set = self.lyrics.fetch(&query).await.unwrap_or_else(|e| {
+                log::warn!("lyrics failed: {e:#}");
+                std::sync::Arc::new(LyricsSet::default())
+            });
+            let out = without_failed_sources(set);
+            land(out.clone());
+            return out;
+        }
+        // The client's own sources land one by one (each goes out from inside the
+        // round, YouTube's by then folded in); YouTube's two land when their calls
+        // answer, folded into whatever the client has brought. Whichever side lands,
+        // the whole set goes out.
+        enum Landed { Client(anyhow::Result<std::sync::Arc<LyricsSet>>), Youtube(Vec<lyrics::Lyrics>) }
+        type Race<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Landed> + Send + 'a>>;
+        let so_far = std::sync::Mutex::new((std::sync::Arc::new(LyricsSet::default()), Vec::<lyrics::Lyrics>::new(), None));
+        let update = |landed| {
+            let mut s = so_far.lock().unwrap();
+            match landed {
+                Landed::Client(res) => {
+                    s.0 = res.unwrap_or_else(|e| {
+                        log::warn!("lyrics failed: {e:#}");
+                        std::sync::Arc::new(LyricsSet::default())
+                    });
+                }
+                Landed::Youtube(mut youtube) => {
+                    youtube.retain(|l| !s.1.iter().any(|x| x.provider == l.provider));
+                    s.1.extend(youtube);
+                }
+            }
+            let out = without_failed_sources(youtube_folded(&s.0, &s.1));
+            // The provider round returns its final set, which may already be showing.
+            if s.2.as_ref() == Some(&out) || (s.2.is_none() && out.sources.is_empty()) {
+                return;
+            }
+            s.2 = Some(out.clone());
+            drop(s);
+            land(out);
         };
-        let set = res.unwrap_or_else(|e| {
-            log::warn!("lyrics failed: {e:#}");
-            std::sync::Arc::new(LyricsSet::default())
-        });
-        let mut extra = caps;
-        extra.extend(tab);
-        extra.retain(|l| !set.sources.iter().any(|s| s.provider == l.provider));
-        let mut set = if extra.is_empty() {
-            set
-        } else {
+        let mut racing = futures_util::stream::FuturesUnordered::<Race<'_>>::default();
+        racing.push(Box::pin(async {
+            let on_client_land = |set| update(Landed::Client(Ok(set)));
+            Landed::Client(self.lyrics.fetch_with(&query, on_client_land).await)
+        }));
+        racing.push(Box::pin(async { Landed::Youtube(crate::ytm::captions(&self.api, &t.id).await) }));
+        racing.push(Box::pin(async { Landed::Youtube(crate::ytm::lyrics_tab(&self.api, &t.id).await) }));
+        while let Some(landed) = racing.next().await {
+            update(landed);
+        }
+        let (set, youtube, sent) = { let s = so_far.lock().unwrap(); (s.0.clone(), s.1.clone(), s.2.is_some()) };
+        let full = youtube_folded(&set, &youtube);
+        if !youtube.is_empty() {
             // YouTube's sources arrived after `fetch` cached the song: the grown set
             // replaces the cached one, so replays keep them.
-            let mut sources = set.sources.clone();
-            sources.extend(extra.iter().cloned());
-            sources.sort_by_key(|l| lyrics::Provider::ALL.iter().position(|p| *p == l.provider));
-            let grown = std::sync::Arc::new(LyricsSet { sources });
-            self.lyrics.replace_cached(&t.id, grown.clone());
-            grown
-        };
-        // Dev hook: YTM_LYRICS_FAIL=<source key>[,<key>…] makes those sources come back empty.
-        if let Ok(fail) = std::env::var("YTM_LYRICS_FAIL") {
-            let mut filtered = (*set).clone();
-            filtered.sources.retain(|l| !fail.split(',').any(|k| k.trim() == l.provider.key()));
-            set = std::sync::Arc::new(filtered);
+            self.lyrics.replace_cached(&t.id, full.clone());
         }
-        set
+        // A round with no visible lyrics still clears the player's loading state.
+        let full = without_failed_sources(full);
+        if !sent {
+            land(full.clone());
+        }
+        full
     }
 
     /// The song's length from its stream, for a track listed without one (some home,
@@ -2993,7 +3039,7 @@ impl Backend {
             return Ok(false);
         }
         // Its lyrics too, for offline: before the next song, so a long run doesn't pile them up.
-        let found = self.lyrics_for(&song).await.sources.len();
+        let found = self.lyrics_for(&song, &|_| {}).await.sources.len();
         log::info!("download {}: lyrics from {found} source(s) kept", song.id);
         Ok(true)
     }
@@ -3984,6 +4030,24 @@ impl ResolvedStream {
             _ => "AAC",
         }
     }
+}
+
+/// YouTube's own sources folded into the client's set, the finer timing first: the
+/// whole set that goes out, whichever side just landed.
+fn youtube_folded(client: &LyricsSet, youtube: &[lyrics::Lyrics]) -> std::sync::Arc<LyricsSet> {
+    let mut sources = client.sources.clone();
+    let mut fresh = youtube.to_vec();
+    fresh.retain(|l| !sources.iter().any(|s| s.provider == l.provider));
+    sources.extend(fresh);
+    std::sync::Arc::new(LyricsSet { sources: lyrics::ranked(sources) })
+}
+
+/// Dev hook: YTM_LYRICS_FAIL=<source key>[,<key>…] makes those sources come back empty.
+fn without_failed_sources(set: std::sync::Arc<LyricsSet>) -> std::sync::Arc<LyricsSet> {
+    let Ok(fail) = std::env::var("YTM_LYRICS_FAIL") else { return set };
+    let mut filtered = (*set).clone();
+    filtered.sources.retain(|l| !fail.split(',').any(|k| k.trim() == l.provider.key()));
+    std::sync::Arc::new(filtered)
 }
 
 /// The anonymous visionOS player refused because the song needs an account:

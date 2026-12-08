@@ -1649,7 +1649,7 @@ fn pill_credit(app: &App) -> Option<crate::lyrics::UnisonCredit> {
         return None;
     }
     let (pos, _) = song_pos(app);
-    let off = app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == crate::lyrics::Sync::Word);
+    let off = app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync.richsync());
     credit_due(app, lyrics, pos - off, off).and(lyrics.unison.clone())
 }
 
@@ -1707,7 +1707,7 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
     }
     let (pos, playing) = song_pos(app);
     let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
-    let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == crate::lyrics::Sync::Word);
+    let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync.richsync());
     let t_ms = (t * 1000.0) as i32;
     let has_line = lyrics.lines.iter().any(|l| !l.instrumental && !l.text.trim().is_empty() && l.start <= t_ms);
     if !has_line {
@@ -1817,7 +1817,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     let full = app.mini.lyric_lines.as_ref().expect("the lyrics were cached above");
     let (pos, playing) = song_pos(app);
     let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
-    let off = app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == crate::lyrics::Sync::Word);
+    let off = app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync.richsync());
     let t = pos - off;
     // Unison's credit gets its turn before a crossfade can take the song away.
     let t = credit_due(app, lyrics, t, off).map_or(t, |end| t.max(end + 0.05));
@@ -1865,7 +1865,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     if let Some(s) = out.seek && app.mix_hold().is_none() {
         // A line clicked in the card seeks like one in Now playing: leave any reader
         // scrolling behind, and put the line's time on the player's clock.
-        let at = s + app.lyric_prefs.offset(id, full.provider, full.sync == crate::lyrics::Sync::Word) + app.audio.status.latency().as_secs_f64();
+        let at = s + app.lyric_prefs.offset(id, full.provider, full.sync.richsync()) + app.audio.status.latency().as_secs_f64();
         app.mini.lyric_view.resume();
         app.actions.push(Action::Seek(at.max(0.0) as f32));
     }

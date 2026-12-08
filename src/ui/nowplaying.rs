@@ -6,7 +6,7 @@ use egui::{Color32, Pos2, Rect, Sense, Ui, Vec2, pos2, vec2};
 
 use super::widgets::{self, named, text_at};
 use super::{Action, App, NpTab, Repeat, Sleep, glyphs, karaoke};
-use crate::lyrics::{Lyrics, Sync, SyncKind};
+use crate::lyrics::{Lyrics, Provider, Sync, SyncKind};
 use crate::shader::Params;
 use crate::theme::{self, icon};
 
@@ -1477,7 +1477,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
         }
     };
     let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
-    let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word);
+    let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync.richsync());
     let (roman, trans) = decorations(
         app.show_roman,
         app.show_trans,
@@ -1808,14 +1808,16 @@ fn lyric_options(app: &mut App, ui: &mut Ui) {
     let Some(shown) = app.lyric_prefs.choose(&id, set) else { return };
     let n = available.len();
     let mut pick = None;
+    // The rows say what this song's own lyrics are, not what the source usually answers.
+    let kind = |p: Provider| set.get(p).map_or(SyncKind::Unsynced, Lyrics::sync_kind);
     // One row, the source shown on it; the others open beside the menu.
     let label = if n > 1 { "Lyrics source" } else { "Only lyrics source" };
-    submenu_row(ui, label, shown.name(), Some(sync_color(shown.sync())), n > 1, |ui| {
+    submenu_row(ui, label, shown.name(), Some(sync_color(kind(shown))), n > 1, |ui| {
         ui.set_width(300.0);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         ui.add_space(4.0);
         for p in &available {
-            if source_row(ui, p.name(), p.sync(), *p == shown) {
+            if source_row(ui, p.name(), kind(*p), *p == shown) {
                 pick = Some(*p);
                 ui.close();
             }

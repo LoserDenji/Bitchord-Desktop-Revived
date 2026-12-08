@@ -1640,7 +1640,7 @@ impl View {
         let trailing = blocks.last().filter(|b| b.credits.is_some()).map_or(0.0, |b| b.height) + last_h / 2.0;
         let want = last_centre.map_or(view_h, |c| c + view_h * (1.0 - cfg.target_ratio));
         let pad_bottom = (want - content).max(view_h - content).max(view_h * (1.0 - cfg.target_ratio) - trailing).max(0.0);
-        let richsync = lyrics.sync == Sync::Word;
+        let richsync = lyrics.sync.richsync();
         let same_song = self.layout.as_ref().is_some_and(|l| l.blocks.len() == blocks.len() && self.states.len() == blocks.len() && l.richsync == richsync && same_lines(l, &blocks));
         if same_song {
             // Decorations arrived (or the window resized): lines slide to their new places.

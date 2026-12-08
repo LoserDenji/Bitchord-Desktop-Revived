@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use futures_util::StreamExt as _;
 use regex::Regex;
 use serde_json::Value;
 
@@ -148,10 +149,12 @@ impl Provider {
         }
     }
 
+    /// How finely a provider's lyrics are *usually* timed — the Settings labels. A
+    /// song's own lyrics say their timing themselves (`Lyrics::sync_kind`).
     pub fn sync(self) -> SyncKind {
         match self {
-            Provider::BLyricsRich | Provider::UnisonRich | Provider::BinimumRich | Provider::LyricsPlusRich => SyncKind::Syllable,
-            Provider::UnisonWord | Provider::PortatoRich | Provider::PaxsenixRich | Provider::MusixmatchRich | Provider::LrcredRich => SyncKind::Word,
+            Provider::BLyricsRich | Provider::UnisonRich | Provider::BinimumRich | Provider::LyricsPlusRich | Provider::PortatoRich | Provider::PaxsenixRich => SyncKind::Syllable,
+            Provider::UnisonWord | Provider::MusixmatchRich | Provider::LrcredRich => SyncKind::Word,
             Provider::BLyricsSynced
             | Provider::UnisonSynced
             | Provider::BinimumSynced
@@ -171,6 +174,25 @@ pub enum Sync {
     None,
     Line,
     Word,
+    Syllable,
+}
+
+impl Sync {
+    /// The extension's `richsync`: timing finer than a line, so words — or their
+    /// syllables — light up as they're sung.
+    pub fn richsync(self) -> bool {
+        matches!(self, Sync::Word | Sync::Syllable)
+    }
+
+    /// The picker's name for it.
+    pub fn kind(self) -> SyncKind {
+        match self {
+            Sync::None => SyncKind::Unsynced,
+            Sync::Line => SyncKind::Line,
+            Sync::Word => SyncKind::Word,
+            Sync::Syllable => SyncKind::Syllable,
+        }
+    }
 }
 
 /// A timed piece of a line: a syllable, a word or several words.
@@ -183,7 +205,7 @@ pub struct Part {
     pub bg: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Line {
     pub start: i32,
     pub dur: i32,
@@ -207,7 +229,7 @@ impl Line {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Lyrics {
     pub lines: Vec<Line>,
     pub sync: Sync,
@@ -245,11 +267,42 @@ impl Lyrics {
         let sync = derive_sync(&lines);
         Some(Self { lines, sync, provider, language, songwriters, unison: None })
     }
+
+    /// How finely this source's lyrics are timed — read off the lines, not off the
+    /// provider: a source usually syllable-timed can still answer line-timed.
+    pub fn sync_kind(&self) -> SyncKind {
+        self.sync.kind()
+    }
 }
 
-/// `deriveSyncType`: richsync if any sung line has a part with a duration.
+/// `deriveSyncType`, sharpened to tell syllables from words: a sung line with a
+/// timed part makes karaoke, and one whose parts are finer than the words they
+/// spell — a part per character, or a word split across two — makes syllables.
 fn derive_sync(lines: &[Line]) -> Sync {
-    if lines.iter().any(|l| !l.instrumental && l.parts.iter().any(|p| p.dur != 0)) {
+    let mut timed = false;
+    let mut syllable = false;
+    for l in lines.iter().filter(|l| !l.instrumental) {
+        if !l.parts.iter().any(|p| p.dur != 0) {
+            continue;
+        }
+        timed = true;
+        // Keep whitespace parts as separators, but only timed pieces on both
+        // sides of a boundary can split a word. TTML keeps untimed punctuation too.
+        let parts = l.parts.iter().filter(|p| !p.bg && !p.text.is_empty());
+        let mut previous = None::<&Part>;
+        for part in parts {
+            if part.dur > 0 && !part.text.starts_with(char::is_whitespace)
+                && previous.is_some_and(|p| p.dur > 0 && !p.text.ends_with(char::is_whitespace))
+            {
+                syllable = true;
+                break;
+            }
+            previous = Some(part);
+        }
+    }
+    if syllable {
+        Sync::Syllable
+    } else if timed {
         Sync::Word
     } else if lines.iter().all(|l| l.start == 0) {
         Sync::None
@@ -258,8 +311,8 @@ fn derive_sync(lines: &[Line]) -> Sync {
     }
 }
 
-/// Every source that had lyrics for a song, in default priority order.
-#[derive(Clone, Debug, Default)]
+/// Every source that had lyrics for a song, in the order they're picked.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LyricsSet {
     pub sources: Vec<Lyrics>,
 }
@@ -268,6 +321,14 @@ impl LyricsSet {
     pub fn get(&self, p: Provider) -> Option<&Lyrics> {
         self.sources.iter().find(|l| l.provider == p)
     }
+}
+
+/// The sources in the order they're picked: the finer their timing the higher they
+/// stand — syllable over word over line over plain — and the extension's own order
+/// of the providers within each.
+pub fn ranked(mut sources: Vec<Lyrics>) -> Vec<Lyrics> {
+    sources.sort_by_key(|l| (std::cmp::Reverse(l.sync), Provider::ALL.iter().position(|p| *p == l.provider)));
+    sources
 }
 
 // ------------------------------------------------------------------- API client
@@ -283,9 +344,9 @@ pub struct Client {
     /// The last few songs' lyrics, for replays and going back. Shared, so a replay or
     /// a racing second ask hands out the same set instead of a copy of it.
     recent: std::sync::Mutex<std::collections::VecDeque<(String, std::sync::Arc<LyricsSet>)>>,
-    /// Fetches under way, so two asks for the same song (a restored session racing the
-    /// one that's playing) share one round of providers instead of each fanning out.
-    in_flight: tokio::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::watch::Receiver<Option<FetchResult>>>>>,
+    /// Fetches under way, so two asks for the same song share one round of providers.
+    /// Keep weak references so an abandoned round doesn't leave its lyrics in the map.
+    in_flight: tokio::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::watch::Receiver<FetchRound>>>>,
     /// Apple's web-player token, scraped once per session for PaxSenix's Apple
     /// lyrics (cleared when it stops working, so the next song tries again).
     apple_jwt: tokio::sync::Mutex<Option<String>>,
@@ -293,6 +354,14 @@ pub struct Client {
 
 /// What a shared fetch came back with, handed to the asks that waited on it.
 type FetchResult = Result<std::sync::Arc<LyricsSet>, String>;
+
+#[derive(Default)]
+struct FetchRound {
+    // A provider round is short and finite. Keep its snapshots so a waiting ask
+    // doesn't miss a land when watch combines several notifications into one.
+    snapshots: Vec<std::sync::Arc<LyricsSet>>,
+    result: Option<FetchResult>,
+}
 
 const CHALLENGE_RETRY: Duration = Duration::from_secs(15 * 60);
 const RECENT: usize = 8;
@@ -333,6 +402,12 @@ impl Client {
     /// and the app's own providers (PaxSenix, LyricsPlus, Genius), together. Two asks
     /// for the same song share one round.
     pub async fn fetch(&self, q: &Query<'_>) -> anyhow::Result<std::sync::Arc<LyricsSet>> {
+        self.fetch_with(q, |_| {}).await
+    }
+
+    /// `fetch`, and every source handed over as it lands: the best-timed source so far
+    /// can show while the slower providers load, even when sharing another ask's round.
+    pub async fn fetch_with(&self, q: &Query<'_>, mut on_land: impl FnMut(std::sync::Arc<LyricsSet>) + Send) -> anyhow::Result<std::sync::Arc<LyricsSet>> {
         if let Some(set) = self.cached_for(q.video_id) {
             return Ok(set);
         }
@@ -340,76 +415,92 @@ impl Client {
         if let Some(set) = self.cached_for(q.video_id) {
             return Ok(set);
         }
-        if let Some(waiting) = in_flight.get(q.video_id).cloned() {
+        if let Some(mut rx) = in_flight.get(q.video_id).and_then(std::sync::Weak::upgrade).map(|rx| (*rx).clone()) {
+            // Start with the latest set, then deliver every snapshot from here on.
+            let mut seen = rx.borrow().snapshots.len().saturating_sub(1);
             drop(in_flight);
-            let mut rx = (*waiting).clone();
-            return match rx.wait_for(|v| v.is_some()).await {
-                Ok(answer) => match answer.clone() {
-                    Some(Ok(set)) => Ok(set),
-                    Some(Err(e)) => Err(anyhow::anyhow!(e)),
-                    None => unreachable!("wait_for only returns when the predicate holds"),
-                },
-                // The ask that was fetching died without an answer (a panic is the only
-                // way out without one); this one doesn't follow it.
-                Err(_) => Err(anyhow::anyhow!("the lyrics fetch was abandoned")),
-            };
+            loop {
+                let (snapshots, result) = {
+                    let round = rx.borrow_and_update();
+                    (round.snapshots[seen..].to_vec(), round.result.clone())
+                };
+                seen += snapshots.len();
+                for set in snapshots {
+                    on_land(set);
+                }
+                if let Some(result) = result {
+                    return result.map_err(anyhow::Error::msg);
+                }
+                rx.changed().await.map_err(|_| anyhow::anyhow!("the lyrics fetch was abandoned"))?;
+            }
         }
-        let (tx, rx) = tokio::sync::watch::channel(None);
-        in_flight.insert(q.video_id.to_owned(), std::sync::Arc::new(rx));
+        let (tx, rx) = tokio::sync::watch::channel(FetchRound::default());
+        let round = std::sync::Arc::new(rx);
+        in_flight.insert(q.video_id.to_owned(), std::sync::Arc::downgrade(&round));
         drop(in_flight);
-        let res = self.fetch_all(q).await;
+        let result = self.fetch_all(q, |set| {
+            tx.send_modify(|round| round.snapshots.push(set.clone()));
+            on_land(set);
+        }).await.map_err(|e| format!("{e:#}"));
         self.in_flight.lock().await.remove(q.video_id);
-        match res {
-            Ok(set) => {
-                tx.send_replace(Some(Ok(set.clone())));
-                Ok(set)
-            }
-            Err(e) => {
-                let msg = format!("{e:#}");
-                tx.send_replace(Some(Err(msg.clone())));
-                Err(anyhow::anyhow!(msg))
-            }
-        }
+        tx.send_modify(|round| round.result = Some(result.clone()));
+        result.map_err(anyhow::Error::msg)
     }
 
-    async fn fetch_all(&self, q: &Query<'_>) -> anyhow::Result<std::sync::Arc<LyricsSet>> {
-        let (stream, unison, lrcred, paxsenix, lyricsplus, genius) = tokio::join!(
-            self.fetch_stream(q),
-            self.fetch_unison(q),
-            self.fetch_lrcred(q),
-            self.fetch_paxsenix(q),
-            self.fetch_lyricsplus(q),
-            self.fetch_genius(q)
-        );
+    /// The providers race, and each answer lands as it comes: the sources it brought
+    /// are ranked in and handed over, so the best-timed source so far can show while
+    /// the slower providers load. The return is the complete set.
+    async fn fetch_all(&self, q: &Query<'_>, mut on_land: impl FnMut(std::sync::Arc<LyricsSet>) + Send) -> anyhow::Result<std::sync::Arc<LyricsSet>> {
+        enum Answer { Stream, Unison, Lrcred, Paxsenix, LyricsPlus, Genius, Lrclib }
+        type Race<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = (Answer, anyhow::Result<Vec<Lyrics>>)> + Send + 'a>>;
+        let mut racing = futures_util::stream::FuturesUnordered::<Race<'_>>::default();
+        racing.push(Box::pin(async { (Answer::Stream, self.fetch_stream(q).await) }));
+        racing.push(Box::pin(async { (Answer::Unison, self.fetch_unison(q).await) }));
+        racing.push(Box::pin(async { (Answer::Lrcred, self.fetch_lrcred(q).await) }));
+        // These three log their own failures and answer `Ok` with what they got.
+        racing.push(Box::pin(async { (Answer::Paxsenix, Ok(self.fetch_paxsenix(q).await)) }));
+        racing.push(Box::pin(async { (Answer::LyricsPlus, Ok(self.fetch_lyricsplus(q).await)) }));
+        racing.push(Box::pin(async { (Answer::Genius, Ok(self.fetch_genius(q).await)) }));
         let mut sources = Vec::new();
-        match stream {
-            Ok(s) => sources.extend(s),
-            Err(e) => log::warn!("better lyrics failed: {e:#}"),
-        }
-        match unison {
-            Ok(s) => sources.extend(s),
-            Err(e) => log::info!("unison: {e:#}"),
-        }
-        match lrcred {
-            Ok(s) => sources.extend(s),
-            Err(e) => log::info!("lrc.red: {e:#}"),
-        }
-        sources.extend(paxsenix);
-        sources.extend(lyricsplus);
-        sources.extend(genius);
-        // The stream asks LRCLib by YouTube's own title, which misses "Song (Official
-        // Video)" and "Artist - Song"; and when the stream fails, LRCLib still answers.
-        if !sources.iter().any(|l| matches!(l.provider, Provider::LrclibSynced | Provider::LrclibPlain)) {
-            match self.fetch_lrclib(q).await {
-                Ok(s) => sources.extend(s),
-                Err(e) => log::info!("lrclib: {e:#}"),
+        loop {
+            let Some((which, landed)) = racing.next().await else { break };
+            let before = sources.len();
+            match which {
+                Answer::Stream => {
+                    match landed {
+                        Ok(s) => sources.extend(s),
+                        Err(e) => log::warn!("better lyrics failed: {e:#}"),
+                    }
+                    // The stream asks LRCLib by YouTube's own title, which misses "Song
+                    // (Official Video)" and "Artist - Song"; and when the stream fails,
+                    // LRCLib still answers. Only the stream carries Lrclib sources, so
+                    // once it has landed it is known whether it did.
+                    if !sources.iter().any(|l| matches!(l.provider, Provider::LrclibSynced | Provider::LrclibPlain)) {
+                        racing.push(Box::pin(async { (Answer::Lrclib, self.fetch_lrclib(q).await) }));
+                    }
+                }
+                Answer::Unison => match landed {
+                    Ok(s) => sources.extend(s),
+                    Err(e) => log::info!("unison: {e:#}"),
+                },
+                Answer::Lrcred => match landed {
+                    Ok(s) => sources.extend(s),
+                    Err(e) => log::info!("lrc.red: {e:#}"),
+                },
+                Answer::Lrclib => match landed {
+                    Ok(s) => sources.extend(s),
+                    Err(e) => log::info!("lrclib: {e:#}"),
+                },
+                Answer::Paxsenix | Answer::LyricsPlus | Answer::Genius => sources.extend(landed.unwrap_or_default()),
+            }
+            if sources.len() > before {
+                on_land(std::sync::Arc::new(LyricsSet { sources: ranked(sources.clone()) }));
             }
         }
         if sources.is_empty() {
             return Ok(std::sync::Arc::new(LyricsSet::default()));
         }
-        sources.sort_by_key(|l| Provider::ALL.iter().position(|p| *p == l.provider));
-        let set = std::sync::Arc::new(LyricsSet { sources });
+        let set = std::sync::Arc::new(LyricsSet { sources: ranked(sources) });
         let mut recent = self.recent.lock().unwrap();
         if recent.len() == RECENT {
             recent.pop_front();
@@ -2377,6 +2468,55 @@ pub fn parse_ttml(text: &str, song_ms: i32) -> Ttml {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn shared_round_delivers_each_snapshot_before_returning_final_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::new(reqwest::Client::new(), dir.path());
+        let query = Query {
+            video_id: "shared-song",
+            song: "Song",
+            artist: "Artist",
+            album: None,
+            duration: Some(60),
+            bare_song: "Song",
+            main_artist: "Artist",
+        };
+        let (tx, rx) = tokio::sync::watch::channel(FetchRound::default());
+        let round = std::sync::Arc::new(rx);
+        client.in_flight.lock().await.insert(query.video_id.to_owned(), std::sync::Arc::downgrade(&round));
+
+        let (first_tx, mut first_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (second_tx, mut second_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut first = std::pin::pin!(client.fetch_with(&query, |set| first_tx.send(set).unwrap()));
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+
+        let snapshot = |providers: &[Provider]| std::sync::Arc::new(LyricsSet {
+            sources: providers.iter().map(|&provider| {
+                Lyrics::new(provider, parse_lrc("[00:01.00]Words", 60_000), None, Vec::new()).unwrap()
+            }).collect(),
+        });
+        let early = snapshot(&[Provider::LrclibSynced]);
+        tx.send_modify(|round| round.snapshots.push(early.clone()));
+        let mut second = std::pin::pin!(client.fetch_with(&query, |set| second_tx.send(set).unwrap()));
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
+        assert_eq!(second_rx.try_recv().unwrap(), early);
+
+        let next = snapshot(&[Provider::LrclibSynced, Provider::YoutubePlain]);
+        tx.send_modify(|round| round.snapshots.push(next.clone()));
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
+        assert_eq!(first_rx.try_recv().unwrap(), early);
+        assert_eq!(first_rx.try_recv().unwrap(), next);
+        assert_eq!(second_rx.try_recv().unwrap(), next);
+
+        let final_set = std::sync::Arc::new((*next).clone());
+        tx.send_modify(|round| round.result = Some(Ok(final_set.clone())));
+        assert!(std::sync::Arc::ptr_eq(&first.await.unwrap(), &final_set));
+        assert!(std::sync::Arc::ptr_eq(&second.await.unwrap(), &final_set));
+        assert!(first_rx.try_recv().is_err());
+        assert!(second_rx.try_recv().is_err());
+    }
+
     #[test]
     fn enhanced_lrc_parts() {
         let l = parse_lrc("[00:31.69] <00:31.69> Like <00:35.63>   <00:35.64> the <00:35.69>\n[00:40.00] Next", 60_000);
@@ -2492,6 +2632,50 @@ mod tests {
     }
 
     #[test]
+    fn the_set_sorts_finest_timing_first() {
+        let one = |p: Provider, sync: Sync| Lyrics { lines: vec![Line { start: 1000, dur: 1000, text: "la".into(), ..Default::default() }], sync, provider: p, language: None, songwriters: vec![], unison: None };
+        // Word over line over plain, whatever order they arrive in; the provider
+        // order between equals.
+        let got = ranked(vec![one(Provider::GeniusPlain, Sync::None), one(Provider::MusixmatchSynced, Sync::Line), one(Provider::MusixmatchRich, Sync::Word), one(Provider::BLyricsSynced, Sync::Line)]);
+        let providers: Vec<Provider> = got.iter().map(|l| l.provider).collect();
+        assert_eq!(providers, [Provider::MusixmatchRich, Provider::BLyricsSynced, Provider::MusixmatchSynced, Provider::GeniusPlain]);
+    }
+
+    #[test]
+    fn syllable_timing_is_read_off_the_lines() {
+        // One span a syllable: the timed boundaries split the written word.
+        let t = parse_ttml(
+            r#"<tt xmlns="http://www.w3.org/ns/ttml"><body dur="10.0"><div><p begin="1.0" end="3.0"><span begin="1.0" end="1.5">な</span><span begin="1.5" end="2.0">ん</span><span begin="2.0" end="3.0">で</span></p></div></body></tt>"#,
+            0,
+        );
+        let l = Lyrics::new(Provider::BLyricsRich, t.lines, None, vec![]).unwrap();
+        assert_eq!(l.sync, Sync::Syllable);
+        assert_eq!(l.sync_kind(), SyncKind::Syllable);
+        // A word split across two parts is syllable timing too.
+        let q = parse_qrc("[1000,2000]Get(1000,500)Luc(1500,300)ky(1800,200)", 10_000, None);
+        assert_eq!(Lyrics::new(Provider::PortatoRich, q, None, vec![]).unwrap().sync, Sync::Syllable);
+        // A part a word, however many it holds: word timing.
+        let l = parse_lrc("[00:01.00]<00:01.00>Get <00:02.00>Lucky\n[00:04.00]x", 10_000);
+        assert_eq!(Lyrics::new(Provider::MusixmatchRich, l, None, vec![]).unwrap().sync, Sync::Word);
+        // A line a part: line timing.
+        let l = parse_lrc("[00:01.00]Get Lucky\n[00:04.00]x", 10_000);
+        assert_eq!(Lyrics::new(Provider::MusixmatchSynced, l, None, vec![]).unwrap().sync, Sync::Line);
+    }
+
+    #[test]
+    fn ttml_sync_depends_on_where_timed_parts_meet() {
+        let classify = |spans| {
+            let xml = format!(r#"<tt><body><div><p begin="1.0" end="4.0">{spans}</p></div></body></tt>"#);
+            derive_sync(&parse_ttml(&xml, 4_000).lines)
+        };
+        // The comma remains a part, but has no time of its own.
+        assert_eq!(classify(r#"<span begin="1.0" end="2.0">Hello</span>, <span begin="2.0" end="4.0">world</span>!"#), Sync::Word);
+        // A multiword span can hide a split when only the totals are compared.
+        assert_eq!(classify(r#"<span begin="1.0" end="2.0">Hel</span><span begin="2.0" end="4.0">lo to the world</span>"#), Sync::Syllable);
+        assert_eq!(classify(r#"<span begin="1.0" end="2.0">Hello to </span><span begin="2.0" end="4.0">the world</span>"#), Sync::Word);
+    }
+
+    #[test]
     fn ttml_times() {
         assert_eq!(ttml_time("1:02.345"), 62345);
         assert_eq!(ttml_time("12.5s"), 12500);
@@ -2523,7 +2707,8 @@ mod tests {
         let keys: Vec<&str> = got.iter().map(|l| l.provider.key()).collect();
         assert!(keys.contains(&"bLyrics-richsynced"), "{keys:?}");
         let bl = got.iter().find(|l| l.provider == Provider::BLyricsRich).unwrap();
-        assert_eq!(bl.sync, Sync::Word);
+        // Apple's spans are one syllable each; the lines say so themselves.
+        assert_eq!(bl.sync, Sync::Syllable);
         assert!(bl.lines.iter().any(|l| l.timed_roman.len() > 3));
         assert_eq!(bl.songwriters, vec!["野田洋次郎"]);
     }
