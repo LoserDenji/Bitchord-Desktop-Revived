@@ -1455,46 +1455,86 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         // the music goes (or is on its way) to them. Not found yet, or let go of while nothing
         // plays, they're only what's picked.
         use crate::audio::RemoteState;
+        let live_out = app.audio.active_output();
         let mut lit = false;
+        let mut fallback = false;
         let name = match app.destination.kind() {
-            None => "Output device".to_owned(),
+            None => {
+                if cfg!(windows) && app.output_mode.is_exclusive() {
+                    if let Some(reason) = &live_out.fallback_reason {
+                        fallback = true;
+                        format!("{} unavailable ({reason}); Shared", app.output_mode.label())
+                    } else {
+                        lit = true;
+                        let dev = if live_out.device_name.is_empty() {
+                            super::pages::destination_label(app)
+                        } else {
+                            live_out.device_name.clone()
+                        };
+                        if live_out.sample_rate > 0 {
+                            format!("{}: {} · {}", app.output_mode.label(), dev, super::pages::format_rate_khz(live_out.sample_rate))
+                        } else {
+                            format!("{}: {dev}", app.output_mode.label())
+                        }
+                    }
+                } else {
+                    "Output device".to_owned()
+                }
+            }
             Some(_) => {
                 let to = super::pages::destination_label(app);
-                match app.audio.remote_state() {
-                    RemoteState::Connecting => {
-                        lit = true;
-                        format!("Connecting to {to}…")
+                if app.destination.is_remote() {
+                    match app.audio.remote_state() {
+                        RemoteState::Connecting => {
+                            lit = true;
+                            format!("Connecting to {to}…")
+                        }
+                        RemoteState::Playing => {
+                            lit = true;
+                            format!("Playing on {to}")
+                        }
+                        RemoteState::Failed(_) => format!("Couldn't play on {to}: playing on this computer"),
+                        RemoteState::Idle => format!("Output device: {to}"),
                     }
-                    RemoteState::Playing => {
+                } else if cfg!(windows) && app.output_mode.is_exclusive() {
+                    if let Some(reason) = &live_out.fallback_reason {
+                        fallback = true;
+                        format!("{} unavailable ({reason}); {to} (Shared)", app.output_mode.label())
+                    } else {
                         lit = true;
-                        format!("Playing on {to}")
+                        format!("{}: {to}", app.output_mode.label())
                     }
-                    RemoteState::Failed(_) => format!("Couldn't play on {to}: playing on this computer"),
-                    RemoteState::Idle => format!("Output device: {to}"),
+                } else {
+                    format!("Output device: {to}")
                 }
             }
         };
         let r = rbtn(ui, 3, "output", &name);
         let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.15);
         let glyph = if app.destination.is_remote() { glyphs::AIRPLAY } else { glyphs::MONITOR_SPEAKER };
-        glyphs::draw(ui, r.rect.center(), 18.0, glyph, if lit { accent } else { ink(h) });
+        let tint = if fallback { theme::RED } else if lit { accent } else { ink(h) };
+        glyphs::draw(ui, r.rect.center(), 18.0, glyph, tint);
         super::pages::play_on_menu(app, &r, 320.0);
     } else {
         volume_slider(app, ui, slider, "bar");
     }
-    let r = rbtn(ui, vol_at, "vol", "Mute");
+    let vol_locked = app.volume_locked();
+    let r = rbtn(ui, vol_at, "vol", if vol_locked { "Volume locked at 100%" } else { "Mute" });
     let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.15);
     // Three arcs, not two: the desktop app lights them a third at a time.
     let step = glyphs::volume_step(vol);
-    glyphs::draw(ui, r.rect.center(), 18.0, glyphs::VOLUME[step], theme::lerp_color(theme::text_dim(), theme::text(), h));
-    if r.hovered() {
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll != 0.0 {
-            app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
+    let icon_color = if vol_locked { theme::text_faint() } else { theme::lerp_color(theme::text_dim(), theme::text(), h) };
+    glyphs::draw(ui, r.rect.center(), 18.0, glyphs::VOLUME[step], icon_color);
+    if !vol_locked {
+        if r.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
+            }
         }
-    }
-    if r.clicked() {
-        toggle_mute(app, ui.ctx());
+        if r.clicked() {
+            toggle_mute(app, ui.ctx());
+        }
     }
     // The speed button, when the setting is on: the speed it's at, lit (with the dot
     // under it) when it isn't 1×. Clicking opens a small card with its slider.
@@ -1521,14 +1561,16 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
 fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color32, dot_floor: f32) {
     let ctx = ui.ctx().clone();
     let jam = app.jam.active();
-    let changed = !jam && (app.speed - 1.0).abs() > 0.001;
+    let bp = app.bit_perfect_active();
+    let bypassed = jam || bp;
+    let changed = !bypassed && (app.speed - 1.0).abs() > 0.001;
     let r = resp.rect;
     let h = theme::anim_bool(&ctx, resp.id.with("h"), resp.hovered(), 0.15);
     if h > 0.0 {
         ui.painter().rect_filled(r, r.height() / 2.0, theme::glass(0.10 * h));
     }
     let color = if changed { theme::text() } else { theme::lerp_color(theme::text_dim(), theme::text(), h) };
-    let speed = if jam { 1.0 } else { app.speed };
+    let speed = if bypassed { 1.0 } else { app.speed };
     let g = widgets::galley(ui, &super::pages::times(speed), theme::semibold(12.5), color, 60.0);
     ui.painter().galley(r.center() - g.size() / 2.0, g, color);
     if changed {
@@ -1541,14 +1583,15 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         ui.add_space(6.0);
         let pad = 10.0;
-        if jam {
+        if bypassed {
+            let note = if jam { super::pages::TEMPO_IN_JAM } else { super::pages::BIT_PERFECT_BYPASS };
             ui.horizontal(|ui| {
                 ui.add_space(pad);
-                ui.add(egui::Label::new(egui::RichText::new(super::pages::TEMPO_IN_JAM).font(theme::regular(12.5)).color(theme::text_dim())).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(note).font(theme::regular(12.5)).color(theme::text_dim())).wrap());
             });
             ui.add_space(6.0);
         }
-        ui.add_enabled_ui(!jam, |ui| {
+        ui.add_enabled_ui(!bypassed, |ui| {
             ui.horizontal(|ui| {
                 ui.add_space(pad);
                 ui.label(egui::RichText::new("Speed").font(theme::semibold(13.5)).color(theme::text()));
@@ -1609,6 +1652,9 @@ pub fn unmute_id() -> egui::Id {
 /// Mute and back, from the player bar, the mini strip or the keyboard. What the volume
 /// was before the mute is remembered, so unmuting returns to it rather than to a guess.
 pub fn toggle_mute(app: &mut App, ctx: &egui::Context) {
+    if app.volume_locked() {
+        return;
+    }
     let vol = app.audio.volume();
     if vol > 0.0 {
         ctx.data_mut(|d| d.insert_temp(unmute_id(), vol));
@@ -1634,39 +1680,48 @@ pub(super) fn normalization_note(app: &App) -> Option<String> {
 /// The volume track: click or drag to set, scroll over it to nudge. Pointed at, the
 /// volume shows above the knob.
 pub(super) fn volume_slider(app: &mut App, ui: &mut Ui, slider: Rect, salt: &str) {
+    let locked = app.volume_locked();
     let vol = app.audio.volume();
-    let vresp = ui.interact(slider, ui.scope_id().with(salt), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    vresp.widget_info(|| egui::WidgetInfo::slider(true, vol as f64, "Volume"));
-    let vh = theme::anim_bool(ui.ctx(), ui.scope_id().with((salt, "h")), vresp.hovered() || vresp.dragged(), 0.15);
+    let mut vresp = ui.interact(slider, ui.scope_id().with(salt), if locked { Sense::hover() } else { Sense::click_and_drag() });
+    if !locked {
+        vresp = vresp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    vresp.widget_info(|| egui::WidgetInfo::slider(!locked, vol as f64, "Volume"));
+    let vh = theme::anim_bool(ui.ctx(), ui.scope_id().with((salt, "h")), vresp.hovered() || (!locked && vresp.dragged()), 0.15);
     let track_r = Rect::from_center_size(slider.center(), vec2(slider.width(), 4.0));
     ui.painter().rect_filled(track_r, 2.0, theme::glass(0.15));
     let fill = Rect::from_min_size(track_r.min, vec2(track_r.width() * vol, 4.0));
-    let (bar, knob) = if app.accent_controls {
+    let (bar, knob) = if locked {
+        (theme::text_faint(), theme::text_dim())
+    } else if app.accent_controls {
         let a = app.accent_color();
         (a, a)
     } else {
         (theme::lerp_color(theme::text_dim(), theme::text(), vh), theme::text())
     };
     ui.painter().rect_filled(fill, 2.0, bar);
-    ui.painter().circle_filled(pos2(fill.right(), track_r.center().y), 2.0 + 4.5 * vh, knob);
-    if let Some(p) = vresp.interact_pointer_pos()
-        && (vresp.dragged() || vresp.clicked())
-    {
-        app.audio.set_volume(((p.x - track_r.left()) / track_r.width()).clamp(0.0, 1.0));
-    }
-    if vresp.hovered() {
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll != 0.0 {
-            app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
+    ui.painter().circle_filled(pos2(fill.right(), track_r.center().y), 2.0 + if locked { 2.0 } else { 4.5 } * vh, knob);
+    if !locked {
+        if let Some(p) = vresp.interact_pointer_pos()
+            && (vresp.dragged() || vresp.clicked())
+        {
+            app.audio.set_volume(((p.x - track_r.left()) / track_r.width()).clamp(0.0, 1.0));
+        }
+        if vresp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
+            }
         }
     }
     if vh > 0.0 {
         // Where the volume is now, after this frame's drag or scroll. Above everything,
         // so the player bar's popup slider doesn't cut it off.
         let now = app.audio.volume();
+        let label = if locked { "100% (Locked)".to_owned() } else { format!("{}%", (now * 100.0).round()) };
         let at = pos2(track_r.left() + track_r.width() * now, track_r.top() - 12.0);
         let layer = egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with((salt, "pct")));
-        ui.ctx().layer_painter(layer).text(at, Align2::CENTER_BOTTOM, format!("{}%", (now * 100.0).round()), theme::semibold(12.0), theme::with_alpha(theme::text(), vh));
+        ui.ctx().layer_painter(layer).text(at, Align2::CENTER_BOTTOM, label, theme::semibold(12.0), theme::with_alpha(theme::text(), vh));
     }
 }
 

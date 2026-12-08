@@ -92,7 +92,7 @@ struct Entry {
 
 /// Settings' categories and sections, by their titles. One named as its category opens
 /// that; any other is looked for with Settings' own search.
-const SECTIONS: [(&str, SettingsTab); 35] = {
+const SECTIONS: [(&str, SettingsTab); 36] = {
     use SettingsTab::*;
     [
         ("Account", Account),
@@ -108,6 +108,7 @@ const SECTIONS: [(&str, SettingsTab); 35] = {
         ("Discord buttons", Discord),
         ("Discord advanced", Discord),
         ("Playback", Playback),
+        ("Audio output", Playback),
         ("Playback speed", Playback),
         ("Equalizer", Playback),
         ("Song ratings", Playback),
@@ -193,6 +194,9 @@ fn entries(app: &App) -> Vec<Entry> {
         add(Group::Pages, Command::NowPlaying, "Now playing", "", icon::MUSIC);
     }
     for (name, tab) in SECTIONS {
+        if name == "Audio output" && !cfg!(windows) {
+            continue;
+        }
         add(Group::Settings, Command::Setting(tab, name), name, if name == tab.label() { "" } else { tab.label() }, icon::SETTINGS);
     }
     let cards = app.library.as_ref().map(|l| l.playlists.as_slice()).or(app.sidebar_cache.as_deref()).unwrap_or_default();

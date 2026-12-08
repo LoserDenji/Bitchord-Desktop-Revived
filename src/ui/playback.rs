@@ -731,7 +731,8 @@ impl App {
 
     pub(crate) fn set_crossfade(&mut self) {
         // Automix is a crossfade with its own shape, so it needs the length too.
-        if self.crossfade || self.automix {
+        let mixing_on = (self.crossfade || self.automix) && !self.bit_perfect_active();
+        if mixing_on {
             self.clear_staged();
         }
         self.audio.set_automix(self.automix);
@@ -805,7 +806,8 @@ impl App {
     /// Stage the next track's decoder ahead of the current song's end for gapless handoff.
     pub(super) fn stage_next(&mut self, after: u64) {
         // Not while Automix runs: it hands the player over its own way, overlapping songs.
-        if after != self.generation || !self.gapless || self.crossfade || self.automix || self.jam.active() || !self.audio.status.started(after) {
+        let mixing_on = (self.crossfade || self.automix) && !self.bit_perfect_active();
+        if after != self.generation || !self.gapless || mixing_on || self.jam.active() || !self.audio.status.started(after) {
             return;
         }
         let repeat_one = self.repeats_one();
@@ -834,8 +836,8 @@ impl App {
         let repeat_one = self.repeats_one();
         let expected = self.gapless_next(repeat_one);
         let matches = self.gapless
-            && !self.crossfade
-            && !self.automix
+            && (!((self.crossfade || self.automix) && !self.bit_perfect_active())
+                || self.audio.status.started(staged.generation))
             && !self.jam.active()
             && staged.after == self.generation
             && staged.repeat_one == repeat_one
@@ -922,6 +924,30 @@ impl App {
 
     pub(crate) fn set_eq(&self) {
         self.audio.set_eq(self.eq_on, &self.eq_gains, self.eq_no_clip);
+    }
+
+    pub(super) fn bit_perfect_active(&self) -> bool {
+        self.audio.status.bit_perfect()
+    }
+
+    pub(super) fn volume_locked(&self) -> bool {
+        self.audio.status.volume_locked()
+    }
+
+    pub(super) fn apply_output_mode(&mut self) {
+        self.audio.set_output_mode(self.output_mode, self.asio_device.clone());
+    }
+
+    pub(super) fn apply_output(&mut self) {
+        self.audio.set_output(self.destination.clone(), self.output_mode, self.asio_device.clone());
+    }
+
+    pub(super) fn set_bit_perfect(&mut self) {
+        self.audio.set_bit_perfect(self.bit_perfect);
+    }
+
+    pub(super) fn set_lock_volume(&mut self) {
+        self.audio.set_lock_volume(self.lock_volume);
     }
 
     /// `t` is explicit while those are hidden: it won't play, and the toast says why.
