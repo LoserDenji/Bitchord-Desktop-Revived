@@ -1300,6 +1300,9 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         ui.painter().rect_filled(Rect::from_min_size(line_r.min, vec2(line_r.width() * frac, thick)), thick / 2.0, accent);
     }
     let at = |p: Pos2| (((p.x - sx0) / (sx1 - sx0)).clamp(0.0, 1.0) * total).max(0.0);
+    // The loop's stretch, and its right-click menu, on the line.
+    super::ab_loop::paint_loop(app, ui, line_r, total, pos, thick / 2.0, theme::text());
+    super::ab_loop::loop_menu(app, ui, &sresp, line_r, total, pos);
 
     // Sleeve: the mark when nothing is playing; a click goes up into the player.
     match &track {
@@ -1506,10 +1509,11 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     if total > 0.0
         && let Some(p) = sresp.interact_pointer_pos()
     {
-        if sresp.dragged() {
+        // Dragged with the left button: a right-click held or moved a little is the menu's.
+        if sresp.dragged_by(egui::PointerButton::Primary) {
             app.seek_drag = Some(at(p));
         }
-        if sresp.drag_stopped() || sresp.clicked() {
+        if sresp.drag_stopped_by(egui::PointerButton::Primary) || sresp.clicked() {
             app.seek_drag = None;
             app.actions.push(Action::Seek(at(p)));
         }
