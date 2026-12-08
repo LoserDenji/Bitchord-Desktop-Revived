@@ -845,7 +845,11 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     });
     if q.trim().is_empty() {
         ui.add_space(26.0);
-        recent_searches(ui, app);
+        // The suggestions dropdown shows the same searches; both at once read as stray
+        // rows hanging out of the panel, so the list stands down while it's open.
+        if !super::shell::suggestions_showing(app) {
+            recent_searches(ui, app);
+        }
         return;
     }
     if app.search.as_ref().is_none_or(|r| r.query != q) {

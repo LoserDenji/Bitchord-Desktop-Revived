@@ -839,11 +839,19 @@ pub fn search_field(app: &mut App, ui: &mut Ui, width: f32) {
     }
 }
 
+/// Whether the suggestions dropdown is on: the field has it (or a remove press holds it
+/// open — its release briefly takes the box's focus), there's something to show, and now
+/// playing isn't over it. The search page stands its "Recently Searched" list down while
+/// it is — the dropdown shows the same searches, and both at once read as stray rows
+/// hanging out of the panel.
+pub fn suggestions_showing(app: &App) -> bool {
+    (app.search_focused || app.forget_held) && suggesting_any(app) && !app.np_open
+}
+
 /// Search suggestions dropdown under the search box.
 pub fn suggestions(app: &mut App, ctx: &egui::Context) {
     let Some(rect) = app.search_rect else { return };
-    // Through a press on a remove button too: its release briefly takes the box's focus.
-    let show = (app.search_focused || app.forget_held) && suggesting_any(app) && !app.np_open;
+    let show = suggestions_showing(app);
     let t = theme::anim_bool(ctx, "suggest-open", show, 0.15);
     if t <= 0.0 {
         return;
