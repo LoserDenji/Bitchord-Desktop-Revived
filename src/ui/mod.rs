@@ -2521,7 +2521,10 @@ impl eframe::App for App {
         dev::dev_probe(&ctx);
         let layout = self.mini.layout(&ctx);
         // The settings sheet needs the full window; the mini player taking it closes it.
-        if layout != mini::Layout::Full {
+        // On the way back from the strip a request made mid-switch waits for the full
+        // window instead: the layout still reads Mini until the window starts to move,
+        // and closing there would drop it before the sheet could show.
+        if layout != mini::Layout::Full && self.mini.active() {
             self.settings_open = false;
         }
         if layout != mini::Layout::Full || np <= 0.001 {
