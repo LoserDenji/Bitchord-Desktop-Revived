@@ -442,7 +442,10 @@ fn selectable<'a>(app: &'a App, page: &Page) -> Option<(&'a [Track], bool)> {
 
 /// While selecting: a bar floating over the bottom of the page with what to do with the picks.
 fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
-    if !app.selection.on(page) {
+    // This bar sits in Foreground, above the settings sheet's Middle, so no layer of the
+    // sheet covers it: while the sheet is up the bar steps aside instead, selection kept
+    // for when the sheet is gone.
+    if theme::anim_bool_linear(ctx, "settings-sheet", app.settings_open, 0.16) <= 0.001 || !app.selection.on(page) {
         return;
     }
     let Some((tracks, own)) = selectable(app, page) else { return };
