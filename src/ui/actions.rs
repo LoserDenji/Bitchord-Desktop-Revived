@@ -505,19 +505,30 @@ impl App {
             self.toggle_fullscreen(ctx);
         }
         if search {
-            // From any page: the Search page opens, and its box takes the typing. (On
-            // the search page itself this just refocuses the box.)
-            if !matches!(self.page, Page::Search(_)) {
-                let q = self.search_text.trim().to_owned();
-                self.go(Page::Search(q));
+            if self.settings_open {
+                // The settings sheet's own box takes "/" while it's open, as its hint says.
+                ctx.memory_mut(|m| m.request_focus(egui::Id::unique("settings-search")));
+            } else {
+                // From any page: the Search page opens, and its box takes the typing. (On
+                // the search page itself this just refocuses the box.)
+                if !matches!(self.page, Page::Search(_)) {
+                    let q = self.search_text.trim().to_owned();
+                    self.go(Page::Search(q));
+                }
+                self.search_refocus = true;
             }
-            self.search_refocus = true;
         }
         if esc {
             // A drag being let go with Esc is just that: the drag ends, nothing closes.
             if self.row_drag.take().is_some() {
             } else if self.fullscreen {
                 self.set_fullscreen(ctx, false);
+            } else if self.settings_open {
+                // A search's text goes first: Esc with the box held clears it there, and
+                // the sheet closes once nothing is being typed into.
+                if self.settings_search.is_empty() && !ctx.text_edit_focused() {
+                    self.settings_open = false;
+                }
             } else {
                 self.np_open = false;
             }
