@@ -530,9 +530,15 @@ impl App {
                 self.set_fullscreen(ctx, false);
             } else if self.settings_open {
                 // A search's text goes first: Esc with the box held clears it there, and
-                // the sheet closes once nothing is being typed into.
-                if self.settings_search.is_empty() && !ctx.text_edit_focused() {
-                    self.settings_open = false;
+                // the sheet closes once nothing is being typed into. The box's own Esc
+                // clears it only while it holds the focus, so a search left standing —
+                // after a click somewhere else, say — clears before the sheet does.
+                if !ctx.text_edit_focused() {
+                    if self.settings_search.trim().is_empty() {
+                        self.settings_open = false;
+                    } else {
+                        self.settings_search.clear();
+                    }
                 }
             } else {
                 self.np_open = false;
