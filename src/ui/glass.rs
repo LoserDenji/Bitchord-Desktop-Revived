@@ -1,7 +1,7 @@
 //! The Liquid Glass material system: every floating surface — the player island, the
 //! sidebar, the queue drawer, dialogs, toasts — takes its material from here, so blur
-//! depth, tints, rims, bevels and shadows are tuned in one place instead of scattered
-//! across the files that draw them.
+//! depth, tints, rims and bevels are tuned in one place instead of scattered across the
+//! files that draw them.
 //!
 //! Rendering: egui paints flat shapes and cannot re-filter what it has already drawn, so
 //! a real backdrop blur needs a hook into the renderer's own pass. egui-prismglass
@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::{Color32, Rect, Shape, Ui, vec2};
 
-use egui_prismglass::blur::{BackdropRequest, BlurCapability};
+use egui_prismglass::blur::BackdropRequest;
 use egui_prismglass::tokens::GlassSurfaceTokens;
 use egui_prismglass::{ThemeMode, blur_provider, glass_surface_shapes_with_ctx};
 
@@ -125,13 +125,11 @@ pub struct Material {
     /// How much edge light the bevel carries, 0–1, scaled again by the preset's chrome
     /// glass multiplier.
     sheen: f32,
-    shadow: egui::epaint::Shadow,
-    contact: egui::epaint::Shadow,
 }
 
 impl Material {
-    /// The player island: the window's one deliberately loud surface — a deep frost, a
-    /// wide soft shadow and a bright rim, floating over the page's foot.
+    /// The player island: the window's one deliberately loud surface — a deep frost and
+    /// a bright rim, floating over the page's foot.
     pub fn island(ambient: Color32, radius: f32) -> Self {
         Self {
             blur: 30.0,
@@ -139,8 +137,6 @@ impl Material {
             radius,
             ambient,
             sheen: 1.0,
-            shadow: egui::epaint::Shadow { offset: [0, 16], blur: 44, spread: 0, color: crate::theme::shade(0.42) },
-            contact: egui::epaint::Shadow { offset: [0, 4], blur: 12, spread: 0, color: crate::theme::shade(0.30) },
         }
     }
 
@@ -154,8 +150,6 @@ impl Material {
             radius,
             ambient,
             sheen: 0.55,
-            shadow: egui::epaint::Shadow::NONE,
-            contact: egui::epaint::Shadow::NONE,
         }
     }
 
@@ -168,12 +162,10 @@ impl Material {
             radius: (crate::theme::panel_radius() as f32 + 2.0).min(20.0),
             ambient,
             sheen: 0.8,
-            shadow: egui::epaint::Shadow { offset: [0, 24], blur: 64, spread: 0, color: crate::theme::shade(0.5) },
-            contact: egui::epaint::Shadow { offset: [0, 6], blur: 16, spread: 0, color: crate::theme::shade(0.34) },
         }
     }
 
-    /// Small floating cards — toasts, hover cards. A quiet frost, a modest shadow.
+    /// Small floating cards — toasts, hover cards. A quiet frost.
     pub fn card(ambient: Color32) -> Self {
         Self {
             blur: 22.0,
@@ -181,8 +173,6 @@ impl Material {
             radius: 14.0,
             ambient,
             sheen: 0.5,
-            shadow: egui::epaint::Shadow { offset: [0, 10], blur: 28, spread: 0, color: crate::theme::shade(0.42) },
-            contact: egui::epaint::Shadow { offset: [0, 3], blur: 8, spread: 0, color: crate::theme::shade(0.26) },
         }
     }
 
@@ -308,13 +298,6 @@ fn shapes(ui: &Ui, rect: Rect, m: &Material) -> Vec<Shape> {
         // grab pass; the tokens' `blur_radius` is already the material's.
         let req = BackdropRequest::from_tokens_with_mode(rect, &tokens, mode()).with_presence(ui.opacity());
         if let Some(s) = p.render_glass_surface(ui, egui::Id::NULL, &req) {
-            // The grab pass composites its own frost and bevel, but its elevation shadow
-            // is two hairline strokes — a glass sheet needs a soft shade to sit in. One
-            // wide, quiet band outside the silhouette grounds it without touching it.
-            if matches!(p.capability(), BlurCapability::RealBackdrop { backend: "glow-grab-pass" }) {
-                let r = egui::CornerRadius::same(m.radius.round().clamp(0.0, 255.0) as u8);
-                return [vec![Shape::rect_stroke(rect, r, egui::Stroke::new(9.0, crate::theme::shade(0.10)), egui::StrokeKind::Outside)], s].concat();
-            }
             return s;
         }
     }
@@ -343,8 +326,10 @@ fn tokens(m: &Material) -> GlassSurfaceTokens {
         specular_top: Color32::from_white_alpha((sheen * 140.0).round().clamp(0.0, 120.0) as u8),
         specular_accent: crate::theme::with_alpha(m.ambient, (sheen * 110.0).round().clamp(0.0, 110.0) / 255.0),
         inner_glow: Color32::from_white_alpha((sheen * 50.0).round().clamp(0.0, 50.0) as u8),
-        shadow: m.shadow,
-        contact_shadow: m.contact,
+        // A dark halo behind the glass read as dirt, not depth — the surfaces sit on
+        // their frost alone, and prismglass paints no shadow while both stand at NONE.
+        shadow: egui::epaint::Shadow::NONE,
+        contact_shadow: egui::epaint::Shadow::NONE,
         corner_radius: m.radius,
         blur_radius: m.blur,
         border_width: 1.0,
