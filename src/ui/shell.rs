@@ -861,7 +861,13 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
         .fixed_pos(rect.left_bottom() + vec2(0.0, 6.0 - 6.0 * (1.0 - t)))
         .show(ctx, |ui| {
             ui.set_opacity(t);
-            glass::framed(ui, egui::Margin::same(6), &glass::Material::card(glass::ambient(ctx)), |ui| {
+            // Plain menu fill, not the glass: a frosted card here read as one more
+            // floating box stacked over the field.
+            egui::Frame::new()
+                .fill(theme::menu_fill())
+                .corner_radius(14)
+                .inner_margin(6)
+                .show(ui, |ui| {
                     ui.set_width(rect.width() - 12.0);
                     if !ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
                         app.forget_held = false;
