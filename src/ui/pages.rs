@@ -2401,6 +2401,11 @@ fn settle_room(ctx: &egui::Context, needed: f32, fill: f32, h: f32) -> f32 {
     }
     s.h = h;
     ctx.data_mut(|d| d.insert_temp(id, s));
+    // Reduce motion lands every transition at once (theme's `speed` runs to zero), and
+    // this glide runs on its own clock, so it does the same by hand: the settled padding.
+    if theme::motion() <= 0.0 {
+        return fill.min(needed);
+    }
     let t = ((now - s.since) / SECS) as f32;
     // Scrolling back up meanwhile gives it back sooner.
     let room = (fill + s.scroll * (1.0 - theme::ease_in_out(t.clamp(0.0, 1.0)))).min(needed);
