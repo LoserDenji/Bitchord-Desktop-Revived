@@ -2183,7 +2183,7 @@ pub(super) fn filter_show(ui: &mut Ui, text: &str) -> bool {
 }
 
 /// A window narrower than this has Settings fill it, its categories a page of their own.
-const SETTINGS_NARROW: f32 = 860.0;
+pub(super) const SETTINGS_NARROW: f32 = 860.0;
 /// The sheet's largest size, for a big monitor.
 const SETTINGS_MAX: Vec2 = vec2(1180.0, 860.0);
 const SETTINGS_NAV: f32 = 236.0;

@@ -10,7 +10,7 @@ use crate::model::{Target, Track};
 use super::lists::{self, LIBRARY_SONGS, LIKED_MUSIC};
 use super::queue::QueueFill;
 use super::undo::Undo;
-use super::{Action, App, Dialog, LibTab, NpTab, Page, jam, keybinds, palette, transfer};
+use super::{Action, App, Dialog, LibTab, NpTab, Page, jam, keybinds, pages, palette, transfer};
 
 /// Whether playback is the whole loaded part of a playlist, and if it was reordered.
 fn playlist_fill_order(opened: &[Track], played: &[Track]) -> Option<bool> {
@@ -507,6 +507,11 @@ impl App {
         if search {
             if self.settings_open {
                 // The settings sheet's own box takes "/" while it's open, as its hint says.
+                // A narrow window's category page has no box on it: its search view has
+                // one, so that comes up before the focus goes looking for the box.
+                if ctx.content_rect().width() < pages::SETTINGS_NARROW && self.settings_page && self.settings_search.trim().is_empty() {
+                    self.settings_page = false;
+                }
                 ctx.memory_mut(|m| m.request_focus(egui::Id::unique("settings-search")));
             } else {
                 // From any page: the Search page opens, and its box takes the typing. (On
