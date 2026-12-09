@@ -2200,8 +2200,12 @@ pub(super) fn settings_sheet(app: &mut App, ctx: &egui::Context, region: Rect) {
     // Faded linearly: eased, it would hang on screen most of the way out.
     let e = theme::anim_bool_linear(ctx, "settings-sheet", app.settings_open, 0.16);
     if e <= 0.001 {
-        // Opened again, a narrow window starts at the list of categories.
-        app.settings_page = false;
+        // Shut, a narrow window starts at the list of categories again — but a request
+        // still pending keeps the category it came with: clearing here would take it
+        // before the sheet ever showed it.
+        if !app.settings_open {
+            app.settings_page = false;
+        }
         return;
     }
     let words: Vec<String> = app.settings_search.to_lowercase().split_whitespace().map(str::to_owned).collect();
