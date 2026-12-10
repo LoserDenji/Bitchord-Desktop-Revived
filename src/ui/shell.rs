@@ -121,11 +121,11 @@ pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Opti
 }
 
 /// The page background's colour at one screen line (`fy`, 0–1 down the screen): the
-/// playing cover's art sampled where the shader paints it, under the page's own
-/// darkening wash — the colour a full-bleed header ends on when it melts into the
-/// page, so the blend follows the cover instead of sitting as a black band over it.
-/// Where no art is up (nothing playing, blur off, a Solid theme), what the fallback
-/// paints instead.
+/// art the background wears ([`App::worn_art`]) sampled where the shader paints it,
+/// under the page's own darkening wash — the colour a full-bleed header ends on when
+/// it melts into the page, so the blend follows the background's colours instead of
+/// sitting as a black band over it. Where no art is up (nothing wearing art, blur
+/// off, a Solid theme), what the fallback paints instead.
 pub fn page_line_color(app: &App, fy: f32) -> Color32 {
     use crate::preset::BgMode;
     let look = app.look();
@@ -147,7 +147,7 @@ pub fn page_line_color(app: &App, fy: f32) -> Color32 {
     let mut c = if art
         && !app.disable_blur
         && app.bg.is_some()
-        && let Some(a) = app.cover_colours()
+        && let Some(a) = app.worn_art()
     {
         // The shader stretches the 64×64 art over the screen, zoomed by `scale` about
         // the centre, so one screen line lands on one band of it. Its warp moves a

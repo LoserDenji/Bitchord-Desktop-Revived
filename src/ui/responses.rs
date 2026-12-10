@@ -570,6 +570,15 @@ impl App {
                     self.lyrics_extras = Some(std::sync::Arc::new((video_id, source, target, extras)));
                 }
             }
+            // A page's artwork colours, for Settings › Appearance's dynamic background:
+            // kept by the page's id (the `page:` key [`App::page_art_request`] asked
+            // under), and a miss isn't asked again this visit. The background re-syncs
+            // the frame after, like every other colour change.
+            Resp::Art { key, art } if key.starts_with("page:") => {
+                if let Some(art) = art {
+                    self.page_arts.insert(key["page:".len()..].to_owned(), art);
+                }
+            }
             Resp::Art { key, art } => {
                 // An older request's failure doesn't take away a cover already showing.
                 let covered = self.art_key.as_deref() == Some(key.as_str()) && !self.art_uncovered;

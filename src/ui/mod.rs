@@ -864,6 +864,23 @@ pub struct App {
     /// The still cover of the song playing, as the accent and background were last set
     /// from it (`art_key` says whose it is).
     track_art: Option<crate::art::Art>,
+    /// Settings › Appearance: pages take their background and accent colours from
+    /// artwork. Off (the default) nothing adapts; on, an artist, album or playlist
+    /// page wears its own artwork's colours, and every other page stays as it stands.
+    dynamic_colours: bool,
+    /// With `dynamic_colours` on, the playing song's artwork colours stand in for the
+    /// page's own, so an artist page wears them even while another artist's plays.
+    dynamic_playing: bool,
+    /// The pages' artwork colours (the palette pass's `Art`), by the page's id, asked
+    /// for once per visit while `dynamic_colours` shows them.
+    page_arts: HashMap<String, crate::art::Art>,
+    /// The pages whose artwork colours were asked for already, so a miss isn't asked
+    /// again every frame.
+    page_art_asked: HashSet<String>,
+    /// What the background's colours wear: the source's key and its art, so the shader
+    /// is fed once per change (`set_art` starts a crossfade) and the pages' full-bleed
+    /// headers melt into the same colours.
+    worn: Option<(String, crate::art::Art)>,
     /// First-frame colours by song, kept when a decoder goes away.
     clip_art: std::collections::HashMap<String, crate::art::Art>,
     /// The frame just drawn had the playing song's animated cover up.
@@ -1475,6 +1492,11 @@ impl App {
             art_key: None,
             art_uncovered: false,
             track_art: None,
+            dynamic_colours: get("dynamic_colours").is_some_and(|v| v == "1"),
+            dynamic_playing: get("dynamic_playing").is_some_and(|v| v == "1"),
+            page_arts: HashMap::new(),
+            page_art_asked: HashSet::new(),
+            worn: None,
             clip_art: Default::default(),
             clip_shown: false,
             clip_leads: None,
@@ -2082,16 +2104,18 @@ impl App {
         Some(widgets::MotionSprite { id: tex.id(), size: tex.size_vec2() })
     }
 
-    /// The accent and background to [`Self::cover_colours`], crossfading there.
+    /// The playing cover's colours arrived: the accent wears them (now playing reads
+    /// it from here), the glass surfaces' cover feed takes them, and the background
+    /// follows where [`Self::worn_source`] says they're wanted.
     fn show_cover_colours(&mut self, now: f64) {
         let Some(art) = self.cover_colours().cloned() else { return };
         self.accent = art.accent;
-        if let Some(bg) = &self.bg {
-            bg.set_art(art.clone());
-        }
         // The wgpu blur frosts this cover, so its glass surfaces change with the track.
         self.glass.feed_art(&art);
-        self.art_changed = now;
+        // The background and the pages' accent follow [`Self::worn_source`]: now
+        // playing keeps this cover's colours, the pages wear them only where Settings
+        // › Appearance says (`sync_colours`, run every frame).
+        self.sync_colours(now);
     }
 
     /// The playing song's cover colours, preferring its visible animated cover.
@@ -2103,6 +2127,83 @@ impl App {
             .or_else(|| self.track_art.as_ref().filter(|_| self.art_key.as_deref() == Some(id)))
     }
 
+    /// What the background and the pages' accent wear: the source's key, naming where
+    /// the colours came from so a change feeds the shader once, and the art itself.
+    /// Now playing keeps the playing cover's colours whatever the switches say — the
+    /// overlay paints over this same background and with this same accent; its art
+    /// still arriving keeps the song before's up, the way the background has always
+    /// waited (`None`). The pages follow Settings › Appearance: with dynamic colours
+    /// on, an artist, album or playlist page wears artwork colours — the playing
+    /// song's with the override on, else the page's own — and every other page (and
+    /// the feature off, its default) wears the idle backdrop, the app as it stands
+    /// with nothing playing. The accent's side of this decision, read per widget
+    /// draw, is [`Self::worn_accent`].
+    fn worn_source(&self) -> Option<(String, crate::art::Art)> {
+        if self.np_open {
+            let id = self.current_id()?;
+            let art = self.cover_colours()?;
+            // A clip's colours stand in for the still cover's while it leads, and the
+            // key says which, so the handover between the two refeeds.
+            let kind = if self.clip_leads.as_deref() == Some(id) { "clip" } else { "track" };
+            return Some((format!("{kind}:{id}"), art.clone()));
+        }
+        if !self.dynamic_colours {
+            return Some(("idle".into(), crate::art::idle()));
+        }
+        if self.dynamic_playing && let Some(art) = self.cover_colours() {
+            return Some((format!("track:{}", self.current_id().unwrap_or_default()), art.clone()));
+        }
+        match &self.page {
+            Page::Artist(id) => self.page_arts.get(id).map(|a| (format!("artist:{id}"), a.clone())),
+            Page::Album(id) | Page::Playlist(id) => self.page_arts.get(id).map(|a| (format!("list:{id}"), a.clone())),
+            _ => Some(("idle".into(), crate::art::idle())),
+        }
+    }
+
+    /// The background wears [`Self::worn_source`]: fed when its source changes, since
+    /// `set_art` starts a crossfade and a feed per frame would never let it finish.
+    /// `self.worn` keeps what was fed, for the pages' full-bleed headers, which melt
+    /// into the same colours ([`shell::page_line_color`]).
+    fn sync_colours(&mut self, now: f64) {
+        let Some((key, art)) = self.worn_source() else { return };
+        if self.worn.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        self.worn = Some((key, art.clone()));
+        if let Some(bg) = &self.bg {
+            bg.set_art(art);
+        }
+        self.art_changed = now;
+    }
+
+    /// The current scoped page's artwork colours, asked for once per visit while
+    /// dynamic colours show them: the artist's banner (its avatar when there's no
+    /// banner) or the collection's cover, through the same palette pass the playing
+    /// cover's takes (`Req::Art`, answered under a `page:` key).
+    fn page_art_request(&mut self) {
+        if !self.dynamic_colours {
+            return;
+        }
+        let (id, url) = match &self.page {
+            Page::Artist(id) => (
+                id,
+                self.artist.as_ref().filter(|a| &a.id == id).and_then(|a| {
+                    crate::model::pick(&a.banner, 544).or_else(|| crate::model::pick(&a.avatar, 544)).map(str::to_owned)
+                }),
+            ),
+            Page::Album(id) | Page::Playlist(id) => {
+                (id, self.lists.get(id).and_then(|o| crate::model::pick(&o.c.thumbs, 544).map(str::to_owned)))
+            }
+            _ => return,
+        };
+        let Some(url) = url else { return };
+        if self.page_art_asked.contains(id.as_str()) {
+            return;
+        }
+        self.page_art_asked.insert(id.clone());
+        self.backend.request(Req::Art { key: format!("page:{id}"), url: Some(url) });
+    }
+
     /// The animated cover went off screen (Now playing closed, the window hidden): the
     /// colours go back to the still cover's if they were the clip's.
     fn drop_cover_clip(&mut self, now: f64) {
@@ -2111,8 +2212,40 @@ impl App {
         }
     }
 
+    /// The art the background's colours wear ([`Self::worn_source`]), for the pages'
+    /// full-bleed headers, which melt into the colour the shader paints under them.
+    fn worn_art(&self) -> Option<&crate::art::Art> {
+        self.worn.as_ref().map(|(_, a)| a)
+    }
+
+    /// The accent [`Self::worn_source`]'s colours carry, read without building or
+    /// cloning a backdrop — `accent_color` runs for every widget drawn, and the art
+    /// behind the source is a 64×64 image a clone per read would copy for nothing.
+    /// The branches stand where [`Self::worn_source`]'s do, so the two keep deciding
+    /// the same thing.
+    fn worn_accent(&self) -> Option<Color32> {
+        if self.np_open {
+            return self.cover_colours().map(|a| a.accent);
+        }
+        if !self.dynamic_colours {
+            return Some(crate::art::IDLE_ACCENT);
+        }
+        if self.dynamic_playing && let Some(art) = self.cover_colours() {
+            return Some(art.accent);
+        }
+        match &self.page {
+            Page::Artist(id) => self.page_arts.get(id).map(|a| a.accent),
+            Page::Album(id) | Page::Playlist(id) => self.page_arts.get(id).map(|a| a.accent),
+            _ => Some(crate::art::IDLE_ACCENT),
+        }
+    }
+
     fn accent_color(&self) -> Color32 {
-        let c = self.look().accent(self.accent);
+        // Now playing wears the playing cover's accent; the pages wear their scoped
+        // artwork's, or the idle backdrop's when nothing adapts — the app as it stands
+        // with nothing playing. Now playing's art still on its way leaves the song
+        // before's accent standing (`self.accent`), the way the background waits.
+        let c = self.look().accent(self.worn_accent().unwrap_or(self.accent));
         if theme::light() {
             // A pale cover colour would barely show on light pages: deepen it.
             let luma = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
@@ -2242,6 +2375,10 @@ impl eframe::App for App {
         }
         self.clip_shown = false;
         self.sync_look();
+        // The background's colours follow the page, the now-playing state and the
+        // switches, decided here so every change lands in one place.
+        self.sync_colours(now);
+        self.page_art_request();
         self.pump(ctx, now);
         self.sync_sleep();
         self.sync_staged();
@@ -2855,6 +2992,8 @@ impl eframe::App for App {
             storage.set_string("font", theme::font_choice());
         }
         storage.set_string("accent_controls", b(self.accent_controls));
+        storage.set_string("dynamic_colours", b(self.dynamic_colours));
+        storage.set_string("dynamic_playing", b(self.dynamic_playing));
         storage.set_string("anim_bg", b(self.anim_bg));
         storage.set_string("reactive_bg", b(self.reactive_bg));
         if dev_var("YTM_VISUAL").is_none() {
