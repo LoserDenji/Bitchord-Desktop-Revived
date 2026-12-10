@@ -1492,7 +1492,7 @@ impl App {
             art_key: None,
             art_uncovered: false,
             track_art: None,
-            dynamic_colours: get("dynamic_colours").is_some_and(|v| v == "1"),
+            dynamic_colours: get("dynamic_colours").map_or(true, |v| v == "1"),
             dynamic_playing: get("dynamic_playing").is_some_and(|v| v == "1"),
             page_arts: HashMap::new(),
             page_art_asked: HashSet::new(),
