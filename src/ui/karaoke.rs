@@ -174,6 +174,9 @@ struct Cfg {
     long_glow_alpha: f32,
     /// The listener's intensive glow, 0 when off (the looks' own glow as-is).
     glow_boost: f32,
+    /// Subtle drop shadow behind glyphs so floating transparent lyrics stay readable
+    /// over bright desktop windows.
+    shadow: bool,
     css: Option<ThemeCss>,
 }
 
@@ -294,6 +297,7 @@ impl Cfg {
             glow_alpha,
             long_glow_alpha,
             glow_boost: k,
+            shadow: own.shadow,
             css,
         }
     }
@@ -946,11 +950,13 @@ pub struct Own {
     pub follow: bool,
     /// Light only the row being sung, with its words filling as they are sung.
     pub active_row: bool,
+    /// Paint a soft dark shadow behind the glyphs for legibility on a transparent window.
+    pub shadow: bool,
 }
 
 impl Default for Own {
     fn default() -> Self {
-        Self { scale: 1.0, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false }
+        Self { scale: 1.0, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false, shadow: false }
     }
 }
 
@@ -1512,7 +1518,12 @@ impl View {
                         // Rendered at the line's scale; snapped so it lands 1:1 on screen pixels.
                         let to = xf.rect(rr);
                         let snapped = (to.min.to_vec2() * ppp).round() / ppp;
-                        painter.image(tex, to.translate(snapped - to.min.to_vec2()), uv, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), dim * opacity * (1.0 - sharp)));
+                        let placed = to.translate(snapped - to.min.to_vec2());
+                        let alpha = dim * opacity * (1.0 - sharp);
+                        if cfg.shadow {
+                            painter.image(tex, placed.translate(vec2(0.0, 1.5)), uv, theme::with_alpha(Color32::BLACK, alpha * 0.65));
+                        }
+                        painter.image(tex, placed, uv, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), alpha));
                     }
                     animating |= st.exit.is_some();
                 }
@@ -2474,6 +2485,7 @@ fn paint_words(
     key: (u64, usize, u32),
 ) {
     let no_cut: [f32; 0] = [];
+    let mut shadow = cfg.shadow.then(|| Mesh::with_texture(TextureId::default()));
     let mut base = Mesh::with_texture(TextureId::default());
     let mut per_word: Vec<(std::ops::Range<usize>, Option<(f32, f32, f32)>)> = Vec::with_capacity(words.len());
     quads.clear();
@@ -2494,9 +2506,19 @@ fn paint_words(
         word_glyphs(w, lit, cfg, wob, atlas, quads);
         let dim_c = if w.bg { dim * 0.78 } else { dim } * opacity;
         for q in &quads[first..] {
-            push_quad(&mut base, xf.rect(q.rect), q.uv, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), dim_c), &|_| 1.0, &no_cut);
+            let r = xf.rect(q.rect);
+            if let Some(sh) = &mut shadow {
+                let s_alpha = (if w.bg { 0.78 } else { 1.0 }) * opacity;
+                push_quad(sh, r.translate(vec2(0.0, 1.5)), q.uv, theme::with_alpha(Color32::BLACK, 0.65 * s_alpha), &|_| 1.0, &no_cut);
+                push_quad(sh, r.translate(vec2(-0.9, 0.8)), q.uv, theme::with_alpha(Color32::BLACK, 0.30 * s_alpha), &|_| 1.0, &no_cut);
+                push_quad(sh, r.translate(vec2(0.9, 0.8)), q.uv, theme::with_alpha(Color32::BLACK, 0.30 * s_alpha), &|_| 1.0, &no_cut);
+            }
+            push_quad(&mut base, r, q.uv, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), dim_c), &|_| 1.0, &no_cut);
         }
         per_word.push((first..quads.len(), wob));
+    }
+    if let Some(sh) = shadow {
+        painter.add(Shape::mesh(sh));
     }
     // The dim run, then the highlight run over it (`.blyrics-highlight-run`, z-index 1):
     // each word's drop-shadow, then its lit text.

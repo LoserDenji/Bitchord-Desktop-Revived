@@ -187,6 +187,13 @@ impl Material {
         }
     }
 
+    /// The same frosted film without a GPU backdrop blur grab (for capsules floating over a
+    /// fully transparent window).
+    pub fn without_blur(mut self) -> Self {
+        self.blur = 0.0;
+        self
+    }
+
     fn resolved(self, rect: Rect) -> Self {
         let max_r = rect.width().min(rect.height()) / 2.0;
         Self {
