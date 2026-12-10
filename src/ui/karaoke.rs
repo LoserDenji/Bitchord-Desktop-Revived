@@ -901,6 +901,7 @@ struct CfgKey {
     line_padding: Option<u32>,
     ink: Option<Color32>,
     active_row: bool,
+    shadow: bool,
     centered: bool,
     soft: bool,
 }
@@ -1015,6 +1016,7 @@ impl View {
             line_padding: f.own.padding.map(f32::to_bits),
             ink: f.own.ink,
             active_row: f.own.active_row,
+            shadow: f.own.shadow,
             centered: f.centered,
             soft: f.soft,
         };
@@ -1486,7 +1488,7 @@ impl View {
                     // the line's wrap and text size. The fade is applied when the image is
                     // drawn, never baked into it — Sonora's way — so a line dimming or
                     // sharpening keeps its picture instead of being blurred again per step.
-                    let line_key = (hash((f.key, ppp.to_bits())), i);
+                    let line_key = (hash((f.key, ppp.to_bits(), cfg.shadow)), i);
                     // What goes in the image is only gathered when it has to be made.
                     let made = self.glow.cached_line(&ctx, line_key, r, scale).or_else(|| {
                         let deco_words: Vec<(&Word, f32)> = b
@@ -1919,7 +1921,7 @@ fn light_paint(
             let target = if cfg.blur > 0.0 && blur_on && !sung_now && rel != 0 { (cfg.blur * (1.0 + 0.35 * (dist - 1.0).clamp(0.0, 3.0))).min(9.0) } else { 0.0 };
             let r = (target * 2.0).round() / 2.0;
             if r >= 0.75 {
-                let line_key = (hash((f.key, ppp.to_bits())), i);
+                let line_key = (hash((f.key, ppp.to_bits(), cfg.shadow)), i);
                 let made = glow.cached_line(&ctx, line_key, r, 1.0).or_else(|| {
                     let deco_words: Vec<(&Word, f32)> = b.decos.iter().flat_map(|d| match &d.body {
                         DecoBody::Timed { words, .. } => words.iter().map(|w| (w, 1.0)).collect::<Vec<_>>(),
@@ -1934,7 +1936,11 @@ fn light_paint(
                         DecoBody::Timed { .. } => None,
                     }).collect();
                     let words: Vec<(&Word, f32)> = b.words.iter().map(|w| (w, if w.bg { 0.78 } else { 1.0 })).chain(deco_words).collect();
-                    let pills: Vec<(Rect, f32, f32)> = b.decos.iter().filter(|d| d.pill).map(|d| (d.rect, cfg.rem(), 1.0)).collect();
+                    let pills: Vec<(Rect, f32, f32)> = if cfg.shadow {
+                        Vec::new()
+                    } else {
+                        b.decos.iter().filter(|d| d.pill).map(|d| (d.rect, cfg.rem(), 1.0)).collect()
+                    };
                     glow.blurred_line(&ctx, line_key, r, &words, &texts, &pills, 1.0, atlas, ppp)
                 });
                 if let Some((tex, rr, uv)) = made {
@@ -1970,7 +1976,7 @@ fn light_paint(
                     word(w);
                 }
                 for d in &b.decos {
-                    if d.pill {
+                    if d.pill && !cfg.shadow {
                         let pr = Rect::from_min_size(content + d.rect.min.to_vec2(), d.rect.size());
                         let radius = cfg.rem().min(255.0) as u8;
                         painter.rect(pr, radius, theme::with_alpha(Color32::WHITE, 0.05 * fade), egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, 0.1 * fade)), egui::StrokeKind::Inside);
@@ -3699,6 +3705,61 @@ mod tests {
         assert!(view.glow.lines.len() <= 8, "{} cached line pictures for 3 lines", view.glow.lines.len());
         // Dropping the pictures frees their textures; one more pass collects those
         // frees into a delta this test can clear, or the manager panics on drop.
+        drop(view);
+        let mut full = ctx.run_ui(egui::RawInput::default(), |_| {});
+        full.textures_delta.clear();
+    }
+
+    #[test]
+    fn shadow_toggle_updates_cached_cfg_and_blurred_lines() {
+        let ctx = shot_ctx();
+        let lines = vec![
+            Line { start: 1000, dur: 2000, text: "line one".into(), ..Default::default() },
+            Line { start: 4000, dur: 2000, text: "line two".into(), ..Default::default() },
+        ];
+        let lyrics = Lyrics { lines, sync: Sync::Line, provider: crate::lyrics::Provider::LrclibSynced, language: None, songwriters: vec![], unison: None };
+        let mut style = crate::preset::LyricStyle::default();
+        style.blur = 2.0;
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 240.0));
+        let mut view = View::default();
+
+        let run = |view: &mut View, shadow: bool, now: f64| {
+            let mut input = egui::RawInput::default();
+            input.time = Some(now);
+            let mut full = ctx.run_ui(input, |ui| {
+                let f = Frame {
+                    lyrics: &lyrics,
+                    key: 42,
+                    roman: vec![Some(Roman::Text("romaji one")), Some(Roman::Text("romaji two"))],
+                    trans: vec![None, None],
+                    t: 1.5,
+                    playing: true,
+                    now,
+                    rect,
+                    style: &style,
+                    accent: Color32::WHITE,
+                    centered: true,
+                    own: Own { shadow, ..Own::default() },
+                    glow_boost: 0.0,
+                    light: false,
+                    soft: true,
+                };
+                view.show(ui, f);
+            });
+            full.textures_delta.clear();
+        };
+
+        // Frame 1 lays out the song; frame 2 settles `self.cfg` as the opaque cache entry.
+        run(&mut view, false, 1.0);
+        run(&mut view, false, 1.05);
+        assert!(!view.cfg.as_ref().expect("cfg built").2.shadow);
+        let lines_opaque = view.glow.lines.len();
+        assert!(lines_opaque > 0);
+
+        run(&mut view, true, 1.1);
+        assert!(view.cfg.as_ref().expect("cfg updated").2.shadow);
+        assert!(view.glow.lines.len() > lines_opaque, "blurred line cache must separate shadow=false from shadow=true");
+
         drop(view);
         let mut full = ctx.run_ui(egui::RawInput::default(), |_| {});
         full.textures_delta.clear();
