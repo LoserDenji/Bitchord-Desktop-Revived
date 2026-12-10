@@ -1947,7 +1947,11 @@ fn light_paint(
                     // Snapped so it lands 1:1 on screen pixels.
                     let to = rr.translate(content.to_vec2());
                     let snapped = (to.min.to_vec2() * ppp).round() / ppp;
-                    painter.image(tex, to.translate(snapped - to.min.to_vec2()), uv, theme::with_alpha(Color32::WHITE, dim));
+                    let placed = to.translate(snapped - to.min.to_vec2());
+                    if cfg.shadow && dim > 0.004 {
+                        painter.image(tex, placed.translate(vec2(0.0, 1.5)), uv, theme::with_alpha(Color32::BLACK, dim * 0.65));
+                    }
+                    painter.image(tex, placed, uv, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), dim));
                 }
             } else {
                 let text_lit = if let Some(e) = st.exit {
@@ -1964,11 +1968,25 @@ fn light_paint(
                 let word = |w: &Word| {
                     let at = content + w.pos.to_vec2();
                     let a = dim * if w.bg { 0.78 } else { 1.0 };
-                    if a > 0.004 {
-                        painter.galley_with_override_text_color(at, w.galley.clone(), theme::with_alpha(Color32::WHITE, a));
-                    }
                     let look = word_look(w, &lit, cfg);
-                    if look.opacity > 0.0 && look.end > 0.0 {
+                    let lit_on = look.opacity > 0.0 && look.end > 0.0;
+                    if cfg.shadow {
+                        if a > 0.004 {
+                            painter.galley_with_override_text_color(at + vec2(0.0, 1.5), w.galley.clone(), theme::with_alpha(Color32::BLACK, 0.65 * a));
+                            painter.galley_with_override_text_color(at + vec2(-0.9, 0.8), w.galley.clone(), theme::with_alpha(Color32::BLACK, 0.30 * a));
+                            painter.galley_with_override_text_color(at + vec2(0.9, 0.8), w.galley.clone(), theme::with_alpha(Color32::BLACK, 0.30 * a));
+                        }
+                        if lit_on && look.opacity > a {
+                            let extra = look.opacity - a;
+                            light_sweep(&painter, w, at + vec2(0.0, 1.5), &look, theme::with_alpha(Color32::BLACK, 0.65 * extra), rect);
+                            light_sweep(&painter, w, at + vec2(-0.9, 0.8), &look, theme::with_alpha(Color32::BLACK, 0.30 * extra), rect);
+                            light_sweep(&painter, w, at + vec2(0.9, 0.8), &look, theme::with_alpha(Color32::BLACK, 0.30 * extra), rect);
+                        }
+                    }
+                    if a > 0.004 {
+                        painter.galley_with_override_text_color(at, w.galley.clone(), theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), a));
+                    }
+                    if lit_on {
                         light_sweep(&painter, w, at, &look, theme::with_alpha(cfg.active, look.opacity), rect);
                     }
                 };
@@ -1990,7 +2008,13 @@ fn light_paint(
                         DecoBody::Text(text, font) => {
                             let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), Color32::WHITE, d.rect.width() + 1.0));
                             let pad = if d.pill { vec2(cfg.rem() * 0.75 + 1.0, cfg.rem() * 0.25 + 1.0) } else { Vec2::ZERO };
-                            painter.galley_with_override_text_color(content + (d.rect.min + pad).to_vec2(), g, theme::with_alpha(Color32::WHITE, text_alpha));
+                            let pos = content + (d.rect.min + pad).to_vec2();
+                            if cfg.shadow && text_alpha > 0.004 {
+                                painter.galley_with_override_text_color(pos + vec2(0.0, 1.4), g.clone(), theme::with_alpha(Color32::BLACK, 0.65 * text_alpha));
+                                painter.galley_with_override_text_color(pos + vec2(-0.8, 0.7), g.clone(), theme::with_alpha(Color32::BLACK, 0.30 * text_alpha));
+                                painter.galley_with_override_text_color(pos + vec2(0.8, 0.7), g.clone(), theme::with_alpha(Color32::BLACK, 0.30 * text_alpha));
+                            }
+                            painter.galley_with_override_text_color(pos, g, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), text_alpha));
                         }
                     }
                 }
@@ -2502,9 +2526,10 @@ fn paint_words(
     key: (u64, usize, u32),
 ) {
     let no_cut: [f32; 0] = [];
+    let shadow_slot = cfg.shadow.then(|| painter.add(Shape::Noop));
     let mut shadow = cfg.shadow.then(|| Mesh::with_texture(TextureId::default()));
     let mut base = Mesh::with_texture(TextureId::default());
-    let mut per_word: Vec<(std::ops::Range<usize>, Option<(f32, f32, f32)>)> = Vec::with_capacity(words.len());
+    let mut per_word: Vec<(std::ops::Range<usize>, Option<(f32, f32, f32)>, f32)> = Vec::with_capacity(words.len());
     quads.clear();
     for w in words {
         let gr = &groups[w.group];
@@ -2522,24 +2547,18 @@ fn paint_words(
         let first = quads.len();
         word_glyphs(w, lit, cfg, wob, atlas, quads);
         let dim_c = if w.bg { dim * 0.78 } else { dim } * opacity;
-        for q in &quads[first..] {
-            let r = xf.rect(q.rect);
-            if let Some(sh) = &mut shadow {
-                let s_alpha = (if w.bg { 0.78 } else { 1.0 }) * opacity;
-                push_quad(sh, r.translate(vec2(0.0, 1.5)), q.uv, theme::with_alpha(Color32::BLACK, 0.65 * s_alpha), &|_| 1.0, &no_cut);
-                push_quad(sh, r.translate(vec2(-0.9, 0.8)), q.uv, theme::with_alpha(Color32::BLACK, 0.30 * s_alpha), &|_| 1.0, &no_cut);
-                push_quad(sh, r.translate(vec2(0.9, 0.8)), q.uv, theme::with_alpha(Color32::BLACK, 0.30 * s_alpha), &|_| 1.0, &no_cut);
+        if dim_c > 0.004 {
+            for q in &quads[first..] {
+                push_quad(&mut base, xf.rect(q.rect), q.uv, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), dim_c), &|_| 1.0, &no_cut);
             }
-            push_quad(&mut base, r, q.uv, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), dim_c), &|_| 1.0, &no_cut);
         }
-        per_word.push((first..quads.len(), wob));
-    }
-    if let Some(sh) = shadow {
-        painter.add(Shape::mesh(sh));
+        per_word.push((first..quads.len(), wob, dim_c));
     }
     // The dim run, then the highlight run over it (`.blyrics-highlight-run`, z-index 1):
     // each word's drop-shadow, then its lit text.
-    painter.add(Shape::mesh(base));
+    if !base.vertices.is_empty() {
+        painter.add(Shape::mesh(base));
+    }
     // In a compact one-line window only the row being sung may light. Its words still
     // fill in turn through the normal sweep; the row it leaves fades out instead of
     // cutting.
@@ -2555,7 +2574,7 @@ fn paint_words(
     let next_start = active_row.and_then(|row| {
         timed_words(words).filter(|w| (w.pos.y - row).abs() <= 0.5).map(|w| w.start).min_by(f64::total_cmp)
     });
-    for (wi, (w, (range, wob))) in words.iter().zip(per_word).enumerate() {
+    for (wi, (w, (range, wob, dim_c))) in words.iter().zip(per_word).enumerate() {
         let look = word_look(w, lit, cfg);
         // The mini player's background vocals stay on the dim layer for the line's whole
         // life. Gating only the sung rows left them briefly lit while their line exited,
@@ -2576,13 +2595,37 @@ fn paint_words(
         } else {
             look
         };
-        if look.opacity <= 0.0 || look.end <= 0.0 {
-            continue;
-        }
-        let word_box = {
+        let lit_a = if look.opacity > 0.0 && look.end > 0.0 { look.opacity * opacity } else { 0.0 };
+        let word_box = if lit_a > 0.0 {
             let (cx, tx, sx) = wob.unwrap_or((0.0, 0.0, 1.0));
             let f = |x: f32| cx + (x - cx) * sx + tx;
-            xf.rect(Rect::from_min_size(pos2(f(w.pos.x), w.pos.y), vec2(w.w * sx, w.h)))
+            Some(xf.rect(Rect::from_min_size(pos2(f(w.pos.x), w.pos.y), vec2(w.w * sx, w.h))))
+        } else {
+            None
+        };
+        if let Some(sh) = &mut shadow {
+            let peak = dim_c.max(lit_a);
+            if peak > 0.004 {
+                for q in &quads[range.clone()] {
+                    let r = xf.rect(q.rect);
+                    if let Some(wb) = word_box.filter(|_| lit_a > dim_c) {
+                        let mask = lit_gradient(&r, q.letter, q.letters, wb, &look, w.letters, w.rtl);
+                        let cuts = mask.cuts();
+                        let vis = |x: f32| dim_c.max(lit_a * mask.at(x)) / peak;
+                        for (off, k) in [(vec2(0.0, 1.5), 0.65), (vec2(-0.9, 0.8), 0.30), (vec2(0.9, 0.8), 0.30)] {
+                            let shifted_cuts: Vec<f32> = cuts.iter().map(|c| c + off.x).collect();
+                            push_quad(sh, r.translate(off), q.uv, theme::with_alpha(Color32::BLACK, k * peak), &|x| vis(x - off.x), &shifted_cuts);
+                        }
+                    } else {
+                        push_quad(sh, r.translate(vec2(0.0, 1.5)), q.uv, theme::with_alpha(Color32::BLACK, 0.65 * dim_c), &|_| 1.0, &no_cut);
+                        push_quad(sh, r.translate(vec2(-0.9, 0.8)), q.uv, theme::with_alpha(Color32::BLACK, 0.30 * dim_c), &|_| 1.0, &no_cut);
+                        push_quad(sh, r.translate(vec2(0.9, 0.8)), q.uv, theme::with_alpha(Color32::BLACK, 0.30 * dim_c), &|_| 1.0, &no_cut);
+                    }
+                }
+            }
+        }
+        let Some(word_box) = word_box else {
+            continue;
         };
         let mut m = Mesh::with_texture(TextureId::default());
         let color = theme::with_alpha(cfg.active, look.opacity * opacity);
@@ -2611,6 +2654,9 @@ fn paint_words(
         if !m.is_empty() {
             painter.add(Shape::mesh(m));
         }
+    }
+    if let (Some(slot), Some(sh)) = (shadow_slot, shadow) && !sh.is_empty() {
+        painter.set(slot, Shape::mesh(sh));
     }
 }
 
