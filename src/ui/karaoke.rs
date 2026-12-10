@@ -174,6 +174,9 @@ struct Cfg {
     long_glow_alpha: f32,
     /// The listener's intensive glow, 0 when off (the looks' own glow as-is).
     glow_boost: f32,
+    /// Subtle drop shadow behind glyphs so floating transparent lyrics stay readable
+    /// over bright desktop windows.
+    shadow: bool,
     css: Option<ThemeCss>,
 }
 
@@ -294,6 +297,7 @@ impl Cfg {
             glow_alpha,
             long_glow_alpha,
             glow_boost: k,
+            shadow: own.shadow,
             css,
         }
     }
@@ -897,6 +901,7 @@ struct CfgKey {
     line_padding: Option<u32>,
     ink: Option<Color32>,
     active_row: bool,
+    shadow: bool,
     centered: bool,
     soft: bool,
 }
@@ -946,11 +951,13 @@ pub struct Own {
     pub follow: bool,
     /// Light only the row being sung, with its words filling as they are sung.
     pub active_row: bool,
+    /// Paint a soft dark shadow behind the glyphs for legibility on a transparent window.
+    pub shadow: bool,
 }
 
 impl Default for Own {
     fn default() -> Self {
-        Self { scale: 1.0, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false }
+        Self { scale: 1.0, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false, shadow: false }
     }
 }
 
@@ -1009,6 +1016,7 @@ impl View {
             line_padding: f.own.padding.map(f32::to_bits),
             ink: f.own.ink,
             active_row: f.own.active_row,
+            shadow: f.own.shadow,
             centered: f.centered,
             soft: f.soft,
         };
@@ -1480,7 +1488,7 @@ impl View {
                     // the line's wrap and text size. The fade is applied when the image is
                     // drawn, never baked into it — Sonora's way — so a line dimming or
                     // sharpening keeps its picture instead of being blurred again per step.
-                    let line_key = (hash((f.key, ppp.to_bits())), i);
+                    let line_key = (hash((f.key, ppp.to_bits(), cfg.shadow)), i);
                     // What goes in the image is only gathered when it has to be made.
                     let made = self.glow.cached_line(&ctx, line_key, r, scale).or_else(|| {
                         let deco_words: Vec<(&Word, f32)> = b
@@ -1505,14 +1513,24 @@ impl View {
                             .collect();
                         let words: Vec<(&Word, f32)> = b.words.iter().map(|w| (w, if w.bg { 0.78 } else { 1.0 })).chain(deco_words).collect();
                         // The romanization pill is part of the line, so it's blurred with it.
-                        let pills: Vec<(Rect, f32, f32)> = b.decos.iter().filter(|d| d.pill).map(|d| (d.rect, cfg.rem(), 1.0)).collect();
+                        // On a transparent floating lyrics card, leave the pill box out so no border shows.
+                        let pills: Vec<(Rect, f32, f32)> = if cfg.shadow {
+                            Vec::new()
+                        } else {
+                            b.decos.iter().filter(|d| d.pill).map(|d| (d.rect, cfg.rem(), 1.0)).collect()
+                        };
                         self.glow.blurred_line(&ctx, line_key, r, &words, &texts, &pills, scale, atlas, ppp)
                     });
                     if let Some((tex, rr, uv)) = made {
                         // Rendered at the line's scale; snapped so it lands 1:1 on screen pixels.
                         let to = xf.rect(rr);
                         let snapped = (to.min.to_vec2() * ppp).round() / ppp;
-                        painter.image(tex, to.translate(snapped - to.min.to_vec2()), uv, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), dim * opacity * (1.0 - sharp)));
+                        let placed = to.translate(snapped - to.min.to_vec2());
+                        let alpha = dim * opacity * (1.0 - sharp);
+                        if cfg.shadow {
+                            painter.image(tex, placed.translate(vec2(0.0, 1.5)), uv, theme::with_alpha(Color32::BLACK, alpha * 0.65));
+                        }
+                        painter.image(tex, placed, uv, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), alpha));
                     }
                     animating |= st.exit.is_some();
                 }
@@ -1523,7 +1541,7 @@ impl View {
                     for (k, d) in b.decos.iter().enumerate() {
                         let dxf = xf;
                         let a = opacity;
-                        if d.pill {
+                        if d.pill && !cfg.shadow {
                             let r = dxf.rect(d.rect);
                             let radius = (cfg.rem() * scale).min(255.0) as u8;
                             painter.rect(r, radius, theme::with_alpha(Color32::WHITE, 0.05 * a * fade), egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, 0.1 * a * fade)), egui::StrokeKind::Inside);
@@ -1536,7 +1554,13 @@ impl View {
                                 let wrap = d.rect.width() + 1.0;
                                 let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), Color32::WHITE, wrap));
                                 let pad = if d.pill { vec2(cfg.rem() * 0.75 + 1.0, cfg.rem() * 0.25 + 1.0) } else { Vec2::ZERO };
-                                paint_galley(&painter, &g, d.rect.min + pad, &dxf, theme::with_alpha(Color32::WHITE, text_alpha * a), atlas);
+                                let pos = d.rect.min + pad;
+                                if cfg.shadow {
+                                    paint_galley(&painter, &g, pos + vec2(0.0, 1.4), &dxf, theme::with_alpha(Color32::BLACK, 0.65 * text_alpha * a), atlas);
+                                    paint_galley(&painter, &g, pos + vec2(-0.8, 0.7), &dxf, theme::with_alpha(Color32::BLACK, 0.30 * text_alpha * a), atlas);
+                                    paint_galley(&painter, &g, pos + vec2(0.8, 0.7), &dxf, theme::with_alpha(Color32::BLACK, 0.30 * text_alpha * a), atlas);
+                                }
+                                paint_galley(&painter, &g, pos, &dxf, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), text_alpha * a), atlas);
                             }
                         }
                     }
@@ -1897,7 +1921,7 @@ fn light_paint(
             let target = if cfg.blur > 0.0 && blur_on && !sung_now && rel != 0 { (cfg.blur * (1.0 + 0.35 * (dist - 1.0).clamp(0.0, 3.0))).min(9.0) } else { 0.0 };
             let r = (target * 2.0).round() / 2.0;
             if r >= 0.75 {
-                let line_key = (hash((f.key, ppp.to_bits())), i);
+                let line_key = (hash((f.key, ppp.to_bits(), cfg.shadow)), i);
                 let made = glow.cached_line(&ctx, line_key, r, 1.0).or_else(|| {
                     let deco_words: Vec<(&Word, f32)> = b.decos.iter().flat_map(|d| match &d.body {
                         DecoBody::Timed { words, .. } => words.iter().map(|w| (w, 1.0)).collect::<Vec<_>>(),
@@ -1912,14 +1936,22 @@ fn light_paint(
                         DecoBody::Timed { .. } => None,
                     }).collect();
                     let words: Vec<(&Word, f32)> = b.words.iter().map(|w| (w, if w.bg { 0.78 } else { 1.0 })).chain(deco_words).collect();
-                    let pills: Vec<(Rect, f32, f32)> = b.decos.iter().filter(|d| d.pill).map(|d| (d.rect, cfg.rem(), 1.0)).collect();
+                    let pills: Vec<(Rect, f32, f32)> = if cfg.shadow {
+                        Vec::new()
+                    } else {
+                        b.decos.iter().filter(|d| d.pill).map(|d| (d.rect, cfg.rem(), 1.0)).collect()
+                    };
                     glow.blurred_line(&ctx, line_key, r, &words, &texts, &pills, 1.0, atlas, ppp)
                 });
                 if let Some((tex, rr, uv)) = made {
                     // Snapped so it lands 1:1 on screen pixels.
                     let to = rr.translate(content.to_vec2());
                     let snapped = (to.min.to_vec2() * ppp).round() / ppp;
-                    painter.image(tex, to.translate(snapped - to.min.to_vec2()), uv, theme::with_alpha(Color32::WHITE, dim));
+                    let placed = to.translate(snapped - to.min.to_vec2());
+                    if cfg.shadow && dim > 0.004 {
+                        painter.image(tex, placed.translate(vec2(0.0, 1.5)), uv, theme::with_alpha(Color32::BLACK, dim * 0.65));
+                    }
+                    painter.image(tex, placed, uv, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), dim));
                 }
             } else {
                 let text_lit = if let Some(e) = st.exit {
@@ -1936,11 +1968,25 @@ fn light_paint(
                 let word = |w: &Word| {
                     let at = content + w.pos.to_vec2();
                     let a = dim * if w.bg { 0.78 } else { 1.0 };
-                    if a > 0.004 {
-                        painter.galley_with_override_text_color(at, w.galley.clone(), theme::with_alpha(Color32::WHITE, a));
-                    }
                     let look = word_look(w, &lit, cfg);
-                    if look.opacity > 0.0 && look.end > 0.0 {
+                    let lit_on = look.opacity > 0.0 && look.end > 0.0;
+                    if cfg.shadow {
+                        if a > 0.004 {
+                            painter.galley_with_override_text_color(at + vec2(0.0, 1.5), w.galley.clone(), theme::with_alpha(Color32::BLACK, 0.65 * a));
+                            painter.galley_with_override_text_color(at + vec2(-0.9, 0.8), w.galley.clone(), theme::with_alpha(Color32::BLACK, 0.30 * a));
+                            painter.galley_with_override_text_color(at + vec2(0.9, 0.8), w.galley.clone(), theme::with_alpha(Color32::BLACK, 0.30 * a));
+                        }
+                        if lit_on && look.opacity > a {
+                            let extra = look.opacity - a;
+                            light_sweep(&painter, w, at + vec2(0.0, 1.5), &look, theme::with_alpha(Color32::BLACK, 0.65 * extra), rect);
+                            light_sweep(&painter, w, at + vec2(-0.9, 0.8), &look, theme::with_alpha(Color32::BLACK, 0.30 * extra), rect);
+                            light_sweep(&painter, w, at + vec2(0.9, 0.8), &look, theme::with_alpha(Color32::BLACK, 0.30 * extra), rect);
+                        }
+                    }
+                    if a > 0.004 {
+                        painter.galley_with_override_text_color(at, w.galley.clone(), theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), a));
+                    }
+                    if lit_on {
                         light_sweep(&painter, w, at, &look, theme::with_alpha(cfg.active, look.opacity), rect);
                     }
                 };
@@ -1948,7 +1994,7 @@ fn light_paint(
                     word(w);
                 }
                 for d in &b.decos {
-                    if d.pill {
+                    if d.pill && !cfg.shadow {
                         let pr = Rect::from_min_size(content + d.rect.min.to_vec2(), d.rect.size());
                         let radius = cfg.rem().min(255.0) as u8;
                         painter.rect(pr, radius, theme::with_alpha(Color32::WHITE, 0.05 * fade), egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, 0.1 * fade)), egui::StrokeKind::Inside);
@@ -1962,7 +2008,13 @@ fn light_paint(
                         DecoBody::Text(text, font) => {
                             let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), Color32::WHITE, d.rect.width() + 1.0));
                             let pad = if d.pill { vec2(cfg.rem() * 0.75 + 1.0, cfg.rem() * 0.25 + 1.0) } else { Vec2::ZERO };
-                            painter.galley_with_override_text_color(content + (d.rect.min + pad).to_vec2(), g, theme::with_alpha(Color32::WHITE, text_alpha));
+                            let pos = content + (d.rect.min + pad).to_vec2();
+                            if cfg.shadow && text_alpha > 0.004 {
+                                painter.galley_with_override_text_color(pos + vec2(0.0, 1.4), g.clone(), theme::with_alpha(Color32::BLACK, 0.65 * text_alpha));
+                                painter.galley_with_override_text_color(pos + vec2(-0.8, 0.7), g.clone(), theme::with_alpha(Color32::BLACK, 0.30 * text_alpha));
+                                painter.galley_with_override_text_color(pos + vec2(0.8, 0.7), g.clone(), theme::with_alpha(Color32::BLACK, 0.30 * text_alpha));
+                            }
+                            painter.galley_with_override_text_color(pos, g, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), text_alpha));
                         }
                     }
                 }
@@ -2474,8 +2526,10 @@ fn paint_words(
     key: (u64, usize, u32),
 ) {
     let no_cut: [f32; 0] = [];
+    let shadow_slot = cfg.shadow.then(|| painter.add(Shape::Noop));
+    let mut shadow = cfg.shadow.then(|| Mesh::with_texture(TextureId::default()));
     let mut base = Mesh::with_texture(TextureId::default());
-    let mut per_word: Vec<(std::ops::Range<usize>, Option<(f32, f32, f32)>)> = Vec::with_capacity(words.len());
+    let mut per_word: Vec<(std::ops::Range<usize>, Option<(f32, f32, f32)>, f32)> = Vec::with_capacity(words.len());
     quads.clear();
     for w in words {
         let gr = &groups[w.group];
@@ -2493,14 +2547,18 @@ fn paint_words(
         let first = quads.len();
         word_glyphs(w, lit, cfg, wob, atlas, quads);
         let dim_c = if w.bg { dim * 0.78 } else { dim } * opacity;
-        for q in &quads[first..] {
-            push_quad(&mut base, xf.rect(q.rect), q.uv, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), dim_c), &|_| 1.0, &no_cut);
+        if dim_c > 0.004 {
+            for q in &quads[first..] {
+                push_quad(&mut base, xf.rect(q.rect), q.uv, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), dim_c), &|_| 1.0, &no_cut);
+            }
         }
-        per_word.push((first..quads.len(), wob));
+        per_word.push((first..quads.len(), wob, dim_c));
     }
     // The dim run, then the highlight run over it (`.blyrics-highlight-run`, z-index 1):
     // each word's drop-shadow, then its lit text.
-    painter.add(Shape::mesh(base));
+    if !base.vertices.is_empty() {
+        painter.add(Shape::mesh(base));
+    }
     // In a compact one-line window only the row being sung may light. Its words still
     // fill in turn through the normal sweep; the row it leaves fades out instead of
     // cutting.
@@ -2516,7 +2574,7 @@ fn paint_words(
     let next_start = active_row.and_then(|row| {
         timed_words(words).filter(|w| (w.pos.y - row).abs() <= 0.5).map(|w| w.start).min_by(f64::total_cmp)
     });
-    for (wi, (w, (range, wob))) in words.iter().zip(per_word).enumerate() {
+    for (wi, (w, (range, wob, dim_c))) in words.iter().zip(per_word).enumerate() {
         let look = word_look(w, lit, cfg);
         // The mini player's background vocals stay on the dim layer for the line's whole
         // life. Gating only the sung rows left them briefly lit while their line exited,
@@ -2537,13 +2595,37 @@ fn paint_words(
         } else {
             look
         };
-        if look.opacity <= 0.0 || look.end <= 0.0 {
-            continue;
-        }
-        let word_box = {
+        let lit_a = if look.opacity > 0.0 && look.end > 0.0 { look.opacity * opacity } else { 0.0 };
+        let word_box = if lit_a > 0.0 {
             let (cx, tx, sx) = wob.unwrap_or((0.0, 0.0, 1.0));
             let f = |x: f32| cx + (x - cx) * sx + tx;
-            xf.rect(Rect::from_min_size(pos2(f(w.pos.x), w.pos.y), vec2(w.w * sx, w.h)))
+            Some(xf.rect(Rect::from_min_size(pos2(f(w.pos.x), w.pos.y), vec2(w.w * sx, w.h))))
+        } else {
+            None
+        };
+        if let Some(sh) = &mut shadow {
+            let peak = dim_c.max(lit_a);
+            if peak > 0.004 {
+                for q in &quads[range.clone()] {
+                    let r = xf.rect(q.rect);
+                    if let Some(wb) = word_box.filter(|_| lit_a > dim_c) {
+                        let mask = lit_gradient(&r, q.letter, q.letters, wb, &look, w.letters, w.rtl);
+                        let cuts = mask.cuts();
+                        let vis = |x: f32| dim_c.max(lit_a * mask.at(x)) / peak;
+                        for (off, k) in [(vec2(0.0, 1.5), 0.65), (vec2(-0.9, 0.8), 0.30), (vec2(0.9, 0.8), 0.30)] {
+                            let shifted_cuts = cuts.map(|c| c + off.x);
+                            push_quad(sh, r.translate(off), q.uv, theme::with_alpha(Color32::BLACK, k * peak), &|x| vis(x - off.x), &shifted_cuts);
+                        }
+                    } else {
+                        push_quad(sh, r.translate(vec2(0.0, 1.5)), q.uv, theme::with_alpha(Color32::BLACK, 0.65 * dim_c), &|_| 1.0, &no_cut);
+                        push_quad(sh, r.translate(vec2(-0.9, 0.8)), q.uv, theme::with_alpha(Color32::BLACK, 0.30 * dim_c), &|_| 1.0, &no_cut);
+                        push_quad(sh, r.translate(vec2(0.9, 0.8)), q.uv, theme::with_alpha(Color32::BLACK, 0.30 * dim_c), &|_| 1.0, &no_cut);
+                    }
+                }
+            }
+        }
+        let Some(word_box) = word_box else {
+            continue;
         };
         let mut m = Mesh::with_texture(TextureId::default());
         let color = theme::with_alpha(cfg.active, look.opacity * opacity);
@@ -2572,6 +2654,9 @@ fn paint_words(
         if !m.is_empty() {
             painter.add(Shape::mesh(m));
         }
+    }
+    if let (Some(slot), Some(sh)) = (shadow_slot, shadow) && !sh.is_empty() {
+        painter.set(slot, Shape::mesh(sh));
     }
 }
 
@@ -3666,6 +3751,61 @@ mod tests {
         assert!(view.glow.lines.len() <= 8, "{} cached line pictures for 3 lines", view.glow.lines.len());
         // Dropping the pictures frees their textures; one more pass collects those
         // frees into a delta this test can clear, or the manager panics on drop.
+        drop(view);
+        let mut full = ctx.run_ui(egui::RawInput::default(), |_| {});
+        full.textures_delta.clear();
+    }
+
+    #[test]
+    fn shadow_toggle_updates_cached_cfg_and_blurred_lines() {
+        let ctx = shot_ctx();
+        let lines = vec![
+            Line { start: 1000, dur: 2000, text: "line one".into(), ..Default::default() },
+            Line { start: 4000, dur: 2000, text: "line two".into(), ..Default::default() },
+        ];
+        let lyrics = Lyrics { lines, sync: Sync::Line, provider: crate::lyrics::Provider::LrclibSynced, language: None, songwriters: vec![], unison: None };
+        let mut style = crate::preset::LyricStyle::default();
+        style.blur = 2.0;
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 240.0));
+        let mut view = View::default();
+
+        let run = |view: &mut View, shadow: bool, now: f64| {
+            let mut input = egui::RawInput::default();
+            input.time = Some(now);
+            let mut full = ctx.run_ui(input, |ui| {
+                let f = Frame {
+                    lyrics: &lyrics,
+                    key: 42,
+                    roman: vec![Some(Roman::Text("romaji one")), Some(Roman::Text("romaji two"))],
+                    trans: vec![None, None],
+                    t: 1.5,
+                    playing: true,
+                    now,
+                    rect,
+                    style: &style,
+                    accent: Color32::WHITE,
+                    centered: true,
+                    own: Own { shadow, ..Own::default() },
+                    glow_boost: 0.0,
+                    light: false,
+                    soft: true,
+                };
+                view.show(ui, f);
+            });
+            full.textures_delta.clear();
+        };
+
+        // Frame 1 lays out the song; frame 2 settles `self.cfg` as the opaque cache entry.
+        run(&mut view, false, 1.0);
+        run(&mut view, false, 1.05);
+        assert!(!view.cfg.as_ref().expect("cfg built").2.shadow);
+        let lines_opaque = view.glow.lines.len();
+        assert!(lines_opaque > 0);
+
+        run(&mut view, true, 1.1);
+        assert!(view.cfg.as_ref().expect("cfg updated").2.shadow);
+        assert!(view.glow.lines.len() > lines_opaque, "blurred line cache must separate shadow=false from shadow=true");
+
         drop(view);
         let mut full = ctx.run_ui(egui::RawInput::default(), |_| {});
         full.textures_delta.clear();
