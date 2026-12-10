@@ -16,6 +16,7 @@ pub(crate) mod glass;
 mod glyphs;
 mod hero;
 mod integrations;
+mod island_glass;
 mod jam;
 mod karaoke;
 mod keybinds;
@@ -544,6 +545,8 @@ pub struct App {
     /// The glass surfaces' blur backend, for its GPU resources' teardown and the cover
     /// feed (glass.rs).
     glass: glass::Glass,
+    /// The player island's own glass: the page blurred under the pill (island_glass.rs).
+    island_glass: island_glass::Glass,
 
     // navigation
     page: Page,
@@ -1296,6 +1299,7 @@ impl App {
             link_preview: None,
             bg,
             glass,
+            island_glass: island_glass::Glass::new(crate::renderer::active() == crate::renderer::Renderer::OpenGl),
             page: Page::Home,
             back: Vec::new(),
             forward: Vec::new(),
