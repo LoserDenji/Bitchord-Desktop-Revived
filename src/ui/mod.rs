@@ -2594,15 +2594,9 @@ impl eframe::App for App {
                 SidebarStyle::Floating => {
                     let outer = egui::Margin { left: 10, right: 4, top: 10 + below, bottom: 10 };
                     let inner = egui::Margin::symmetric(12, 14);
-                    let total = egui::Margin {
-                        left: outer.left + inner.left,
-                        right: outer.right + inner.right,
-                        top: outer.top + inner.top,
-                        bottom: outer.bottom + inner.bottom,
-                    };
                     (
                         egui::Frame::new().outer_margin(outer).inner_margin(inner),
-                        Some((total, glass::Material::panel(accent, side_alpha.max(0.3), (theme::panel_radius().max(12)) as f32))),
+                        Some((inner, glass::Material::panel(accent, side_alpha.max(0.3), (theme::panel_radius().max(12)) as f32))),
                     )
                 }
             };

@@ -222,11 +222,16 @@ pub fn paint(ui: &Ui, rect: Rect, m: &Material) {
 }
 
 /// The glass behind a framed surface — a panel's frosted side — painted first inside its
-/// closure, at the rect the frame's margins leave around the content. `margin` is every
-/// margin the frame applies: inner plus outer, where it has both. Only for surfaces whose
-/// rect is already settled (panels have exact sizes); content-sized ones take [`framed`].
+/// closure, at the rect the frame's inner margin leaves around the content. Each side
+/// grows by its own margin: an outer margin is the gap outside the panel, so it stays
+/// uncovered. Only for surfaces whose rect is already settled (panels have exact sizes);
+/// content-sized ones take [`framed`].
 pub fn frame_glass(ui: &Ui, margin: egui::Margin, m: &Material) {
-    let rect = ui.max_rect().expand2(vec2((margin.left + margin.right) as f32, (margin.top + margin.bottom) as f32));
+    let content = ui.max_rect();
+    let rect = Rect::from_min_max(
+        content.min - vec2(margin.left as f32, margin.top as f32),
+        content.max + vec2(margin.right as f32, margin.bottom as f32),
+    );
     paint(ui, rect, m);
 }
 
