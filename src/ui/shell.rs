@@ -2,6 +2,7 @@
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, Vec2, pos2, vec2};
 
+use super::glass;
 use super::row_drag;
 use super::widgets::{self, icon_at, icon_button, named, paint_cover, text_at};
 use super::{Action, App, LibTab, NpTab, Page, Repeat, fmt_time, glyphs};
@@ -111,8 +112,11 @@ pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Opti
     if light {
         painter.rect_filled(screen, 0.0, Color32::from_white_alpha(212));
     } else if mode != BgMode::Solid {
-        // Keep text readable: darken toward the bottom and under the sidebar.
-        vgradient(&painter, screen, theme::shade(0.12), theme::shade(0.55));
+        // Keep text readable: darken toward the bottom and under the sidebar. A gentler
+        // curve than the flat washes of the old theme — the glass surfaces carry their
+        // own contrast now, so the background can afford to stay luminous instead of
+        // sinking to black at the foot of the window.
+        vgradient(&painter, screen, theme::shade(0.06), theme::shade(0.42));
     }
 }
 
@@ -181,7 +185,7 @@ pub fn page_line_color(app: &App, fy: f32) -> Color32 {
     if light {
         c = theme::lerp_color(c, Color32::WHITE, 212.0 / 255.0);
     } else {
-        c = theme::lerp_color(c, Color32::BLACK, 0.12 + (0.55 - 0.12) * fy);
+        c = theme::lerp_color(c, Color32::BLACK, 0.06 + (0.42 - 0.06) * fy);
     }
     c
 }
@@ -490,7 +494,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     text_at(ui, pos2(img.right() + 10.0, rect.top() + 7.0), &c.title, theme::semibold(13.5), theme::with_alpha(theme::text(), a), w);
                     text_at(ui, pos2(img.right() + 10.0, rect.top() + 26.0), &c.subtitle, theme::regular(12.0), theme::with_alpha(theme::text_dim(), a), w);
                 }
-                egui::Popup::context_menu(&resp).show(|ui| {
+                glass::popup(egui::Popup::context_menu(&resp), |ui| {
                     ui.set_min_width(190.0);
                     if ui.button(if pinned { "Unpin playlist" } else { "Pin playlist" }).clicked() {
                         app.actions.push(Action::Pin(id.clone(), !pinned));
@@ -835,11 +839,19 @@ pub fn search_field(app: &mut App, ui: &mut Ui, width: f32) {
     }
 }
 
+/// Whether the suggestions dropdown is on: the field has it (or a remove press holds it
+/// open — its release briefly takes the box's focus), there's something to show, and now
+/// playing isn't over it. The search page stands its "Recently Searched" list down while
+/// it is — the dropdown shows the same searches, and both at once read as stray rows
+/// hanging out of the panel.
+pub fn suggestions_showing(app: &App) -> bool {
+    (app.search_focused || app.forget_held) && suggesting_any(app) && !app.np_open
+}
+
 /// Search suggestions dropdown under the search box.
 pub fn suggestions(app: &mut App, ctx: &egui::Context) {
     let Some(rect) = app.search_rect else { return };
-    // Through a press on a remove button too: its release briefly takes the box's focus.
-    let show = (app.search_focused || app.forget_held) && suggesting_any(app) && !app.np_open;
+    let show = suggestions_showing(app);
     let t = theme::anim_bool(ctx, "suggest-open", show, 0.15);
     if t <= 0.0 {
         return;
@@ -849,11 +861,12 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
         .fixed_pos(rect.left_bottom() + vec2(0.0, 6.0 - 6.0 * (1.0 - t)))
         .show(ctx, |ui| {
             ui.set_opacity(t);
+            // Plain menu fill, not the glass: a frosted card here read as one more
+            // floating box stacked over the field.
             egui::Frame::new()
                 .fill(theme::menu_fill())
                 .corner_radius(14)
                 .inner_margin(6)
-                .shadow(egui::epaint::Shadow { offset: [0, 10], blur: 30, spread: 0, color: theme::shade(0.5) })
                 .show(ui, |ui| {
                     ui.set_width(rect.width() - 12.0);
                     if !ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
@@ -1123,21 +1136,20 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     let cap = Rect::from_min_size(pos2(centre - w / 2.0, full.bottom() - BAR_FOOT - BAR_H), vec2(w, BAR_H));
     ui.ctx().data_mut(|d| d.insert_temp(band_id, cap.expand(10.0)));
     let ctx = ui.ctx().clone();
-    let fill = theme::surface_fill();
-    // Read the bare page before the shadow; the glass covers the shadow's interior.
-    let glass = if frosted { app.glass.prepare(ui, cap, !app.disable_blur, fill) } else { None };
-    widgets::soft_shadow(ui, cap, BAR_H / 2.0, 14.0, 0.3);
-    if let Some(tex) = glass {
-        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-        ui.painter().image(tex, cap, uv, egui::Color32::WHITE);
+    let accent = app.accent_color();
+    if frosted && !app.disable_blur {
+        // The island's glass: the page frosted under the pill, blurred on the GPU. The
+        // material paints ahead of the island's own shapes, so the blur reads the page as
+        // it stands — never the pill's contents — and the rim, bevel and shadow come with
+        // it.
+        glass::paint(ui, cap, &glass::Material::island(accent, BAR_H / 2.0));
     } else {
-        // Without a frame of glass (or with blur off), the pill stands opaque.
-        ui.painter().rect_filled(cap, BAR_H / 2.0, fill);
+        // Under now playing the pill hasn't a page to frost — the overlay draws after it —
+        // and with heavy blur off the fallback film is still see-through, so the page's
+        // rows would scroll under the pill sharp: it stands opaque in both cases.
+        ui.painter().rect_filled(cap, BAR_H / 2.0, theme::surface_fill());
+        ui.painter().rect_stroke(cap, BAR_H / 2.0, egui::Stroke::new(1.0, theme::glass(0.2)), egui::StrokeKind::Inside);
     }
-    // Sonora's island edge: one hairline border and the shadow, no lit top half — the
-    // sheen rect stood half the pill tall, so egui clamped its corner arc to the rect's
-    // own half-height and the wash spilled past the pill's rim onto the page.
-    ui.painter().rect_stroke(cap, BAR_H / 2.0, egui::Stroke::new(1.0, theme::glass(0.2)), egui::StrokeKind::Inside);
 
     let status = app.audio.status.clone();
     // An Automix handoff keeps the outgoing song on this strip until the next one is
@@ -1149,7 +1161,6 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     };
     let enabled = track.is_some();
     let playing = app.playing();
-    let accent = app.accent_color();
     let cy = cap.center().y;
     let narrow = cap.width() < 550.0;
     let pad = 16.0;
@@ -1535,7 +1546,7 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
         ui.painter().circle_filled(pos2(r.center().x, (r.bottom() + 3.0).min(dot_floor)), 2.0, accent);
     }
     // A small card over the button: the speed, its slider under it.
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+    glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| {
         use crate::audio::tempo::{MAX_SPEED, MIN_SPEED};
         ui.set_width(248.0);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -1859,12 +1870,7 @@ pub fn toast(app: &mut App, ctx: &egui::Context, now: f64) {
         .fixed_pos(Pos2::new(screen.center().x, if screen.height() < 200.0 { screen.center().y + 22.0 } else { screen.bottom() - 104.0 } + 14.0 * (1.0 - t)))
         .show(ctx, |ui| {
             ui.set_opacity(t);
-            egui::Frame::new()
-                .fill(theme::menu_fill())
-                .corner_radius(12)
-                .inner_margin(egui::Margin::symmetric(18, 12))
-                .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: theme::shade(0.45) })
-                .show(ui, |ui| {
+            glass::framed(ui, egui::Margin::symmetric(18, 12), &glass::Material::card(glass::ambient(&ctx)), |ui| {
                     ui.set_max_width(520.0);
                     let color = theme::text();
                     ui.horizontal(|ui| {
