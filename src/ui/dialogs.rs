@@ -6,7 +6,7 @@ use crate::backend::{CoverChange, Req};
 use crate::model::Target;
 use crate::theme;
 
-use super::{Action, App, BackupPrompt, Dialog, NewCover, Page, notes, pages, widgets};
+use super::{Action, App, BackupPrompt, Dialog, NewCover, Page, glass, notes, pages, widgets};
 
 impl App {
     pub(super) fn draw_dialog(&mut self, ctx: &egui::Context) {
@@ -97,8 +97,8 @@ impl App {
         ));
         // The same modal card as "Delete playlist?" and the update dialog.
         let modal = egui::Modal::new(modal_id).frame(notes::surface()).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
-            ui.set_width(440.0_f32.min(ctx.content_rect().width() - 48.0));
-            egui::Frame::new().inner_margin(egui::Margin { left: 26, right: 26, top: 24, bottom: 22 }).show(ui, |ui| {
+            glass::framed(ui, egui::Margin { left: 26, right: 26, top: 24, bottom: 22 }, &glass::Material::dialog(glass::ambient(ctx)), |ui| {
+                ui.set_width(440.0_f32.min(ctx.content_rect().width() - 48.0));
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 ui.label(egui::RichText::new(heading).font(theme::bold(22.0)).color(theme::text()));
                 ui.add_space(18.0);
@@ -251,11 +251,11 @@ impl App {
         }
 
         let id = egui::Id::unique("backup-stream-dialog");
-        let surface = notes::surface();
         // The collapsed pill only has room for the message and one row of buttons.
         let short = compact && ctx.content_rect().height() < 90.0;
-        let surface = if short { surface.inner_margin(5.0) } else if compact { surface.inner_margin(8.0) } else { surface };
-        let modal = egui::Modal::new(id).frame(surface).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
+        let margin = if short { egui::Margin::same(5) } else if compact { egui::Margin::same(8) } else { egui::Margin { left: 26, right: 26, top: 24, bottom: 22 } };
+        let modal = egui::Modal::new(id).frame(notes::surface()).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
+            glass::framed(ui, margin, &glass::Material::dialog(glass::ambient(ctx)), |ui| {
             if compact {
                 ui.set_width(310.0_f32.min(ctx.content_rect().width() - 28.0).max(0.0));
                 if short {
@@ -272,20 +272,19 @@ impl App {
                 }).inner;
             }
             ui.set_width(400.0_f32.min(ctx.content_rect().width() - 48.0));
-            egui::Frame::new().inner_margin(egui::Margin { left: 26, right: 26, top: 24, bottom: 22 }).show(ui, |ui| {
-                ui.label(egui::RichText::new("Some songs stop on this network").font(theme::bold(22.0)).color(theme::text()));
-                ui.add_space(10.0);
-                let body = "YouTube refuses this network's usual stream partway through a song, on a VPN or the like. The backup stream plays through that; it needs a sign-in, and starts each song a little slower.";
-                ui.add(egui::Label::new(egui::RichText::new(body).font(theme::regular(14.0)).color(theme::text_dim())).wrap());
-                ui.add_space(22.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let enable = widgets::pill(ui, "Turn it on", None, true).clicked();
-                    let open = widgets::pill(ui, "Open Settings", None, false).clicked();
-                    let dismiss = widgets::pill(ui, "Not now", None, false).clicked();
-                    (enable, open, dismiss)
-                }).inner
+            ui.label(egui::RichText::new("Some songs stop on this network").font(theme::bold(22.0)).color(theme::text()));
+            ui.add_space(10.0);
+            let body = "YouTube refuses this network's usual stream partway through a song, on a VPN or the like. The backup stream plays through that; it needs a sign-in, and starts each song a little slower.";
+            ui.add(egui::Label::new(egui::RichText::new(body).font(theme::regular(14.0)).color(theme::text_dim())).wrap());
+            ui.add_space(22.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let enable = widgets::pill(ui, "Turn it on", None, true).clicked();
+                let open = widgets::pill(ui, "Open Settings", None, false).clicked();
+                let dismiss = widgets::pill(ui, "Not now", None, false).clicked();
+                (enable, open, dismiss)
             }).inner
+            })
         });
         let (enable, open, dismiss) = modal.inner;
         let pressed_outside = modal.is_top_modal && ctx.input(|input| {
@@ -583,8 +582,8 @@ fn dialog_row(ui: &mut Ui, thumbs: Option<&[crate::model::Thumb]>, glyph: Option
 fn confirm(ctx: &egui::Context, heading: &str, body: &str, label: &str, name: &str) -> Option<bool> {
     let mut answer = None;
     let modal = egui::Modal::new(egui::Id::unique("confirm-delete")).frame(notes::surface()).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
-        ui.set_width(400.0_f32.min(ctx.content_rect().width() - 48.0));
-        egui::Frame::new().inner_margin(egui::Margin { left: 26, right: 26, top: 24, bottom: 22 }).show(ui, |ui| {
+        glass::framed(ui, egui::Margin { left: 26, right: 26, top: 24, bottom: 22 }, &glass::Material::dialog(glass::ambient(ctx)), |ui| {
+            ui.set_width(400.0_f32.min(ctx.content_rect().width() - 48.0));
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             ui.label(egui::RichText::new(heading).font(theme::bold(22.0)).color(theme::text()));
             ui.add_space(10.0);
@@ -620,8 +619,8 @@ fn confirm(ctx: &egui::Context, heading: &str, body: &str, label: &str, name: &s
 fn artist_about(ctx: &egui::Context, name: &str, description: &str, avatar: Option<&str>, subscribers: Option<u64>) -> bool {
     let mut closed = false;
     let modal = egui::Modal::new(egui::Id::unique("artist-about")).frame(notes::surface()).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
-        ui.set_width(520.0_f32.min(ctx.content_rect().width() - 48.0));
-        egui::Frame::new().inner_margin(egui::Margin { left: 26, right: 26, top: 24, bottom: 22 }).show(ui, |ui| {
+        glass::framed(ui, egui::Margin { left: 26, right: 26, top: 24, bottom: 22 }, &glass::Material::dialog(glass::ambient(ctx)), |ui| {
+            ui.set_width(520.0_f32.min(ctx.content_rect().width() - 48.0));
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(56.0), egui::Sense::hover());
             match avatar {

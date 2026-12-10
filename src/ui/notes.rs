@@ -8,7 +8,7 @@
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, Margin, Sense, Stroke, Ui, vec2};
 
-use super::{App, widgets};
+use super::{App, glass, widgets};
 use crate::theme::{self, icon};
 
 /// Where the lightbox's image lives between frames: `ctx` data, keyed once.
@@ -1114,12 +1114,11 @@ fn rule_color() -> Color32 {
     if theme::light() { Color32::from_gray(222) } else { Color32::from_gray(44) }
 }
 
+/// The frame every modal wears. See-through on purpose: the frosted glass itself is
+/// painted first inside each modal's closure (ui/glass.rs), at the rect this frame's
+/// margins leave — the frame only clips.
 pub(super) fn surface() -> egui::Frame {
     egui::Frame::new()
-        .fill(if theme::light() { theme::surface_fill() } else { Color32::from_gray(28) })
-        .stroke(Stroke::new(1.0, rule_color()))
-        .corner_radius(16)
-        .shadow(egui::epaint::Shadow { offset: [0, 24], blur: 70, spread: 0, color: theme::shade(0.55) })
 }
 
 fn hline(ui: &mut Ui) {
@@ -1154,44 +1153,47 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
     let (mut close, mut restart) = (false, false);
     let accent = app.accent_color();
     let modal = egui::Modal::new(egui::Id::unique("release-notes")).frame(surface()).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
-        let w = 540.0_f32.min(ctx.content_rect().width() - 48.0);
-        ui.set_width(w);
-        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        egui::Frame::new().inner_margin(Margin { left: 28, right: 28, top: 24, bottom: 18 }).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                widgets::icon_at(ui, ui.cursor().min + vec2(8.0, 8.0), icon::SPARKLES, 15.0, accent);
-                ui.add_space(22.0);
-                let label = if available.is_some() { "UPDATE AVAILABLE" } else if ready { "UPDATE READY" } else { "WHAT'S NEW" };
-                let mut j = LayoutJob::default();
-                j.append(label, 0.0, TextFormat { font_id: theme::semibold(12.0), color: theme::text_dim(), extra_letter_spacing: 1.0, ..Default::default() });
-                ui.label(j);
-            });
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(format!("BitChord {}", d.version)).font(theme::bold(26.0)).color(theme::text()));
-            ui.add_space(3.0);
-            ui.label(egui::RichText::new("by Loserdenji").font(theme::semibold(13.0)).color(accent));
-            ui.add_space(3.0);
-            let sub = if let Some((_, appimage_missing)) = &available {
-                let step = if *appimage_missing {
-                    "This release does not currently include an AppImage for your system."
+        // One glass behind the whole dialog: the header, the notes and the buttons stand
+        // on it together, each keeping the padding it had as a frame of its own.
+        glass::framed(ui, Margin::ZERO, &glass::Material::dialog(glass::ambient(ctx)), |ui| {
+            let w = 540.0_f32.min(ctx.content_rect().width() - 48.0);
+            ui.set_width(w);
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            egui::Frame::new().inner_margin(Margin { left: 28, right: 28, top: 24, bottom: 18 }).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    widgets::icon_at(ui, ui.cursor().min + vec2(8.0, 8.0), icon::SPARKLES, 15.0, accent);
+                    ui.add_space(22.0);
+                    let label = if available.is_some() { "UPDATE AVAILABLE" } else if ready { "UPDATE READY" } else { "WHAT'S NEW" };
+                    let mut j = LayoutJob::default();
+                    j.append(label, 0.0, TextFormat { font_id: theme::semibold(12.0), color: theme::text_dim(), extra_letter_spacing: 1.0, ..Default::default() });
+                    ui.label(j);
+                });
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(format!("BitChord {}", d.version)).font(theme::bold(26.0)).color(theme::text()));
+                ui.add_space(3.0);
+                ui.label(egui::RichText::new("by Loserdenji").font(theme::semibold(13.0)).color(accent));
+                ui.add_space(3.0);
+                let sub = if let Some((_, appimage_missing)) = &available {
+                    let step = if *appimage_missing {
+                        "This release does not currently include an AppImage for your system."
+                    } else {
+                        crate::update::package_step()
+                    };
+                    format!("You're on {}. {step}", crate::update::current_version())
+                } else if ready {
+                    format!("You're on {}. Select Restart to update to install the download.", crate::update::current_version())
+                } else if d.version == crate::update::current_version() {
+                    "The version you're running.".to_owned()
                 } else {
-                    crate::update::package_step()
+                    // An update's dialog whose state a later check has moved on.
+                    format!("BitChord {} is out.", d.version)
                 };
-                format!("You're on {}. {step}", crate::update::current_version())
-            } else if ready {
-                format!("You're on {}. Select Restart to update to install the download.", crate::update::current_version())
-            } else if d.version == crate::update::current_version() {
-                "The version you're running.".to_owned()
-            } else {
-                // An update's dialog whose state a later check has moved on.
-                format!("BitChord {} is out.", d.version)
-            };
-            ui.label(egui::RichText::new(sub).font(theme::regular(13.5)).color(theme::text_dim()));
-        });
-        hline(ui);
-        let max_h = (ctx.content_rect().height() - 330.0).clamp(160.0, 460.0);
-        egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
-            egui::Frame::new().inner_margin(Margin { left: 28, right: 28, top: 18, bottom: 18 }).show(ui, |ui| {
+                ui.label(egui::RichText::new(sub).font(theme::regular(13.5)).color(theme::text_dim()));
+            });
+            hline(ui);
+            let max_h = (ctx.content_rect().height() - 330.0).clamp(160.0, 460.0);
+            egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+                egui::Frame::new().inner_margin(Margin { left: 28, right: 28, top: 18, bottom: 18 }).show(ui, |ui| {
                 match &body {
                     Some(md) => show(ui, &parse(md), 14.0),
                     None => {
@@ -1205,10 +1207,10 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
                 ui.add_space(8.0);
                 github_link(ui);
             });
-        });
-        hline(ui);
-        egui::Frame::new().inner_margin(Margin { left: 28, right: 28, top: 16, bottom: 16 }).show(ui, |ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            });
+            hline(ui);
+            egui::Frame::new().inner_margin(Margin { left: 28, right: 28, top: 16, bottom: 16 }).show(ui, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 if let Some((url, appimage_missing)) = package_link {
                     let label = if *appimage_missing { "View release" } else { "Download" };
@@ -1230,7 +1232,8 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(crate::discord::DISCORD_INVITE));
                 }
             });
-        });
+            });
+            })
     });
     if close || modal.should_close() {
         app.notes_dialog = None;
@@ -1260,7 +1263,7 @@ pub fn card(app: &mut App, ctx: &egui::Context) {
         .fixed_pos(at + vec2(0.0, 16.0 * (1.0 - t)))
         .show(ctx, |ui| {
             ui.multiply_opacity(t);
-            surface().corner_radius(14).inner_margin(Margin { left: 18, right: 12, top: 14, bottom: 16 }).show(ui, |ui| {
+            glass::framed(ui, Margin { left: 18, right: 12, top: 14, bottom: 16 }, &glass::Material::card(glass::ambient(ctx)), |ui| {
                 ui.set_width(330.0);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 ui.horizontal_top(|ui| {

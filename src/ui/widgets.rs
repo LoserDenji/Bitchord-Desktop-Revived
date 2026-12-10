@@ -3,7 +3,7 @@
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Response, Sense, Ui, Vec2, pos2, vec2};
 
-use super::Action;
+use super::{Action, glass};
 use crate::model::{Card, Link, Target, Thumb, Track, pick_thumb, sized};
 use crate::theme::{self, icon};
 use crate::ytm::SongRating;
@@ -806,10 +806,10 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<bool>, a
     // On the subtitle line, whose width leaves room for it, so a two-line title never sits under it.
     let more_rect = Rect::from_center_size(pos2(rect.right() - 16.0, sub_y + 8.0), Vec2::splat(30.0));
     let more = more_button(ui, more_rect, resp.id.with("more"), "Options");
-    egui::Popup::menu(&more).show(|ui| card_menu_contents(ui, c, liked, pin, acts));
+    glass::popup(egui::Popup::menu(&more), |ui| card_menu_contents(ui, c, liked, pin, acts));
     // Right-click anywhere on the tile opens the same menu, even over the play button,
     // a linked name or the more button, which take the click themselves.
-    right_click_menu(&resp).show(|ui| card_menu_contents(ui, c, liked, pin, acts));
+    glass::popup(right_click_menu(&resp), |ui| card_menu_contents(ui, c, liked, pin, acts));
 
     if play_hit {
         match &c.target {
@@ -860,7 +860,7 @@ pub fn video_card(ui: &mut Ui, c: &Card, width: f32, acts: &mut Vec<Action>) {
         let sub = galley(ui, &c.subtitle, theme::regular(12.0), theme::with_alpha(Color32::WHITE, 0.72), width - 32.0);
         ui.painter().galley(pos2(rect.left() + 16.0, rect.top() + 16.0 + title_h), sub, theme::with_alpha(Color32::WHITE, 0.72));
     }
-    egui::Popup::context_menu(&resp).show(|ui| card_menu_contents(ui, c, false, None, acts));
+    glass::popup(egui::Popup::context_menu(&resp), |ui| card_menu_contents(ui, c, false, None, acts));
     if play_hit {
         match &c.target {
             _ if active.is_some() => acts.push(Action::TogglePlay),
@@ -1538,9 +1538,9 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     }
     let more_rect = Rect::from_center_size(pos2(rect.right() - 20.0, cy), Vec2::splat(30.0));
     let more = more_button(ui, more_rect, base.id.with("more"), "Song options");
-    egui::Popup::menu(&more).show(|ui| song_menu(ui, t, o.liked, o.remove, acts));
+    glass::popup(egui::Popup::menu(&more), |ui| song_menu(ui, t, o.liked, o.remove, acts));
     // Right-click anywhere on the row opens the same menu.
-    egui::Popup::context_menu(&resp).show(|ui| song_menu(ui, t, o.liked, o.remove, acts));
+    glass::popup(egui::Popup::context_menu(&resp), |ui| song_menu(ui, t, o.liked, o.remove, acts));
     resp
 }
 
