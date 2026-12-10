@@ -2613,7 +2613,7 @@ fn paint_words(
                         let cuts = mask.cuts();
                         let vis = |x: f32| dim_c.max(lit_a * mask.at(x)) / peak;
                         for (off, k) in [(vec2(0.0, 1.5), 0.65), (vec2(-0.9, 0.8), 0.30), (vec2(0.9, 0.8), 0.30)] {
-                            let shifted_cuts: Vec<f32> = cuts.iter().map(|c| c + off.x).collect();
+                            let shifted_cuts = cuts.map(|c| c + off.x);
                             push_quad(sh, r.translate(off), q.uv, theme::with_alpha(Color32::BLACK, k * peak), &|x| vis(x - off.x), &shifted_cuts);
                         }
                     } else {
