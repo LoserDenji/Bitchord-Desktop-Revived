@@ -111,8 +111,11 @@ pub fn glass(a: f32) -> Color32 {
 /// `c` lightened by `k` (negative darkens), keeping its alpha: the gradient stops a glass
 /// film is built from, where the film's own colour must move without losing its weight.
 pub fn lift(c: Color32, k: f32) -> Color32 {
+    // `r()`/`g()`/`b()` are premultiplied, and `from_rgba_unmultiplied` multiplies them
+    // by alpha again — scaling those would darken a translucent tint, not lift it.
     let go = |v: u8| (v as f32 * (1.0 + k)).clamp(0.0, 255.0).round() as u8;
-    Color32::from_rgba_unmultiplied(go(c.r()), go(c.g()), go(c.b()), c.a())
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(go(r), go(g), go(b), a)
 }
 
 /// A panel over the background (sidebar, player bar, queue): darker than the page at
