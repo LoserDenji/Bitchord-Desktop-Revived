@@ -3368,6 +3368,10 @@ fn settings_mini(app: &mut App, ui: &mut Ui) {
                 toggle(ui, &mut app.mini.lyrics_autohide, "Auto-hide controls");
             });
             divider(ui);
+            setting_row(ui, "Transparent lyrics background", Some("In card lyrics mode, hide the background and border so only the lyrics float on screen."), |ui| {
+                toggle(ui, &mut app.mini.transparent_lyrics, "Transparent lyrics background");
+            });
+            divider(ui);
             setting_row(ui, "Keep the pill extended in lyrics mode", Some("The mini player stays at its hovered width while lyrics are showing, giving the line more room. Pointing at it still shows the controls."), |ui| {
                 toggle(ui, &mut app.mini.pill_extended, "Keep the pill extended in lyrics mode");
             });
