@@ -561,6 +561,13 @@ impl App {
         // The tray's clicks, handled like the keyboard's own transport keys.
         for cmd in crate::tray::take() {
             match cmd {
+                crate::tray::Cmd::Click if !self.tray_click_plays => self.bring_back(ctx, is_wayland(frame)),
+                // Playing or pausing waits to see it isn't a double-click, which shows the window.
+                crate::tray::Cmd::Click if self.tray_click.take().is_some() => self.bring_back(ctx, is_wayland(frame)),
+                crate::tray::Cmd::Click => {
+                    self.tray_click = Some(std::time::Instant::now());
+                    ctx.request_repaint_after(crate::tray::double_click_time());
+                }
                 crate::tray::Cmd::Show => self.bring_back(ctx, is_wayland(frame)),
                 crate::tray::Cmd::PlayPause => self.toggle(),
                 crate::tray::Cmd::Next => self.next(),
@@ -576,6 +583,14 @@ impl App {
                     self.quit(ctx);
                     break;
                 }
+            }
+        }
+        if self.tray_click.is_some_and(|at| at.elapsed() >= crate::tray::double_click_time()) {
+            self.tray_click = None;
+            if self.queue.index.is_some() {
+                self.toggle();
+            } else {
+                self.bring_back(ctx, is_wayland(frame));
             }
         }
     }

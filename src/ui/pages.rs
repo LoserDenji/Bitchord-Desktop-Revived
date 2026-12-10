@@ -3883,6 +3883,13 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
                 }
             }
         }
+        // Linux tray icons can't tell a click from a menu request.
+        if app.close_to_tray && !cfg!(target_os = "linux") {
+            divider(ui);
+            setting_row(ui, "Click the tray icon to play or pause", Some("A click on the icon plays or pauses, a moment later, instead of bringing the window back. A double-click brings it back, as does a click with nothing to play."), |ui| {
+                toggle(ui, &mut app.tray_click_plays, "Click the tray icon to play or pause");
+            });
+        }
         if let Some(e) = &app.tray_error {
             ui.label(RichText::new(e).font(theme::regular(12.5)).color(theme::RED));
             ui.add_space(8.0);
