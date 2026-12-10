@@ -479,6 +479,8 @@ pub struct Mini {
     lyrics: bool,
     /// In lyrics mode, the card's top bar and player controls hide until it's pointed at.
     pub lyrics_autohide: bool,
+    /// In card lyrics mode, hide the card background and border so only the lyrics float.
+    pub transparent_lyrics: bool,
     /// The card shows the song's cover art, dimmed, as its background.
     pub cover_bg: bool,
     /// The collapsed pill keeps its hover width while lyrics are showing.
@@ -562,6 +564,7 @@ impl Mini {
             pinned: get("mini_pinned").map_or(PINNED_BY_DEFAULT, |v| v == "1"),
             lyrics: get("mini_lyrics").is_some_and(|v| v == "1"),
             lyrics_autohide: get("mini_lyrics_autohide").is_none_or(|v| v == "1"),
+            transparent_lyrics: get("mini_transparent_lyrics").is_some_and(|v| v == "1"),
             cover_bg: get("mini_cover_bg").is_none_or(|v| v == "1"),
             pill_extended: get("mini_pill_extended").is_some_and(|v| v == "1"),
             cover_blur: get("mini_cover_blur").and_then(|v| v.parse::<f32>().ok()).unwrap_or(3.0).clamp(0.0, 10.0),
@@ -764,6 +767,7 @@ impl Mini {
         storage.set_string("mini_pinned", if self.pinned { "1" } else { "0" }.into());
         storage.set_string("mini_lyrics", if self.lyrics { "1" } else { "0" }.into());
         storage.set_string("mini_lyrics_autohide", if self.lyrics_autohide { "1" } else { "0" }.into());
+        storage.set_string("mini_transparent_lyrics", if self.transparent_lyrics { "1" } else { "0" }.into());
         storage.set_string("mini_cover_bg", if self.cover_bg { "1" } else { "0" }.into());
         storage.set_string("mini_pill_extended", if self.pill_extended { "1" } else { "0" }.into());
         storage.set_string("mini_cover_blur", self.cover_blur.to_string());
@@ -1384,9 +1388,12 @@ pub fn pill(app: &mut App, ui: &mut Ui, now: f64) {
         app.seek_drag = None;
     }
     let ready = app.mini.grown && (app.mini.lifted || !app.mini.up);
+    let held = shown_track(app);
+    let transparent_card = app.mini.transparent_lyrics && app.mini.lyrics && held.is_some();
     // Back from the full window: no card half-shrunk from when it was left.
     if app.mini.shape.is_none() {
         ctx.animate_bool_with_time(egui::Id::unique("pill-card"), card_on && ready, 0.0);
+        ctx.animate_bool_with_time(egui::Id::unique("mini-card-transparent"), transparent_card && card_on && ready, 0.0);
     }
     let grow = theme::anim_bool(&ctx, "pill-card", card_on && ready, 0.3).clamp(0.0, 1.0);
     // Shut: the window back to the pill's size.
@@ -1433,16 +1440,19 @@ pub fn pill(app: &mut App, ui: &mut Ui, now: f64) {
         back.disable();
     }
     let drag = titlebar::drag_strip(&back, rect, "mini");
-    let held = shown_track(app);
     let name = held.as_ref().map_or_else(|| "Nothing playing".to_owned(), |t| widgets::song_name(&t.title, t.explicit).into_owned());
     if named(drag, &name).double_clicked() {
         app.actions.push(Action::Mini(false));
     }
-    ui.painter().rect_filled(rect, radius, super::shell::base_color(app));
+    let clear_k = theme::anim_bool(&ctx, "mini-card-transparent", transparent_card && grow > 0.5, 0.2).clamp(0.0, 1.0);
+    let bg_alpha = (1.0 - clear_k).clamp(0.0, 1.0);
+    if bg_alpha > 0.001 {
+        ui.painter().rect_filled(rect, radius, super::shell::base_color(app).gamma_multiply(bg_alpha));
+    }
     // The cover, full-bleed under everything the card draws: cropped to fill, dimmed the
     // theme's way so the normal lyrics and controls keep their colours over it. The blur
     // index blends the sharp cover with the app's blurred cover art.
-    if app.mini.cover_bg && grow > 0.5 {
+    if app.mini.cover_bg && grow > 0.5 && bg_alpha > 0.001 {
         // Use the still cover behind the card. The blur slider blends two layers at
         // paint time, so all its positions share the same blurred texture. A handoff
         // keeps the outgoing song's art, so it's the shown song the cover must be.
@@ -1457,7 +1467,7 @@ pub fn pill(app: &mut App, ui: &mut Ui, now: f64) {
             _ => {}
         };
         if let Some(t) = &held {
-            let fade = ((grow - 0.5) * 2.0).clamp(0.0, 1.0);
+            let fade = ((grow - 0.5) * 2.0).clamp(0.0, 1.0) * bg_alpha;
             let alpha = (app.mini.cover_opacity / 100.0).clamp(0.0, 1.0) * fade;
             let blur = (app.mini.cover_blur / 10.0).clamp(0.0, 1.0);
             if alpha > 0.001 {
@@ -1468,24 +1478,26 @@ pub fn pill(app: &mut App, ui: &mut Ui, now: f64) {
                     let aspect = card.width() / card.height().max(1.0);
                     let size = if aspect >= 1.0 { vec2(1.0, 1.0 / aspect) } else { vec2(aspect, 1.0) };
                     let uv = Rect::from_center_size(pos2(0.5, 0.5), size);
-                    egui::Image::from_texture(tex).uv(uv).tint(Color32::WHITE).paint_at(&art, card);
+                    egui::Image::from_texture(tex).uv(uv).tint(Color32::WHITE.gamma_multiply(bg_alpha)).paint_at(&art, card);
                 }
                 // The sharp cover over it: at blur 0 it covers the blurred layer whole;
                 // higher indices let more of the blur through.
                 let sharp = if app.mini.cover_tex.is_some() { 1.0 - blur } else { 1.0 };
                 if sharp > 0.001 {
                     let tint = if theme::light() { Color32::from_gray(224) } else { Color32::from_gray(140) };
-                    widgets::paint_cover_fill(&art, card, &t.thumbs, tint.gamma_multiply(sharp));
+                    widgets::paint_cover_fill(&art, card, &t.thumbs, tint.gamma_multiply(sharp * bg_alpha));
                 }
                 let scrim = if theme::light() { theme::with_alpha(Color32::WHITE, 0.5) } else { theme::shade(0.3) };
-                ui.painter().rect_filled(rect, radius, scrim);
+                ui.painter().rect_filled(rect, radius, scrim.gamma_multiply(bg_alpha));
                 // Fade the whole backdrop (art and scrim) into the card's own colour, so
                 // the opacity is the share of the art in the final background.
-                ui.painter().rect_filled(rect, radius, super::shell::base_color(app).gamma_multiply(1.0 - alpha));
+                ui.painter().rect_filled(rect, radius, super::shell::base_color(app).gamma_multiply((1.0 - alpha) * bg_alpha));
             }
         }
     }
-    ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, theme::glass(0.18)), egui::StrokeKind::Inside);
+    if bg_alpha > 0.001 {
+        ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, theme::glass(0.18 * bg_alpha)), egui::StrokeKind::Inside);
+    }
 
     // One fades out before the other fades in, inside the shape as it grows.
     let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(rect));
@@ -1763,6 +1775,7 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
             ink: theme::light().then_some(Color32::BLACK),
             follow: true,
             active_row: true,
+            shadow: false,
         },
         glow_boost: 0.0,
         light: false,
@@ -1783,9 +1796,16 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
 /// The card's lyrics: the line being sung (and, with the chrome hidden, the lines around
 /// it), drawn by the same renderer Now playing uses so its word-by-word sweep is kept.
 fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
+    let transparent = app.mini.transparent_lyrics;
     let message = |ui: &Ui, msg: &str| {
-        let g = widgets::galley(ui, msg, theme::regular(13.0), theme::text_dim(), area.width() - 24.0);
-        ui.painter().galley(area.center() - g.size() / 2.0, g, theme::text_dim());
+        let color = if transparent { Color32::WHITE } else { theme::text_dim() };
+        let g = widgets::galley(ui, msg, theme::regular(13.0), color, area.width() - 24.0);
+        let pos = area.center() - g.size() / 2.0;
+        if transparent {
+            let sg = widgets::galley(ui, msg, theme::regular(13.0), theme::with_alpha(Color32::BLACK, 0.7), area.width() - 24.0);
+            ui.painter().galley(pos + vec2(0.0, 1.2), sg, theme::with_alpha(Color32::BLACK, 0.7));
+        }
+        ui.painter().galley(pos, g, color);
     };
     let Some((id, set)) = app.lyrics.as_ref() else {
         app.mini.set_card_lyric_height(ui.ctx(), 0.0);
@@ -1799,7 +1819,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
         app.mini.set_card_lyric_height(ui.ctx(), 0.0);
         return message(ui, "These lyrics aren't synced");
     }
-    let key = {
+    let song_key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         id.hash(&mut h);
@@ -1807,30 +1827,51 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
         // A download's submitter arrives after its lyrics.
         lyrics.unison.hash(&mut h);
         app.theme_id.hash(&mut h);
-        app.lyric_prefs.target.hash(&mut h);
         h.finish()
     };
-    if app.mini.lyric_key != key || app.mini.lyric_lines.is_none() {
-        app.mini.lyric_key = key;
+    let id = id.clone();
+    let provider = lyrics.provider;
+    let is_word_sync = lyrics.sync == crate::lyrics::Sync::Word;
+    if app.mini.lyric_key != song_key || app.mini.lyric_lines.is_none() {
+        app.mini.lyric_key = song_key;
         app.mini.lyric_view.reset();
         // Keep the songwriters and Unison credit: the renderer appends them after the
         // last line, and the lyrics must carry their attribution here too.
         app.mini.lyric_lines = Some(lyrics.clone());
     }
-    let full = app.mini.lyric_lines.as_ref().expect("the lyrics were cached above");
     let (pos, playing) = song_pos(app);
     let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
-    let off = app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == crate::lyrics::Sync::Word);
+    let off = app.lyric_prefs.offset(&id, provider, is_word_sync);
     let t = pos - off;
+    let extras = app.lyrics_extras.clone();
+    let show_roman = app.show_roman;
+    let show_trans = app.show_trans;
+    let target_lang = app.lyric_prefs.target.clone();
+    let full = app.mini.lyric_lines.as_ref().expect("the lyrics were cached above");
     // Unison's credit gets its turn before a crossfade can take the song away.
-    let t = credit_due(app, lyrics, t, off).map_or(t, |end| t.max(end + 0.05));
+    let t = credit_due(app, full, t, off).map_or(t, |end| t.max(end + 0.05));
+    let (roman, trans) = super::nowplaying::decorations(show_roman, show_trans, &target_lang, extras.as_deref(), &id, full);
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        song_key.hash(&mut h);
+        target_lang.hash(&mut h);
+        for r in &roman {
+            match r {
+                Some(super::karaoke::Roman::Timed(_, s)) | Some(super::karaoke::Roman::Text(s)) => s.hash(&mut h),
+                None => 0u8.hash(&mut h),
+            }
+        }
+        trans.hash(&mut h);
+        h.finish()
+    };
     // The whole lyrics are fed to the renderer, so its normal scroll runs between lines.
     // With the chrome showing, the band is only the line being sung: the next line rolls
     // through during the transition, but at rest only the active line is in the card. With
     // the chrome hidden, the band opens to the whole card and the neighbours show, fading
     // toward its edges like the normal player.
     let target_h = if app.mini.lyric_h > 0.0 { (app.mini.lyric_h + 12.0).min(area.height()) } else { 96.0_f32.min(area.height()) };
-    let one_h = ui.ctx().animate_value_with_time(egui::Id::unique(("mini-lyric-band", key)), target_h, 0.2);
+    let one_h = ui.ctx().animate_value_with_time(egui::Id::unique(("mini-lyric-band", song_key)), target_h, 0.2);
     let band_h = egui::lerp(one_h..=area.height(), open.clamp(0.0, 1.0));
     let band = Rect::from_center_size(area.center(), vec2(area.width(), band_h));
     let mut line_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -1838,8 +1879,8 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     let frame = super::karaoke::Frame {
         lyrics: full,
         key,
-        roman: Vec::new(),
-        trans: Vec::new(),
+        roman,
+        trans,
         t,
         playing,
         now,
@@ -1854,9 +1895,11 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
             anchor: None,
             padding: None,
             // The card goes light in light mode: its lyrics go black to stay readable.
-            ink: theme::light().then_some(Color32::BLACK),
+            // With a transparent card there is no light backdrop, so keep light ink with a soft shadow.
+            ink: (!transparent && theme::light()).then_some(Color32::BLACK),
             follow: false,
             active_row: false,
+            shadow: transparent,
         },
         glow_boost: if app.lyric_prefs.glow_boost { app.lyric_prefs.glow_strength } else { 0.0 },
         light: false,
@@ -1868,7 +1911,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     if let Some(s) = out.seek && app.mix_hold().is_none() {
         // A line clicked in the card seeks like one in Now playing: leave any reader
         // scrolling behind, and put the line's time on the player's clock.
-        let at = s + app.lyric_prefs.offset(id, full.provider, full.sync == crate::lyrics::Sync::Word) + app.audio.status.latency().as_secs_f64();
+        let at = s + app.lyric_prefs.offset(&id, provider, is_word_sync) + app.audio.status.latency().as_secs_f64();
         app.mini.lyric_view.resume();
         app.actions.push(Action::Seek(at.max(0.0) as f32));
     }
@@ -2020,7 +2063,10 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
             bar_ui.multiply_opacity(chrome);
             // The frosted capsule the full window's island wears, frosted over the card's
             // own art (the glass rides the child UI's opacity, so it fades with `chrome`).
-            glass::paint(&bar_ui, bar, &glass::Material::island(app.accent_color(), bar.height() / 2.0));
+            // On a transparent lyrics card, skip the framebuffer blur grab over alpha=0 pixels.
+            let mat = glass::Material::island(app.accent_color(), bar.height() / 2.0);
+            let mat = if app.mini.transparent_lyrics { mat.without_blur() } else { mat };
+            glass::paint(&bar_ui, bar, &mat);
             // Faded out, its buttons mustn't take clicks meant for the lyrics.
             if chrome < 0.5 {
                 bar_ui.visuals_mut().disabled_alpha = 1.0;
@@ -2544,16 +2590,16 @@ mod tests {
         // The lyrics' auto-hide and cover background are on unless turned off; the
         // background starts slightly blurred and mostly visible.
         let m = Mini::load(|_| None);
-        assert!(m.lyrics_autohide && m.cover_bg && !m.pill_extended);
+        assert!(m.lyrics_autohide && !m.transparent_lyrics && m.cover_bg && !m.pill_extended);
         assert_eq!((m.cover_blur, m.cover_opacity), (3.0, 69.0));
         let m = Mini::load(|k| {
-            (k == "mini_lyrics_autohide" || k == "mini_cover_bg" || k == "mini_pill_extended").then(|| "1".to_owned()).or_else(|| match k {
+            (k == "mini_lyrics_autohide" || k == "mini_transparent_lyrics" || k == "mini_cover_bg" || k == "mini_pill_extended").then(|| "1".to_owned()).or_else(|| match k {
                 "mini_cover_blur" => Some("6".to_owned()),
                 "mini_cover_opacity" => Some("45".to_owned()),
                 _ => None,
             })
         });
-        assert!(m.lyrics_autohide && m.cover_bg && m.pill_extended);
+        assert!(m.lyrics_autohide && m.transparent_lyrics && m.cover_bg && m.pill_extended);
         assert_eq!((m.cover_blur, m.cover_opacity), (6.0, 45.0));
     }
 }
