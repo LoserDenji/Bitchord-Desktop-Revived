@@ -1137,7 +1137,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     ui.ctx().data_mut(|d| d.insert_temp(band_id, cap.expand(10.0)));
     let ctx = ui.ctx().clone();
     let accent = app.accent_color();
-    if frosted {
+    if frosted && !app.disable_blur {
         // The island's glass: the page frosted under the pill, blurred on the GPU. The
         // material paints ahead of the island's own shapes, so the blur reads the page as
         // it stands — never the pill's contents — and the rim, bevel and shadow come with
@@ -1145,7 +1145,8 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         glass::paint(ui, cap, &glass::Material::island(accent, BAR_H / 2.0));
     } else {
         // Under now playing the pill hasn't a page to frost — the overlay draws after it —
-        // so it stands opaque, the way a surface with nothing behind it does.
+        // and with heavy blur off the fallback film is still see-through, so the page's
+        // rows would scroll under the pill sharp: it stands opaque in both cases.
         ui.painter().rect_filled(cap, BAR_H / 2.0, theme::surface_fill());
         ui.painter().rect_stroke(cap, BAR_H / 2.0, egui::Stroke::new(1.0, theme::glass(0.2)), egui::StrokeKind::Inside);
     }

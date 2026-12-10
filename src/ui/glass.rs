@@ -14,7 +14,8 @@
 //! start the blur, some future backend) surfaces fall back to prismglass's pure-egui
 //! frost: a translucent gradient film, micro-grain and a machined bevel, all ordinary
 //! shapes every renderer can draw. With Settings › Appearance's blur switch off the
-//! surfaces stand opaque on their tint, as they did before the glass.
+//! surfaces fall back to that film too — except the player island over the scrolling page,
+//! which stands opaque on its tint, as it did before the glass.
 //!
 //! A surface's own shapes never reach its blur: the grab runs as a paint callback placed
 //! ahead of everything the caller draws into the rect, and the frost composite only
