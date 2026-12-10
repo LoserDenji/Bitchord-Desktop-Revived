@@ -297,7 +297,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space(8.0 + shift);
         let (r, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
-        app_logo(ui, r, theme::with_alpha(Color32::WHITE, a));
+        app_logo(ui, r, theme::with_alpha(Color32::WHITE, a), "bitchord-logomark", LOGOMARK);
         let resp = named(resp, "Home");
         let resp = if collapsed { resp } else { resp.on_hover_cursor(egui::CursorIcon::PointingHand) };
         if resp.clicked() && !collapsed {
@@ -1336,7 +1336,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         }
         None => {
             ui.painter().rect_filled(cover, 6.0, theme::glass(0.08));
-            app_logo(ui, cover.shrink(2.0), Color32::WHITE);
+            app_logo(ui, cover.shrink(2.0), Color32::WHITE, "bitchord-logo", crate::appicon::PNG);
         }
     }
 
@@ -1595,17 +1595,22 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
     });
 }
 
-/// The bundled app icon fitted into the sidebar and the idle player sleeve.
-fn app_logo(ui: &Ui, r: Rect, tint: Color32) {
-    let key = egui::Id::unique("bitchord-logo");
-    let tex = match ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+/// The sidebar's logomark: the fork's three waves, white on transparent so the tint
+/// paints it (the app icon keeps its own colours under the same tint).
+const LOGOMARK: &[u8] = include_bytes!("../../assets/icon/logomark.png");
+
+/// An embedded logo fitted into `rect` and tinted, cached by `key`: the sidebar's
+/// logomark and the player bar's idle-sleeve app icon.
+fn app_logo(ui: &Ui, r: Rect, tint: Color32, key: &'static str, bytes: &'static [u8]) {
+    let id = egui::Id::unique(key);
+    let tex = match ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         Some(t) => t,
         None => {
-            let Ok(img) = image::load_from_memory(crate::appicon::PNG) else { return };
+            let Ok(img) = image::load_from_memory(bytes) else { return };
             let img = img.into_rgba8();
             let color = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
-            let t = ui.ctx().load_texture("bitchord-logo", color, egui::TextureOptions::LINEAR);
-            ui.ctx().data_mut(|d| d.insert_temp(key, t.clone()));
+            let t = ui.ctx().load_texture(key, color, egui::TextureOptions::LINEAR);
+            ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
             t
         }
     };
