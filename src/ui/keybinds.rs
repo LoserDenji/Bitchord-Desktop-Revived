@@ -6,7 +6,7 @@ use egui::{Align2, Sense, Ui, pos2, vec2};
 
 use super::notes;
 use super::pages;
-use super::{App, widgets};
+use super::{App, glass, widgets};
 use crate::theme;
 
 /// Everything a key can do here. The media keys a listener reaches for most, the views,
@@ -484,8 +484,8 @@ pub(super) fn capture_dialog(app: &mut App, ctx: &egui::Context) {
     let error = app.keybinds.capture.as_ref().and_then(|c| c.error.clone());
     let mut cancelled = false;
     egui::Modal::new(egui::Id::unique("keybind-capture")).frame(notes::surface()).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
-        ui.set_width(400.0_f32.min(ctx.content_rect().width() - 48.0));
-        egui::Frame::new().inner_margin(egui::Margin { left: 26, right: 26, top: 24, bottom: 22 }).show(ui, |ui| {
+        glass::framed(ui, egui::Margin { left: 26, right: 26, top: 24, bottom: 22 }, &glass::Material::dialog(glass::ambient(ctx)), |ui| {
+            ui.set_width(400.0_f32.min(ctx.content_rect().width() - 48.0));
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             ui.label(egui::RichText::new(cmd.label()).font(theme::bold(22.0)).color(theme::text()));
             ui.add_space(6.0);

@@ -18,6 +18,11 @@ fs4 = "1.1.0"
 discord-rich-presence = "1.1.0"
 eframe = { version = "0.37", default-features = false, features = ["glow", "wgpu_no_default_features", "default_fonts", "links", "clipboard", "accesskit", "persistence", "wayland", "x11"] }
 egui = { version = "0.37.0", features = ["monochrome_emoji_fonts"] }
+# The Liquid Glass surfaces (ui/glass.rs): a design system's glass tokens plus real GPU
+# backdrop blur — a live-framebuffer grab pass on the OpenGL renderer, a Dual-Kawase
+# pyramid over the playing cover on wgpu, and a pure-egui frosted fallback everywhere
+# else. Same egui/glow/wgpu generations eframe 0.37 pulls in, so nothing is doubled.
+egui-prismglass = { version = "0.4.1", default-features = false, features = ["blur-glow", "blur-wgpu"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 egui_extras = { version = "0.37.0", default-features = false, features = ["image"] }
 env_logger = { version = "0.11.11", default-features = false, features = ["humantime"] }

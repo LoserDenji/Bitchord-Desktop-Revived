@@ -7,7 +7,7 @@ use crate::model::{Target, Thumb};
 use crate::theme::{self, icon};
 
 use super::pages::SettingsTab;
-use super::{Action, App, LibTab, Page, Repeat, jam, keybinds, notes, widgets};
+use super::{Action, App, LibTab, Page, Repeat, glass, jam, keybinds, notes, widgets};
 
 /// How many commands run lately rank higher.
 const RECENT: usize = 8;
@@ -317,6 +317,7 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
     let screen = ctx.content_rect();
     let area = egui::Modal::default_area(id()).anchor(Align2::CENTER_TOP, vec2(0.0, (screen.height() * 0.12).max(24.0)));
     let modal = egui::Modal::new(id()).area(area).frame(notes::surface()).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
+        glass::framed(ui, egui::Margin::ZERO, &glass::Material::dialog(glass::ambient(ctx)), |ui| {
         ui.set_width(560.0_f32.min(screen.width() - 32.0));
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
@@ -391,6 +392,7 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
             });
         });
         (edit.id, chosen, run.and_then(|i| list.into_iter().nth(i)))
+        })
     });
     // Screen readers hear the row picked with the arrows, while the text box keeps the focus.
     let (edit, chosen, run) = modal.inner;

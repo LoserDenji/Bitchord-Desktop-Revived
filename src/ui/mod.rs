@@ -12,7 +12,7 @@ mod comments;
 mod connect;
 mod dev;
 mod dialogs;
-mod glass;
+pub(crate) mod glass;
 mod glyphs;
 mod hero;
 mod integrations;
@@ -541,7 +541,8 @@ pub struct App {
     /// The last song link in the search box that was looked up: its song, or why there's none.
     link_preview: Option<(Link, Result<Track, String>)>,
     bg: Option<Background>,
-    /// The island player's glass: the page blurred under the pill (glass.rs).
+    /// The glass surfaces' blur backend, for its GPU resources' teardown and the cover
+    /// feed (glass.rs).
     glass: glass::Glass,
 
     // navigation
@@ -1151,6 +1152,7 @@ impl App {
         ch: Channels,
         media: Option<Media>,
         bg: Option<Background>,
+        glass: glass::Glass,
         no_tray: bool,
         storage: Option<&dyn eframe::Storage>,
     ) -> Self {
@@ -1293,7 +1295,7 @@ impl App {
             link_pending: None,
             link_preview: None,
             bg,
-            glass: glass::Glass::new(crate::renderer::active() == crate::renderer::Renderer::OpenGl),
+            glass,
             page: Page::Home,
             back: Vec::new(),
             forward: Vec::new(),
@@ -2081,8 +2083,10 @@ impl App {
         let Some(art) = self.cover_colours().cloned() else { return };
         self.accent = art.accent;
         if let Some(bg) = &self.bg {
-            bg.set_art(art);
+            bg.set_art(art.clone());
         }
+        // The wgpu blur frosts this cover, so its glass surfaces change with the track.
+        self.glass.feed_art(&art);
         self.art_changed = now;
     }
 
@@ -2477,6 +2481,9 @@ impl eframe::App for App {
 
         self.sync_ratings(&ctx, now);
         self.sync_look();
+        // The glass materials read this off the static, not off the app: the widgets that
+        // draw surfaces can't see `self` (glass.rs).
+        glass::set_blur_enabled(!self.disable_blur);
         let look = self.look();
         // Now playing is dark; once it's most of the way up, so is the player bar under it.
         let np = theme::anim_bool_timed(&ctx, "np-open", self.np_open && self.current().is_some(), 0.42);
@@ -2569,20 +2576,29 @@ impl eframe::App for App {
         if !self.fullscreen && !covered {
             use crate::preset::SidebarStyle;
             let side_alpha = app_style.sidebar_alpha.clamp(0.0, 1.0);
+            let accent = self.accent_color();
             // The logo's row is 32 points tall. On macOS it starts below the traffic
             // lights, which have the top row to themselves.
             let below = titlebar::below_lights(&ctx) as i8;
             let side_margin = egui::Margin { left: 14, right: 14, top: titlebar::top_margin(16, 32.0) + below, bottom: 16 };
-            let side_frame = match app_style.sidebar {
-                SidebarStyle::Glass => egui::Frame::new().fill(theme::panel(side_alpha)).inner_margin(side_margin),
-                SidebarStyle::Transparent => egui::Frame::new().inner_margin(side_margin),
-                SidebarStyle::Solid => egui::Frame::new().fill(look.solid()).inner_margin(side_margin),
-                SidebarStyle::Floating => egui::Frame::new()
-                    .fill(theme::panel(side_alpha.max(0.3)))
-                    .stroke(egui::Stroke::new(1.0, theme::glass(0.08)))
-                    .corner_radius(egui::CornerRadius::same(theme::panel_radius().max(12)))
-                    .outer_margin(egui::Margin { left: 10, right: 4, top: 10 + below, bottom: 10 })
-                    .inner_margin(egui::Margin::symmetric(12, 14)),
+            // The glass sidebar's frame is see-through: the frosted panel is painted
+            // inside, at the rect the margins leave (glass.rs), so the animated
+            // background blurs through it instead of standing under a flat veil.
+            let (side_frame, side_glass) = match app_style.sidebar {
+                SidebarStyle::Glass => (
+                    egui::Frame::new().inner_margin(side_margin),
+                    Some((side_margin, glass::Material::panel(accent, side_alpha, 0.0))),
+                ),
+                SidebarStyle::Transparent => (egui::Frame::new().inner_margin(side_margin), None),
+                SidebarStyle::Solid => (egui::Frame::new().fill(look.solid()).inner_margin(side_margin), None),
+                SidebarStyle::Floating => {
+                    let outer = egui::Margin { left: 10, right: 4, top: 10 + below, bottom: 10 };
+                    let inner = egui::Margin::symmetric(12, 14);
+                    (
+                        egui::Frame::new().outer_margin(outer).inner_margin(inner),
+                        Some((inner, glass::Material::panel(accent, side_alpha.max(0.3), (theme::panel_radius().max(12)) as f32))),
+                    )
+                }
             };
             // As wide as it's drawn: the rail's width once collapsed.
             let side_w = shell::SIDEBAR_W - (shell::SIDEBAR_W - shell::rail_w()) * shell::sidebar_collapse(self, &ctx);
@@ -2592,20 +2608,29 @@ impl eframe::App for App {
                 .exact_size(side_w)
                 .frame(side_frame)
                 .show_separator_line(false)
-                .show(ui, |ui| shell::sidebar(self, ui));
+                .show(ui, |ui| {
+                    if let Some((margin, m)) = &side_glass {
+                        glass::frame_glass(ui, *margin, m);
+                    }
+                    shell::sidebar(self, ui)
+                });
             let section = ui.available_rect_before_wrap();
             let q = theme::anim_bool(&ctx, "queue-drawer", self.queue_open && !self.np_open, 0.25);
             if q > 0.01 {
                 // As wide as it was dragged, leaving the page room beside it.
                 let room = screen.width() - side_w - shell::QUEUE_PAGE_MIN;
                 let w = shell::queue_w(self, room);
+                let queue_margin = egui::Margin { left: 14, right: titlebar::edge_inset() as i8, top: 16, bottom: 16 };
                 let panel = egui::Panel::right("queue").resizable(false)
                     .exact_size(w * q)
                     // Only the scroll bar's strip stays off the window's edge (and the
                     // resize border): the bar hugs the edge there, clear of the rows.
-                    .frame(egui::Frame::new().fill(theme::panel(0.42)).inner_margin(egui::Margin { left: 14, right: titlebar::edge_inset() as i8, top: 16, bottom: 16 }))
+                    .frame(egui::Frame::new().inner_margin(queue_margin))
                     .show_separator_line(false)
-                    .show(ui, |ui| shell::queue_drawer(self, ui));
+                    .show(ui, |ui| {
+                        glass::frame_glass(ui, queue_margin, &glass::Material::panel(accent, 0.42, 0.0));
+                        shell::queue_drawer(self, ui);
+                    });
                 // Once it's all the way out: the left edge drags.
                 if q >= 1.0 {
                     shell::queue_resize_handle(self, &ctx, panel.response.rect, room);
@@ -2897,6 +2922,10 @@ impl eframe::App for App {
         self.settle_now();
         if let (Some(bg), Some(gl)) = (&self.bg, gl) {
             bg.destroy(gl);
+        }
+        // The glass blur's programs and framebuffers go while the GL context is current.
+        if let Some(gl) = gl {
+            self.glass.destroy(gl);
         }
         // Presence doesn't come down with the app on its own — Discord keeps showing
         // it for a while after the app behind it goes — so the card goes here, before

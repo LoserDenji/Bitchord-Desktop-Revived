@@ -75,7 +75,9 @@ impl Default for Background {
     fn default() -> Self {
         Self {
             mode: BgMode::Kawarp,
-            solid: "#0c0a0e".into(),
+            // The app's own base: the theme's plum-charcoal (theme::BG), written out so a
+            // theme file sees the same tone it fades in from.
+            solid: "#100d14".into(),
             intensity: 1.0,
             saturation: 1.5,
             speed: 1.0,
