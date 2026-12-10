@@ -1401,7 +1401,7 @@ fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool
 
 /// Romanization and translation for each line, the way the extension picks them: what
 /// the lyrics ship (Apple-style TTML) first, then Unison/Google.
-fn decorations<'a>(
+pub(super) fn decorations<'a>(
     show_roman: bool,
     show_trans: bool,
     target: &'a str,

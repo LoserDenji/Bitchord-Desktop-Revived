@@ -1511,7 +1511,12 @@ impl View {
                             .collect();
                         let words: Vec<(&Word, f32)> = b.words.iter().map(|w| (w, if w.bg { 0.78 } else { 1.0 })).chain(deco_words).collect();
                         // The romanization pill is part of the line, so it's blurred with it.
-                        let pills: Vec<(Rect, f32, f32)> = b.decos.iter().filter(|d| d.pill).map(|d| (d.rect, cfg.rem(), 1.0)).collect();
+                        // On a transparent floating lyrics card, leave the pill box out so no border shows.
+                        let pills: Vec<(Rect, f32, f32)> = if cfg.shadow {
+                            Vec::new()
+                        } else {
+                            b.decos.iter().filter(|d| d.pill).map(|d| (d.rect, cfg.rem(), 1.0)).collect()
+                        };
                         self.glow.blurred_line(&ctx, line_key, r, &words, &texts, &pills, scale, atlas, ppp)
                     });
                     if let Some((tex, rr, uv)) = made {
@@ -1534,7 +1539,7 @@ impl View {
                     for (k, d) in b.decos.iter().enumerate() {
                         let dxf = xf;
                         let a = opacity;
-                        if d.pill {
+                        if d.pill && !cfg.shadow {
                             let r = dxf.rect(d.rect);
                             let radius = (cfg.rem() * scale).min(255.0) as u8;
                             painter.rect(r, radius, theme::with_alpha(Color32::WHITE, 0.05 * a * fade), egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, 0.1 * a * fade)), egui::StrokeKind::Inside);
@@ -1547,7 +1552,13 @@ impl View {
                                 let wrap = d.rect.width() + 1.0;
                                 let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), Color32::WHITE, wrap));
                                 let pad = if d.pill { vec2(cfg.rem() * 0.75 + 1.0, cfg.rem() * 0.25 + 1.0) } else { Vec2::ZERO };
-                                paint_galley(&painter, &g, d.rect.min + pad, &dxf, theme::with_alpha(Color32::WHITE, text_alpha * a), atlas);
+                                let pos = d.rect.min + pad;
+                                if cfg.shadow {
+                                    paint_galley(&painter, &g, pos + vec2(0.0, 1.4), &dxf, theme::with_alpha(Color32::BLACK, 0.65 * text_alpha * a), atlas);
+                                    paint_galley(&painter, &g, pos + vec2(-0.8, 0.7), &dxf, theme::with_alpha(Color32::BLACK, 0.30 * text_alpha * a), atlas);
+                                    paint_galley(&painter, &g, pos + vec2(0.8, 0.7), &dxf, theme::with_alpha(Color32::BLACK, 0.30 * text_alpha * a), atlas);
+                                }
+                                paint_galley(&painter, &g, pos, &dxf, theme::with_alpha(cfg.ink.unwrap_or(Color32::WHITE), text_alpha * a), atlas);
                             }
                         }
                     }

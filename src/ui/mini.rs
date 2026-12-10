@@ -1819,7 +1819,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
         app.mini.set_card_lyric_height(ui.ctx(), 0.0);
         return message(ui, "These lyrics aren't synced");
     }
-    let key = {
+    let song_key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         id.hash(&mut h);
@@ -1827,30 +1827,51 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
         // A download's submitter arrives after its lyrics.
         lyrics.unison.hash(&mut h);
         app.theme_id.hash(&mut h);
-        app.lyric_prefs.target.hash(&mut h);
         h.finish()
     };
-    if app.mini.lyric_key != key || app.mini.lyric_lines.is_none() {
-        app.mini.lyric_key = key;
+    let id = id.clone();
+    let provider = lyrics.provider;
+    let is_word_sync = lyrics.sync == crate::lyrics::Sync::Word;
+    if app.mini.lyric_key != song_key || app.mini.lyric_lines.is_none() {
+        app.mini.lyric_key = song_key;
         app.mini.lyric_view.reset();
         // Keep the songwriters and Unison credit: the renderer appends them after the
         // last line, and the lyrics must carry their attribution here too.
         app.mini.lyric_lines = Some(lyrics.clone());
     }
-    let full = app.mini.lyric_lines.as_ref().expect("the lyrics were cached above");
     let (pos, playing) = song_pos(app);
     let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
-    let off = app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == crate::lyrics::Sync::Word);
+    let off = app.lyric_prefs.offset(&id, provider, is_word_sync);
     let t = pos - off;
+    let extras = app.lyrics_extras.clone();
+    let show_roman = app.show_roman;
+    let show_trans = app.show_trans;
+    let target_lang = app.lyric_prefs.target.clone();
+    let full = app.mini.lyric_lines.as_ref().expect("the lyrics were cached above");
     // Unison's credit gets its turn before a crossfade can take the song away.
-    let t = credit_due(app, lyrics, t, off).map_or(t, |end| t.max(end + 0.05));
+    let t = credit_due(app, full, t, off).map_or(t, |end| t.max(end + 0.05));
+    let (roman, trans) = super::nowplaying::decorations(show_roman, show_trans, &target_lang, extras.as_deref(), &id, full);
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        song_key.hash(&mut h);
+        target_lang.hash(&mut h);
+        for r in &roman {
+            match r {
+                Some(super::karaoke::Roman::Timed(_, s)) | Some(super::karaoke::Roman::Text(s)) => s.hash(&mut h),
+                None => 0u8.hash(&mut h),
+            }
+        }
+        trans.hash(&mut h);
+        h.finish()
+    };
     // The whole lyrics are fed to the renderer, so its normal scroll runs between lines.
     // With the chrome showing, the band is only the line being sung: the next line rolls
     // through during the transition, but at rest only the active line is in the card. With
     // the chrome hidden, the band opens to the whole card and the neighbours show, fading
     // toward its edges like the normal player.
     let target_h = if app.mini.lyric_h > 0.0 { (app.mini.lyric_h + 12.0).min(area.height()) } else { 96.0_f32.min(area.height()) };
-    let one_h = ui.ctx().animate_value_with_time(egui::Id::unique(("mini-lyric-band", key)), target_h, 0.2);
+    let one_h = ui.ctx().animate_value_with_time(egui::Id::unique(("mini-lyric-band", song_key)), target_h, 0.2);
     let band_h = egui::lerp(one_h..=area.height(), open.clamp(0.0, 1.0));
     let band = Rect::from_center_size(area.center(), vec2(area.width(), band_h));
     let mut line_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -1858,8 +1879,8 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     let frame = super::karaoke::Frame {
         lyrics: full,
         key,
-        roman: Vec::new(),
-        trans: Vec::new(),
+        roman,
+        trans,
         t,
         playing,
         now,
@@ -1890,7 +1911,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     if let Some(s) = out.seek && app.mix_hold().is_none() {
         // A line clicked in the card seeks like one in Now playing: leave any reader
         // scrolling behind, and put the line's time on the player's clock.
-        let at = s + app.lyric_prefs.offset(id, full.provider, full.sync == crate::lyrics::Sync::Word) + app.audio.status.latency().as_secs_f64();
+        let at = s + app.lyric_prefs.offset(&id, provider, is_word_sync) + app.audio.status.latency().as_secs_f64();
         app.mini.lyric_view.resume();
         app.actions.push(Action::Seek(at.max(0.0) as f32));
     }
