@@ -47,6 +47,7 @@ mod recommend;
 mod shader;
 mod sources;
 mod sponsorblock;
+mod stock_style;
 mod stream;
 mod theme;
 mod transfer;

@@ -37,6 +37,7 @@ mod row_drag;
 mod seek_wheel;
 mod shell;
 mod sorts;
+mod stock_lyrics;
 mod storage;
 mod titlebar;
 pub use mini::{init_pill, set_hwnd as set_mini_hwnd};
@@ -957,6 +958,10 @@ pub struct App {
     /// Settings › Appearance: the light lyrics renderer (Sonora's) — whole words, a
     /// clipped sweep, one eased scroll, no per-letter work. Barebones sets it.
     lyric_light: bool,
+    /// Settings › Appearance: the theme's fade lyrics — sung lines let go, the rest wait
+    /// out of focus. Off, the lyrics are ytm-rs's own: the default theme's, drawn by
+    /// `stock_lyrics`.
+    lyric_fade: bool,
     /// The active preset's lyrics with the effects off (see `lyric_fx`): kept here so
     /// its address is stable — the karaoke view caches its layout by it.
     plain_style: Option<(String, crate::preset::LyricStyle)>,
@@ -984,6 +989,8 @@ pub struct App {
     lyrics_full_rate: bool,
     lyric_prefs: lyric_prefs::Prefs,
     lyric_view: karaoke::View,
+    /// The stock lyrics' view (ytm-rs's renderer), for when the fade is off.
+    stock_view: stock_lyrics::View,
     lyric_clock: lyric_prefs::Clock,
     /// Rotation of a "record" cover (radians); advances only while playing.
     record_angle: f64,
@@ -1558,6 +1565,7 @@ impl App {
             cover_fx: get("cover_fx").is_none_or(|v| v == "1"),
             lyric_fx: get("lyric_fx").is_none_or(|v| v == "1"),
             lyric_light: get("lyric_light").is_some_and(|v| v == "1"),
+            lyric_fade: get("lyric_fade").is_some_and(|v| v == "1"),
             plain_style: None,
             row_drag: None,
             keybinds: keybinds::State::load(&get),
@@ -1575,6 +1583,7 @@ impl App {
             lyrics_full_rate: get("lyrics_full_rate").is_some_and(|v| v == "1"),
             lyric_prefs: lyric_prefs::Prefs::load(&get),
             lyric_view: Default::default(),
+            stock_view: Default::default(),
             lyric_clock: Default::default(),
             record_angle: 0.0,
             logged_in,
@@ -2226,6 +2235,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         pace::frame(ctx);
         self.lyric_view.release_hidden(ctx.cumulative_pass_nr());
+        self.stock_view.release_hidden(ctx.cumulative_pass_nr());
         let now = ctx.input(|i| i.time);
         // The clip's colours stand in only while it's on screen — the frame just drawn
         // said so (`animated_cover`); once one hasn't, back to the still cover's.
@@ -2879,6 +2889,7 @@ impl eframe::App for App {
         storage.set_string("cover_fx", b(self.cover_fx));
         storage.set_string("lyric_fx", b(self.lyric_fx));
         storage.set_string("lyric_light", b(self.lyric_light));
+        storage.set_string("lyric_fade", b(self.lyric_fade));
         self.keybinds.bindings.save(storage);
         // Background test runs leave the user's real "last song" alone unless asked, and
         // where long tracks were left.

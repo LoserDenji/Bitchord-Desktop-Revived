@@ -3738,6 +3738,10 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
+        setting_row(ui, "Fade lyrics", Some("The look the app shipped with: lines already sung fade away, the ones still to come wait out of focus, and the word being sung glows. Off, the lyrics are ytm-rs's own — the default theme's size, its sweep and its letter waves, with every line held once sung."), |ui| {
+            toggle(ui, &mut app.lyric_fade, "Fade lyrics");
+        });
+        divider(ui);
         setting_row(ui, "Accent-coloured controls", Some("The play button and volume slider in the accent colour, like the progress line."), |ui| {
             toggle(ui, &mut app.accent_controls, "Accent-coloured controls");
         });
