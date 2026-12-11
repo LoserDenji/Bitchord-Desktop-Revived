@@ -871,12 +871,14 @@ pub struct App {
     /// With `dynamic_colours` on, the playing song's artwork colours stand in for the
     /// page's own, so an artist page wears them even while another artist's plays.
     dynamic_playing: bool,
-    /// The pages' artwork colours (the palette pass's `Art`), by the page's id, kept
-    /// once a fetch lands while `dynamic_colours` shows them.
-    page_arts: HashMap<String, crate::art::Art>,
-    /// The pages whose artwork colours were asked for already this visit, so a miss
-    /// isn't asked again every frame; a new visit clears it so a failure can retry.
-    page_art_asked: HashSet<String>,
+    /// The pages' artwork colours (the palette pass's `Art`) and the cover they were
+    /// taken from, by the page's id, kept once a fetch lands while `dynamic_colours`
+    /// shows them. The cover is the revision: a page that changed its art asks again.
+    page_arts: HashMap<String, (String, crate::art::Art)>,
+    /// The cover each page's artwork colours were asked for already this visit, by the
+    /// page's id, so a miss isn't asked again every frame; a new visit clears it so a
+    /// failure can retry, and a page whose art changed asks under its new cover.
+    page_art_asked: HashMap<String, String>,
     /// What the background's colours wear: the source's key and its art, so the shader
     /// is fed once per change (`set_art` starts a crossfade) and the pages' full-bleed
     /// headers melt into the same colours.
@@ -1495,7 +1497,7 @@ impl App {
             dynamic_colours: get("dynamic_colours").map_or(true, |v| v == "1"),
             dynamic_playing: get("dynamic_playing").is_some_and(|v| v == "1"),
             page_arts: HashMap::new(),
-            page_art_asked: HashSet::new(),
+            page_art_asked: HashMap::new(),
             worn: None,
             clip_art: Default::default(),
             clip_shown: false,
@@ -2134,8 +2136,9 @@ impl App {
     /// the colours came from so a change feeds the shader once, and the art itself.
     /// Now playing keeps the playing cover's colours whatever the switches say — the
     /// overlay paints over this same background and with this same accent; its art
-    /// still arriving keeps the song before's up, the way the background has always
-    /// waited (`None`). The pages follow Settings › Appearance: with dynamic colours
+    /// still arriving keeps the song before's palette up (the idle backdrop when
+    /// there is none), so the two never mix songs. The pages follow Settings ›
+    /// Appearance: with dynamic colours
     /// on, an artist, album or playlist page wears artwork colours — the playing
     /// song's with the override on, else the page's own — and every other page (and
     /// the feature off, its default) wears the idle backdrop, the app as it stands
@@ -2143,12 +2146,21 @@ impl App {
     /// draw, is [`Self::worn_accent`].
     fn worn_source(&self) -> Option<(String, crate::art::Art)> {
         if self.np_open {
-            let id = self.current_id()?;
-            let art = self.cover_colours()?;
-            // A clip's colours stand in for the still cover's while it leads, and the
-            // key says which, so the handover between the two refeeds.
-            let kind = if self.clip_leads.as_deref() == Some(id) { "clip" } else { "track" };
-            return Some((format!("{kind}:{id}"), art.clone()));
+            if let Some(id) = self.current_id()
+                && let Some(art) = self.cover_colours()
+            {
+                // A clip's colours stand in for the still cover's while it leads, and the
+                // key says which, so the handover between the two refeeds.
+                let kind = if self.clip_leads.as_deref() == Some(id) { "clip" } else { "track" };
+                return Some((format!("{kind}:{id}"), art.clone()));
+            }
+            // The song's cover is still on its way: the song before's palette stays up,
+            // background and accent alike, rather than a page's colours under another
+            // song's accent. With no song before to keep, the idle backdrop.
+            return Some(self.track_art.clone().map_or_else(
+                || ("idle".into(), crate::art::idle()),
+                |art| (format!("track:{}", self.art_key.as_deref().unwrap_or("wait")), art),
+            ));
         }
         if !self.dynamic_colours {
             return Some(("idle".into(), crate::art::idle()));
@@ -2165,7 +2177,7 @@ impl App {
             let kind = if self.clip_leads.as_deref() == Some(id) { "clip" } else { "track" };
             return Some((format!("{kind}:{id}"), art.clone()));
         }
-        self.page_arts.get(id).map(|a| (key, a.clone()))
+        self.page_arts.get(id).map(|(_, a)| (key, a.clone()))
     }
 
     /// The background wears [`Self::worn_source`]: fed when its source changes, since
@@ -2207,10 +2219,15 @@ impl App {
             _ => return,
         };
         let Some(url) = url else { return };
-        if self.page_art_asked.contains(id.as_str()) || self.page_arts.contains_key(id.as_str()) {
+        // The same cover, already asked for or worn: nothing to do. A page whose cover
+        // changed (a playlist's new art) asks again under the new URL, while a miss of
+        // the same one still isn't a request a frame.
+        let asked = self.page_art_asked.get(id.as_str()).is_some_and(|u| *u == url);
+        let known = self.page_arts.get(id.as_str()).is_some_and(|(u, _)| *u == url);
+        if asked || known {
             return;
         }
-        self.page_art_asked.insert(id.clone());
+        self.page_art_asked.insert(id.clone(), url.clone());
         self.backend.request(Req::Art { key: format!("page:{id}"), url: Some(url) });
     }
 
@@ -2235,7 +2252,9 @@ impl App {
     /// the same thing.
     fn worn_accent(&self) -> Option<Color32> {
         if self.np_open {
-            return self.cover_colours().map(|a| a.accent);
+            // Same branches as `worn_source`: the playing cover, else the song before's
+            // palette while the new one's art is on its way.
+            return Some(self.cover_colours().map(|a| a.accent).or_else(|| self.track_art.as_ref().map(|a| a.accent)).unwrap_or(crate::art::IDLE_ACCENT));
         }
         if !self.dynamic_colours {
             return Some(crate::art::IDLE_ACCENT);
@@ -2248,7 +2267,7 @@ impl App {
             return Some(art.accent);
         }
         match self.page_arts.get(id) {
-            Some(art) => Some(art.accent),
+            Some((_, art)) => Some(art.accent),
             // The page's art hasn't landed: the background still wears the last art,
             // so its accent keeps the two from showing different sleeves.
             None => self.worn.as_ref().map(|(_, art)| art.accent),
@@ -2256,10 +2275,9 @@ impl App {
     }
 
     fn accent_color(&self) -> Color32 {
-        // Now playing wears the playing cover's accent; the pages wear their scoped
-        // artwork's, or the idle backdrop's when nothing adapts — the app as it stands
-        // with nothing playing. Now playing's art still on its way leaves the song
-        // before's accent standing (`self.accent`), the way the background waits.
+        // Now playing wears the playing cover's accent (the song before's while the new
+        // art is on its way); the pages wear their scoped artwork's, or the idle
+        // backdrop's when nothing adapts — the app as it stands with nothing playing.
         let c = self.look().accent(self.worn_accent().unwrap_or(self.accent));
         if theme::light() {
             // A pale cover colour would barely show on light pages: deepen it.
@@ -2390,11 +2408,12 @@ impl eframe::App for App {
         }
         self.clip_shown = false;
         self.sync_look();
-        // The background's colours follow the page, the now-playing state and the
-        // switches, decided here so every change lands in one place.
-        self.sync_colours(now);
         self.page_art_request();
         self.pump(ctx, now);
+        // The background's colours follow the page, the now-playing state and the
+        // switches, decided here so every change lands in one place — after the pump so
+        // a page's art answered this pass is worn by the same pass that draws it.
+        self.sync_colours(now);
         self.sync_sleep();
         self.sync_staged();
         // The queue may have turned onto the same album's songs or away from them.

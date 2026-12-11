@@ -572,14 +572,19 @@ impl App {
             }
             // A page's artwork colours, for Settings › Appearance's dynamic background:
             // kept by the page's id (the `page:` key [`App::page_art_request`] asked
-            // under), and a miss isn't asked again this visit. The background re-syncs
-            // the frame after, like every other colour change.
-            Resp::Art { key, art } if key.starts_with("page:") => {
-                if let Some(art) = art {
-                    self.page_arts.insert(key["page:".len()..].to_owned(), art);
+            // under) along with the cover they came from, so a page whose artwork
+            // changed asks again. A miss isn't asked again this visit. The background
+            // re-syncs after the responses, in the same pass that draws them.
+            Resp::Art { key, url, art } if key.starts_with("page:") => {
+                let id = &key["page:".len()..];
+                // A cover the page replaced meanwhile makes this answer too old: the
+                // request for the new one is already out, and its art is the one to keep.
+                let stale = self.page_art_asked.get(id).is_some_and(|asked| Some(asked.as_str()) != url.as_deref());
+                if let (Some(art), false) = (art, stale) {
+                    self.page_arts.insert(id.to_owned(), (url.unwrap_or_default(), art));
                 }
             }
-            Resp::Art { key, art } => {
+            Resp::Art { key, art, .. } => {
                 // An older request's failure doesn't take away a cover already showing.
                 let covered = self.art_key.as_deref() == Some(key.as_str()) && !self.art_uncovered;
                 if self.mix_hold().is_none() && self.current_id() == Some(key.as_str()) && (art.is_some() || !covered) {
