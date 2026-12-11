@@ -1076,8 +1076,11 @@ const GAPLESS_STAGE_BEFORE: Duration = Duration::from_secs(10);
 impl Fading {
     /// Once the wait expires, a long fade would overlap a late decoder at full gain.
     fn expire_wait(&mut self, now: Instant) {
+        // A manual skip can't lean on the automix wait: a failed playback request never
+        // brings the next decoder, and nothing but the wait's expiry ends the old song.
+        // A natural Automix handoff is at the song's end, so waiting on is its own bound.
         if matches!(self.handoff, Some(HandoffFade::Waiting { since, blend, .. })
-            if !blend.automix && now.duration_since(since) >= HANDOFF_WAIT)
+            if (!blend.automix || !self.natural) && now.duration_since(since) >= HANDOFF_WAIT)
         {
             self.out.store(QUICK_FADE_MS, Ordering::Relaxed);
             self.handoff = Some(HandoffFade::TimedOut);
@@ -3105,6 +3108,33 @@ mod tests {
         assert_eq!(incoming.ms, QUICK_FADE_MS);
         assert!(!incoming.automix);
         assert!(fading.start(deadline + Duration::from_millis(2)).is_none());
+    }
+
+    #[test]
+    fn a_blended_skip_under_automix_still_times_out() {
+        let (output, _) = Output::new(Destination::default());
+        let now = Instant::now();
+        // A manual skip's blend carries automix under CrossMix, but it isn't a natural
+        // Automix handoff: the old song would run on if the request never comes back.
+        let mut fading = Fading {
+            player: Player::connect_new(&output.mixer), song_ms: Default::default(), shared: None,
+            norm: Default::default(), out: Default::default(), natural: false,
+            handoff: Some(HandoffFade::Waiting { since: now, left: None, blend: Blend { ms: 10_000, automix: true } }),
+        };
+        fading.expire_wait(now + HANDOFF_WAIT - Duration::from_millis(1));
+        assert_eq!(fading.out.load(Ordering::Relaxed), 0);
+        fading.expire_wait(now + HANDOFF_WAIT);
+        assert_eq!(fading.out.load(Ordering::Relaxed), QUICK_FADE_MS);
+        assert!(matches!(fading.handoff, Some(HandoffFade::TimedOut)));
+
+        // The natural Automix handoff is the one that waits on.
+        let mut natural = Fading {
+            player: Player::connect_new(&output.mixer), song_ms: Default::default(), shared: None,
+            norm: Default::default(), out: Default::default(), natural: true,
+            handoff: Some(HandoffFade::Waiting { since: now, left: None, blend: Blend { ms: 10_000, automix: true } }),
+        };
+        natural.expire_wait(now + HANDOFF_WAIT * 2);
+        assert_eq!(natural.out.load(Ordering::Relaxed), 0);
     }
 
     #[test]
