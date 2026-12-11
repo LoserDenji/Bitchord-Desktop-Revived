@@ -2126,13 +2126,11 @@ impl App {
     }
 
     /// The playing cover's colours arrived: the accent wears them (now playing reads
-    /// it from here), the glass surfaces' cover feed takes them, and the background
-    /// follows where [`Self::worn_source`] says they're wanted.
+    /// it from here), and the background follows where [`Self::worn_source`] says
+    /// they're wanted.
     fn show_cover_colours(&mut self, now: f64) {
         let Some(art) = self.cover_colours().cloned() else { return };
         self.accent = art.accent;
-        // The wgpu blur frosts this cover, so its glass surfaces change with the track.
-        self.glass.feed_art(&art);
         // The background and the pages' accent follow [`Self::worn_source`]: now
         // playing keeps this cover's colours, the pages wear them only where Settings
         // › Appearance says (`sync_colours`, run every frame).
@@ -2209,10 +2207,16 @@ impl App {
             return;
         }
         let owned = art.clone();
-        self.worn = Some((key, owned.clone()));
         if let Some(bg) = &self.bg {
-            bg.set_art(owned);
+            bg.set_art(owned.clone());
         }
+        // The wgpu blur frosts whatever the background wears (egui-prismglass's
+        // backdrop image), so its glass surfaces follow the same source selection
+        // the pages do — Dynamic colours off turns them to the idle backdrop with
+        // the background, and Now playing keeps the track cover — fed once per
+        // change, the same feed the background gets.
+        self.glass.feed_art(&owned);
+        self.worn = Some((key, owned));
         self.art_changed = now;
     }
 
