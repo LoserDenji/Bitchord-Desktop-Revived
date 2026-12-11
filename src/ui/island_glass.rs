@@ -71,7 +71,13 @@ impl Glass {
     /// Queue this frame's read and return the frosted texture from the previous read.
     /// Without GL or with heavy blur off, the caller paints the opaque popover surface.
     pub fn prepare(&mut self, ui: &egui::Ui, pill: Rect, on: bool, tint: Color32) -> Option<egui::TextureId> {
-        if !on || !self.gl || pill.any_nan() || pill.width() < 40.0 || pill.height() < 20.0 {
+        if !on {
+            // Drop the last read: turning blur back on must not paint pixels from
+            // before it went off. The fill stands there until a fresh capture lands.
+            self.slot.lock().unwrap().take();
+            return None;
+        }
+        if !self.gl || pill.any_nan() || pill.width() < 40.0 || pill.height() < 20.0 {
             return None;
         }
         // Capture only the page, before any of the capsule's own shapes are painted.
