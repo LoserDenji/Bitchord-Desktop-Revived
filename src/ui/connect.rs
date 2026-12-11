@@ -195,7 +195,7 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
                 .iter()
                 .map(|t| (t.id.clone(), t.clone()))
                 .collect();
-            let songs: Vec<Track> = tracks
+            let mut songs: Vec<Track> = tracks
                 .into_iter()
                 .map(|wire| {
                     if let Some(known) = existing.get(&wire.video_id) {
@@ -205,8 +205,24 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
                     }
                 })
                 .collect();
-            let safe_index = index.min(songs.len().saturating_sub(1));
+            let mut safe_index = index.min(songs.len().saturating_sub(1));
+            // The phone's queue is a new selection, so the explicit filter takes it as the
+            // Replace path takes a played list — the row it picks isn't playing here to
+            // be exempted — with the same index shift, and an all-explicit queue is
+            // refused rather than emptied.
+            if app.queue.hide_explicit {
+                safe_index = songs.iter().take(safe_index).filter(|t| !t.explicit).count();
+                songs.retain(|t| !t.explicit);
+                if songs.is_empty() {
+                    app.connect.host.force_resync();
+                    return;
+                }
+            }
             app.drop_pending_play();
+            // The phone's queue is unrelated to what was playing: the source card that
+            // was active belongs to the old queue, and its pill must not toggle this one.
+            app.queue_source = None;
+            app.played_title = None;
             app.queue.adopt(songs, safe_index, None);
             app.connect.host.invalidate_published_window();
             if let Some(mode) = repeat_mode {
