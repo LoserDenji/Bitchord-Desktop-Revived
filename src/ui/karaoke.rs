@@ -1357,12 +1357,27 @@ impl View {
                 if !text.is_empty() {
                     let g = ctx.fonts_mut(|fv| fv.layout(text.clone(), font.clone(), ink, wrap));
                     let h = g.size().y;
+                    // The lyric text's own triple shadow: on a transparent floating card
+                    // the credits stay readable over a bright desktop too.
+                    if cfg.shadow {
+                        paint_galley(&painter, &g, pos2(0.0, y) + vec2(0.0, 1.4), &xf, theme::with_alpha(Color32::BLACK, 0.65 * a), atlas);
+                        paint_galley(&painter, &g, pos2(0.0, y) + vec2(-0.8, 0.7), &xf, theme::with_alpha(Color32::BLACK, 0.30 * a), atlas);
+                        paint_galley(&painter, &g, pos2(0.0, y) + vec2(0.8, 0.7), &xf, theme::with_alpha(Color32::BLACK, 0.30 * a), atlas);
+                    }
                     paint_galley(&painter, &g, pos2(0.0, y), &xf, color, atlas);
                     y += h + credit_gap(text, font);
                 }
                 if let Some(c) = &b.unison {
                     let parts = ctx.fonts_mut(|fv| unison_credit(fv, c, font, wrap, b.align)).0;
-                    unison_links(ui, f.key, ink, a, &parts, |p| p + vec2(0.0, y), |p, s| xf.rect(Rect::from_min_size(p, s)).intersect(rect), |g, at, col| paint_galley(&painter, g, at, &xf, col, atlas));
+                    let shadow = cfg.shadow;
+                    unison_links(ui, f.key, ink, a, &parts, |p| p + vec2(0.0, y), |p, s| xf.rect(Rect::from_min_size(p, s)).intersect(rect), |g, at, col| {
+                        if shadow {
+                            paint_galley(&painter, g, at + vec2(0.0, 1.4), &xf, theme::with_alpha(Color32::BLACK, 0.65 * a), atlas);
+                            paint_galley(&painter, g, at + vec2(-0.8, 0.7), &xf, theme::with_alpha(Color32::BLACK, 0.30 * a), atlas);
+                            paint_galley(&painter, g, at + vec2(0.8, 0.7), &xf, theme::with_alpha(Color32::BLACK, 0.30 * a), atlas);
+                        }
+                        paint_galley(&painter, g, at, &xf, col, atlas);
+                    });
                 }
                 continue;
             }
