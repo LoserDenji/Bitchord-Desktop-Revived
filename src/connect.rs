@@ -314,7 +314,9 @@ pub enum ConnectCommand {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectConfig {
-    #[serde(default = "default_true")]
+    /// A profile that never chose is off: the listener binds every interface, so starting
+    /// it on an upgrade would expose the desktop without a user action.
+    #[serde(default)]
     pub enabled: bool,
     pub device_id: String,
     pub device_name: String,
@@ -323,14 +325,10 @@ pub struct ConnectConfig {
     pub paired_clients: Vec<PairedClient>,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 impl ConnectConfig {
-    /// Loads `connect.json`. Only creates a fresh enabled configuration when the file is missing;
-    /// unreadable or malformed existing files stay untouched with Connect disabled so a user's
-    /// opt-out is never silently reversed.
+    /// Loads `connect.json`. A first run writes a ready-but-off configuration so flipping
+    /// the toggle is all the opt-in takes; unreadable or malformed existing files stay
+    /// untouched with Connect disabled so a user's opt-out is never silently reversed.
     pub fn load(data_dir: &Path) -> (Self, Option<String>) {
         let path = data_dir.join(CONFIG_FILE);
         match std::fs::read_to_string(&path) {
@@ -374,8 +372,9 @@ impl ConnectConfig {
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => match generate_pin() {
                 Ok(pin) => {
+                    // Off until the user opts in: the file only spares them the PIN setup.
                     let cfg = Self {
-                        enabled: true,
+                        enabled: false,
                         device_id: uuid::Uuid::new_v4().to_string(),
                         device_name: default_device_name(),
                         pin,
@@ -2141,6 +2140,31 @@ mod tests {
         assert!(!cfg.enabled);
         assert!(err.is_some());
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "{broken json");
+    }
+
+    #[test]
+    fn connect_starts_off_and_only_an_explicit_opt_in_stays_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A profile that never had a `connect.json` comes up off, though set up to opt in.
+        let (cfg, err) = ConnectConfig::load(tmp.path());
+        assert!(!cfg.enabled);
+        assert!(err.is_none());
+        assert!(tmp.path().join(CONFIG_FILE).exists());
+        assert!(is_valid_pin(&cfg.pin));
+
+        // An explicitly saved true is kept.
+        let saved = ConnectConfig { enabled: true, ..cfg.clone() };
+        saved.save(tmp.path()).unwrap();
+        let (on, _) = ConnectConfig::load(tmp.path());
+        assert!(on.enabled);
+
+        // A file that predates the field — no `enabled` in it — stays off.
+        let raw = std::fs::read_to_string(tmp.path().join(CONFIG_FILE)).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        json.as_object_mut().unwrap().remove("enabled");
+        std::fs::write(tmp.path().join(CONFIG_FILE), json.to_string()).unwrap();
+        let (off, _) = ConnectConfig::load(tmp.path());
+        assert!(!off.enabled);
     }
 
     #[test]
