@@ -578,8 +578,9 @@ impl App {
             Resp::Art { key, url, art } if key.starts_with("page:") => {
                 let id = &key["page:".len()..];
                 // A cover the page replaced meanwhile makes this answer too old: the
-                // request for the new one is already out, and its art is the one to keep.
-                let stale = self.page_art_asked.get(id).is_some_and(|asked| Some(asked.as_str()) != url.as_deref());
+                // latest cover is the one to keep, whether it was asked for or is already
+                // cached (the per-visit retry set doesn't record the latter).
+                let stale = self.page_art_want.get(id).is_some_and(|want| Some(want.as_str()) != url.as_deref());
                 if let (Some(art), false) = (art, stale) {
                     self.page_arts.insert(id.to_owned(), (url.unwrap_or_default(), art));
                 }

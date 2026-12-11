@@ -879,6 +879,10 @@ pub struct App {
     /// page's id, so a miss isn't asked again every frame; a new visit clears it so a
     /// failure can retry, and a page whose art changed asks under its new cover.
     page_art_asked: HashMap<String, String>,
+    /// The latest cover each page's artwork colours are for, whether asked for or
+    /// already cached, by the page's id. Unlike `page_art_asked` it survives a visit,
+    /// so a late answer for a cover the page has since replaced is told apart.
+    page_art_want: HashMap<String, String>,
     /// What the background's colours wear: the source's key and its art, so the shader
     /// is fed once per change (`set_art` starts a crossfade) and the pages' full-bleed
     /// headers melt into the same colours.
@@ -1498,6 +1502,7 @@ impl App {
             dynamic_playing: get("dynamic_playing").is_some_and(|v| v == "1"),
             page_arts: HashMap::new(),
             page_art_asked: HashMap::new(),
+            page_art_want: HashMap::new(),
             worn: None,
             clip_art: Default::default(),
             clip_shown: false,
@@ -2219,6 +2224,9 @@ impl App {
             _ => return,
         };
         let Some(url) = url else { return };
+        // The identity a late answer is measured against, kept even when the cover is
+        // already cached and no request goes out.
+        self.page_art_want.insert(id.clone(), url.clone());
         // The same cover, already asked for or worn: nothing to do. A page whose cover
         // changed (a playlist's new art) asks again under the new URL, while a miss of
         // the same one still isn't a request a frame.
@@ -2656,6 +2664,9 @@ impl eframe::App for App {
 
         self.sync_ratings(&ctx, now);
         self.sync_look();
+        // Shortcuts above can open or close now playing (or move the page) after `logic`
+        // synchronized: catch the colours up before the accent and background read them.
+        self.sync_colours(now);
         // The glass materials read this off the static, not off the app: the widgets that
         // draw surfaces can't see `self` (glass.rs).
         glass::set_blur_enabled(!self.disable_blur);
