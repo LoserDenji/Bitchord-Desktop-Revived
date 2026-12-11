@@ -30,7 +30,7 @@ const VIVID_SHARE: f32 = 0.015;
 /// Below this much colour a cover counts as greyscale: neutral accent, no tint.
 const GREYSCALE: f32 = 0.05;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Art {
     /// SIZE×SIZE RGBA, already tinted and blurred.
     pub rgba: Vec<u8>,

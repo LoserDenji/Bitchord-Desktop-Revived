@@ -871,11 +871,11 @@ pub struct App {
     /// With `dynamic_colours` on, the playing song's artwork colours stand in for the
     /// page's own, so an artist page wears them even while another artist's plays.
     dynamic_playing: bool,
-    /// The pages' artwork colours (the palette pass's `Art`), by the page's id, asked
-    /// for once per visit while `dynamic_colours` shows them.
+    /// The pages' artwork colours (the palette pass's `Art`), by the page's id, kept
+    /// once a fetch lands while `dynamic_colours` shows them.
     page_arts: HashMap<String, crate::art::Art>,
-    /// The pages whose artwork colours were asked for already, so a miss isn't asked
-    /// again every frame.
+    /// The pages whose artwork colours were asked for already this visit, so a miss
+    /// isn't asked again every frame; a new visit clears it so a failure can retry.
     page_art_asked: HashSet<String>,
     /// What the background's colours wear: the source's key and its art, so the shader
     /// is fed once per change (`set_art` starts a crossfade) and the pages' full-bleed
@@ -1826,6 +1826,9 @@ impl App {
     /// showing the cached copy meanwhile.
     fn page_loaded(&mut self) {
         self.page_changed = -1.0; // stamped with the frame time on the next pass
+        // A new visit may ask again for colours a fetch missed last time; within the
+        // visit the set still dedupes, so a failure isn't a request a frame.
+        self.page_art_asked.clear();
         self.reset_search();
         // A page still looked up from a link isn't the newest place to go any more.
         self.link_pending.take_if(|l| matches!(l, Link::Resolve(_)));
@@ -2150,14 +2153,19 @@ impl App {
         if !self.dynamic_colours {
             return Some(("idle".into(), crate::art::idle()));
         }
+        let (id, key) = match &self.page {
+            Page::Artist(id) => (id, format!("artist:{id}")),
+            Page::Album(id) | Page::Playlist(id) => (id, format!("list:{id}")),
+            _ => return Some(("idle".into(), crate::art::idle())),
+        };
+        // The playing song stands in only on the pages that wear artwork at all:
+        // Home, Search and the rest keep the idle backdrop even with this on.
         if self.dynamic_playing && let Some(art) = self.cover_colours() {
-            return Some((format!("track:{}", self.current_id().unwrap_or_default()), art.clone()));
+            let id = self.current_id().unwrap_or_default();
+            let kind = if self.clip_leads.as_deref() == Some(id) { "clip" } else { "track" };
+            return Some((format!("{kind}:{id}"), art.clone()));
         }
-        match &self.page {
-            Page::Artist(id) => self.page_arts.get(id).map(|a| (format!("artist:{id}"), a.clone())),
-            Page::Album(id) | Page::Playlist(id) => self.page_arts.get(id).map(|a| (format!("list:{id}"), a.clone())),
-            _ => Some(("idle".into(), crate::art::idle())),
-        }
+        self.page_arts.get(id).map(|a| (key, a.clone()))
     }
 
     /// The background wears [`Self::worn_source`]: fed when its source changes, since
@@ -2166,7 +2174,9 @@ impl App {
     /// into the same colours ([`shell::page_line_color`]).
     fn sync_colours(&mut self, now: f64) {
         let Some((key, art)) = self.worn_source() else { return };
-        if self.worn.as_ref().is_some_and(|(k, _)| *k == key) {
+        // Same key, same art: the background is already this. A retry that replaced
+        // the art under the same key (a cover that failed, then arrived) still feeds.
+        if self.worn.as_ref().is_some_and(|(k, a)| *k == key && *a == art) {
             return;
         }
         self.worn = Some((key, art.clone()));
@@ -2176,10 +2186,10 @@ impl App {
         self.art_changed = now;
     }
 
-    /// The current scoped page's artwork colours, asked for once per visit while
-    /// dynamic colours show them: the artist's banner (its avatar when there's no
-    /// banner) or the collection's cover, through the same palette pass the playing
-    /// cover's takes (`Req::Art`, answered under a `page:` key).
+    /// The current scoped page's artwork colours, asked for on each visit while
+    /// dynamic colours show them and until a fetch lands: the artist's banner (its
+    /// avatar when there's no banner) or the collection's cover, through the same
+    /// palette pass the playing cover's takes (`Req::Art`, answered under a `page:` key).
     fn page_art_request(&mut self) {
         if !self.dynamic_colours {
             return;
@@ -2197,7 +2207,7 @@ impl App {
             _ => return,
         };
         let Some(url) = url else { return };
-        if self.page_art_asked.contains(id.as_str()) {
+        if self.page_art_asked.contains(id.as_str()) || self.page_arts.contains_key(id.as_str()) {
             return;
         }
         self.page_art_asked.insert(id.clone());
@@ -2230,13 +2240,18 @@ impl App {
         if !self.dynamic_colours {
             return Some(crate::art::IDLE_ACCENT);
         }
+        let id = match &self.page {
+            Page::Artist(id) | Page::Album(id) | Page::Playlist(id) => id,
+            _ => return Some(crate::art::IDLE_ACCENT),
+        };
         if self.dynamic_playing && let Some(art) = self.cover_colours() {
             return Some(art.accent);
         }
-        match &self.page {
-            Page::Artist(id) => self.page_arts.get(id).map(|a| a.accent),
-            Page::Album(id) | Page::Playlist(id) => self.page_arts.get(id).map(|a| a.accent),
-            _ => Some(crate::art::IDLE_ACCENT),
+        match self.page_arts.get(id) {
+            Some(art) => Some(art.accent),
+            // The page's art hasn't landed: the background still wears the last art,
+            // so its accent keeps the two from showing different sleeves.
+            None => self.worn.as_ref().map(|(_, art)| art.accent),
         }
     }
 
