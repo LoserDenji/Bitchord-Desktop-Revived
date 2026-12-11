@@ -259,7 +259,12 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
                 return;
             }
             app.connect.host.invalidate_published_window();
-            app.queue.shuffle_original = None;
+            // The edit is the new order: shuffle is off by it, and a playlist still
+            // loading behind must not shuffle its pages into that order.
+            app.queue.shuffle_off();
+            // The splice can remove the staged next track: re-check staging now so the
+            // gapless decoder doesn't start it before the next frame's own check.
+            app.sync_staged();
             app.prefetch_next();
         }
         ConnectCommand::JumpTo { video_id, index, position_ms, play } => {

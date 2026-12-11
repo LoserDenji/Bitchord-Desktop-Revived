@@ -237,6 +237,16 @@ impl Queue {
         }
     }
 
+    /// Shuffle off without restoring the original order — the tail keeps the order it
+    /// has now, which a phone's Up next edit has just defined. A playlist still filling
+    /// must not shuffle its next pages in behind that order, so its flag goes too.
+    pub fn shuffle_off(&mut self) {
+        self.shuffle_original = None;
+        if let Some(fill) = &mut self.fill {
+            fill.shuffled = false;
+        }
+    }
+
     /// Restore the tail's original order: the songs still there from it, in it, then any
     /// that joined while it was shuffled (queued by hand, or a radio that went on) in
     /// their order now. The song playing never moves.
