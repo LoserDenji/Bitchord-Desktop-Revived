@@ -1644,9 +1644,13 @@ fn haze(ui: &Ui, thumbs: &[Thumb]) -> Option<egui::TextureHandle> {
     if let Some(h) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         return Some(h);
     }
-    let Ok(egui::load::ImagePoll::Ready { image }) = ctx.try_load_image(&t.url, egui::load::SizeHint::default()) else {
-        ctx.request_repaint();
-        return None;
+    // Pending takes the loader's own wake-up, and a failed fetch never lands at all:
+    // asking for frames on either — the old blanket repaint on this branch — kept an
+    // otherwise idle Home rendering forever on one missing optional blur.
+    let image = match ctx.try_load_image(&t.url, egui::load::SizeHint::default()) {
+        Ok(egui::load::ImagePoll::Ready { image }) => image,
+        Ok(egui::load::ImagePoll::Pending { .. }) => return None,
+        Err(_) => return None,
     };
     let small = blur_small(&image);
     let handle = ctx.load_texture(format!("hero-haze-{:?}", id.value()), small, egui::TextureOptions::LINEAR);
