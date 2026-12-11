@@ -16,7 +16,7 @@ use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -69,6 +69,11 @@ const MAX_PAIR_FAILURES: usize = 5;
 const PAIR_WINDOW: Duration = Duration::from_secs(60);
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024;
+/// One wall-clock budget for the headers and body of one HTTP request: every read in it
+/// shares it, so a slow peer can't restart the clock a byte at a time.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// How many connections that haven't proved a token may be in flight at once.
+const MAX_PENDING_CONNECTIONS: usize = 16;
 const CONFIG_FILE: &str = "connect.json";
 const MDNS_SERVICE_NAME_LEN_MAX: u8 = 30;
 
@@ -640,6 +645,8 @@ struct SharedHost {
     state_seq: AtomicU64,
     queue_seq: AtomicU64,
     next_session: AtomicU64,
+    /// Connections past the accept loop still short of a proven token.
+    pending: AtomicUsize,
     cmd_tx: Sender<QueuedCommand>,
     signal_tx: broadcast::Sender<ServerSignal>,
     revocation_tx: watch::Sender<u64>,
@@ -947,6 +954,7 @@ impl ConnectHost {
             state_seq: AtomicU64::new(0),
             queue_seq: AtomicU64::new(0),
             next_session: AtomicU64::new(1),
+            pending: AtomicUsize::new(0),
             cmd_tx,
             signal_tx,
             revocation_tx,
@@ -1524,22 +1532,54 @@ async fn run_server(
     }
 }
 
+/// One pending (not yet authenticated) connection's slot. Released on proof of a token,
+/// and on any other way the connection ends, by drop.
+struct UnauthedGuard {
+    shared: Arc<SharedHost>,
+    held: bool,
+}
+
+impl UnauthedGuard {
+    fn try_admit(shared: &Arc<SharedHost>) -> Option<Self> {
+        if shared.pending.fetch_add(1, Ordering::AcqRel) >= MAX_PENDING_CONNECTIONS {
+            shared.pending.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self { shared: Arc::clone(shared), held: true })
+    }
+
+    fn release(&mut self) {
+        if self.held {
+            self.held = false;
+            self.shared.pending.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for UnauthedGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 async fn read_with_shutdown(
     stream: &mut TcpStream,
     buf: &mut [u8],
     shutdown: &mut watch::Receiver<bool>,
+    deadline: Instant,
 ) -> Option<usize> {
     if *shutdown.borrow() {
         return None;
     }
     tokio::select! {
         _ = shutdown.changed() => None,
-        res = tokio::time::timeout(Duration::from_secs(10), stream.read(buf)) => {
-            match res {
-                Ok(Ok(n)) if n > 0 => Some(n),
-                _ => None,
-            }
-        }
+        // One deadline for the whole request, so a peer dripping a byte at a time
+        // inside each per-read window cannot keep it open beyond it.
+        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => None,
+        res = stream.read(buf) => match res {
+            Ok(n) if n > 0 => Some(n),
+            _ => None,
+        },
     }
 }
 
@@ -1550,6 +1590,16 @@ async fn handle_connection(
     run_id: u64,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    // An unauthenticated connection holds a slot until it proves a token or ends, so
+    // connection floods cannot stack unbounded tasks on the accept loop.
+    let Some(mut unauthed) = UnauthedGuard::try_admit(&shared) else {
+        let _ = tokio::time::timeout(Duration::from_secs(1), write_http_json(&mut stream, 429, &ConnectApiError {
+            error: "too_many_connections".to_owned(),
+            message: "Too many pending connections. Try again shortly.".to_owned(),
+        })).await;
+        return;
+    };
+    let deadline = Instant::now() + REQUEST_DEADLINE;
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 2048];
     let header_end = loop {
@@ -1563,7 +1613,7 @@ async fn handle_connection(
             }).await;
             return;
         }
-        let Some(n) = read_with_shutdown(&mut stream, &mut tmp, &mut shutdown).await else {
+        let Some(n) = read_with_shutdown(&mut stream, &mut tmp, &mut shutdown, deadline).await else {
             return;
         };
         buf.extend_from_slice(&tmp[..n]);
@@ -1602,7 +1652,7 @@ async fn handle_connection(
                 return;
             }
             while buf.len() - header_end < content_len {
-                let Some(n) = read_with_shutdown(&mut stream, &mut tmp, &mut shutdown).await else {
+                let Some(n) = read_with_shutdown(&mut stream, &mut tmp, &mut shutdown, deadline).await else {
                     return;
                 };
                 buf.extend_from_slice(&tmp[..n]);
@@ -1641,6 +1691,8 @@ async fn handle_connection(
                 }).await;
                 return;
             };
+            // Authenticated: the session no longer counts against the pending-connection cap.
+            unauthed.release();
             // Subscribe before the async handshake so a concurrent Unpair, re-pair, or stop cannot be missed.
             let signal_rx = shared.signal_tx.subscribe();
             let revocation_rx = shared.revocation_tx.subscribe();
