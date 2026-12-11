@@ -1001,12 +1001,16 @@ fn paint_stage(
     }
 
     // the outgoing card: full, drifting away and growing (a sixteenth of the width
-    // against the wipe, a fifth of growth, both on the scroll's own zoom)
+    // against the wipe, a fifth of growth, both on the scroll's own zoom). Paging to
+    // the gacha wipes the page's own background in, and the gacha never fills the stage
+    // with art: the outgoing cover leaves as the wipe runs, or it shows through behind
+    // the reel and then vanishes in one frame when the slide ends.
     if let Some(out) = outgoing {
         let drift = if forward { -1.0 } else { 1.0 } * bleed.width() * 0.16 * u;
+        let fade = if matches!(incoming, Some(CardKind::Gacha)) { 1.0 - u } else { 1.0 };
         match out {
-            CardKind::Gacha => paint_gacha_stage(ui, accent, gacha, bleed, vec2(drift, ty), zoom * (1.0 + 0.22 * u), None, shell, now),
-            _ => paint_cover_stage(ui, bleed, card_thumbs(Some(out)), vec2(drift, ty), zoom * (1.0 + 0.22 * u), None, veil, shell, now),
+            CardKind::Gacha => paint_gacha_stage(ui, accent, gacha, bleed, vec2(drift, ty), zoom * (1.0 + 0.22 * u), None, shell * fade, now),
+            _ => paint_cover_stage(ui, bleed, card_thumbs(Some(out)), vec2(drift, ty), zoom * (1.0 + 0.22 * u), None, veil, shell * fade, now),
         }
     }
     // the incoming card: wiped through the feather — its line sweeps from the far
