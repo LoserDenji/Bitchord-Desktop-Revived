@@ -698,8 +698,10 @@ impl SharedHost {
     }
 
     /// Atomically enforces per-IP rate limiting across concurrent requests and persists the
-    /// newly minted bearer token before returning `200 OK`.
-    fn pair_client(&self, ip: IpAddr, req: ConnectPairRequest) -> Result<ConnectPairResponse, (u16, ConnectApiError)> {
+    /// newly minted bearer token before returning `200 OK`. A request that outlived a stop
+    /// or disable — its task still draining while the host goes away — is refused instead
+    /// of persisting a client the user never meant to admit.
+    fn pair_client(&self, ip: IpAddr, req: ConnectPairRequest, run_id: u64) -> Result<ConnectPairResponse, (u16, ConnectApiError)> {
         let client_id = req.client_id.trim().to_owned();
         if client_id.is_empty() {
             return Err((
@@ -729,6 +731,17 @@ impl SharedHost {
 
         let submitted_pin: String = req.pin.chars().filter(char::is_ascii_digit).collect();
         let mut cfg = self.config.lock().unwrap();
+        // The disable path commits `enabled: false` under this same lock and then stops
+        // the run: a pairing that read its request before either lands must not outlive them.
+        if !cfg.enabled || !self.running.load(Ordering::Acquire) || self.run_id.load(Ordering::Acquire) != run_id {
+            return Err((
+                503,
+                ConnectApiError {
+                    error: "pairing_unavailable".to_owned(),
+                    message: "Connect is not running.".to_owned(),
+                },
+            ));
+        }
         if !is_valid_pin(&cfg.pin) {
             return Err((
                 503,
@@ -1668,7 +1681,7 @@ async fn handle_connection(
                     return;
                 }
             };
-            match shared.pair_client(peer.ip(), req) {
+            match shared.pair_client(peer.ip(), req, run_id) {
                 Ok(resp) => {
                     let _ = write_http_json(&mut stream, 200, &resp).await;
                 }
@@ -2252,6 +2265,7 @@ mod tests {
         *host.shared.bound_port.lock().unwrap() = port;
         let run_id = host.shared.run_id.fetch_add(1, Ordering::AcqRel) + 1;
         host.shared.running.store(true, Ordering::Release);
+        host.shared.config.lock().unwrap().enabled = true;
 
         let (tx, rx) = watch::channel(false);
         host.shutdown_tx = Some(tx);
@@ -2348,6 +2362,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let host = ConnectHost::new(tmp.path().to_path_buf(), Arc::new(|| {}));
         host.set_custom_pin("654321").unwrap();
+        let run_id = host.shared.run_id.fetch_add(1, Ordering::AcqRel) + 1;
+        host.shared.running.store(true, Ordering::Release);
+        host.shared.config.lock().unwrap().enabled = true;
 
         let shared = Arc::clone(&host.shared);
         let ip: IpAddr = "192.168.1.50".parse().unwrap();
@@ -2363,6 +2380,7 @@ mod tests {
                         client_name: "Phone".to_owned(),
                         platform: "android".to_owned(),
                     },
+                    run_id,
                 )
             }));
         }
@@ -2386,6 +2404,7 @@ mod tests {
         host.set_custom_pin("112233").unwrap();
         let run_id = host.shared.run_id.fetch_add(1, Ordering::AcqRel) + 1;
         host.shared.running.store(true, Ordering::Release);
+        host.shared.config.lock().unwrap().enabled = true;
 
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         let p1 = host
@@ -2398,6 +2417,7 @@ mod tests {
                     client_name: "Phone A".to_owned(),
                     platform: "android".to_owned(),
                 },
+                run_id,
             )
             .unwrap();
         let p2 = host
@@ -2410,6 +2430,7 @@ mod tests {
                     client_name: "Phone B".to_owned(),
                     platform: "android".to_owned(),
                 },
+                run_id,
             )
             .unwrap();
 
@@ -2437,6 +2458,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pairing_from_a_stopped_run_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = ConnectHost::new(tmp.path().to_path_buf(), Arc::new(|| {}));
+        host.set_custom_pin("102030").unwrap();
+        let run_id = host.shared.run_id.fetch_add(1, Ordering::AcqRel) + 1;
+        host.shared.running.store(true, Ordering::Release);
+        host.shared.config.lock().unwrap().enabled = true;
+
+        // The request was read while the run was live; its task drains after the run
+        // ended (a disable). The pairing must not persist a client against the next run.
+        host.shared.run_id.fetch_add(1, Ordering::AcqRel);
+        host.shared.running.store(false, Ordering::Release);
+        let err = host.shared.pair_client(
+            "127.0.0.1".parse().unwrap(),
+            ConnectPairRequest {
+                pin: "102030".to_owned(),
+                client_id: "phone-late".to_owned(),
+                client_name: "Phone".to_owned(),
+                platform: "android".to_owned(),
+            },
+            run_id,
+        );
+        assert!(matches!(err, Err((503, _))));
+        assert!(host.shared.config.lock().unwrap().paired_clients.is_empty());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn repairing_same_client_id_closes_old_token_socket_and_keeps_new_socket() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2449,6 +2497,7 @@ mod tests {
         *host.shared.bound_port.lock().unwrap() = port;
         let run_id = host.shared.run_id.fetch_add(1, Ordering::AcqRel) + 1;
         host.shared.running.store(true, Ordering::Release);
+        host.shared.config.lock().unwrap().enabled = true;
 
         let (tx, rx) = watch::channel(false);
         host.shutdown_tx = Some(tx);
@@ -2468,6 +2517,7 @@ mod tests {
                     client_name: "Phone 1".to_owned(),
                     platform: "android".to_owned(),
                 },
+                run_id,
             )
             .unwrap();
 
@@ -2490,6 +2540,7 @@ mod tests {
                     client_name: "Phone 1".to_owned(),
                     platform: "android".to_owned(),
                 },
+                run_id,
             )
             .unwrap();
         assert_ne!(pair1.token, pair2.token);
