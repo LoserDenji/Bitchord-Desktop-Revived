@@ -21,6 +21,13 @@ use crate::theme::{self, icon};
 
 // slide timing and the wipe's feather (Mochy's `SLIDE_SECS`, `FEATHER_FRAC`)
 const SLIDE_SECS: f64 = 1.15;
+
+/// The slide's length as the theme runs it: the written length at the theme's own pace,
+/// and nothing when Reduce motion has every transition land at once.
+fn slide_secs() -> f64 {
+    SLIDE_SECS * f64::from(crate::theme::speed())
+}
+
 const FEATHER: f32 = 0.55;
 /// The stage's share of the window's height, and the bounds it keeps (Mochy's
 /// `Hero::height`) — a picture tall, not the band the old hero kept.
@@ -678,7 +685,9 @@ impl Hero {
         let from = self.index;
         self.index = to;
         self.shown = self.deck.get(to).cloned();
-        self.slide = Some(Slide { from, forward, started: now });
+        // No slide under Reduce motion: the new card (and its controls) are there at once,
+        // rather than held behind an animation the setting promised away.
+        self.slide = (crate::theme::speed() > 0.0).then(|| Slide { from, forward, started: now });
         self.last_turn = now;
     }
 }
@@ -696,7 +705,7 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, now: f64) {
     }
     // the slide's clock, ahead of the paint so a finished slide's card shows whole
     if let Some(s) = &app.hero.slide
-        && now - s.started >= SLIDE_SECS
+        && now - s.started >= slide_secs()
     {
         app.hero.slide = None;
         app.hero.last_turn = now;
@@ -860,7 +869,7 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, now: f64) {
     // --- the stage, the overlay and their wash — clipped to the pane, so a slide's
     // flight stays inside it the way Mochy's `.clip()` keeps its overlays
     let slide = app.hero.slide.as_ref().map(|s| {
-        let t = (((now - s.started) / SLIDE_SECS).clamp(0.0, 1.0)) as f32;
+        let t = (((now - s.started) / slide_secs()).clamp(0.0, 1.0)) as f32;
         (s.from, s.forward, hero_ease(t))
     });
     // the page's colour at the stage's foot — what the art melts into (the fork's own
