@@ -855,9 +855,15 @@ pub fn suggestions_showing(app: &App) -> bool {
 /// Search suggestions dropdown under the search box.
 pub fn suggestions(app: &mut App, ctx: &egui::Context) {
     let Some(rect) = app.search_rect else { return };
-    let show = suggestions_showing(app);
+    // The dropdown sits in Foreground, above the settings sheet's Middle, so while the
+    // sheet is up it would paint over the sheet's own controls — during its close
+    // animation included, from the frame the sheet starts opening. It stands down
+    // entirely until the sheet is gone, driving its fade out meanwhile so it isn't
+    // caught half-open when the sheet closes.
+    let sheet = theme::anim_bool_linear(ctx, "settings-sheet", app.settings_open, 0.16);
+    let show = suggestions_showing(app) && sheet <= 0.001;
     let t = theme::anim_bool(ctx, "suggest-open", show, 0.15);
-    if t <= 0.0 {
+    if t <= 0.0 || sheet > 0.001 {
         return;
     }
     egui::Area::new(egui::Id::unique("suggestions"))
