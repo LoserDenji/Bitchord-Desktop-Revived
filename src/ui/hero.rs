@@ -1074,10 +1074,17 @@ fn paint_cover_stage(ui: &Ui, rect: Rect, thumbs: &[Thumb], drift: Vec2, zoom: f
         Ok(egui::load::TexturePoll::Ready { texture }) => {
             // the sharp art, its columns ramped by the wipe, a hair of a fade on arrival
             let fade = first_frame(ui, &url);
+            if fade < 1.0 {
+                // The fade runs on frames an idle hero doesn't otherwise paint: ask for
+                // the next while it isn't through, or the cover sits invisible on
+                // whatever frame some other event happens to bring.
+                ui.ctx().request_repaint();
+            }
             paint_image_ramped(ui, texture.id, uv, moved, &|pos| wipe(pos.x) * fade, shell);
         }
         Ok(egui::load::TexturePoll::Pending { .. }) => {
             // still fetching: the shimmer stands in, the loader wakes the ui when it lands
+            ui.ctx().data_mut(|d| d.insert_temp(cover_fade_id(&url), None::<f64>));
             widgets::shimmer_band(ui, rect, 0.0, now);
         }
         Err(_) => {}
@@ -1180,20 +1187,27 @@ fn paint_image_ramped(ui: &Ui, tex: egui::TextureId, uv: Rect, rect: Rect, a: &d
     ui.painter().add(egui::Shape::mesh(mesh));
 }
 
-/// Whether `url` was first asked for this frame (a hair of a fade on arrival, the
-/// way `paint_remote` eases a load in).
+/// The fade's memory for a stage cover: `Some(None)` — seen still fetching,
+/// `Some(Some(t))` — fading in since `t`; nothing recorded — never observed loading.
+fn cover_fade_id(url: &str) -> egui::Id {
+    egui::Id::unique(("hero-cover", url))
+}
+
+/// Whether `url` was first asked for this frame (a hair of a fade on arrival, the way
+/// `paint_remote` eases a load in): only a cover seen still loading fades — one that
+/// arrives already cached shows at once, rather than spending its fade unseen.
 fn first_frame(ui: &Ui, url: &str) -> f32 {
     const FADE: f64 = 0.22;
     let ctx = ui.ctx();
     let now = ctx.input(|i| i.time);
-    let id = egui::Id::unique(("hero-cover", url));
-    match ctx.data(|d| d.get_temp::<f64>(id)) {
-        Some(t0) if now - t0 < FADE => ((now - t0) / FADE) as f32,
-        Some(_) => 1.0,
-        None => {
-            ctx.data_mut(|d| d.insert_temp(id, now));
+    let id = cover_fade_id(url);
+    match ctx.data(|d| d.get_temp::<Option<f64>>(id)) {
+        Some(None) => {
+            ctx.data_mut(|d| d.insert_temp(id, Some(now)));
             0.0
         }
+        Some(Some(t0)) if now - t0 < FADE => ((now - t0) / FADE) as f32,
+        _ => 1.0,
     }
 }
 
