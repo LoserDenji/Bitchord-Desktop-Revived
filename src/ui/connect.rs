@@ -31,7 +31,9 @@ impl ConnectUi {
         let mut host = ConnectHost::new(backend.data_dir().to_owned(), backend.wake_arc());
         let snap = host.snapshot();
         if snap.enabled {
-            host.start(backend);
+            // A failed startup stays in last_error for the status line; the toggle is
+            // saved off, so retrying is one click, not a detour through off first.
+            let _ = host.start(backend);
         }
         Self {
             host,
@@ -468,7 +470,7 @@ fn host_controls_card(app: &mut App, ui: &mut Ui, snap: &ConnectSnapshot) {
                             app.connect.pin_input = next.pin;
                         }
                     }
-                    Err(err) => app.toast(format!("Could not save Connect setting: {err}")),
+                    Err(err) => app.toast(format!("Connect could not start: {err}")),
                 }
             }
         });

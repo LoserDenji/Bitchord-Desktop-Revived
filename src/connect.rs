@@ -1094,9 +1094,9 @@ impl ConnectHost {
         !self.cmd_rx.is_empty()
     }
 
-    pub fn start(&mut self, backend: &crate::backend::Backend) {
+    pub fn start(&mut self, backend: &crate::backend::Backend) -> Result<(), String> {
         if self.server_task.is_some() {
-            return;
+            return Ok(());
         }
         // Ensure a valid PIN exists before accepting pairing requests (e.g. if recovering from
         // a malformed config file that was kept disabled at startup).
@@ -1107,13 +1107,13 @@ impl ConnectHost {
                     Ok(pin) => {
                         cfg.pin = pin;
                         if let Err(err) = cfg.save(&self.shared.data_dir) {
-                            *self.shared.last_error.lock().unwrap() = Some(err);
-                            return;
+                            *self.shared.last_error.lock().unwrap() = Some(err.clone());
+                            return Err(err);
                         }
                     }
                     Err(err) => {
-                        *self.shared.last_error.lock().unwrap() = Some(err);
-                        return;
+                        *self.shared.last_error.lock().unwrap() = Some(err.clone());
+                        return Err(err);
                     }
                 }
             }
@@ -1132,14 +1132,16 @@ impl ConnectHost {
         let std_listener = match std_listener {
             Ok(l) => {
                 if let Err(e) = l.set_nonblocking(true) {
-                    *shared.last_error.lock().unwrap() = Some(format!("Socket error: {e}"));
-                    return;
+                    let msg = format!("Socket error: {e}");
+                    *shared.last_error.lock().unwrap() = Some(msg.clone());
+                    return Err(msg);
                 }
                 l
             }
             Err(e) => {
-                *shared.last_error.lock().unwrap() = Some(format!("Failed to bind port {DEFAULT_PORT}: {e}"));
-                return;
+                let msg = format!("Failed to bind port {DEFAULT_PORT}: {e}");
+                *shared.last_error.lock().unwrap() = Some(msg.clone());
+                return Err(msg);
             }
         };
         let port = std_listener.local_addr().map_or(DEFAULT_PORT, |a| a.port());
@@ -1152,6 +1154,7 @@ impl ConnectHost {
             run_server(std_listener, shared, run_id, shutdown_rx).await;
         });
         self.server_task = Some(task);
+        Ok(())
     }
 
     pub fn stop(&mut self) {
@@ -1174,19 +1177,20 @@ impl ConnectHost {
     }
 
     pub fn set_enabled(&mut self, enabled: bool, backend: &crate::backend::Backend) -> Result<(), String> {
+        if enabled {
+            // Up before saved, so a bind failure never leaves the toggle saved on with
+            // nothing behind it: the error says what went wrong, and the next click on
+            // is a retry, not a detour through off first. The fallback port still works.
+            self.start(backend)?;
+        }
         {
             let mut cfg = self.shared.config.lock().unwrap();
             let mut next_cfg = cfg.clone();
             next_cfg.enabled = enabled;
-            if enabled && !is_valid_pin(&next_cfg.pin) {
-                next_cfg.pin = generate_pin()?;
-            }
             next_cfg.save(&self.shared.data_dir)?;
             *cfg = next_cfg;
         }
-        if enabled {
-            self.start(backend);
-        } else {
+        if !enabled {
             self.stop();
         }
         Ok(())
