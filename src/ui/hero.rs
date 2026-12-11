@@ -430,6 +430,9 @@ enum Phase {
 /// self-contained LCG, so the spin's shape is the reference's own).
 pub(super) struct Gacha {
     candidates: Vec<Track>,
+    /// The pool the candidates were drawn from, by ID: when it goes, the drum reloads —
+    /// length alone can't tell a refreshed pool from a stale one.
+    pool_ids: Vec<String>,
     reel: f32,
     phase: Phase,
     result: Option<Track>,
@@ -448,6 +451,7 @@ impl Default for Gacha {
     fn default() -> Self {
         Self {
             candidates: Vec::new(),
+            pool_ids: Vec::new(),
             reel: 0.0,
             phase: Phase::Idle,
             result: None,
@@ -475,7 +479,14 @@ impl Gacha {
         if matches!(self.phase, Phase::Rolling { .. }) {
             return;
         }
-        if !self.candidates.is_empty() && (self.candidates.len() >= 10 || pool.len() <= self.candidates.len()) {
+        // The drum reloads when the pool it drew from is gone — a listening refresh, an
+        // account switch — rather than when the old drum still looks full enough against
+        // the new pool's length. An active roll's order stays fixed until it lands or
+        // is cancelled.
+        let pool_ids: Vec<String> = pool.iter().map(|t| t.id.clone()).collect();
+        if !self.candidates.is_empty() && self.pool_ids == pool_ids
+            && (self.candidates.len() >= 10 || pool.len() <= self.candidates.len())
+        {
             return;
         }
         let mut copy = pool.to_vec();
@@ -485,6 +496,7 @@ impl Gacha {
         }
         copy.truncate(10);
         self.candidates = copy;
+        self.pool_ids = pool_ids;
     }
 
     /// Start a roll: the reel eases from where it stands to a landing a whole number
@@ -618,6 +630,16 @@ impl Hero {
         self.slide = None;
         self.last_turn = now;
         self.gacha.ensure_candidates(pool);
+    }
+
+    /// The listening scope went (an account switch or out): the drum's candidates and
+    /// its last win are the old scope's, and neither rides into the new one. An idle
+    /// `tick` settles the rest of the state.
+    pub(super) fn reset_gacha(&mut self) {
+        self.gacha.candidates.clear();
+        self.gacha.pool_ids.clear();
+        self.gacha.result = None;
+        self.gacha.phase = Phase::Idle;
     }
 
     /// Turn a card, if the drum isn't holding the stage for a spin.
@@ -1745,6 +1767,29 @@ mod tests {
         assert!(!gacha.rolling());
         assert_eq!(gacha.result.as_ref().map(|t| t.id.clone()), Some(won.id));
         assert!((gacha.reel - gacha.reel.round()).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_changed_pool_reloads_the_drum_even_when_it_looks_full() {
+        let pool = |prefix: char| (0..6).map(|i| track(&format!("{prefix}{i}"))).collect::<Vec<Track>>();
+        let mut gacha = Gacha::default();
+        gacha.ensure_candidates(&pool('a'));
+        let old: Vec<String> = gacha.candidates.iter().map(|t| t.id.clone()).collect();
+
+        // The same pool again: a full-looking drum keeps its own order.
+        gacha.ensure_candidates(&pool('a'));
+        assert_eq!(gacha.candidates.iter().map(|t| t.id.clone()).collect::<Vec<_>>(), old);
+
+        // A different pool (a refresh, an account switch): the drum reloads from it,
+        // however full the old one still was against the new pool's length.
+        gacha.ensure_candidates(&pool('b'));
+        assert!(gacha.candidates.iter().all(|t| t.id.starts_with('b')));
+
+        // A rolling spin keeps its order until it lands or is cancelled.
+        gacha.ensure_candidates(&pool('b'));
+        assert!(gacha.start_roll(&pool('b'), 0.0).is_none());
+        gacha.ensure_candidates(&pool('c'));
+        assert!(gacha.candidates.iter().all(|t| t.id.starts_with('b')));
     }
 
     #[test]
