@@ -453,6 +453,11 @@ fn pairing_card(app: &mut App, ui: &mut Ui, snap: &ConnectSnapshot) {
                     ui,
                     "Open BitChord Android → Settings → Connect (LAN Remote) or Player → Audio Output → BitChord PC, then enter this PIN.",
                 );
+                ui.add_space(6.0);
+                dim(
+                    ui,
+                    "v1 sends the PIN and playback data unencrypted over this network, so pair on Wi-Fi you trust — or through a VPN like Tailscale, whose tunnel encrypts it.",
+                );
                 ui.add_space(10.0);
                 ui.label(
                     RichText::new("PAIRING PIN (SAVED ACROSS RESTARTS)")

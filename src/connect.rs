@@ -10,6 +10,12 @@
 //!   WebSocket carrying `welcome` / `state` / `queue` / `pong` / `control` JSON frames.
 //! - Audio is never streamed from phone to PC; only metadata, queue order, and transport
 //!   commands travel over the socket while this Rust app resolves and plays audio locally.
+//!
+//! v1's wire is plaintext HTTP/WebSocket: the pairing PIN, the bearer token and the
+//! playback frames are readable by anyone on the path. The pairing card says as much
+//! (pair on trusted Wi-Fi or a Tailscale-style tunnel, which encrypts by itself);
+//! encrypting the protocol is a v2 contract change shared with the Android client,
+//! not something this host can layer on top of v1 alone.
 
 use std::collections::HashMap;
 use std::io::Cursor;
