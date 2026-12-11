@@ -427,7 +427,8 @@ enum Phase {
     /// The reel runs whole turns and lands on the winner: `landing` is the slot
     /// position it eases to, `winner` the candidate it stops on.
     Rolling { start: f32, landing: f32, winner: usize, started: f64, duration: f64 },
-    /// The win's burst, fading the ring and settling the pop.
+    /// The win's burst, fading the ring and settling the pop — and only that long:
+    /// the result it leaves behind displays without holding the pager.
     Landed { started: f64 },
 }
 
@@ -585,6 +586,9 @@ impl Gacha {
                 } else {
                     self.burst = 0.0;
                     self.pop = 1.0;
+                    // The burst is over: the win keeps showing from `result`, and the
+                    // auto-turn's gacha guard lets go instead of blocking every frame after.
+                    self.phase = Phase::Idle;
                 }
                 None
             }
