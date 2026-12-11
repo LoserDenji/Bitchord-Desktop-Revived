@@ -2131,10 +2131,15 @@ fn parse_control_frame(frame: ConnectClientFrame) -> Option<ConnectCommand> {
                 repeat_mode: frame.repeat_mode,
             })
         }
-        ACTION_UPDATE_UPCOMING => Some(ConnectCommand::UpdateUpcoming {
-            tracks: frame.tracks.unwrap_or_default(),
-            window_rev: frame.window_rev,
-        }),
+        ACTION_UPDATE_UPCOMING => {
+            // A missing `tracks` is an old client's or a bug's frame, not an order to
+            // clear Up next: only an explicit empty list is.
+            let tracks = frame.tracks?;
+            Some(ConnectCommand::UpdateUpcoming {
+                tracks,
+                window_rev: frame.window_rev,
+            })
+        }
         ACTION_JUMP_TO => {
             let video_id = frame.video_id.unwrap_or_default();
             if video_id.is_empty() && frame.index.is_none() {
