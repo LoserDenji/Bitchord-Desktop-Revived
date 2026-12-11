@@ -2228,11 +2228,11 @@ pub(super) fn settings_sheet(app: &mut App, ctx: &egui::Context, region: Rect) {
         ui.painter().rect_filled(region, 0.0, theme::shade(0.45 * e));
         super::titlebar::drag_area(ui, Rect::from_min_size(region.min, vec2(region.width(), top)), "settings-scrim");
         ui.multiply_opacity(e);
-        let frame = super::notes::surface();
-        let [r, g, b, _] = frame.fill.to_srgba_unmultiplied();
-        let radius = if narrow { egui::CornerRadius { nw: frame.corner_radius.nw, ne: frame.corner_radius.ne, sw: 0, se: 0 } } else { frame.corner_radius };
-        let frame = frame.fill(Color32::from_rgb(r, g, b)).corner_radius(radius);
-        ui.painter().add(if narrow { frame.shadow(egui::epaint::Shadow::NONE) } else { frame }.paint(sheet));
+        // Frosted glass, the dialogs' and palette's material: the dimmed app behind the
+        // sheet reads through it as coloured light, and the fade rides ui.opacity() into
+        // both the GPU composite and the fallback film.
+        let radius = (crate::theme::panel_radius() as f32 + 2.0).min(20.0);
+        glass::paint(ui, sheet, &glass::Material::dialog(glass::ambient(ctx)));
         // Clicks on the sheet are its own.
         ui.interact(sheet, ui.scope_id().with("sheet"), Sense::click());
         let line = egui::Stroke::new(1.0, theme::glass(0.07));
@@ -2254,7 +2254,7 @@ pub(super) fn settings_sheet(app: &mut App, ctx: &egui::Context, region: Rect) {
             }
         } else {
             let nav = sheet.with_max_x(sheet.left() + SETTINGS_NAV);
-            let rr = egui::CornerRadius { nw: radius.nw, sw: radius.sw, ne: 0, se: 0 };
+            let rr = egui::CornerRadius { nw: radius as u8, sw: radius as u8, ne: 0, se: 0 };
             ui.painter().rect_filled(nav, rr, theme::glass(0.03));
             ui.painter().vline(nav.right(), nav.y_range(), line);
             let mut side = ui.new_child(egui::UiBuilder::new().max_rect(nav.shrink2(vec2(12.0, 14.0))).layout(egui::Layout::top_down(egui::Align::Min)));
