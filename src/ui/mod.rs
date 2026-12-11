@@ -2174,7 +2174,10 @@ impl App {
             let kind = if self.clip_leads.as_deref() == Some(id) { "clip" } else { "track" };
             return Some((format!("{kind}:{id}"), art.clone()));
         }
-        self.page_arts.get(id).map(|(_, a)| (key, a.clone()))
+        // A page whose artwork hasn't landed (or answered a miss) wears the idle
+        // backdrop, the same as opening it from idle: keeping the last page's colours
+        // here would paint one page in another's sleeve.
+        self.page_arts.get(id).map(|(_, a)| (key, a.clone())).or(Some(("idle".into(), crate::art::idle())))
     }
 
     /// The background wears [`Self::worn_source`]: fed when its source changes, since
@@ -2268,9 +2271,9 @@ impl App {
         }
         match self.page_arts.get(id) {
             Some((_, art)) => Some(art.accent),
-            // The page's art hasn't landed: the background still wears the last art,
-            // so its accent keeps the two from showing different sleeves.
-            None => self.worn.as_ref().map(|(_, art)| art.accent),
+            // The page's art hasn't landed: idle, the same choice the background makes,
+            // so the accent never keeps another page's sleeve while the backdrop idles.
+            None => Some(crate::art::IDLE_ACCENT),
         }
     }
 
