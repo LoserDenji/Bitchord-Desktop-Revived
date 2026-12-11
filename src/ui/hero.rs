@@ -108,7 +108,9 @@ fn card_id(k: &CardKind) -> String {
         CardKind::Greeting(Some(t)) => format!("greeting-{}", t.id),
         CardKind::Greeting(None) => "greeting".to_owned(),
         CardKind::Gacha => "gacha".to_owned(),
-        CardKind::Discover { found, .. } => found.id.clone(),
+        // Both ids: two seed radios can find the same track, and either alone could also
+        // name a Keep card for it, switching the card on screen under a deck rebuild.
+        CardKind::Discover { seed, found } => format!("discover-{}-{}", seed.id, found.id),
         CardKind::Playlist(c) => format!("pl-{}", match &c.target {
             Target::Song(t) => &t.id,
             Target::Album(id) | Target::Playlist(id) | Target::Artist(id) => id,
@@ -128,18 +130,22 @@ fn cards(app: &App) -> Vec<CardKind> {
     if app.gacha_pool.len() >= GACHA_MIN_POOL {
         cards.push(CardKind::Gacha);
     }
-    for (seed, found) in app.discover.iter() {
-        if cards.len() >= 6 {
-            break;
-        }
-        cards.push(CardKind::Discover { seed: seed.clone(), found: found.clone() });
-    }
     let playlists: Vec<Card> = app
         .library
         .as_ref()
         .map(|l| l.playlists.clone())
         .or_else(|| app.sidebar_cache.clone())
         .unwrap_or_default();
+    // The playlists' share of the six is held for them: the fork's Home has always
+    // carried its playlist cards with their play controls, and discoveries and keep
+    // songs filling the cap first would quietly drop them off the hero.
+    let reserved = playlists.len().min(2);
+    for (seed, found) in app.discover.iter() {
+        if cards.len() >= 6 - reserved {
+            break;
+        }
+        cards.push(CardKind::Discover { seed: seed.clone(), found: found.clone() });
+    }
     for c in playlists.iter().take(2) {
         if cards.len() >= 6 {
             break;
