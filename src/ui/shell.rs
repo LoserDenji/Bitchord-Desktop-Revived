@@ -121,11 +121,11 @@ pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Opti
 }
 
 /// The page background's colour at one screen line (`fy`, 0–1 down the screen): the
-/// playing cover's art sampled where the shader paints it, under the page's own
-/// darkening wash — the colour a full-bleed header ends on when it melts into the
-/// page, so the blend follows the cover instead of sitting as a black band over it.
-/// Where no art is up (nothing playing, blur off, a Solid theme), what the fallback
-/// paints instead.
+/// art the background wears ([`App::worn_art`]) sampled where the shader paints it,
+/// under the page's own darkening wash — the colour a full-bleed header ends on when
+/// it melts into the page, so the blend follows the background's colours instead of
+/// sitting as a black band over it. Where no art is up (nothing wearing art, blur
+/// off, a Solid theme), what the fallback paints instead.
 pub fn page_line_color(app: &App, fy: f32) -> Color32 {
     use crate::preset::BgMode;
     let look = app.look();
@@ -147,7 +147,7 @@ pub fn page_line_color(app: &App, fy: f32) -> Color32 {
     let mut c = if art
         && !app.disable_blur
         && app.bg.is_some()
-        && let Some(a) = app.cover_colours()
+        && let Some(a) = app.worn_art()
     {
         // The shader stretches the 64×64 art over the screen, zoomed by `scale` about
         // the centre, so one screen line lands on one band of it. Its warp moves a
@@ -297,7 +297,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space(8.0 + shift);
         let (r, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
-        app_logo(ui, r, theme::with_alpha(Color32::WHITE, a));
+        app_logo(ui, r, theme::with_alpha(Color32::WHITE, a), "bitchord-logomark", LOGOMARK);
         let resp = named(resp, "Home");
         let resp = if collapsed { resp } else { resp.on_hover_cursor(egui::CursorIcon::PointingHand) };
         if resp.clicked() && !collapsed {
@@ -1136,20 +1136,23 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     let cap = Rect::from_min_size(pos2(centre - w / 2.0, full.bottom() - BAR_FOOT - BAR_H), vec2(w, BAR_H));
     ui.ctx().data_mut(|d| d.insert_temp(band_id, cap.expand(10.0)));
     let ctx = ui.ctx().clone();
-    let accent = app.accent_color();
-    if frosted && !app.disable_blur {
-        // The island's glass: the page frosted under the pill, blurred on the GPU. The
-        // material paints ahead of the island's own shapes, so the blur reads the page as
-        // it stands — never the pill's contents — and the rim, bevel and shadow come with
-        // it.
-        glass::paint(ui, cap, &glass::Material::island(accent, BAR_H / 2.0));
+    let fill = theme::surface_fill();
+    // The island keeps its own glass (island_glass.rs), not the material system's: the
+    // pill's backdrop is the page itself, and only a read of the framebuffer frosts it.
+    // Read the bare page before the shadow; the glass covers the shadow's interior.
+    let glass = if frosted { app.island_glass.prepare(ui, cap, !app.disable_blur, fill) } else { None };
+    widgets::soft_shadow(ui, cap, BAR_H / 2.0, 14.0, 0.3);
+    if let Some(tex) = glass {
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        ui.painter().image(tex, cap, uv, egui::Color32::WHITE);
     } else {
-        // Under now playing the pill hasn't a page to frost — the overlay draws after it —
-        // and with heavy blur off the fallback film is still see-through, so the page's
-        // rows would scroll under the pill sharp: it stands opaque in both cases.
-        ui.painter().rect_filled(cap, BAR_H / 2.0, theme::surface_fill());
-        ui.painter().rect_stroke(cap, BAR_H / 2.0, egui::Stroke::new(1.0, theme::glass(0.2)), egui::StrokeKind::Inside);
+        // Without a frame of glass (or with blur off), the pill stands opaque.
+        ui.painter().rect_filled(cap, BAR_H / 2.0, fill);
     }
+    // Sonora's island edge: one hairline border and the shadow, no lit top half — the
+    // sheen rect stood half the pill tall, so egui clamped its corner arc to the rect's
+    // own half-height and the wash spilled past the pill's rim onto the page.
+    ui.painter().rect_stroke(cap, BAR_H / 2.0, egui::Stroke::new(1.0, theme::glass(0.2)), egui::StrokeKind::Inside);
 
     let status = app.audio.status.clone();
     // An Automix handoff keeps the outgoing song on this strip until the next one is
@@ -1161,6 +1164,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     };
     let enabled = track.is_some();
     let playing = app.playing();
+    let accent = app.accent_color();
     let cy = cap.center().y;
     let narrow = cap.width() < 550.0;
     let pad = 16.0;
@@ -1332,7 +1336,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         }
         None => {
             ui.painter().rect_filled(cover, 6.0, theme::glass(0.08));
-            app_logo(ui, cover.shrink(2.0), Color32::WHITE);
+            app_logo(ui, cover.shrink(2.0), Color32::WHITE, "bitchord-logo", crate::appicon::PNG);
         }
     }
 
@@ -1591,17 +1595,22 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
     });
 }
 
-/// The bundled app icon fitted into the sidebar and the idle player sleeve.
-fn app_logo(ui: &Ui, r: Rect, tint: Color32) {
-    let key = egui::Id::unique("bitchord-logo");
-    let tex = match ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+/// The sidebar's logomark: the fork's three waves, white on transparent so the tint
+/// paints it (the app icon keeps its own colours under the same tint).
+const LOGOMARK: &[u8] = include_bytes!("../../assets/icon/logomark.png");
+
+/// An embedded logo fitted into `rect` and tinted, cached by `key`: the sidebar's
+/// logomark and the player bar's idle-sleeve app icon.
+fn app_logo(ui: &Ui, r: Rect, tint: Color32, key: &'static str, bytes: &'static [u8]) {
+    let id = egui::Id::unique(key);
+    let tex = match ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         Some(t) => t,
         None => {
-            let Ok(img) = image::load_from_memory(crate::appicon::PNG) else { return };
+            let Ok(img) = image::load_from_memory(bytes) else { return };
             let img = img.into_rgba8();
             let color = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
-            let t = ui.ctx().load_texture("bitchord-logo", color, egui::TextureOptions::LINEAR);
-            ui.ctx().data_mut(|d| d.insert_temp(key, t.clone()));
+            let t = ui.ctx().load_texture(key, color, egui::TextureOptions::LINEAR);
+            ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
             t
         }
     };
