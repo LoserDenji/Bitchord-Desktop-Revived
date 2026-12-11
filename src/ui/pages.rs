@@ -445,7 +445,7 @@ fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
     // This bar sits in Foreground, above the settings sheet's Middle, so no layer of the
     // sheet covers it: while the sheet is up the bar steps aside instead, selection kept
     // for when the sheet is gone.
-    if theme::anim_bool_linear(ctx, "settings-sheet", app.settings_open, 0.16) <= 0.001 || !app.selection.on(page) {
+    if theme::anim_bool_linear(ctx, "settings-sheet", app.settings_open, 0.16) > 0.001 || !app.selection.on(page) {
         return;
     }
     let Some((tracks, own)) = selectable(app, page) else { return };
