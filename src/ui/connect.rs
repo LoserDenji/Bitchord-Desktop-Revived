@@ -267,8 +267,16 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
             app.sync_staged();
             app.prefetch_next();
         }
-        ConnectCommand::JumpTo { video_id, index, position_ms, play } => {
+        ConnectCommand::JumpTo { video_id, index, window_rev, position_ms, play } => {
             if app.jam.locked() {
+                return;
+            }
+            // An index-only jump is a position in the queue as the phone last saw it:
+            // the revision it was aimed at has to still be the advertised one, or the
+            // same index now names a different song. An ID-based lookup finds its own
+            // track wherever it landed.
+            if video_id.is_empty() && published_window_stale(app.connect.host.published_window(), window_rev) {
+                app.connect.host.force_resync();
                 return;
             }
             let Some(target_idx) = resolve_jump_target(

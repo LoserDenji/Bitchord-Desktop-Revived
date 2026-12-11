@@ -319,6 +319,9 @@ pub enum ConnectCommand {
         video_id: String,
         /// Index in the published queue window (`ConnectQueueState.items`).
         index: Option<usize>,
+        /// The revision of that window the jump was aimed at: an index-only jump is a
+        /// position in the queue as that revision showed it.
+        window_rev: Option<u64>,
         position_ms: i64,
         play: bool,
     },
@@ -2148,6 +2151,9 @@ fn parse_control_frame(frame: ConnectClientFrame) -> Option<ConnectCommand> {
             Some(ConnectCommand::JumpTo {
                 video_id,
                 index: frame.index.filter(|&i| i >= 0).map(|i| i as usize),
+                // The index alone is a position in the queue as the phone last saw it;
+                // the revision says whether that still is the queue now.
+                window_rev: frame.window_rev,
                 position_ms: frame.position_ms.unwrap_or(0).max(0),
                 play: frame.play.unwrap_or(true),
             })
