@@ -776,10 +776,11 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, now: f64) {
         widgets::named(ui.interact(rect, egui::Id::unique("hero-cta"), Sense::click()), &pill.name).on_hover_cursor(egui::CursorIcon::PointingHand)
     });
 
-    // the drum's hitbox: the reel's right half, clickable to roll again (Mochy's
+    // the drum's hitbox: the focused cover itself — the card the reel holds is what
+    // reads as the roll's, and it sits deeper than the old fixed band (Mochy's
     // `hero-gacha-reel`) — only once no slide is wiping it in
     let reel_clicked = on_gacha && app.hero.slide.is_none() && shell > 0.01 && {
-        let rect = Rect::from_min_size(pos2(bleed.left() + width * 0.44, bleed.top() + height * 0.14), vec2(width * 0.56, height * 0.22));
+        let rect = focused_cover(bleed, vec2(0.0, ty), zoom);
         let resp = widgets::named(ui.interact(rect, egui::Id::unique("hero-reel"), Sense::click()), "Roll the gacha").on_hover_cursor(egui::CursorIcon::PointingHand);
         resp.clicked()
     };
@@ -1213,6 +1214,19 @@ fn first_frame(ui: &Ui, url: &str) -> f32 {
 
 // ------------------------------------------------------------------ the gacha stage
 
+/// The reel's focused cover as it stands on the stage: centred where the drum holds
+/// it, sized by its slot's numbers, carried by the scroll's own zoom and drift — the
+/// one rectangle both the painting and the roll's hit-test work from.
+fn focused_cover(rect: Rect, drift: Vec2, zoom: f32) -> Rect {
+    let unit = rect.height() / 527.0;
+    let focus = 221.0 * unit * zoom;
+    let focus_right = (rect.width() * 0.8 + focus * 0.5).min(rect.width() + 28.0 * unit);
+    let x = rect.left() + focus_right - focus * 0.5;
+    let y = rect.top() + 230.5 * unit;
+    let c = rect.center();
+    Rect::from_center_size(c + (pos2(x, y) - c) * zoom + drift, Vec2::splat(focus))
+}
+
 /// The gacha's card at the stage (Mochy's `paint_gacha_field` and
 /// `paint_gacha_reel`): the drum of covers over the app's own background, the frosted
 /// band over the drum's lower half, and the accent pointer beside the focused cover —
@@ -1229,12 +1243,10 @@ fn paint_gacha_stage(ui: &Ui, accent: Color32, gacha: &Gacha, rect: Rect, drift:
     paint_field(ui, accent, rect, map, wipe, shell, gacha.speed, gacha.burst, t);
 
     // the drum
+    let focused = focused_cover(rect, drift, zoom);
+    let center = focused.center();
     let unit = rect.height() / 527.0;
     let focus = 221.0 * unit * zoom;
-    let focus_right = (rect.width() * 0.8 + focus * 0.5).min(rect.width() + 28.0 * unit);
-    let center_x = rect.left() + focus_right - focus * 0.5;
-    let center_y = rect.top() + 230.5 * unit;
-    let center = map(pos2(center_x, center_y));
     let count = gacha.candidates.len();
     if count > 0 {
         let stretch = 1.0 + (gacha.speed / 120.0).min(0.1);
