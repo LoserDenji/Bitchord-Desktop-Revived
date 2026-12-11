@@ -1066,8 +1066,8 @@ fn paint_scrim(painter: &egui::Painter, rect: Rect, op: f32) {
 #[allow(clippy::too_many_arguments)]
 fn paint_cover_stage(ui: &Ui, rect: Rect, thumbs: &[Thumb], drift: Vec2, zoom: f32, edge: Option<(f32, f32)>, veil: f32, shell: f32, now: f64) {
     let Some(t) = pick_thumb(thumbs, 1200) else { return };
-    let url = stage_url(ui, t, rect);
-    let uv = cover_fit_uv(rect, t, zoom);
+    let (url, maxres) = stage_url(ui, t, rect);
+    let uv = cover_fit_uv(rect, t, zoom, maxres);
     let moved = rect.translate(drift);
     let wipe = |x: f32| match edge { Some((from, to)) => ((x - from) / (to - from)).clamp(0.0, 1.0), None => 1.0 };
     match egui::Image::new(url.as_str()).load_for_size(ui.ctx(), rect.size()) {
@@ -1095,27 +1095,38 @@ fn paint_cover_stage(ui: &Ui, rect: Rect, thumbs: &[Thumb], drift: Vec2, zoom: f
 }
 
 /// The cover's url at the stage: the CDN's biggest ask, or YouTube's own maxres for a
-/// video cover once it's in (the listed one stands until then).
-fn stage_url(ui: &Ui, t: &Thumb, rect: Rect) -> String {
+/// video cover once it's in (the listed one stands until then). The flag says the maxres
+/// upgrade was taken — its frame is the video's own shape, not the listed thumbnail's.
+fn stage_url(ui: &Ui, t: &Thumb, rect: Rect) -> (String, bool) {
     if let Some(big) = crate::model::ytimg_max(&t.url)
         && matches!(egui::Image::new(big.as_str()).load_for_size(ui.ctx(), rect.size()), Ok(egui::load::TexturePoll::Ready { .. }))
     {
-        return big;
+        return (big, true);
     }
-    sized(&t.url, 1200)
+    (sized(&t.url, 1200), false)
 }
 
 /// A cover-fit uv for `rect`: the picture's content (letterboxing trimmed) cropped to
 /// the rect's aspect, centred, then cropped tighter by `zoom`, anchored toward the
 /// words' corner (the bottom-left, where the scroll's zoom grows from).
-fn cover_fit_uv(rect: Rect, t: &Thumb, zoom: f32) -> Rect {
-    let uv = stage_uv(t);
-    let (uw, uh) = (uv.width() * t.width as f32, uv.height() * t.height as f32);
+fn cover_fit_uv(rect: Rect, t: &Thumb, zoom: f32, maxres: bool) -> Rect {
+    // The chosen image's own geometry: a maxres upgrade is the video's frame (16:9,
+    // no letterbox), the listed thumb otherwise — and a thumb with no dimensions
+    // recorded has nothing to trim or fit by, so the whole image stands in rather
+    // than a uv divided by zero, which samples far outside the texture.
+    let (uv, w, h) = if maxres {
+        (Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), 16.0, 9.0)
+    } else if t.width == 0 || t.height == 0 {
+        return Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    } else {
+        (stage_uv(t), t.width as f32, t.height as f32)
+    };
+    let (uw, uh) = (uv.width() * w, uv.height() * h);
     let aspect = rect.width() / rect.height().max(1.0);
     // the crop in the picture's own pixels, then back to uv units (the [0, 1] of the
     // texture — a pixel-sized uv would sample far outside it)
     let (sw, sh) = if uw / uh.max(1e-3) > aspect { (uh * aspect, uh) } else { (uw, uw / aspect) };
-    let fit = Rect::from_center_size(uv.center(), vec2(sw / t.width as f32, sh / t.height as f32));
+    let fit = Rect::from_center_size(uv.center(), vec2(sw / w, sh / h));
     if zoom <= 1.001 {
         return fit;
     }
