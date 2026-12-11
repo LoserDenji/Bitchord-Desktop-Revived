@@ -113,6 +113,7 @@ const SECTIONS: [(&str, SettingsTab); 37] = {
         ("Song ratings", Playback),
         ("Transition", Playback),
         ("Pause, play, forward and backward transitions", Playback),
+        ("Blend skips", Playback),
         ("Music sources", Sources),
         ("How songs play", Sources),
         ("Source priority", Sources),
