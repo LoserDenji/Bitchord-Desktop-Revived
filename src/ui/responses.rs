@@ -579,8 +579,13 @@ impl App {
                 let id = &key["page:".len()..];
                 // A cover the page replaced meanwhile makes this answer too old: the
                 // latest cover is the one to keep, whether it was asked for or is already
-                // cached (the per-visit retry set doesn't record the latter).
-                let stale = self.page_art_want.get(id).is_some_and(|want| Some(want.as_str()) != url.as_deref());
+                // cached (the per-visit retry set doesn't record the latter). The want
+                // was sampled before the pump, so a collection the pump installed this
+                // pass — a playlist update for a new cover, drained ahead of this reply —
+                // counts too: a late reply for the cover it replaced can't land in the
+                // same pass that installs the new one.
+                let stale = self.page_art_want.get(id).is_some_and(|want| Some(want.as_str()) != url.as_deref())
+                    || self.page_cover(id).as_deref().is_some_and(|now| Some(now) != url.as_deref());
                 if let (Some(art), false) = (art, stale) {
                     self.page_arts.insert(id.to_owned(), (url.unwrap_or_default(), art));
                 }
