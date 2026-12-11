@@ -280,6 +280,12 @@ impl AudioStatus {
         mix_ms(self, length, true) as f32 / 1000.0
     }
 
+    /// The UI's say that the next song chains into this one gaplessly: the boundary
+    /// blends nothing, whatever the mode's length would be.
+    pub fn chains_next(&self) -> bool {
+        self.chain_next.load(Ordering::Relaxed)
+    }
+
     pub fn mix_duration(&self, generation: u64) -> Option<f32> {
         (self.mix_generation.load(Ordering::Acquire) == generation)
             .then(|| self.mix_duration_ms.load(Ordering::Relaxed) as f32 / 1000.0)
