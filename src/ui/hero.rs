@@ -392,8 +392,15 @@ impl Swipe {
         }
         self.travel += dx;
         if self.travel.abs() >= SWIPE_DIST {
-            let step = if self.travel > 0.0 { 1 } else { -1 };
-            self.dir = step as f32;
+            // egui's scroll delta is the content's motion — its own doc reads a
+            // positive value as the content moving that way, "as when swiping down
+            // on a touch-screen or track-pad with natural scrolling", and that's what
+            // Wayland hands over: fingers right come in as a positive x. The deck
+            // pages after the content, then — right shows the card before, left the
+            // one after — while `dir` keeps the gesture's own way, the sign the
+            // re-arm's reversal test reads back.
+            let step = if self.travel > 0.0 { -1 } else { 1 };
+            self.dir = dx.signum();
             self.spent = true;
             self.travel = 0.0;
             self.floor = dx.abs();
@@ -1777,6 +1784,33 @@ mod tests {
             }
         }
         assert_eq!(turned, 1, "small deltas must accumulate into a turn");
+    }
+
+    #[test]
+    fn the_deck_pages_the_way_the_content_moves() {
+        let mut swipe = Swipe::default();
+        // egui hands the scroll delta over as the content's motion (its own doc's
+        // reading, and what Wayland sends a trackpad's natural scrolling as): a
+        // rightward flick arrives as a positive x and the content going right shows
+        // the card before; leftward goes forward
+        let mut steps = Vec::new();
+        for step in 0..60 {
+            let t = 1.0 + step as f64 * 0.016;
+            if let Some(step) = swipe.feed(true, 1.2, 0.0, t) {
+                steps.push(step);
+            }
+        }
+        assert_eq!(steps, vec![-1], "a rightward swipe shows the card before");
+        // the quiet between flicks starts a fresh gesture the other way
+        swipe.feed(true, 0.0, 0.0, 2.7);
+        let mut steps = Vec::new();
+        for step in 0..60 {
+            let t = 2.7 + step as f64 * 0.016;
+            if let Some(step) = swipe.feed(true, -1.2, 0.0, t) {
+                steps.push(step);
+            }
+        }
+        assert_eq!(steps, vec![1], "a leftward swipe shows the card after");
     }
 
     #[test]
