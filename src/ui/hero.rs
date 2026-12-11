@@ -75,9 +75,12 @@ fn greeting(app: &App) -> String {
 /// offset, the same arithmetic `ytmapi` sends YouTube Music with each request.
 fn local_hour() -> u32 {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-    let off = crate::ytmapi::utc_offset_minutes() as i64 / 60;
-    let h = (secs / 3600 + off) % 24;
-    ((h % 24 + 24) % 24) as u32
+    // The offset is minutes (India's +5:30 among them), so it rides the timestamp
+    // before the hour is taken — adding it as whole hours loses the half hours and
+    // the wrap lands the greeting an hour early. Euclidean division keeps a negative
+    // offset from going below midnight.
+    let local = secs + crate::ytmapi::utc_offset_minutes() as i64 * 60;
+    local.div_euclid(3600).rem_euclid(24) as u32
 }
 
 // ------------------------------------------------------------------ the cards
