@@ -832,10 +832,6 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, now: f64) {
     ui.set_clip_rect(Rect::from_min_max(pos2(bleed.left(), screen.top()), pos2(bleed.right(), band.bottom())));
     let accent = app.accent_color();
     paint_stage(ui, &app.hero.gacha, bleed, &cards, page, slide, zoom, ty, shell, veil, dim, foot, accent, now);
-    // The pill rides the melt's middle line the artist banner's buttons ride — half
-    // over the art, half over the page below — so the overlay's clip crosses the
-    // foot, while the stage's own clip above kept the drifting art inside.
-    ui.set_clip_rect(Rect::from_min_max(pos2(bleed.left(), screen.top()), pos2(bleed.right(), outer.bottom())));
     if shell > 0.01 {
         let w = band.width();
         if let Some((from, forward, u)) = slide {
@@ -1339,7 +1335,7 @@ fn pointer(ui: &Ui, at: Pos2, size: f32, color: Color32) {
 
 /// The words of one card's overlay, laid out ahead of the paint so the pill's hit is
 /// read with the clicks (Mochy's `text_overlay` layout): the label line, the title
-/// (wrapped twice at most), and the pill's rect riding the melt's line at the foot.
+/// (wrapped twice at most), and the pill's rect at the foot of the stack.
 struct Words {
     is_greeting: bool,
     reason: String,
@@ -1384,13 +1380,11 @@ impl Words {
             }),
             _ => None,
         };
-        // the pill's rect: centred on the page, riding the melt's middle line at the
-        // stage's foot — cut in half by it, the artist banner's buttons are — its
-        // width from its own words
+        // the pill's rect: at the stack's foot, its width from its own words
         let pill_rect = pill.as_ref().map(|p| {
             let wg = ui.painter().layout_no_wrap(p.word.clone(), theme::semibold(14.5), Color32::PLACEHOLDER);
             let w = wg.size().x + if p.glyph.is_some() { 24.0 } else { 0.0 } + 35.0;
-            Rect::from_center_size(pos2(band.center().x, band.bottom()), vec2(w, 35.0))
+            Rect::from_min_size(pos2(band.left(), band.bottom() - WORDS_FOOT - 35.0), vec2(w, 35.0))
         }).unwrap_or(Rect::ZERO);
         let label_cover = match kind {
             Some(CardKind::Discover { seed, .. }) => pick(&seed.thumbs, 60).map(str::to_owned),
@@ -1401,13 +1395,12 @@ impl Words {
 }
 
 /// The overlay for one card: the words at the foot (the greeting's title first, its
-/// label under it; the others' label over the title), the frosted pill riding the
-/// melt's middle line centred on the page — the artist banner's buttons' own seat —
-/// and — this fork's own — the rows of what's around the card on the right, each
-/// behind a pane of the fork's own liquid glass. The words fly `by` (the slide's
-/// flight and the scroll's drift); the rows carry their own `rows_by`/`rows_op`, so a
-/// slide melts them at their place while the words fly. The pill's hover comes from
-/// the response read with the clicks.
+/// label under it; the others' label over the title), the frosted pill, and — this
+/// fork's own — the rows of what's around the card on the right, each behind a pane
+/// of the fork's own liquid glass. The words fly `by` (the slide's flight and the
+/// scroll's drift); the rows carry their own `rows_by`/`rows_op`, so a slide melts
+/// them at their place while the words fly. The pill's hover comes from the response
+/// read with the clicks.
 #[allow(clippy::too_many_arguments)]
 fn paint_overlay(
     ui: &mut Ui,
@@ -1424,13 +1417,14 @@ fn paint_overlay(
     let label_size = if words.is_greeting { (band.width() * 0.019).clamp(17.0, 23.0) } else { 15.0 };
     let max_w = (band.width() * 0.8).min(720.0);
 
-    // the pill out of the words' stack, on the melt's line; the stack starts at its
-    // own foot: the title, the label — the greeting's title at the head with its
-    // label under the word, the others' label over the title
+    // the stack, from its foot: the pill, the title, the label — the greeting's title
+    // at the head with its label under the word, the others' label over the title
+    let mut y = band.bottom() - WORDS_FOOT + by.y;
     if let Some(pill) = &words.pill {
-        paint_pill(ui, pill, words.pill_rect.translate(by), pill_resp, op);
+        let rect = words.pill_rect.translate(by);
+        paint_pill(ui, pill, rect, pill_resp, op);
+        y -= 35.0 + 14.0;
     }
-    let y = band.bottom() - WORDS_FOOT + by.y;
     let title_h = words.title.size().y;
     let reason_h = widgets::galley(ui, &words.reason, theme::bold(label_size), Color32::WHITE, max_w).size().y;
     if words.is_greeting {
