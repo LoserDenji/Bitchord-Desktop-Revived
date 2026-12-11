@@ -69,16 +69,18 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
     let has_clients = app.connect.host.has_connected_clients();
     let is_playing = app.playing();
     let buffering = app.buffering;
-    let shown = app.shown().cloned();
+    // A natural handoff keeps the outgoing song on screen after the audio position has
+    // switched to the incoming one: the track and its clock come from the same side of
+    // it, or the phone pairs the outgoing song with the incoming timer.
+    let hold = app.mix_hold();
+    let shown = hold.map(|h| h.track.clone()).or_else(|| app.shown().cloned());
     let pos_ms = app
         .resume_at
-        .unwrap_or_else(|| app.audio.status.position_smooth())
+        .unwrap_or_else(|| if hold.is_some() { app.audio.status.outgoing_position() } else { app.audio.status.position_smooth() })
         .as_millis() as i64;
-    let dur_ms = app
-        .audio
-        .status
-        .duration()
-        .map(|d| d.as_millis() as i64)
+    let dur_ms = hold
+        .map(|h| (h.total * 1000.0) as i64)
+        .or_else(|| app.audio.status.duration().map(|d| d.as_millis() as i64))
         .or_else(|| shown.as_ref().and_then(|t| t.duration).map(|s| s as i64 * 1000))
         .unwrap_or(0);
     let volume = app.audio.volume();
