@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -80,6 +80,9 @@ const MAX_HTTP_BODY_BYTES: usize = 16 * 1024;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 /// How many connections that haven't proved a token may be in flight at once.
 const MAX_PENDING_CONNECTIONS: usize = 16;
+/// Ingress bound for the UI-bound command queue: past it a flooding peer's frames drop
+/// rather than grow memory without limit; the UI drains a bounded slice every frame.
+const COMMAND_QUEUE_CAP: usize = 512;
 const CONFIG_FILE: &str = "connect.json";
 const MDNS_SERVICE_NAME_LEN_MAX: u8 = 30;
 
@@ -944,7 +947,7 @@ struct PublishedFingerprint {
 impl ConnectHost {
     pub fn new(data_dir: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (config, load_err) = ConnectConfig::load(&data_dir);
-        let (cmd_tx, cmd_rx) = unbounded();
+        let (cmd_tx, cmd_rx) = bounded(COMMAND_QUEUE_CAP);
         let (signal_tx, _) = broadcast::channel(64);
         let (revocation_tx, _) = watch::channel(0u64);
         let shared = Arc::new(SharedHost {
@@ -1050,6 +1053,42 @@ impl ConnectHost {
             }
         }
         out
+    }
+
+    /// Same filtering as `take_commands`, but stops once `limit` commands have been
+    /// accepted and leaves the rest in the channel: one frame of applying commands
+    /// stays bounded no matter how deep the backlog is, and the caller schedules the
+    /// follow-up frame when `has_pending_commands` says more remain.
+    pub fn take_commands_bounded(&self, limit: usize) -> Vec<ConnectCommand> {
+        let active = self.shared.running.load(Ordering::Acquire);
+        let current_run = self.shared.run_id.load(Ordering::Acquire);
+        if !active {
+            return Vec::new();
+        }
+        let cfg = self.shared.config.lock().unwrap();
+        let mut out = Vec::with_capacity(limit.min(16));
+        loop {
+            if out.len() >= limit {
+                break;
+            }
+            let Ok(item) = self.cmd_rx.try_recv() else { break };
+            if item.run_id != current_run {
+                continue;
+            }
+            let valid = cfg
+                .paired_clients
+                .iter()
+                .any(|c| c.client_id == item.client_id && constant_time_eq(&c.token, &item.token));
+            if valid {
+                out.push(item.cmd);
+            }
+        }
+        out
+    }
+
+    /// Whether commands are still waiting in the channel for a later frame.
+    pub fn has_pending_commands(&self) -> bool {
+        !self.cmd_rx.is_empty()
     }
 
     pub fn start(&mut self, backend: &crate::backend::Backend) {
@@ -2020,13 +2059,16 @@ async fn handle_ws_session(
                                 }
                                 FRAME_CONTROL => {
                                     if let Some(cmd) = parse_control_frame(frame) {
-                                        let _ = shared.cmd_tx.send(QueuedCommand {
+                                        // Ingress bound: a flooding peer's frames drop here
+                                        // once the queue is full instead of stacking on the UI.
+                                        if shared.cmd_tx.try_send(QueuedCommand {
                                             run_id,
                                             client_id: client_id.clone(),
                                             token: client_token.clone(),
                                             cmd,
-                                        });
-                                        (shared.wake)();
+                                        }).is_ok() {
+                                            (shared.wake)();
+                                        }
                                     }
                                 }
                                 _ => {}

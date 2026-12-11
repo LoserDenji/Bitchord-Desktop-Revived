@@ -22,6 +22,10 @@ pub struct ConnectUi {
     qr_cache: Option<(String, usize, Vec<bool>)>,
 }
 
+/// How many phone commands one frame applies before leaving the rest queued: a phone
+/// flooding controls must not hold local input and rendering hostage behind its backlog.
+const COMMANDS_PER_FRAME: usize = 8;
+
 impl ConnectUi {
     pub fn new(backend: &crate::backend::Backend) -> Self {
         let mut host = ConnectHost::new(backend.data_dir().to_owned(), backend.wake_arc());
@@ -52,9 +56,14 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
         return;
     }
 
-    let cmds = app.connect.host.take_commands();
+    // A bounded slice per frame, and a follow-up frame whenever the backlog isn't
+    // empty, so the work is spread instead of landing on one frame all at once.
+    let cmds = app.connect.host.take_commands_bounded(COMMANDS_PER_FRAME);
     for cmd in cmds {
         apply_command(app, cmd);
+    }
+    if app.connect.host.has_pending_commands() {
+        ctx.request_repaint();
     }
 
     let has_clients = app.connect.host.has_connected_clients();
@@ -217,6 +226,12 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
                 return;
             }
             let Some(cur_idx) = app.queue.index else { return };
+            // The revision check is the cheap one: a stale edit must not pay for cloning
+            // the whole queue before it is turned away.
+            if published_window_stale(app.connect.host.published_window(), window_rev) {
+                app.connect.host.force_resync();
+                return;
+            }
             let existing: std::collections::HashMap<String, Track> = app
                 .queue
                 .tracks
@@ -269,6 +284,15 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
                 app.hold_paused_at(at, false);
             }
         }
+    }
+}
+
+/// The revision a phone edited against is no longer the advertised one (or nothing is
+/// advertised): the edit cannot be applied without guessing at the queue's state.
+fn published_window_stale(window: Option<&PublishedWindow>, expected_rev: Option<u64>) -> bool {
+    match window {
+        Some(win) => expected_rev != Some(win.revision),
+        None => true,
     }
 }
 
