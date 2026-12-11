@@ -550,7 +550,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     };
     let mut restart = false;
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-        nav(ui, glyphs::SETTINGS, LUCIDE, "Settings", Page::Settings, p == Page::Settings, &mut go_to);
+        nav(ui, glyphs::SETTINGS, LUCIDE, "Settings", Page::Settings, app.settings_open, &mut go_to);
         if transferring {
             super::transfer::sidebar_card(app, ui, collapsed, a, icon_x);
         }
@@ -696,7 +696,11 @@ fn account_button(app: &mut App, ui: &mut Ui, r: Rect, resp: egui::Response, rad
         icon_at(ui, r.center(), icon::USER, 18.0 * scale.max(0.75), theme::text_dim());
     }
     if resp.clicked() {
-        app.actions.push(Action::Go(Page::Settings));
+        // The category rides with the open request: set apart and left to the queued
+        // navigation, the sheet's closed frame clears it before that navigation runs,
+        // and a narrow window opens on the list instead of the category.
+        app.settings_page = true;
+        app.go(Page::Settings);
     }
 }
 

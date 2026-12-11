@@ -1133,8 +1133,12 @@ pub struct App {
     /// What's typed into Settings' own search box, which hides the rows it doesn't
     /// match. Session-only: a new visit starts clean.
     settings_search: String,
-    /// The category Settings shows, one at a time (a search shows them all).
+    /// Settings: open (a sheet over the page), the category on show, and what its search
+    /// box is looking for.
+    settings_open: bool,
     settings_tab: pages::SettingsTab,
+    /// In a narrow window, a category rather than the list of them.
+    settings_page: bool,
     /// The command palette (Ctrl+K).
     palette: palette::Palette,
     actions: Vec<Action>,
@@ -1627,7 +1631,9 @@ impl App {
             toast: None,
             undo: None,
             settings_search: String::new(),
+            settings_open: false,
             settings_tab: Default::default(),
+            settings_page: false,
             palette: Default::default(),
             actions: Vec::new(),
             dialog: None,
@@ -1771,6 +1777,13 @@ impl App {
             p => p,
         };
         self.np_open = false;
+        // Settings opens over the page, which stays where it is.
+        if page == Page::Settings {
+            self.settings_open = true;
+            self.settings_search.clear();
+            return;
+        }
+        self.settings_open = false;
         if page == self.page {
             // Clicking the page you're on refreshes it.
             self.refresh();
@@ -1778,10 +1791,6 @@ impl App {
         }
         // Leaving a page deloads its motion clips: no decoder keeps running unseen.
         self.motion_views.clear();
-        // A settings search is for the session there: a new visit starts clean.
-        if self.page == Page::Settings {
-            self.settings_search.clear();
-        }
         let prev = std::mem::replace(&mut self.page, page);
         self.back.push(prev);
         self.forward.clear();
@@ -1794,6 +1803,8 @@ impl App {
             self.set_fullscreen(ctx, false);
         } else if self.np_open {
             self.np_open = false;
+        } else if self.settings_open {
+            self.settings_open = false;
         } else if let Some(p) = self.back.pop() {
             self.motion_views.clear();
             self.forward.push(std::mem::replace(&mut self.page, p));
@@ -2702,6 +2713,13 @@ impl eframe::App for App {
         crate::images::sweep(&ctx);
         dev::dev_probe(&ctx);
         let layout = self.mini.layout(&ctx);
+        // The settings sheet needs the full window; the mini player taking it closes it.
+        // On the way back from the strip a request made mid-switch waits for the full
+        // window instead: the layout still reads Mini until the window starts to move,
+        // and closing there would drop it before the sheet could show.
+        if layout != mini::Layout::Full && self.mini.active() {
+            self.settings_open = false;
+        }
         if layout != mini::Layout::Full || np <= 0.001 {
             self.visualizer.hide();
         }
@@ -2855,6 +2873,13 @@ impl eframe::App for App {
                     });
                 });
         }
+        // Settings, over the pages; the player bar below it stays in reach. Now playing
+        // opening over it closes it.
+        if self.np_open {
+            self.settings_open = false;
+        }
+        let under_bar = if self.fullscreen { 0.0 } else { self.bar_height() };
+        pages::settings_sheet(self, &ctx, screen.with_max_y(screen.bottom() - under_bar));
         if np > 0.001 {
             let pages = theme::set_mode(&ctx, false);
             nowplaying::overlay(self, &ctx, now);
