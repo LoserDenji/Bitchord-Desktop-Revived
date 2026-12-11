@@ -30,7 +30,7 @@ const VIVID_SHARE: f32 = 0.015;
 /// Below this much colour a cover counts as greyscale: neutral accent, no tint.
 const GREYSCALE: f32 = 0.05;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Art {
     /// SIZE×SIZE RGBA, already tinted and blurred.
     pub rgba: Vec<u8>,
@@ -275,6 +275,10 @@ fn lift(c: [f32; 3], gain_cap: f32) -> Color32 {
     Color32::from_rgb((c[0] * k).min(255.0) as u8, (c[1] * k).min(255.0) as u8, (c[2] * k).min(255.0) as u8)
 }
 
+/// The idle backdrop's accent: the app's own red, the accent nothing has tinted yet.
+/// A constant, so the accent's every-frame reads don't build the backdrop for it.
+pub const IDLE_ACCENT: Color32 = crate::theme::RED;
+
 /// A neutral backdrop for when nothing is playing, with the accent the app starts with
 /// (a song without a cover takes it too).
 pub fn idle() -> Art {
@@ -289,7 +293,7 @@ pub fn idle() -> Art {
             rgba.extend_from_slice(&[r as u8, g as u8, b as u8, 255]);
         }
     }
-    Art { rgba, accent: crate::theme::RED }
+    Art { rgba, accent: IDLE_ACCENT }
 }
 
 #[cfg(test)]

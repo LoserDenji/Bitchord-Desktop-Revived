@@ -489,8 +489,9 @@ pub enum Resp {
     /// Romanization/translation for one source's lines, arriving after them.
     LyricsExtras { video_id: String, source: String, target: String, extras: crate::translate::Extras },
     /// `None`: there's no cover to take colours from (the song has none, or it couldn't
-    /// be fetched).
-    Art { key: String, art: Option<Art> },
+    /// be fetched). `url` is what was asked for, so a caller caching by it can tell a
+    /// stale answer from a fresh one.
+    Art { key: String, url: Option<String>, art: Option<Art> },
     /// The animated cover found for a song (`None`: Apple has none); the UI hands the
     /// song to Spotify's canvas then.
     CanvasUrl { id: String, url: Option<String> },
@@ -1597,6 +1598,9 @@ impl Backend {
                     Resp::LyricsExtras { video_id, source, target, extras }
                 }
                 Req::Art { key, url } => {
+                    // Kept for the answer: a page caching its colours needs to know
+                    // which cover they came from.
+                    let source = url.clone();
                     // A local song's cover is a file, not a fetch (see `local.rs`).
                     let art = if let Some(path) = url.as_deref().and_then(|url| url.strip_prefix(crate::local::COVER)).and_then(|name| crate::local::cover_in(&self.data_dir.join("local-covers"), name)) {
                         let bytes = tokio::task::spawn_blocking(move || std::fs::read(path)).await??;
@@ -1629,7 +1633,7 @@ impl Backend {
                             None
                         })
                     };
-                    Resp::Art { key, art }
+                    Resp::Art { key, url: source, art }
                 }
                 Req::Canvas { track } => {
                     let url = crate::canvas::find(&self.http(), &self.data_dir, &track).await;

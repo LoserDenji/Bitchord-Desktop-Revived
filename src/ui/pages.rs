@@ -3987,6 +3987,16 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             toggle(ui, &mut app.accent_controls, "Accent-coloured controls");
         });
         divider(ui);
+        setting_row(ui, "Dynamic colours", Some("The pages take their background and accent from artwork. An artist, album or playlist page wears its own artwork's colours; Home, Search and the rest keep the theme's own. Now playing always follows the song playing, whatever this says. Off, the app keeps its own colours everywhere but Now playing."), |ui| {
+            toggle(ui, &mut app.dynamic_colours, "Dynamic colours");
+        });
+        if app.dynamic_colours {
+            divider(ui);
+            setting_row(ui, "Follow the playing song", Some("On artist, album and playlist pages, the playing song's artwork colours stand in for the page's own — so an artist page wears them even while another artist's songs play."), |ui| {
+                toggle(ui, &mut app.dynamic_playing, "Follow the playing song");
+            });
+        }
+        divider(ui);
         setting_row(ui, "Volume control", Some("How the volume shows at Now playing's left edge. Bar is the slim slider that grows out of the margin; Edge dial is the half disc pressed on the window's border, its level read round the rim. Bar is the app's own look."), |ui| {
             let mut pick = None;
             let btn = dropdown_button(ui, if app.np_vol_dial { "Edge dial" } else { "Bar" }, 160.0, "Volume control");
