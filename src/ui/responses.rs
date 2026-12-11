@@ -591,7 +591,7 @@ impl App {
                 if self.mix_hold().is_none() && self.current_id() == Some(key.as_str()) && (art.is_some() || !covered) {
                     self.art_uncovered = art.is_none();
                     // No cover: the idle backdrop's colours, not the song before's (#356).
-                    let art = art.unwrap_or_else(crate::art::idle);
+                    let art = art.unwrap_or_else(|| crate::art::idle().clone());
                     self.track_art = Some(art);
                     self.art_key = Some(key);
                     // The mini player's card rebuilds its blurred cover from what arrived.

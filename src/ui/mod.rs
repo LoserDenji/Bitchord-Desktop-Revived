@@ -2160,7 +2160,7 @@ impl App {
     /// the feature off, its default) wears the idle backdrop, the app as it stands
     /// with nothing playing. The accent's side of this decision, read per widget
     /// draw, is [`Self::worn_accent`].
-    fn worn_source(&self) -> Option<(String, crate::art::Art)> {
+    fn worn_source(&self) -> Option<(String, &crate::art::Art)> {
         if self.np_open {
             if let Some(id) = self.current_id()
                 && let Some(art) = self.cover_colours()
@@ -2168,12 +2168,12 @@ impl App {
                 // A clip's colours stand in for the still cover's while it leads, and the
                 // key says which, so the handover between the two refeeds.
                 let kind = if self.clip_leads.as_deref() == Some(id) { "clip" } else { "track" };
-                return Some((format!("{kind}:{id}"), art.clone()));
+                return Some((format!("{kind}:{id}"), art));
             }
             // The song's cover is still on its way: the song before's palette stays up,
             // background and accent alike, rather than a page's colours under another
             // song's accent. With no song before to keep, the idle backdrop.
-            return Some(self.track_art.clone().map_or_else(
+            return Some(self.track_art.as_ref().map_or_else(
                 || ("idle".into(), crate::art::idle()),
                 |art| (format!("track:{}", self.art_key.as_deref().unwrap_or("wait")), art),
             ));
@@ -2191,9 +2191,9 @@ impl App {
         if self.dynamic_playing && let Some(art) = self.cover_colours() {
             let id = self.current_id().unwrap_or_default();
             let kind = if self.clip_leads.as_deref() == Some(id) { "clip" } else { "track" };
-            return Some((format!("{kind}:{id}"), art.clone()));
+            return Some((format!("{kind}:{id}"), art));
         }
-        self.page_arts.get(id).map(|(_, a)| (key, a.clone()))
+        self.page_arts.get(id).map(|(_, a)| (key, a))
     }
 
     /// The background wears [`Self::worn_source`]: fed when its source changes, since
@@ -2204,12 +2204,14 @@ impl App {
         let Some((key, art)) = self.worn_source() else { return };
         // Same key, same art: the background is already this. A retry that replaced
         // the art under the same key (a cover that failed, then arrived) still feeds.
-        if self.worn.as_ref().is_some_and(|(k, a)| *k == key && *a == art) {
+        // Compared while borrowed: the equality decides before a clone is paid for.
+        if self.worn.as_ref().is_some_and(|(k, a)| *k == key && *a == *art) {
             return;
         }
-        self.worn = Some((key, art.clone()));
+        let owned = art.clone();
+        self.worn = Some((key, owned.clone()));
         if let Some(bg) = &self.bg {
-            bg.set_art(art);
+            bg.set_art(owned);
         }
         self.art_changed = now;
     }
