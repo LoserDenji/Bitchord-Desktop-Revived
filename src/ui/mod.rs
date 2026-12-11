@@ -2191,7 +2191,32 @@ impl App {
             let kind = if self.clip_leads.as_deref() == Some(id) { "clip" } else { "track" };
             return Some((format!("{kind}:{id}"), art));
         }
-        self.page_arts.get(id).map(|(_, a)| (key, a))
+        // A cached palette wears only the cover the page shows now. A playlist that
+        // changed its art, a refresh that dropped its thumbnails, or a fetch that
+        // failed leaves no usable cover — the last palette standing (the page's old
+        // one, or the artist page's colours the visit started from) isn't it. Fall
+        // to the idle backdrop until one lands; the background crossfades it in.
+        let url = self.page_cover(id);
+        match self.page_arts.get(id).filter(|(u, _)| Some(u.as_str()) == url.as_deref()) {
+            Some((_, a)) => Some((key, a)),
+            None => Some(("idle".into(), crate::art::idle())),
+        }
+    }
+
+    /// The cover the page's own artwork colours are for: the artist's banner (its
+    /// avatar when there's no banner) or the collection's cover. The same URL
+    /// [`Self::page_art_request`] asks under, read by the worn selection so a cached
+    /// palette wears only the cover the page shows now.
+    fn page_cover(&self, id: &str) -> Option<String> {
+        match &self.page {
+            Page::Artist(_) => self.artist.as_ref().filter(|a| &a.id == id).and_then(|a| {
+                crate::model::pick(&a.banner, 544).or_else(|| crate::model::pick(&a.avatar, 544)).map(str::to_owned)
+            }),
+            Page::Album(_) | Page::Playlist(_) => {
+                self.lists.get(id).and_then(|o| crate::model::pick(&o.c.thumbs, 544).map(str::to_owned))
+            }
+            _ => None,
+        }
     }
 
     /// The background wears [`Self::worn_source`]: fed when its source changes, since
@@ -2229,15 +2254,7 @@ impl App {
             return;
         }
         let (id, url) = match &self.page {
-            Page::Artist(id) => (
-                id,
-                self.artist.as_ref().filter(|a| &a.id == id).and_then(|a| {
-                    crate::model::pick(&a.banner, 544).or_else(|| crate::model::pick(&a.avatar, 544)).map(str::to_owned)
-                }),
-            ),
-            Page::Album(id) | Page::Playlist(id) => {
-                (id, self.lists.get(id).and_then(|o| crate::model::pick(&o.c.thumbs, 544).map(str::to_owned)))
-            }
+            Page::Artist(id) | Page::Album(id) | Page::Playlist(id) => (id, self.page_cover(id)),
             _ => return,
         };
         let Some(url) = url else { return };
@@ -2291,11 +2308,14 @@ impl App {
         if self.dynamic_playing && let Some(art) = self.cover_colours() {
             return Some(art.accent);
         }
-        match self.page_arts.get(id) {
+        // Same cover the worn selection matches: a palette from another cover (the
+        // page's old one, a fetch that failed) isn't worn, so its accent isn't either.
+        let url = self.page_cover(id);
+        match self.page_arts.get(id).filter(|(u, _)| Some(u.as_str()) == url.as_deref()) {
             Some((_, art)) => Some(art.accent),
             // The page's art hasn't landed: the background still wears the last art,
             // so its accent keeps the two from showing different sleeves.
-            None => self.worn.as_ref().map(|(_, art)| art.accent),
+            None => self.worn.as_ref().map(|(_, art)| art.accent).or(Some(crate::art::IDLE_ACCENT)),
         }
     }
 
