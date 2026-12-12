@@ -219,6 +219,10 @@ fn apply_command(app: &mut App, cmd: ConnectCommand) {
                     app.connect.host.force_resync();
                     return;
                 }
+                // The count can name a slot past the filtered tail — the row the phone
+                // picked was explicit — and adopt doesn't clamp, so the last clean
+                // song plays, the way replace clamps its own selection.
+                safe_index = safe_index.min(songs.len() - 1);
             }
             app.drop_pending_play();
             // The phone's queue is unrelated to what was playing: the source card that
