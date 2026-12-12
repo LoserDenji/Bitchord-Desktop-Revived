@@ -503,6 +503,14 @@ impl Gacha {
         {
             return;
         }
+        // A settled win names its song off the candidates it was drawn from: the reload
+        // would swap the focused cover while the title kept the old winner, so the
+        // completed roll's showing goes with the draw it belonged to.
+        if self.result.take().is_some() {
+            self.phase = Phase::Idle;
+            self.burst = 0.0;
+            self.pop = 1.0;
+        }
         let mut copy = pool.to_vec();
         for i in (1..copy.len()).rev() {
             let j = (self.next_f32() * (i + 1) as f32) as usize % (i + 1);
@@ -1858,6 +1866,26 @@ mod tests {
         gacha.ensure_candidates(&pool('b'));
         assert!(gacha.start_roll(&pool('b'), 0.0).is_none());
         gacha.ensure_candidates(&pool('c'));
+        assert!(gacha.candidates.iter().all(|t| t.id.starts_with('b')));
+    }
+
+    #[test]
+    fn a_reload_under_a_landed_win_takes_its_showing_with_it() {
+        let pool = |prefix: char| (0..6).map(|i| track(&format!("{prefix}{i}"))).collect::<Vec<Track>>();
+        let mut gacha = Gacha::default();
+        gacha.start_roll(&pool('a'), 0.0);
+        let mut t = 0.0;
+        while gacha.rolling() && t < 12.0 {
+            t += 1.0 / 60.0;
+            gacha.tick(t);
+        }
+        assert!(gacha.result.is_some(), "the roll must land first");
+        // A listening refresh under the settled win: the drum reloads, and the win's
+        // showing — the title naming it over the focused cover — can't stay over the
+        // new draw's cover.
+        gacha.ensure_candidates(&pool('b'));
+        assert!(gacha.result.is_none());
+        assert!(!gacha.rolling());
         assert!(gacha.candidates.iter().all(|t| t.id.starts_with('b')));
     }
 
