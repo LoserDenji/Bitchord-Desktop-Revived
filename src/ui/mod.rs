@@ -41,7 +41,7 @@ mod sorts;
 mod storage;
 mod titlebar;
 pub use mini::{init_pill, set_hwnd as set_mini_hwnd};
-pub use titlebar::{custom as custom_titlebar, drop_caption, init as init_titlebar, inset as titlebar_inset, set_hwnd as set_titlebar_hwnd};
+pub use titlebar::{custom as custom_titlebar, init as init_titlebar, inset as titlebar_inset, set_hwnd as set_titlebar_hwnd};
 #[cfg(target_os = "macos")]
 mod macos_menu;
 #[cfg(target_os = "macos")]
@@ -589,14 +589,9 @@ pub struct App {
     reco_asked: Option<f64>,
     /// Home's local rows, off the same listening (rebuilt with the asks).
     home_rows: HomeRows,
-    /// The hero pager: which card is showing, and when it was switched to.
-    hero_page: usize,
-    hero_at: f64,
-    /// A gacha roll under way (see `hero::Gacha`).
-    gacha: Option<hero::Gacha>,
-    /// The song the last gacha roll landed on: the card's cover between rolls, so it
-    /// keeps saying what played instead of showing the pool's first song.
-    last_roll: Option<Track>,
+    /// The hero pager: which card is showing, the slide under way, the swipe, and the
+    /// gacha's reel (see `hero::Hero`).
+    hero: hero::Hero,
     /// The songs a gacha rolls from, rebuilt with the local rows.
     gacha_pool: Vec<Track>,
     /// The hero's discoveries: what each grew from and what it found.
@@ -1345,10 +1340,7 @@ impl App {
             reco: Default::default(),
             reco_asked: None,
             home_rows: Default::default(),
-            hero_page: 0,
-            hero_at: 0.0,
-            gacha: None,
-            last_roll: None,
+            hero: hero::Hero::default(),
             gacha_pool: Vec::new(),
             discover: Vec::new(),
             all_time_hits: Vec::new(),
@@ -2182,7 +2174,10 @@ impl App {
             let kind = if self.clip_leads.as_deref() == Some(id) { "clip" } else { "track" };
             return Some((format!("{kind}:{id}"), art.clone()));
         }
-        self.page_arts.get(id).map(|(_, a)| (key, a.clone()))
+        // A page whose artwork hasn't landed (or answered a miss) wears the idle
+        // backdrop, the same as opening it from idle: keeping the last page's colours
+        // here would paint one page in another's sleeve.
+        self.page_arts.get(id).map(|(_, a)| (key, a.clone())).or(Some(("idle".into(), crate::art::idle())))
     }
 
     /// The background wears [`Self::worn_source`]: fed when its source changes, since
@@ -2276,9 +2271,9 @@ impl App {
         }
         match self.page_arts.get(id) {
             Some((_, art)) => Some(art.accent),
-            // The page's art hasn't landed: the background still wears the last art,
-            // so its accent keeps the two from showing different sleeves.
-            None => self.worn.as_ref().map(|(_, art)| art.accent),
+            // The page's art hasn't landed: idle, the same choice the background makes,
+            // so the accent never keeps another page's sleeve while the backdrop idles.
+            None => Some(crate::art::IDLE_ACCENT),
         }
     }
 

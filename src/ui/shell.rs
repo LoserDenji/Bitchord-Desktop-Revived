@@ -1623,7 +1623,7 @@ fn app_logo(ui: &Ui, r: Rect, tint: Color32, key: &'static str, bytes: &'static 
 /// Where Mute keeps the volume to go back to (the player bar's, the mini player's and
 /// the keyboard's — one slot, not one per caller).
 pub fn unmute_id() -> egui::Id {
-    egui::Id::new("unmute")
+    egui::Id::unique("unmute")
 }
 
 /// Mute and back, from the player bar, the mini strip or the keyboard. What the volume
