@@ -687,7 +687,7 @@ impl Hero {
         self.shown = self.deck.get(to).cloned();
         // No slide under Reduce motion: the new card (and its controls) are there at once,
         // rather than held behind an animation the setting promised away.
-        self.slide = (crate::theme::speed() > 0.0).then(|| Slide { from, forward, started: now });
+        self.slide = (crate::theme::speed() > 0.0).then_some(Slide { from, forward, started: now });
         self.last_turn = now;
     }
 }
@@ -1668,7 +1668,7 @@ fn paint_rows(ui: &mut Ui, rows: (&str, &[(Rect, GridRow)]), by: Vec2, op: f32) 
 /// cheap to stretch), kept for the session. `None` while it downloads (the loader
 /// wakes the ui when it lands).
 fn haze(ui: &Ui, thumbs: &[Thumb]) -> Option<egui::TextureHandle> {
-    let Some(t) = pick_thumb(thumbs, 120) else { return None };
+    let t = pick_thumb(thumbs, 120)?;
     let ctx = ui.ctx();
     let id = egui::Id::unique(("hero-haze", &t.url));
     if let Some(h) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {

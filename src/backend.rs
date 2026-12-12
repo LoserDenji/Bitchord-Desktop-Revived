@@ -1528,7 +1528,7 @@ impl Backend {
                     );
                     let live_ids: std::collections::HashSet<&str> = dealt.iter().filter_map(|c| match &c.target { Target::Song(t) => Some(t.id.as_str()), _ => None }).collect();
                     let videos = interleave(
-                        per_artist.iter().map(|(l, v)| v.iter().filter(|c| !live_ids.contains(match &c.target { Target::Song(t) => t.id.as_str(), _ => "" })).cloned()).collect(),
+                        per_artist.iter().map(|(_, v)| v.iter().filter(|c| !live_ids.contains(match &c.target { Target::Song(t) => t.id.as_str(), _ => "" })).cloned()).collect(),
                         12,
                     );
                     Resp::ArtistVideos { live: dealt, videos }
