@@ -1096,13 +1096,19 @@ fn paint_cover_stage(ui: &Ui, rect: Rect, thumbs: &[Thumb], drift: Vec2, zoom: f
     }
     // the haze: over the lower stretch always (the soft edge the art melts through),
     // and over all of it by the scroll's veil — the blurred copy is the art's own, so
-    // the softening is of what's there, not a grey film over it
-    if let Some(h) = haze(ui, thumbs) {
+    // the softening is of what's there, not a grey film over it. Its uv comes off its
+    // own thumb: the blur is the listed thumbnail's pixels, whose frame isn't the
+    // maxres image the sharp art may have upgraded to, and the stage's uv would trim
+    // the letterbox off the wrong one.
+    if let Some(small) = pick_thumb(thumbs, 120)
+        && let Some(h) = haze(ui, small)
+    {
+        let haze_uv = cover_fit_uv(rect, small, zoom, false);
         let haze_a = |pos: Pos2| {
             let lower = (pos.y - (moved.bottom() - moved.height() * 0.44)) / (moved.height() * 0.44).max(1e-3);
             wipe(pos.x) * (lower.clamp(0.0, 1.0) + veil).min(1.0)
         };
-        paint_image_ramped(ui, h.id(), uv, moved, &haze_a, shell);
+        paint_image_ramped(ui, h.id(), haze_uv, moved, &haze_a, shell);
     }
 }
 
@@ -1663,12 +1669,11 @@ fn paint_rows(ui: &mut Ui, rows: (&str, &[(Rect, GridRow)]), by: Vec2, op: f32) 
 
 // ------------------------------------------------------------------ the haze
 
-/// A cover's blurred copy — the stage's veil: the bytes the image
-/// loaders hold are decoded once, averaged down to a few dozen pixels (a real blur,
-/// cheap to stretch), kept for the session. `None` while it downloads (the loader
-/// wakes the ui when it lands).
-fn haze(ui: &Ui, thumbs: &[Thumb]) -> Option<egui::TextureHandle> {
-    let t = pick_thumb(thumbs, 120)?;
+/// A cover's blurred copy — the stage's veil, picked from `t` so its uv fits the same
+/// thumb: the bytes the image loaders hold are decoded once, averaged down to a few
+/// dozen pixels (a real blur, cheap to stretch), kept for the session. `None` while it
+/// downloads (the loader wakes the ui when it lands).
+fn haze(ui: &Ui, t: &Thumb) -> Option<egui::TextureHandle> {
     let ctx = ui.ctx();
     let id = egui::Id::unique(("hero-haze", &t.url));
     if let Some(h) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
