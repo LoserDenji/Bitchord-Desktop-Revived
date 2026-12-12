@@ -1177,18 +1177,33 @@ impl ConnectHost {
     }
 
     pub fn set_enabled(&mut self, enabled: bool, backend: &crate::backend::Backend) -> Result<(), String> {
+        // A save failure below takes down only a run this call brought up: one already
+        // serving keeps listening, since the profile behind it still says on.
+        let was_running = self.server_task.is_some();
         if enabled {
             // Up before saved, so a bind failure never leaves the toggle saved on with
             // nothing behind it: the error says what went wrong, and the next click on
             // is a retry, not a detour through off first. The fallback port still works.
             self.start(backend)?;
         }
-        {
+        let saved = {
             let mut cfg = self.shared.config.lock().unwrap();
             let mut next_cfg = cfg.clone();
             next_cfg.enabled = enabled;
-            next_cfg.save(&self.shared.data_dir)?;
-            *cfg = next_cfg;
+            let res = next_cfg.save(&self.shared.data_dir);
+            if res.is_ok() {
+                *cfg = next_cfg;
+            }
+            res
+        };
+        if let Err(err) = saved {
+            // The fresh run must not keep listening behind a profile that still says
+            // Connect is off: paired tokens would go on working after the toggle's
+            // error said nothing started. The save-first order this replaced never could.
+            if enabled && !was_running {
+                self.stop();
+            }
+            return Err(err);
         }
         if !enabled {
             self.stop();
