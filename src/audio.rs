@@ -1937,23 +1937,15 @@ impl Output {
                 fallback_reason: self.fallback_reason.clone(),
             }
         } else {
+            // An installed exclusive or ASIO stream reports itself; only a truly idle
+            // output resolves the label, whose ASIO registry walk and default-endpoint
+            // probe have no business running on every status refresh while playing.
             #[allow(unused_mut)]
-            let mut active = ActiveOutput {
-                mode: self.mode,
-                device_name: self.idle_device_label(),
-                sample_rate: 0,
-                channels: 0,
-                format_label: String::new(),
-                buffer_ms: 0,
-                bit_perfect: false,
-                bit_perfect_block: None,
-                remote: false,
-                fallback_reason: self.fallback_reason.clone(),
-            };
+            let mut active = None;
             #[cfg(windows)]
             if let Some(s) = &self.exclusive {
                 let res = check_hw(s.info.rate, s.info.channels, s.info.format.precision_bits());
-                active = ActiveOutput {
+                active = Some(ActiveOutput {
                     mode: OutputMode::WasapiExclusive,
                     device_name: self.active_device_name.clone(),
                     sample_rate: s.info.rate,
@@ -1964,10 +1956,10 @@ impl Output {
                     bit_perfect_block: res.err().map(str::to_owned),
                     remote: false,
                     fallback_reason: None,
-                };
+                });
             } else if let Some(s) = &self.asio {
                 let res = check_hw(s.info.rate, s.info.channels, s.info.min_precision_bits);
-                active = ActiveOutput {
+                active = Some(ActiveOutput {
                     mode: OutputMode::Asio,
                     device_name: s.info.device_name.clone(),
                     sample_rate: s.info.rate,
@@ -1978,9 +1970,20 @@ impl Output {
                     bit_perfect_block: res.err().map(str::to_owned),
                     remote: false,
                     fallback_reason: None,
-                };
+                });
             }
-            active
+            active.unwrap_or_else(|| ActiveOutput {
+                mode: self.mode,
+                device_name: self.idle_device_label(),
+                sample_rate: 0,
+                channels: 0,
+                format_label: String::new(),
+                buffer_ms: 0,
+                bit_perfect: false,
+                bit_perfect_block: None,
+                remote: false,
+                fallback_reason: self.fallback_reason.clone(),
+            })
         };
         let mut active = status.active_output.lock().unwrap();
         let changed = *active != info;
