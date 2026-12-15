@@ -643,6 +643,8 @@ struct Meter<S> {
     analysis: Arc<OnceLock<Option<f32>>>,
     analysis_acc: f32,
     fx: Option<MixFx>,
+    /// Bit-perfect as last seen by `next`: its edges restart or drop the effect state.
+    seen_bp: bool,
 }
 
 /// How many windows Automix reads for a beat before it settles for the plain length.
@@ -736,17 +738,21 @@ impl<S: rodio::Source> Meter<S> {
         let hop_ms = 2048.0 / (inner.sample_rate().get() as f32 * inner.channels().get() as f32) * 1000.0;
         let mut tempo = Tempo::new(hop_ms);
         tempo.done = analysis.get().is_some();
-        let mut fx = if status.automix.load(Ordering::Relaxed) && !status.bit_perfect() { MixFx::new(inner.sample_rate().get(), inner.channels().get()) } else { None };
+        // Effects exist even in Bit-perfect: bypass only skips their processing, so a track
+        // that starts bypassed still has them to crossfade with once bypass ends.
+        let mut fx = if status.automix.load(Ordering::Relaxed) { MixFx::new(inner.sample_rate().get(), inner.channels().get()) } else { None };
         if let Some(fx) = &mut fx {
             fx.begin(analysis.get().copied().flatten().unwrap_or(0.0));
         }
         // A decoder put in mid-fade (a seek's) carries on from there; while paused, from silence.
         let pause = 1.0 - f32::from_bits(status.faded.load(Ordering::Relaxed));
         let seen_silenced = status.silenced.load(Ordering::Relaxed);
+        let seen_bp = status.bit_perfect();
         let mut m = Self {
             inner, status, norm: Arc::new(AtomicU32::new(1f32.to_bits())), cur_norm: 1.0, norm_alpha: 1.0,
             fade_out, seen_out: 0, ramp: None, gate: None, aborted: false,
             pause, instant_step: 0.0, seen_silenced, mix, acc: 0.0, n: 0, smooth: 0.0, tempo, analysis, analysis_acc: 0.0, fx,
+            seen_bp,
         };
         m.instant_step = 1.0 / m.samples(INSTANT_FADE_MS) as f32;
         m.norm_alpha = 1.0 - (-1.0 / m.samples(NORM_GLIDE_TAU_MS) as f32).exp();
@@ -828,7 +834,17 @@ impl<S: rodio::Source> Iterator for Meter<S> {
         if !self.tempo.done {
             self.analysis_acc += s * s;
         }
-        if let Some(fx) = &mut self.fx {
+        let bp = self.status.bit_perfect();
+        if bp != self.seen_bp {
+            // Entering bypass stops the processing mid-tail; leaving it restarts the
+            // effects clean rather than resuming a wet/flange state from before it.
+            self.seen_bp = bp;
+            if let Some(fx) = &mut self.fx && !bp {
+                fx.reset();
+                fx.begin(self.analysis.get().copied().flatten().unwrap_or(0.0));
+            }
+        }
+        if let Some(fx) = &mut self.fx && !bp {
             s = fx.process(s, self.ramp);
         }
         if let Some(ramp) = &mut self.ramp {
