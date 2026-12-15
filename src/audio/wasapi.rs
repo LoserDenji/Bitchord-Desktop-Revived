@@ -96,13 +96,15 @@ pub struct Pending {
     stop: Arc<AtomicBool>,
     stop_event: Arc<HandleGuard>,
     join: JoinHandle<()>,
+    /// Streams a stalled feeder pull can be interrupted through at teardown.
+    pull_kick: Option<crate::stream::PullShareds>,
 }
 
 impl Pending {
     /// Installs the sample source and waits for hardware `Start()` confirmation before feeding live PCM.
     pub fn start(self, source: impl Iterator<Item = f32> + Send + 'static) -> anyhow::Result<Stream> {
         let frames = ((self.info.rate as u64 * self.info.buffer_ms as u64) / 1000).max(1) as usize;
-        let (prepared, consumer) = pcm::BufferedSource::prepare(Box::new(source), self.info.rate, self.info.channels, frames);
+        let (prepared, consumer) = pcm::BufferedSource::prepare(Box::new(source), self.info.rate, self.info.channels, frames, self.pull_kick);
         if self.source_tx.send(Some((prepared, consumer))).is_err() {
             anyhow::bail!("WASAPI exclusive thread exited before starting");
         }
@@ -198,6 +200,7 @@ pub fn prepare(
     want_channels: u16,
     want_bits: Option<u32>,
     on_lost: impl Fn() + Send + 'static,
+    pull_kick: Option<crate::stream::PullShareds>,
 ) -> anyhow::Result<Pending> {
     let (ready_tx, ready_rx) = bounded::<anyhow::Result<(Negotiated, Arc<HandleGuard>)>>(1);
     let (source_tx, source_rx) = bounded::<Option<(pcm::PreparedFeeder, pcm::RingConsumer)>>(1);
@@ -353,6 +356,7 @@ pub fn prepare(
             stop,
             stop_event,
             join,
+            pull_kick,
         }),
         Ok(Err(e)) => {
             let _ = join.join();
@@ -736,7 +740,7 @@ mod tests {
         // End-to-end stream check through prepare() + BufferedSource ring feeder.
         let lost = Arc::new(AtomicBool::new(false));
         let lost_flag = lost.clone();
-        let pending = prepare(None, 44_100, 2, Some(16), move || lost_flag.store(true, Ordering::Release)).unwrap();
+        let pending = prepare(None, 44_100, 2, Some(16), move || lost_flag.store(true, Ordering::Release), None).unwrap();
         println!("prepare() negotiated: {:?}", pending.info);
         assert!(pending.info.buffer_ms > 0);
         assert!(pending.info.ring_ms >= 100);

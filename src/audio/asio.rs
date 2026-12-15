@@ -151,6 +151,8 @@ pub struct Pending {
     panel_state: Arc<AtomicU8>,
     stop_flag: Arc<AtomicBool>,
     join: JoinHandle<()>,
+    /// Streams a stalled feeder pull can be interrupted through at teardown.
+    pull_kick: Option<crate::stream::PullShareds>,
 }
 
 impl Pending {
@@ -160,6 +162,7 @@ impl Pending {
             self.info.rate,
             self.info.channels,
             self.info.buffer_frames,
+            self.pull_kick,
         );
         if self.source_tx.send(Some((prepared, consumer))).is_err() {
             anyhow::bail!("ASIO driver thread exited before starting");
@@ -805,6 +808,7 @@ pub fn prepare(
     want_rate: u32,
     want_channels: u16,
     on_lost: impl Fn() + Send + Sync + 'static,
+    pull_kick: Option<crate::stream::PullShareds>,
 ) -> anyhow::Result<Pending> {
     let driver = find_driver(preferred)?;
     let (ready_tx, ready_rx) = bounded::<anyhow::Result<(Negotiated, usize)>>(1);
@@ -955,6 +959,7 @@ pub fn prepare(
             panel_state,
             stop_flag,
             join,
+            pull_kick,
         }),
         Ok(Err(e)) => {
             let _ = join.join();

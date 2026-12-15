@@ -131,6 +131,9 @@ struct Inner {
     readers: usize,
     /// Set once a reader existed and all were dropped.
     cancelled: bool,
+    /// Bumped to unstick readers already waiting for a block (see `Shared::interrupt`);
+    /// readers that arrive afterwards wait on the new version as normal.
+    bumped: u64,
     /// Blocks the workers may fetch; lifted to all of them when a reader opens.
     limit: usize,
     /// Each open reader's id and the block it last read (windowed files keep only
@@ -241,6 +244,7 @@ impl Shared {
                 after_bot_check: false,
                 readers: 0,
                 cancelled: false,
+                bumped: 0,
                 limit,
                 wants: Vec::new(),
                 windowed,
@@ -378,6 +382,17 @@ impl Shared {
         self.changed.notify_waiters();
     }
 
+    /// Unstick readers already waiting for a block, without stopping the download: an
+    /// exclusive teardown needs the mix source back, and whatever output replaces it
+    /// still wants this stream's download and its readers (which wait on the new
+    /// version as if nothing happened). Readers cut off mid-read see an interrupt error.
+    pub fn interrupt(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.bumped = inner.bumped.wrapping_add(1);
+        drop(inner);
+        self.ready.notify_all();
+    }
+
     /// Whether the download has been cancelled or encountered an error.
     pub fn is_stopped(&self) -> bool {
         let inner = self.inner.lock().unwrap();
@@ -448,6 +463,22 @@ impl Shared {
     fn range(&self, idx: usize) -> (u64, u64) {
         (block_start(idx), block_start(idx + 1).min(self.total) - 1)
     }
+}
+
+/// The streams the live mix may pull, so an exclusive teardown can interrupt a
+/// stalled feeder read (see `Shared::interrupt`) without cancelling the download
+/// that whatever output replaces it still needs.
+pub type PullShareds = std::sync::Arc<std::sync::Mutex<Vec<std::sync::Weak<Shared>>>>;
+
+/// Bumps every listed stream's read epoch: readers that were already waiting let go
+/// of the mix source, and ones that arrive afterwards wait as if nothing happened.
+pub fn interrupt_pull_shareds(list: &PullShareds) {
+    let mut shareds = list.lock().unwrap();
+    shareds.retain(|w| {
+        let Some(s) = w.upgrade() else { return false };
+        s.interrupt();
+        true
+    });
 }
 
 /// The current URLs plus how many times they have been replaced.
@@ -1030,7 +1061,13 @@ impl StreamReader {
             if inner.cancelled {
                 return Err(io::Error::other("download cancelled"));
             }
+            let bumped = inner.bumped;
             inner = self.shared.ready.wait(inner).unwrap();
+            // A teardown interrupted the wait this reader entered with; one that
+            // re-enters afterwards waits on the new version and proceeds normally.
+            if inner.bumped != bumped {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "output switched under the reader"));
+            }
         }
     }
 }

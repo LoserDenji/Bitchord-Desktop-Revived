@@ -372,6 +372,8 @@ pub struct PreparedFeeder {
     producer: RingProducer,
     target_samples: usize,
     ch: usize,
+    /// Streams a stalled pull can be interrupted through (see `BufferedSource`'s drop).
+    pull_kick: Option<crate::stream::PullShareds>,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -381,9 +383,11 @@ impl PreparedFeeder {
         let mut source = self.source;
         let target_samples = self.target_samples;
         let ch = self.ch;
+        let pull_kick = self.pull_kick;
         let inner = producer.inner.clone();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_w = stop.clone();
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         let join = std::thread::Builder::new()
             .name("audio-feeder".into())
             .spawn(move || {
@@ -412,12 +416,15 @@ impl PreparedFeeder {
                     std::thread::park_timeout(std::time::Duration::from_millis(2));
                 }
                 drop(source);
+                let _ = done_tx.send(());
             })?;
 
         Ok(BufferedSource {
             inner,
             stop,
             join: Some(join),
+            done: done_rx,
+            pull_kick,
         })
     }
 }
@@ -429,6 +436,12 @@ pub struct BufferedSource {
     inner: std::sync::Arc<RingInner>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
+    /// Signals the feeder's exit, so a teardown can give a slow pull a moment before
+    /// interrupting it.
+    done: crossbeam_channel::Receiver<()>,
+    /// Streams to interrupt when the feeder won't let go because its pull is stalled
+    /// on a download block.
+    pull_kick: Option<crate::stream::PullShareds>,
 }
 
 /// Frames buffered ahead of real-time WASAPI/ASIO hardware callbacks (~125 ms, and at
@@ -452,6 +465,7 @@ impl BufferedSource {
         rate: u32,
         channels: u16,
         period_frames: usize,
+        pull_kick: Option<crate::stream::PullShareds>,
     ) -> (PreparedFeeder, RingConsumer) {
         let ch = (channels as usize).max(1);
         let min_frames = ring_target_frames(rate, period_frames);
@@ -463,6 +477,7 @@ impl BufferedSource {
                 producer,
                 target_samples,
                 ch,
+                pull_kick,
             },
             consumer,
         )
@@ -475,7 +490,7 @@ impl BufferedSource {
         channels: u16,
         period_frames: usize,
     ) -> anyhow::Result<(Self, RingConsumer)> {
-        let (prepared, consumer) = Self::prepare(source, rate, channels, period_frames);
+        let (prepared, consumer) = Self::prepare(source, rate, channels, period_frames, None);
         let target_samples = prepared.target_samples;
         let feeder = prepared.start()?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
@@ -506,6 +521,16 @@ impl Drop for BufferedSource {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         if let Some(join) = self.join.take() {
             join.thread().unpark();
+            // Parked, the feeder lets go at once. A pull mid-read can be stuck on a
+            // download block whose condvar an unpark can't reach: give it a moment,
+            // then interrupt the stalled read itself, so an output teardown never
+            // waits on the network. The download goes on for the next output.
+            if self.done.recv_timeout(std::time::Duration::from_millis(250)).is_err()
+                && let Some(kick) = &self.pull_kick
+            {
+                crate::stream::interrupt_pull_shareds(kick);
+                let _ = self.done.recv();
+            }
             let _ = join.join();
         }
     }

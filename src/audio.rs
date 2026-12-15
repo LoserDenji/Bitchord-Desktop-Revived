@@ -313,9 +313,20 @@ pub struct AudioStatus {
     active_volume_locked: AtomicBool,
     /// Live hardware output details for the UI.
     active_output: std::sync::Mutex<ActiveOutput>,
+    /// Streams the live mix may pull, so an exclusive teardown can interrupt a stalled
+    /// feeder read without cancelling the download the next output still needs.
+    pull_shareds: stream::PullShareds,
 }
 
 impl AudioStatus {
+    /// Notes a stream the mix started pulling, for teardown to interrupt through when a
+    /// feeder read stalls on a download block.
+    pub fn note_pull_shared(&self, shared: &Arc<stream::Shared>) {
+        let mut list = self.pull_shareds.lock().unwrap();
+        list.retain(|w| w.upgrade().is_some_and(|s| !Arc::ptr_eq(&s, shared)));
+        list.push(Arc::downgrade(shared));
+    }
+
     /// Not connecting to the speakers, nor playing on them, any more: the menu says neither.
     /// Why they failed, if they did, still holds.
     fn remote_gone(&self) {
@@ -2240,7 +2251,7 @@ impl Output {
 
         match self.mode {
             OutputMode::WasapiExclusive => {
-                let pending = wasapi::prepare(card(&self.destination), ask_rate, ask_channels, ask_bits, report)
+                let pending = wasapi::prepare(card(&self.destination), ask_rate, ask_channels, ask_bits, report, Some(status.pull_shareds.clone()))
                     .map_err(|e| format!("{e:#}"))?;
                 if exact_mixer_only && (pending.info.rate != self.mixer_rate || pending.info.channels != self.mixer_channels) {
                     let rate = pending.info.rate;
@@ -2288,7 +2299,7 @@ impl Output {
                 Ok(())
             }
             OutputMode::Asio => {
-                let pending = asio::prepare(self.asio_device.as_deref(), ask_rate, ask_channels, report)
+                let pending = asio::prepare(self.asio_device.as_deref(), ask_rate, ask_channels, report, Some(status.pull_shareds.clone()))
                     .map_err(|e| format!("{e:#}"))?;
                 if exact_mixer_only && (pending.info.rate != self.mixer_rate || pending.info.channels != self.mixer_channels) {
                     let rate = pending.info.rate;
@@ -3072,6 +3083,7 @@ fn run(
                     status.meter_ramping.store(fade_in > 0, Ordering::Relaxed);
                 }
                 player.append(Meter::new(tempo(decoder, at, &song_ms), status.clone(), fade_in, fade_out.clone(), mix, s.tempo.clone()).with_norm(norm.clone()));
+                status.note_pull_shared(&s);
                 player.play();
                 // 0 means the stream didn't say; keep the length the UI already knows.
                 if s.duration_ms > 0 {
@@ -3229,6 +3241,9 @@ fn run(
                 let analysis = shared.as_ref().expect("a current generation has a stream").tempo.clone();
                 song_ms = Arc::new(AtomicU64::new(0));
                 player.append(Meter::new(tempo(decoder, at, &song_ms), status.clone(), 0, fade_out.clone(), false, analysis).with_norm(norm.clone()));
+                if let Some(s) = shared.as_ref() {
+                    status.note_pull_shared(s);
+                }
                 if paused {
                     sync_players_volume(&player, &fading, &status, &output, sleep_vol);
                 } else {
@@ -3274,6 +3289,10 @@ fn run(
                     fade_out.store(QUICK_FADE_MS, Ordering::Relaxed);
                     let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
                     fading.push(Fading { player: old, song_ms: song_ms.clone(), shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), handoff: None, natural: false });
+                    // The fading copy pulls too while the crossfade runs.
+                    if let Some(s) = fading.last().and_then(|f| f.shared.as_ref()) {
+                        status.note_pull_shared(s);
+                    }
                 } else {
                     clear(&mut player, &output);
                     fading.clear();
@@ -3306,6 +3325,7 @@ fn run(
                 status.bpm.store(s.tempo.get().copied().flatten().unwrap_or(0.0).to_bits(), Ordering::Relaxed);
                 song_ms = Arc::new(AtomicU64::new(0));
                 player.append(Meter::new(tempo(decoder, at, &song_ms), status.clone(), fade_in, fade_out.clone(), false, analysis).with_norm(norm.clone()));
+                status.note_pull_shared(&s);
                 if !paused {
                     player.play();
                 }
