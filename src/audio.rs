@@ -5129,9 +5129,19 @@ mod tests {
         }
         assert!(!devices.is_empty(), "expected at least one Windows audio output device");
 
+        // `bits > 16` tracks ride PcmF32 (decoded hi-res FLAC's own path) with samples that
+        // are real 24-bit steps, so a "24-bit" claim exercises 24-bit preservation rather
+        // than 16-bit data wearing 24-bit metadata.
         let pcm_track = |rate: u32, channels: u16, bits: Option<u32>, ms: u64| {
             let frames = (rate as u64 * ms / 1000) as usize;
-            let data = vec![0u8; frames * channels as usize * 2];
+            let hi_res = bits.is_some_and(|b| b > 16);
+            let data: Vec<u8> = if hi_res {
+                (0..frames * channels as usize)
+                    .flat_map(|i| (((i as i32 % 8192 - 4096) as f32) / 8_388_608.0).to_le_bytes())
+                    .collect()
+            } else {
+                vec![0u8; frames * channels as usize * 2]
+            };
             let info = bits.map(|b| crate::hires::Info {
                 source: "Test".into(),
                 host: String::new(),
@@ -5145,13 +5155,12 @@ mod tests {
                 size: data.len() as u64,
                 duration_ms: ms,
             });
-            let shared = stream::Shared::from_bytes_with_format(
-                data,
-                ms,
-                None,
-                stream::Format::Pcm { rate, channels },
-                info,
-            );
+            let format = if hi_res {
+                stream::Format::PcmF32 { rate, channels }
+            } else {
+                stream::Format::Pcm { rate, channels }
+            };
+            let shared = stream::Shared::from_bytes_with_format(data, ms, None, format, info);
             let decoder = stream::decoder(shared.clone(), true).expect("PCM decoder");
             (decoder, shared)
         };
@@ -5191,6 +5200,8 @@ mod tests {
         assert!(out48.sample_rate > 0);
         if out48.fallback_reason.is_none() {
             assert_eq!(out48.mode, OutputMode::WasapiExclusive);
+            assert_eq!(out48.sample_rate, 48_000, "negotiated rate must follow the track: {out48:?}");
+            assert_eq!(out48.channels, 2, "negotiated channels must follow the track: {out48:?}");
             assert!(handle.status.bit_perfect());
         }
 
@@ -5213,7 +5224,14 @@ mod tests {
         assert!(wait_until(2000, &|| handle.status.started(2)), "44.1 kHz track did not start");
         let out44 = handle.active_output();
         println!("Active (44.1 kHz): {out44:?}");
-        assert!(out44.sample_rate > 0);
+        if out44.fallback_reason.is_none() {
+            assert_eq!(out44.mode, OutputMode::WasapiExclusive, "44.1 kHz track did not negotiate Exclusive: {out44:?}");
+            assert_eq!(out44.sample_rate, 44_100, "negotiated rate must follow the track: {out44:?}");
+            assert_eq!(out44.channels, 2, "negotiated channels must follow the track: {out44:?}");
+            assert!(out44.bit_perfect, "16-bit 44.1 kHz stereo should verify bit-perfect: {out44:?}");
+        } else {
+            assert_eq!(out44.mode, OutputMode::Shared, "a fallback must report Shared: {out44:?}");
+        }
 
         // Verify mono 24-bit format & channel negotiation on real hardware.
         let (dec_mono, sh_mono) = pcm_track(44_100, 1, Some(24), 1500);
@@ -5222,7 +5240,14 @@ mod tests {
         assert!(wait_until(2000, &|| handle.status.started(3)), "mono 24-bit track did not start");
         let out_mono = handle.active_output();
         println!("Active (mono 24-bit): {out_mono:?}");
-        assert!(out_mono.sample_rate > 0);
+        if out_mono.fallback_reason.is_none() {
+            assert_eq!(out_mono.mode, OutputMode::WasapiExclusive, "mono track did not negotiate Exclusive: {out_mono:?}");
+            assert_eq!(out_mono.sample_rate, 44_100, "negotiated rate must follow the track: {out_mono:?}");
+            assert_eq!(out_mono.channels, 1, "negotiated channels must follow the track: {out_mono:?}");
+            assert!(out_mono.bit_perfect, "24-bit mono needs 24-bit-capable hardware to verify: {out_mono:?}");
+        } else {
+            assert_eq!(out_mono.mode, OutputMode::Shared, "a fallback must report Shared: {out_mono:?}");
+        }
 
         // Toggle lock volume live.
         handle.set_lock_volume(true);
