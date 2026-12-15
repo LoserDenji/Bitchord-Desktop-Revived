@@ -2172,7 +2172,9 @@ fn output_path_section(ui: &mut Ui, active: &crate::audio::ActiveOutput, dsp_byp
         menu_divider(ui);
     }
     menu_caption(ui, "OUTPUT PATH");
-    info_row(ui, "Mode", if active.remote { "Network speaker" } else { active.mode.label() });
+    // The full labels name Windows' ways in; this row is read next to the device
+    // name, which already says whose hardware it is.
+    info_row(ui, "Mode", if active.remote { "Network speaker" } else { active.mode.short_label() });
     if !active.device_name.is_empty() {
         info_row(ui, "Device", &active.device_name);
     }
