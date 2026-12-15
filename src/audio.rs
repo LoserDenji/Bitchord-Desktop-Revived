@@ -129,8 +129,10 @@ pub enum AudioCmd {
     ClearNext,
     /// Internal: the queued gapless track `generation` just started pulling samples.
     GaplessStarted(u64),
-    /// A decoder positioned at `at`, replacing the current one; only the latest seek's lands.
-    Replace { generation: u64, seek: u64, decoder: TrackDecoder, at: Duration, seekable: bool },
+    /// A decoder positioned at `at`, replacing the current one; only the latest seek's
+    /// lands. `shared` is the source it was built over, so an upgrade that replaced the
+    /// stream in between retires the decoder instead of installing it.
+    Replace { generation: u64, seek: u64, decoder: TrackDecoder, shared: Arc<Shared>, at: Duration, seekable: bool },
     /// A seek failed before replacing the decoder; release the held output.
     SeekFailed { generation: u64, seek: u64, event: AudioEvent },
     /// Seamlessly upgrade the current stream to hi-res in place: same generation, same
@@ -1157,7 +1159,7 @@ fn build_seek(mut j: SeekJob, pending: &std::sync::Mutex<Option<SeekJob>>, tx: &
     });
     match res {
         Ok((decoder, pos)) => {
-            let _ = tx.send(AudioCmd::Replace { generation, seek, decoder, at: pos, seekable });
+            let _ = tx.send(AudioCmd::Replace { generation, seek, decoder, shared: shared.clone(), at: pos, seekable });
         }
         Err(e) => {
             let event = match shared.failure() {
@@ -3169,8 +3171,15 @@ fn run(
                 let _ = events.send(AudioEvent::GaplessAdvanced { generation: q.generation, metadata: q.metadata });
                 wake();
             }
-            Ok(AudioCmd::Replace { generation, seek, decoder, at, seekable: s }) => {
-                if generation != current || seek != seek_seq {
+            Ok(AudioCmd::Replace { generation, seek, decoder, shared: decoder_shared, at, seekable: s }) => {
+                // A stale seek (skipped past, or an Upgrade replaced the stream it was
+                // built over) releases its hold on the output rather than installing a
+                // decoder over the wrong source.
+                if generation != current
+                    || seek != seek_seq
+                    || !shared.as_ref().is_some_and(|s| Arc::ptr_eq(s, &decoder_shared))
+                {
+                    output.seek_hold(false);
                     continue;
                 }
                 log::debug!("audio: seek to {at:?} via new decoder (seekable: {s})");
