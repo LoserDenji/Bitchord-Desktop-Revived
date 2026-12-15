@@ -10,7 +10,7 @@ use crate::model::{Target, Track};
 use super::lists::{self, LIBRARY_SONGS, LIKED_MUSIC};
 use super::queue::QueueFill;
 use super::undo::Undo;
-use super::{Action, App, Dialog, LibTab, NpTab, Page, jam, keybinds, palette, transfer};
+use super::{Action, App, Dialog, LibTab, NpTab, Page, jam, keybinds, pages, palette, transfer};
 
 /// Whether playback is the whole loaded part of a playlist, and if it was reordered.
 fn playlist_fill_order(opened: &[Track], played: &[Track]) -> Option<bool> {
@@ -48,7 +48,7 @@ impl App {
         self.remember_search_click(&a);
         match a {
             // Clicking the song that's already playing pauses/resumes it, not restart it.
-            Action::Play(tracks, i) if tracks.get(i).is_some_and(|t| self.current_id() == Some(t.id.as_str())) && self.resume_at.is_none() => {
+            Action::Play(tracks, i) if tracks.get(i).is_some_and(|t| self.playing_song().is(&t.id)) && self.resume_at.is_none() => {
                 self.toggle()
             }
             Action::PlayFound(tracks) => {
@@ -411,7 +411,7 @@ impl App {
             || (self.left_from.as_deref().is_some_and(|id| self.current_id() == Some(id)) && self.finished_generation != Some(self.generation));
         self.drop_pending_play();
         if !hidden && held && !self.buffering && !self.playing() && !self.jam.follows()
-            && [self.current_id(), self.playing_id()].contains(&Some(t.id.as_str()))
+            && self.playing_song().is(&t.id)
         {
             self.toggle();
             return;
@@ -505,19 +505,44 @@ impl App {
             self.toggle_fullscreen(ctx);
         }
         if search {
-            // From any page: the Search page opens, and its box takes the typing. (On
-            // the search page itself this just refocuses the box.)
-            if !matches!(self.page, Page::Search(_)) {
-                let q = self.search_text.trim().to_owned();
-                self.go(Page::Search(q));
+            if self.settings_open {
+                // The settings sheet's own box takes "/" while it's open, as its hint says.
+                // A narrow window's category page has no box on it: its search view has
+                // one, so that comes up before the focus goes looking for the box.
+                if ctx.content_rect().width() < pages::SETTINGS_NARROW && self.settings_page && self.settings_search.trim().is_empty() {
+                    self.settings_page = false;
+                }
+                ctx.memory_mut(|m| m.request_focus(egui::Id::unique("settings-search")));
+            } else {
+                // From any page: the Search page opens, and its box takes the typing. (On
+                // the search page itself this just refocuses the box.)
+                if !matches!(self.page, Page::Search(_)) {
+                    let q = self.search_text.trim().to_owned();
+                    self.go(Page::Search(q));
+                }
+                self.search_refocus = true;
             }
-            self.search_refocus = true;
         }
         if esc {
             // A drag being let go with Esc is just that: the drag ends, nothing closes.
             if self.row_drag.take().is_some() {
             } else if self.fullscreen {
                 self.set_fullscreen(ctx, false);
+            } else if self.settings_open {
+                // A search's text goes first: Esc with the box held clears it there, and
+                // the sheet closes once nothing is being typed into. The box's own Esc
+                // clears it only while it holds the focus, so a search left standing —
+                // after a click somewhere else, say — clears before the sheet does.
+                // Whichever way the sheet takes the press, it's taken: the bar over the
+                // page would otherwise read the same Esc and drop the selection too.
+                if !ctx.text_edit_focused() {
+                    if self.settings_search.trim().is_empty() {
+                        self.settings_open = false;
+                    } else {
+                        self.settings_search.clear();
+                    }
+                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                }
             } else {
                 self.np_open = false;
             }

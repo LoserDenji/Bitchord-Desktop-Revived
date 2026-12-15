@@ -6,10 +6,10 @@ use std::time::Duration;
 use souvlaki::MediaControlEvent;
 
 use crate::audio::{AudioCmd, AudioEvent};
-use crate::backend::{LinkTo, LinkUse, Req, Resp};
+use crate::backend::{LinkTo, LinkUse, Req, Resp, SearchSection};
 use crate::link::Link;
 use crate::model::{Card, ShelfKind, Target, Track};
-use crate::ytm::HomePage;
+use crate::ytm::{HomePage, Scope};
 
 use super::{Action, App, Dialog, HomeRows, HomeState, LibTab, MixFrom, Page, PlayingAs, Sleep, dev_var, shuffle};
 
@@ -384,6 +384,9 @@ impl App {
                 self.search = Some(r);
                 self.loading = false;
             }
+            Resp::SearchMore { query, scope, section, token, tracks, continuation } => {
+                self.more_search(query, scope, section, token, tracks, continuation);
+            }
             Resp::SearchForgotten => {
                 // Replies dropped meanwhile left the list behind what's typed: ask again.
                 self.forgets_pending = self.forgets_pending.saturating_sub(1);
@@ -579,8 +582,13 @@ impl App {
                 let id = &key["page:".len()..];
                 // A cover the page replaced meanwhile makes this answer too old: the
                 // latest cover is the one to keep, whether it was asked for or is already
-                // cached (the per-visit retry set doesn't record the latter).
-                let stale = self.page_art_want.get(id).is_some_and(|want| Some(want.as_str()) != url.as_deref());
+                // cached (the per-visit retry set doesn't record the latter). The want
+                // was sampled before the pump, so a collection the pump installed this
+                // pass — a playlist update for a new cover, drained ahead of this reply —
+                // counts too: a late reply for the cover it replaced can't land in the
+                // same pass that installs the new one.
+                let stale = self.page_art_want.get(id).is_some_and(|want| Some(want.as_str()) != url.as_deref())
+                    || self.page_cover(id).as_deref().is_some_and(|now| Some(now) != url.as_deref());
                 if let (Some(art), false) = (art, stale) {
                     self.page_arts.insert(id.to_owned(), (url.unwrap_or_default(), art));
                 }
@@ -591,7 +599,7 @@ impl App {
                 if self.mix_hold().is_none() && self.current_id() == Some(key.as_str()) && (art.is_some() || !covered) {
                     self.art_uncovered = art.is_none();
                     // No cover: the idle backdrop's colours, not the song before's (#356).
-                    let art = art.unwrap_or_else(crate::art::idle);
+                    let art = art.unwrap_or_else(|| crate::art::idle().clone());
                     self.track_art = Some(art);
                     self.art_key = Some(key);
                     // The mini player's card rebuilds its blurred cover from what arrived.
@@ -979,6 +987,25 @@ impl App {
         self.gacha_pool = pool;
     }
 
+    /// A search's next page: only into the results it was asked for, and only if that
+    /// section still waits on the same token (a refresh or another query since, it's stale).
+    fn more_search(&mut self, query: String, scope: Scope, section: SearchSection, token: String, tracks: Vec<Track>, continuation: Option<String>) {
+        let Some(r) = self.search.as_mut().filter(|r| r.query == query && r.scope == scope) else { return };
+        let (listed, loading, more) = match section {
+            SearchSection::Songs => (&mut r.tracks, &mut r.tracks_more_loading, &mut r.tracks_more),
+            SearchSection::Videos => (&mut r.videos, &mut r.videos_more_loading, &mut r.videos_more),
+        };
+        if more.as_deref() != Some(token.as_str()) {
+            return;
+        }
+        *loading = false;
+        // A page that points back at itself would be asked for again and again.
+        *more = continuation.filter(|next| *next != token);
+        // YouTube Music can repeat a row across pages; the list shows each song once.
+        let mut seen: HashSet<String> = listed.iter().map(|t| t.id.clone()).collect();
+        listed.extend(tracks.into_iter().filter(|t| seen.insert(t.id.clone())));
+    }
+
     /// The home feed, replacing the one shown.
     fn on_home(&mut self, page: HomePage) {
         // The listener's bans reach the feed's own shelves (Mochy filters its home
@@ -1232,6 +1259,9 @@ impl App {
         self.lists.edits = Default::default();
         self.liked.clear();
         self.queue.fill = None;
+        // What the queue was started from was the last account's: its Liked Music isn't
+        // this one's, which has the same id.
+        self.queue_source = None;
         self.play_pending = None;
         (self.link_pending, self.link_preview) = (None, None);
         if self.page_list().is_some() || matches!(self.page, Page::Artist(_)) {

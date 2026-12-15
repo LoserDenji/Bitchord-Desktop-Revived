@@ -95,18 +95,6 @@ struct Entry {
 const SECTIONS: [(&str, SettingsTab); 38] = {
     use SettingsTab::*;
     [
-        ("Account", Account),
-        ("Connections", Connections),
-        ("Import", Account),
-        ("Discord", Discord),
-        ("Discord connection", Discord),
-        ("Discord status", Discord),
-        ("Discord card", Discord),
-        ("Discord large image", Discord),
-        ("Discord small image", Discord),
-        ("Discord timestamps", Discord),
-        ("Discord buttons", Discord),
-        ("Discord advanced", Discord),
         ("Playback", Playback),
         ("Audio output", Playback),
         ("Playback speed", Playback),
@@ -123,16 +111,29 @@ const SECTIONS: [(&str, SettingsTab); 38] = {
         ("Lyrics", Lyrics),
         ("Appearance", Appearance),
         ("Artist pages", Appearance),
+        ("Mini player", Mini),
+        ("Account", Account),
+        ("Connections", Connections),
+        ("Import", Account),
+        ("Discord", Discord),
+        ("Discord connection", Discord),
+        ("Discord status", Discord),
+        ("Discord card", Discord),
+        ("Discord large image", Discord),
+        ("Discord small image", Discord),
+        ("Discord timestamps", Discord),
+        ("Discord buttons", Discord),
+        ("Discord advanced", Discord),
         ("General", General),
         ("Community", General),
         ("Window", General),
-        ("Mini player", General),
-        ("Downloads", General),
-        ("Network", General),
-        ("Storage", General),
-        ("Updates", General),
-        ("About", General),
+        ("Downloads", Downloads),
         ("Keyboard shortcuts", Shortcuts),
+        ("Advanced", Advanced),
+        ("Network", Advanced),
+        ("Storage", Advanced),
+        ("Updates", About),
+        ("About", About),
     ]
 };
 
@@ -473,6 +474,7 @@ fn run_command(app: &mut App, ctx: &egui::Context, cmd: Command) {
             // Going there clears Settings' search, so this comes after.
             app.go(Page::Settings);
             app.settings_tab = tab;
+            app.settings_page = true;
             if name != tab.label() {
                 app.settings_search = name.to_owned();
             }
