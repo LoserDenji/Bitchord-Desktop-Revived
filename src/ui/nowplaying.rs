@@ -2050,7 +2050,8 @@ pub(super) fn audio_badge(app: &App, ui: &mut Ui, at: egui::Pos2, small: bool) -
         let ink = theme::with_alpha(theme::text_dim(), 0.85 + 0.15 * hover);
         ui.painter().galley(at, g, ink);
         let dsp_bypassed = app.audio.status.bit_perfect();
-        let stats = app.stream_stats.as_ref().map(|(_, s)| s);
+        // Stats carry their song's generation: one skipped past must not show for the next.
+        let stats = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s);
         super::glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| output_only_menu(ui, &active, dsp_bypassed, stats));
         return rect.width();
     };
@@ -2298,7 +2299,7 @@ pub(super) fn channels_text(n: u16) -> String {
 /// Stats for nerds, on the foot of the sleeve: what the decoder is being fed, from
 /// whichever source. Nothing while the setting is off.
 fn nerd_stats(app: &App, ui: &Ui, art: Rect, round: bool) {
-    let Some((_, stats)) = app.stream_stats.as_ref().filter(|_| app.show_nerd_stats) else { return };
+    let Some((_, stats)) = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).filter(|_| app.show_nerd_stats) else { return };
     let ink = theme::with_alpha(Color32::WHITE, 0.65);
     let g = widgets::galley(ui, &stats_line(stats, &app.audio.active_output()), theme::semibold(11.0), ink, art.width() - 20.0);
     // A disc narrows toward its foot: the line rises until it fits across.

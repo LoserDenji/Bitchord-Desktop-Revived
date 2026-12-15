@@ -411,6 +411,9 @@ impl App {
         self.audio.status.position_ms.store(0, Ordering::Relaxed);
         self.resume_at = Some(Duration::ZERO);
         self.resume_counts = true;
+        // The held song loads its own stream on Play; the previous song's stats belong
+        // to it, not to this one, and adoption doesn't change the generation to hide them.
+        self.stream_stats = None;
         self.request_art();
         self.show_in_media(track);
         self.refresh_lyrics(track.clone());
