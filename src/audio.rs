@@ -2194,6 +2194,9 @@ impl Output {
             Ok(s) => s,
             Err(e) => {
                 log::warn!("audio: couldn't open the output device: {e}");
+                // A picked device failing isn't the default's (but the default standing in
+                // for a picked device that's gone is).
+                forget_stand_in(id.as_deref().filter(|&i| card(&self.destination) != Some(i)));
                 self.sync_mode_flags(status);
                 return false;
             }
@@ -2480,27 +2483,6 @@ impl Output {
                     }
                     return self.open_shared(tx, status);
                 }
-        // The old device's stream gives our mixer back when it's dropped.
-        self.close();
-        self.device = None;
-        status.remote_gone();
-        let report = self.reporter(tx);
-        let Some(device) = target(card(&self.destination)) else {
-            return false;
-        };
-        let id = device_id(&device);
-        let on_error = move |e: rodio::cpal::StreamError| {
-            log::warn!("audio: output device error: {e}");
-            report();
-        };
-        let sink = match DeviceSinkBuilder::from_device(device).and_then(|b| b.with_error_callback(on_error).open_sink_or_fallback()) {
-            Ok(s) => s,
-            Err(e) => {
-                log::warn!("audio: couldn't open the output device: {e}");
-                // A picked device failing isn't the default's (but the default standing in
-                // for a picked device that's gone is).
-                forget_stand_in(id.as_deref().filter(|&i| card(&self.destination) != Some(i)));
-                return false;
             }
         }
         self.fallback_reason = None;

@@ -812,6 +812,8 @@ impl Source {
 
     pub fn encoded_bit_depth(&self) -> Option<u32> {
         self.bit_depth
+    }
+
     pub(crate) fn warm_next(&mut self) -> std::io::Result<()> {
         if self.next < self.starts.len() {
             self.reader.block_at(self.next)?;
