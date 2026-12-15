@@ -72,6 +72,8 @@ pub struct Negotiated {
     pub rate: u32,
     pub channels: u16,
     pub format: SampleFormat,
+    /// Minimum integer-exact bit precision across all negotiated output channels.
+    pub min_precision_bits: u32,
     pub buffer_frames: usize,
     pub latency_ms: u32,
     pub ring_ms: u32,
@@ -1100,12 +1102,14 @@ fn setup_driver(
     let out_lat_frames = asio.get_latencies().map(|(_, o)| o.max(0) as u32).unwrap_or(buffer_size as u32);
     let buffer_ms = (buffer_size as u64 * 1000 / rate.max(1) as u64) as u32;
     let latency_ms = (out_lat_frames as u64 * 1000 / rate.max(1) as u64) as u32;
+    let min_precision_bits = formats.iter().map(|f| f.precision_bits()).min().unwrap_or(0);
     let negotiated = Negotiated {
         device_id: driver.id.clone(),
         device_name: driver.name.clone(),
         rate,
         channels,
         format: formats[0],
+        min_precision_bits,
         buffer_frames: buffer_size as usize,
         latency_ms: latency_ms.max(buffer_ms),
         ring_ms: pcm::ring_latency_ms(rate, buffer_size as usize),

@@ -2050,7 +2050,8 @@ pub(super) fn audio_badge(app: &App, ui: &mut Ui, at: egui::Pos2, small: bool) -
         let ink = theme::with_alpha(theme::text_dim(), 0.85 + 0.15 * hover);
         ui.painter().galley(at, g, ink);
         let dsp_bypassed = app.audio.status.bit_perfect();
-        super::glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| output_only_menu(ui, &active, dsp_bypassed));
+        let stats = app.stream_stats.as_ref().map(|(_, s)| s);
+        super::glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| output_only_menu(ui, &active, dsp_bypassed, stats));
         return rect.width();
     };
     let font = badge_font(small);
@@ -2125,12 +2126,43 @@ pub(super) fn audio_badge_icon(app: &App, ui: &mut Ui, center: egui::Pos2, small
     glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, info, &app.audio.active_output(), dsp_bypassed));
 }
 
-/// Output path details alone when the current stream carries no hi-res track badge.
-fn output_only_menu(ui: &mut Ui, active: &crate::audio::ActiveOutput, dsp_bypassed: bool) {
+fn stream_stats_rows(
+    ui: &mut Ui,
+    codec: &str,
+    bitrate_kbps: Option<u32>,
+    sample_rate: Option<u32>,
+    bit_depth: Option<u32>,
+    channels: Option<u16>,
+) {
+    if !codec.is_empty() {
+        info_row(ui, "Codec", codec);
+    }
+    if let Some(kbps) = bitrate_kbps.filter(|&k| k > 0) {
+        info_row(ui, "Bitrate", &format!("{} kbps", thousands(kbps)));
+    }
+    if let Some(hz) = sample_rate.filter(|&r| r > 0) {
+        info_row(ui, "Sample rate", &rate_text(hz));
+    }
+    if let Some(bits) = bit_depth.filter(|&b| b > 0) {
+        info_row(ui, "Bit depth", &format!("{bits}-bit"));
+    }
+    if let Some(n) = channels.filter(|&c| c > 0) {
+        info_row(ui, "Channels", &channels_text(n));
+    }
+}
+
+/// Output path details (plus decoded stream specs) when the current stream carries no hi-res track badge.
+fn output_only_menu(ui: &mut Ui, active: &crate::audio::ActiveOutput, dsp_bypassed: bool, stats: Option<&crate::stream::Stats>) {
     ui.set_width(300.0);
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
     ui.add_space(4.0);
-    output_path_section(ui, active, dsp_bypassed, false);
+    if let Some(s) = stats {
+        menu_caption(ui, "AUDIO STREAM");
+        stream_stats_rows(ui, &s.codec, s.bitrate_kbps, Some(s.sample_rate), s.bit_depth, Some(s.channels));
+        output_path_section(ui, active, dsp_bypassed, true);
+    } else {
+        output_path_section(ui, active, dsp_bypassed, false);
+    }
     ui.add_space(6.0);
 }
 
@@ -2148,17 +2180,26 @@ fn output_path_section(ui: &mut Ui, active: &crate::audio::ActiveOutput, dsp_byp
         if !active.format_label.is_empty() {
             fmt.push_str(&format!(" · {}", active.format_label));
         }
+        if active.channels > 0 {
+            fmt.push_str(&format!(" · {}", channels_text(active.channels)));
+        }
         info_row(ui, "Hardware format", &fmt);
+        if active.buffer_ms > 0 {
+            info_row(ui, "Buffer", &format!("{} ms", active.buffer_ms));
+        }
     }
     if !active.remote && active.mode.is_exclusive() {
         let signal = if active.bit_perfect {
-            "Bit-perfect"
+            "Bit-perfect".to_owned()
         } else if dsp_bypassed {
-            "DSP bypassed"
+            match &active.bit_perfect_block {
+                Some(why) => format!("DSP bypassed ({why})"),
+                None => "DSP bypassed".to_owned(),
+            }
         } else {
-            "DSP active"
+            "DSP active".to_owned()
         };
-        info_row(ui, "Signal path", signal);
+        info_row(ui, "Signal path", &signal);
     }
     if !active.remote
         && let Some(reason) = &active.fallback_reason
@@ -2192,26 +2233,14 @@ fn audio_info_menu(ui: &mut Ui, info: &crate::hires::Info, active: &crate::audio
     }
     menu_divider(ui);
     info_row(ui, "Source", if info.source.is_empty() { &info.host } else { &info.source });
-    if !info.codec.is_empty() {
-        info_row(ui, "Codec", &info.codec.to_ascii_uppercase());
-    }
-    if let Some(kbps) = bitrate(info) {
-        info_row(ui, "Bitrate", &format!("{} kbps", thousands(kbps)));
-    }
-    if let Some(hz) = info.sample_rate {
-        info_row(ui, "Sample rate", &rate_text(hz));
-    }
-    if let Some(bits) = info.bit_depth {
-        info_row(ui, "Bit depth", &format!("{bits}-bit"));
-    }
-    if let Some(n) = info.channels {
-        let text = match n {
-            1 => "Mono".to_owned(),
-            2 => "Stereo".to_owned(),
-            _ => format!("{n} channels"),
-        };
-        info_row(ui, "Channels", &text);
-    }
+    stream_stats_rows(
+        ui,
+        &info.codec.to_ascii_uppercase(),
+        bitrate(info),
+        info.sample_rate,
+        info.bit_depth,
+        info.channels.map(u16::from),
+    );
     if info.size > 0 {
         info_row(ui, "Size", &size_text(info.size));
     }
@@ -2258,7 +2287,7 @@ fn size_text(bytes: u64) -> String {
     if bytes >= 1024 * 1024 { format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0)) } else { format!("{:.0} KB", bytes as f64 / 1024.0) }
 }
 
-fn channels_text(n: u16) -> String {
+pub(super) fn channels_text(n: u16) -> String {
     match n {
         1 => "Mono".to_owned(),
         2 => "Stereo".to_owned(),
@@ -2308,6 +2337,9 @@ fn stats_line(s: &crate::stream::Stats, active: &crate::audio::ActiveOutput) -> 
         }
         if !active.format_label.is_empty() {
             out.push_str(&format!(" {}", active.format_label));
+        }
+        if active.channels > 0 {
+            out.push_str(&format!(" {}", channels_text(active.channels)));
         }
         if active.bit_perfect {
             out.push_str(" (Bit-perfect)");

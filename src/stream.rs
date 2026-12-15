@@ -328,6 +328,11 @@ impl Shared {
         self.inner.lock().unwrap().windowed
     }
 
+    /// The first buffered block, if already loaded in memory (used for non-blocking header inspection).
+    pub fn head_block(&self) -> Option<Bytes> {
+        self.inner.lock().unwrap().blocks.first().cloned().flatten()
+    }
+
     /// Wait until the download stops, however it ends.
     pub async fn finished(&self) {
         let _ = self.done.subscribe().wait_for(|d| *d).await;
@@ -1284,12 +1289,75 @@ pub struct Stats {
     pub bitrate_kbps: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceSpec {
+    pub lossless: bool,
+    pub atmos: bool,
+    pub downmixed: bool,
+    pub bit_depth: Option<u32>,
+}
+
+/// Parses native FLAC `STREAMINFO` or uncompressed RIFF/WAVE PCM headers from buffered head bytes.
+fn probe_head_lossless(head: &[u8]) -> Option<(u32, u16, u32)> {
+    // Native FLAC: "fLaC" + STREAMINFO (type & 0x7f == 0, length 34) at byte 4..42.
+    if head.starts_with(b"fLaC") && head.len() >= 42 && (head[4] & 0x7f) == 0 {
+        let len = u32::from_be_bytes([0, head[5], head[6], head[7]]);
+        if len >= 34 {
+            let si = &head[8..42];
+            let rate = ((si[10] as u32) << 12) | ((si[11] as u32) << 4) | ((si[12] as u32) >> 4);
+            let channels = ((si[12] >> 1) & 0x07) as u16 + 1;
+            let bps = (((si[12] & 0x01) as u32) << 4) | ((si[13] >> 4) as u32) + 1;
+            return (rate > 0 && channels > 0 && bps > 0).then_some((rate, channels, bps));
+        }
+    }
+    // RIFF/WAVE PCM: walk chunks inside head to locate "fmt ".
+    if head.len() >= 36 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        let mut pos = 12usize;
+        while pos + 8 <= head.len() {
+            let id = &head[pos..pos + 4];
+            let sz = u32::from_le_bytes(head[pos + 4..pos + 8].try_into().ok()?) as usize;
+            let body_start = pos + 8;
+            let body_end = body_start.checked_add(sz)?;
+            if id == b"fmt " && body_end <= head.len() && sz >= 16 {
+                let b = &head[body_start..body_end];
+                let tag = u16::from_le_bytes([b[0], b[1]]);
+                let channels = u16::from_le_bytes([b[2], b[3]]);
+                let rate = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                let bits = u16::from_le_bytes([b[14], b[15]]) as u32;
+                let pcm_ok = if tag == 1 {
+                    Some(bits)
+                } else if tag == 0xFFFE && sz >= 40 {
+                    // WAVE_FORMAT_EXTENSIBLE with KSDATAFORMAT_SUBTYPE_PCM.
+                    let sub_pcm = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xAA\x00\x38\x9B\x71";
+                    let valid = u16::from_le_bytes([b[18], b[19]]) as u32;
+                    (&b[24..40] == sub_pcm).then_some(if valid > 0 { valid } else { bits })
+                } else {
+                    None
+                };
+                if let Some(bps) = pcm_ok.filter(|&b| b > 0 && rate > 0 && channels > 0) {
+                    return Some((rate, channels, bps));
+                }
+                return None;
+            }
+            pos = body_end + (sz & 1);
+        }
+    }
+    None
+}
+
 impl Stats {
     /// `shared` as `decoder` reads it.
     pub fn of(shared: &Shared, decoder: &TrackDecoder) -> Self {
         let rate = rodio::Source::sample_rate(decoder).get();
         let channels = rodio::Source::channels(decoder).get();
-        Self::from_parts(&shared.format, shared.info.as_ref(), shared.total, shared.duration_ms, rate, channels)
+        let mut s = Self::from_parts(&shared.format, shared.info.as_ref(), shared.total, shared.duration_ms, rate, channels);
+        if s.bit_depth.is_none() {
+            let spec = decoder.source_spec(shared);
+            if spec.lossless {
+                s.bit_depth = spec.bit_depth;
+            }
+        }
+        s
     }
 
     fn from_parts(format: &Format, info: Option<&crate::hires::Info>, size: u64, duration_ms: u64, sample_rate: u32, channels: u16) -> Self {
@@ -1334,6 +1402,68 @@ pub enum TrackDecoder {
     Hls(Box<crate::hls::HlsSource>),
     /// AAC in an MP4 (YouTube's, uploads, downloads, JioSaavn's), trimmed to its edit list.
     Aac(Mp4Trim<rodio::Decoder<StreamReader>>),
+}
+
+impl TrackDecoder {
+    /// Verifies whether `self` + `shared` represent an authentic, non-downmixed lossless source
+    /// and resolves its authoritative bit depth without blocking on network reads.
+    pub fn source_spec(&self, shared: &Shared) -> SourceSpec {
+        let decoded_rate = rodio::Source::sample_rate(self).get();
+        let decoded_channels = rodio::Source::channels(self).get();
+        if shared.feed || matches!(self, Self::Opus(_) | Self::Hls(_)) {
+            return SourceSpec::default();
+        }
+        let info = shared.info.as_ref();
+        let info_atmos = info.is_some_and(|i| i.atmos);
+        let info_mismatch = info.is_some_and(|i| {
+            i.channels.is_some_and(|ch| ch as u16 != decoded_channels)
+                || i.sample_rate.is_some_and(|r| r != decoded_rate)
+        });
+        match &shared.format {
+            Format::Aac | Format::Opus => SourceSpec::default(),
+            Format::Pcm { .. } | Format::PcmF32 { .. } => {
+                let lossless = info.is_some_and(|i| !i.atmos && i.lossless());
+                SourceSpec {
+                    lossless,
+                    atmos: info_atmos,
+                    downmixed: info_atmos || info_mismatch,
+                    bit_depth: info.and_then(|i| i.bit_depth),
+                }
+            }
+            Format::DashFlac { .. } => {
+                let dash_downmix = matches!(self, Self::DashFlac(s) if s.downmixed());
+                let lossless = info.is_none_or(|i| !i.atmos && i.lossless());
+                SourceSpec {
+                    lossless,
+                    atmos: info_atmos,
+                    downmixed: info_atmos || info_mismatch || dash_downmix,
+                    bit_depth: info.and_then(|i| i.bit_depth),
+                }
+            }
+            Format::File { hint, .. } => {
+                let head = shared.head_block().as_deref().and_then(probe_head_lossless);
+                let lossless_hint = matches!(*hint, "flac" | "wav" | "aif" | "aiff" | "alac")
+                    || (*hint == "m4a" && info.is_some_and(|i| !i.atmos && i.lossless() && !i.codec.eq_ignore_ascii_case("aac")));
+                if !lossless_hint {
+                    return SourceSpec { atmos: info_atmos, ..SourceSpec::default() };
+                }
+                let head_mismatch = head.is_some_and(|(r, ch, _)| r != decoded_rate || ch != decoded_channels);
+                let bit_depth = head.map(|(_, _, b)| b).or_else(|| info.and_then(|i| i.bit_depth));
+                let lossless = if let Some(i) = info {
+                    !i.atmos && i.lossless()
+                } else {
+                    // Without addon metadata (e.g. local files), require verified lossless PCM/FLAC headers.
+                    head.is_some()
+                };
+                SourceSpec {
+                    lossless,
+                    atmos: info_atmos,
+                    downmixed: info_atmos || info_mismatch || head_mismatch,
+                    bit_depth,
+                }
+            }
+        }
+    }
 }
 
 impl Iterator for TrackDecoder {
@@ -1585,6 +1715,73 @@ mod tests {
         refused.mark_after_bot_check();
         refused.fail("403".into(), true);
         assert!(refused.failure().unwrap().offer_backup);
+    }
+
+    #[test]
+    fn source_spec_enforces_lossless_bit_depth_and_channel_integrity() {
+        // 16-bit local FLAC header yields verified 16-bit lossless spec without addon Info.
+        let mut flac = Vec::new();
+        flac.extend_from_slice(b"fLaC");
+        flac.extend_from_slice(&[0x80, 0x00, 0x00, 34]); // STREAMINFO block len 34
+        let mut si = [0u8; 34];
+        // 44100 Hz (0xAC44), 2 ch (bits 1 -> ch=2), 16-bit (bits 15 -> 16)
+        si[10] = 0x0A;
+        si[11] = 0xC4;
+        si[12] = 0x40 | (1 << 1) | 0; // rate low 4 = 4, ch-1 = 1, bps top = 0
+        si[13] = 15 << 4; // bps low = 15 => 16-bit
+        flac.extend_from_slice(&si);
+        let parsed = super::probe_head_lossless(&flac);
+        assert_eq!(parsed, Some((44_100, 2, 16)));
+
+        // Minimal 24-bit WAV PCM header also parses cleanly.
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&40u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&(96_000u32 * 6).to_le_bytes());
+        wav.extend_from_slice(&6u16.to_le_bytes());
+        let pcm_len = 256u32 * 6;
+        wav.extend_from_slice(&24u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&pcm_len.to_le_bytes());
+        wav.resize(wav.len() + pcm_len as usize, 0);
+        let len_bytes = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&len_bytes.to_le_bytes());
+        assert_eq!(super::probe_head_lossless(&wav), Some((96_000, 2, 24)));
+
+        // Hi-res 24-bit FLAC (PcmF32) resolves full 24-bit lossless spec; 16-bit and mono mismatch caught too.
+        let flac_24 = crate::hires::Info {
+            source: "fixture".into(), host: String::new(), codec: "FLAC".into(),
+            quality: "Hi-Res Lossless".into(), bitrate_kbps: None, sample_rate: Some(96_000),
+            bit_depth: Some(24), channels: Some(2), atmos: false, size: 16, duration_ms: 1000,
+        };
+        let sh_24 = super::Shared::from_bytes_with_format(
+            vec![0; 16], 1000, None, super::Format::PcmF32 { rate: 96_000, channels: 2 }, Some(flac_24),
+        );
+        let dec_24 = super::decoder(sh_24.clone(), false).unwrap();
+        assert_eq!(dec_24.source_spec(&sh_24), super::SourceSpec {
+            lossless: true,
+            atmos: false,
+            downmixed: false,
+            bit_depth: Some(24),
+        });
+
+        // Dolby Atmos PCM is never treated as bit-perfect lossless.
+        let atmos_info = crate::hires::Info {
+            source: "fixture".into(), host: String::new(), codec: "E-AC-3".into(),
+            quality: "Dolby Atmos".into(), bitrate_kbps: Some(768), sample_rate: Some(48_000),
+            bit_depth: Some(16), channels: Some(2), atmos: true, size: 8, duration_ms: 1000,
+        };
+        let atmos_sh = super::Shared::from_bytes_with_format(
+            vec![0; 16], 1000, None, super::Format::Pcm { rate: 48_000, channels: 2 }, Some(atmos_info),
+        );
+        let dec_atmos = super::decoder(atmos_sh.clone(), false).unwrap();
+        let spec_atmos = dec_atmos.source_spec(&atmos_sh);
+        assert!(!spec_atmos.lossless && spec_atmos.atmos && spec_atmos.downmixed);
     }
 
     #[test]

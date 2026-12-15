@@ -2662,21 +2662,31 @@ fn settings_audio_output(app: &mut App, ui: &mut Ui) {
         divider(ui);
         let dsp_bypassed = app.audio.status.bit_perfect();
         let status_text = if live.sample_rate > 0 {
-            let mut info = format!("{} · {}", live.device_name, format_rate_khz(live.sample_rate));
-            if !live.format_label.is_empty() {
-                info.push_str(&format!(" · {}", live.format_label));
-            }
-            if live.bit_perfect {
-                info.push_str(" · Bit-perfect");
-            } else if live.mode.is_exclusive() && dsp_bypassed {
-                info.push_str(" · DSP bypassed");
-            }
-            info
+            format!("{} · {}", live.device_name, output_format_summary(&live, dsp_bypassed))
         } else {
             format!("{} (opens on playback)", live.device_name)
         };
         setting_row(ui, "Active output", Some(&status_text), |_ui| {});
     });
+}
+
+fn output_format_summary(live: &crate::audio::ActiveOutput, dsp_bypassed: bool) -> String {
+    let mut parts = vec![format_rate_khz(live.sample_rate)];
+    if !live.format_label.is_empty() {
+        parts.push(live.format_label.clone());
+    }
+    if live.channels > 0 {
+        parts.push(super::nowplaying::channels_text(live.channels));
+    }
+    if live.bit_perfect {
+        parts.push("Bit-perfect".to_owned());
+    } else if live.mode.is_exclusive() && dsp_bypassed {
+        parts.push(match &live.bit_perfect_block {
+            Some(why) => format!("DSP bypassed ({why})"),
+            None => "DSP bypassed".to_owned(),
+        });
+    }
+    parts.join(" · ")
 }
 
 fn settings_tempo(app: &mut App, ui: &mut Ui) {
@@ -4532,11 +4542,12 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
                 let live = app.audio.active_output();
                 if let Some(reason) = &live.fallback_reason {
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-                    widgets::text_at_elided(ui, pos2(r.left() + 14.0, r.center().y - 7.0), &format!("Shared fallback: {reason}"), theme::regular(12.0), theme::RED, r.width() - 28.0);
+                    widgets::text_at(ui, pos2(r.left() + 14.0, r.center().y - 7.0), &format!("Shared fallback: {reason}"), theme::regular(12.0), theme::RED, r.width() - 28.0);
                 } else if live.sample_rate > 0 {
-                    let label = format!("{} · {} {}", live.mode.short_label(), format_rate_khz(live.sample_rate), live.format_label);
+                    let summary = output_format_summary(&live, app.audio.status.bit_perfect());
+                    let label = format!("{} · {summary}", live.mode.short_label());
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-                    widgets::text_at_elided(ui, pos2(r.left() + 14.0, r.center().y - 7.0), label.trim(), theme::regular(12.0), theme::text_dim(), r.width() - 28.0);
+                    widgets::text_at(ui, pos2(r.left() + 14.0, r.center().y - 7.0), &label, theme::regular(12.0), theme::text_dim(), r.width() - 28.0);
                 }
                 if option_row_marked(ui, "Bit-perfect mode", Some(theme::icon::SPARKLES), app.bit_perfect).clicked() {
                     app.bit_perfect = !app.bit_perfect;

@@ -42,6 +42,7 @@ pub struct Audio {
     pub bitrate_kbps: u32,
     /// Bits per sample as the manifest states them (24 for hi-res FLAC).
     pub bit_depth: u32,
+    pub channels: u16,
     pub codec: &'static str,
     pub atmos: bool,
 }
@@ -80,6 +81,7 @@ pub async fn fetch_with_hints(
             pcm: Vec::new(), decoded_float: true, source_size: 0,
             sample_rate: plan.sample_rate, duration_ms: plan.duration_ms,
             bitrate_kbps: plan.bandwidth / 1000, bit_depth: plan.bit_depth,
+            channels: probe_flac_init_channels(&init).unwrap_or(0),
             codec: "FLAC", atmos: false,
             progressive: Some((init, plan.segments, plan.starts.into_iter().map(|t| t - origin).collect())),
         });
@@ -116,11 +118,11 @@ pub async fn fetch_with_hints(
     // sample vector is never held alongside a byte copy of itself.
     let source_size = fetched_bytes as u64;
     let decode_started = std::time::Instant::now();
-    let (pcm, sample_rate) = tokio::task::spawn_blocking(move || match kind {
+    let (pcm, sample_rate, src_channels) = tokio::task::spawn_blocking(move || match kind {
         Kind::Dolby => {
             let mut bytes = Vec::with_capacity(source_size as usize);
             for part in encoded { bytes.extend_from_slice(&part); }
-            decode(&bytes)
+            decode(&bytes).map(|(pcm, rate)| (pcm, rate, 2))
         }
         Kind::Flac => decode_flac(encoded),
     }).await??;
@@ -141,6 +143,7 @@ pub async fn fetch_with_hints(
         duration_ms,
         bitrate_kbps: bandwidth / 1000,
         bit_depth,
+        channels: src_channels,
         codec: match kind {
             Kind::Dolby => "E-AC-3",
             Kind::Flac => "FLAC",
@@ -467,10 +470,19 @@ impl MediaSource for SegmentedBytes {
     fn byte_len(&self) -> Option<u64> { Some(self.len) }
 }
 
+/// Reads native channel count from a fragmented MP4 init segment when available.
+fn probe_flac_init_channels(init: &bytes::Bytes) -> Option<u16> {
+    let mss = MediaSourceStream::new(Box::new(SegmentedBytes::new(vec![init.clone()])), Default::default());
+    let mut hint = Hint::new();
+    hint.mime_type("audio/mp4");
+    let probed = symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()).ok()?;
+    probed.format.default_track()?.codec_params.channels.map(|c| c.count() as u16)
+}
+
 /// The FLAC track inside the (fragmented) MP4, decoded to interleaved stereo float32
 /// PCM. The encoded fragments stay separate and aren't copied into a second
-/// whole-track buffer.
-fn decode_flac(parts: Vec<bytes::Bytes>) -> anyhow::Result<(Vec<u8>, u32)> {
+/// whole-track buffer. Also returns the source's native channel count (0 if mixed).
+fn decode_flac(parts: Vec<bytes::Bytes>) -> anyhow::Result<(Vec<u8>, u32, u16)> {
     let mss = MediaSourceStream::new(Box::new(SegmentedBytes::new(parts)), Default::default());
     let mut hint = Hint::new();
     hint.mime_type("audio/mp4");
@@ -483,6 +495,8 @@ fn decode_flac(parts: Vec<bytes::Bytes>) -> anyhow::Result<(Vec<u8>, u32)> {
     // player would then pull 44.1 kHz samples at 48 kHz — a song that plays sped up.
     // The decoded frames' spec is authoritative, so read the rate from them.
     let mut rate = 0u32;
+    let mut src_channels: Option<u16> = None;
+    let mut mixed_channels = false;
     let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
     let mut pcm: Vec<u8> = Vec::new();
     // Reused across frames, re-made only when a later frame needs more room.
@@ -508,6 +522,11 @@ fn decode_flac(parts: Vec<bytes::Bytes>) -> anyhow::Result<(Vec<u8>, u32)> {
         // container's declared value so the PCM's length and its rate always agree.
         rate = spec.rate;
         let channels = spec.channels.count();
+        match src_channels {
+            None => src_channels = Some(channels as u16),
+            Some(prev) if prev != channels as u16 => mixed_channels = true,
+            _ => {}
+        }
         let sb = match &mut buf {
             Some(sb) if sb.capacity() >= decoded.capacity() as usize * channels => sb,
             slot => slot.insert(SampleBuffer::new(decoded.capacity() as u64, spec)),
@@ -528,7 +547,8 @@ fn decode_flac(parts: Vec<bytes::Bytes>) -> anyhow::Result<(Vec<u8>, u32)> {
         }
     }
     anyhow::ensure!(rate > 0, "the FLAC rendition states no sample rate");
-    Ok((pcm, rate))
+    let ch = if mixed_channels { 0 } else { src_channels.unwrap_or(0) };
+    Ok((pcm, rate, ch))
 }
 
 /// Top-level mdat payloads of an (fragmented) MP4.
@@ -666,8 +686,9 @@ mod tests {
         }
         assert!(fragments.len() >= 3);
         for pair in fragments.windows(2) {
-            let (pcm, rate) = decode_flac(vec![file.slice(..fragments[0]), file.slice(pair[0]..pair[1])]).unwrap();
+            let (pcm, rate, ch) = decode_flac(vec![file.slice(..fragments[0]), file.slice(pair[0]..pair[1])]).unwrap();
             assert_eq!(rate, 96_000);
+            assert!(ch > 0);
             assert!(!pcm.is_empty());
             assert_eq!(f32::from_le_bytes(pcm[..4].try_into().unwrap()), 2.0 / 8_388_608.0);
         }
@@ -747,6 +768,7 @@ pub struct Source {
     init: bytes::Bytes,
     starts: std::sync::Arc<[f64]>,
     rate: u32,
+    source_channels: u16,
     next: usize,
     pcm: Vec<u8>,
     offset: usize,
@@ -755,18 +777,24 @@ pub struct Source {
 impl Source {
     pub fn new(shared: std::sync::Arc<crate::stream::Shared>, init: bytes::Bytes, starts: std::sync::Arc<[f64]>, rate: u32, seekable: bool) -> anyhow::Result<Self> {
         let reader = crate::stream::StreamReader::new(shared.clone());
-        let mut source = Self { shared, reader, init, starts, rate, next: 0, pcm: Vec::new(), offset: 0 };
+        let source_channels = probe_flac_init_channels(&init).unwrap_or(2);
+        let mut source = Self { shared, reader, init, starts, rate, source_channels, next: 0, pcm: Vec::new(), offset: 0 };
         if !seekable {
             source.load()?;
         }
         Ok(source)
     }
 
+    pub fn downmixed(&self) -> bool {
+        self.source_channels != 2
+    }
+
     fn load(&mut self) -> anyhow::Result<()> {
         let part = self.reader.block_at(self.next)?;
-        let (pcm, rate) = decode_flac(vec![self.init.clone(), part])?;
+        let (pcm, rate, src_channels) = decode_flac(vec![self.init.clone(), part])?;
         anyhow::ensure!(!pcm.is_empty(), "empty DASH audio fragment");
         self.rate = rate;
+        self.source_channels = src_channels;
         self.pcm = pcm;
         self.offset = 0;
         self.next += 1;

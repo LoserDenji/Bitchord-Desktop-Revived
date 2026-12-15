@@ -222,6 +222,10 @@ impl<S: rodio::Source> Tempo<S> {
         t
     }
 
+    pub fn inner(&self) -> &S {
+        &self.inner
+    }
+
     fn ch(&self) -> usize {
         self.channels.get() as usize
     }

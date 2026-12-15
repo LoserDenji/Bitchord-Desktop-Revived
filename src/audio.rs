@@ -98,7 +98,9 @@ pub struct ActiveOutput {
     pub sample_rate: u32,
     pub channels: u16,
     pub format_label: String,
+    pub buffer_ms: u32,
     pub bit_perfect: bool,
+    pub bit_perfect_block: Option<String>,
     pub remote: bool,
     pub fallback_reason: Option<String>,
 }
@@ -301,6 +303,8 @@ pub struct AudioStatus {
     bit_perfect_pref: AtomicBool,
     /// Lock-free effective bit-perfect state read by `Bridge`, `Meter`, and `norm_db`.
     active_bit_perfect: Arc<AtomicBool>,
+    /// True while the primary `Meter` is actively applying a fade-in/out or automix ramp.
+    meter_ramping: AtomicBool,
     /// User preference to lock digital volume at 100% in Exclusive/ASIO mode.
     lock_volume_pref: AtomicBool,
     /// Effective volume lock state.
@@ -785,10 +789,12 @@ impl<S: rodio::Source> Iterator for Meter<S> {
             // Resync pause and normalization gain with the outgoing song so sample #0 is seamless.
             self.pause = 1.0 - f32::from_bits(self.status.faded.load(Ordering::Relaxed));
             self.seen_silenced = self.status.silenced.load(Ordering::Relaxed);
+            self.status.meter_ramping.store(false, Ordering::Relaxed);
             let prev = self.status.active_norm.load(Ordering::Relaxed);
             if prev != 0 {
                 self.cur_norm = f32::from_bits(prev);
             }
+            self.status.active_norm.store(self.cur_norm.to_bits(), Ordering::Relaxed);
         }
         if self.aborted {
             return None;
@@ -802,6 +808,7 @@ impl<S: rodio::Source> Iterator for Meter<S> {
             if self.mix && let Some(fx) = &mut self.fx {
                 fx.begin(self.analysis.get().copied().flatten().unwrap_or(0.0));
             }
+            self.status.meter_ramping.store(true, Ordering::Relaxed);
             self.ramp = Some(if self.mix { Ramp::MixOut { from, at: 0, len } } else { Ramp::Out { from, at: 0, len } });
         }
         if let Some(Ramp::Out { at, len, .. } | Ramp::MixOut { at, len, .. }) = self.ramp
@@ -831,6 +838,9 @@ impl<S: rodio::Source> Iterator for Meter<S> {
                     *at += 1;
                     if *at >= *len {
                         self.ramp = None;
+                        if self.seen_out == 0 {
+                            self.status.meter_ramping.store(false, Ordering::Relaxed);
+                        }
                     }
                 }
                 Ramp::Out { at, .. } | Ramp::MixOut { at, .. } => *at += 1,
@@ -1210,14 +1220,38 @@ impl<S: rodio::Source> rodio::Source for PendingSource<S> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TrackSpec {
+    rate: u32,
+    channels: u16,
+    bits: Option<u32>,
+    lossless: bool,
+    atmos: bool,
+    downmixed: bool,
+}
+
+impl TrackSpec {
+    fn from_decoder(shared: &Shared, decoder: &TrackDecoder) -> Self {
+        let rate = rodio::Source::sample_rate(decoder).get();
+        let channels = rodio::Source::channels(decoder).get();
+        let src = decoder.source_spec(shared);
+        Self {
+            rate,
+            channels,
+            bits: src.bit_depth,
+            lossless: src.lossless,
+            atmos: src.atmos,
+            downmixed: src.downmixed,
+        }
+    }
+}
+
 /// A song queued right behind the playing one in `player` for gapless handoff.
 struct Queued {
     source: SourceSlot<Meter<tempo::Tempo<TrackDecoder>>>,
     metadata: Box<GaplessMetadata>,
     generation: u64,
-    rate: u32,
-    channels: u16,
-    bits: Option<u32>,
+    spec: TrackSpec,
     shared: Arc<Shared>,
     fallback_duration_ms: u64,
     fade_out: Arc<AtomicU32>,
@@ -1363,6 +1397,80 @@ const SLEEP_RISE: Duration = Duration::from_millis(300);
 /// fades out anyway.
 const HANDOFF_WAIT: Duration = Duration::from_secs(3);
 
+#[allow(clippy::too_many_arguments)]
+fn check_bit_perfect(
+    bp_bypass: bool,
+    stream_open: bool,
+    want_lossless: bool,
+    want_atmos: bool,
+    want_downmixed: bool,
+    want_rate: u32,
+    want_channels: u16,
+    want_bits: Option<u32>,
+    mixer_rate: u32,
+    mixer_channels: u16,
+    hw_rate: u32,
+    hw_channels: u16,
+    hw_precision_bits: u32,
+    player_gain: f32,
+    sleep_vol: f32,
+    has_fading: bool,
+    mixing: bool,
+    meter_ramping: bool,
+    settling: bool,
+    active_norm_bits: u32,
+    hushed: bool,
+    faded_bits: u32,
+) -> Result<(), &'static str> {
+    if !bp_bypass {
+        return Err("DSP active");
+    }
+    if !stream_open || hw_rate == 0 || hw_channels == 0 || want_rate == 0 || want_channels == 0 {
+        return Err("idle");
+    }
+    if want_atmos {
+        return Err("Dolby Atmos downmix");
+    }
+    if want_downmixed {
+        return Err("channel/format conversion");
+    }
+    if !want_lossless {
+        return Err("lossy source");
+    }
+    let Some(src_bits) = want_bits.filter(|&b| b > 0) else {
+        return Err("unknown source bit depth");
+    };
+    if src_bits > 24 {
+        return Err("32-bit > 24-bit engine");
+    }
+    if mixer_rate != want_rate || hw_rate != want_rate {
+        return Err("rate mismatch");
+    }
+    if mixer_channels != want_channels || hw_channels != want_channels {
+        return Err("channel mismatch");
+    }
+    if hw_precision_bits < src_bits {
+        return Err("bit-depth truncated");
+    }
+    if sleep_vol != 1.0 {
+        return Err("sleep fade active");
+    }
+    if player_gain != 1.0 {
+        return Err("volume < 100%");
+    }
+    if hushed || f32::from_bits(faded_bits) != 0.0 {
+        return Err("paused / fading");
+    }
+    if has_fading || mixing || meter_ramping || settling || f32::from_bits(active_norm_bits) != 1.0 {
+        return Err("fading / settling");
+    }
+    Ok(())
+}
+
+fn slider_unity(slider: &VolumeSlider) -> bool {
+    slider.app >= 0.999_999
+}
+
 /// The players' share of the volume: the slider's, or nothing (full) while network
 /// speakers play or volume is locked at 100% for bit-perfect output.
 fn bar_gain(status: &AudioStatus, output: &Output) -> f32 {
@@ -1370,7 +1478,13 @@ fn bar_gain(status: &AudioStatus, output: &Output) -> f32 {
         return 1.0;
     }
     let slider = status.volume.lock().unwrap();
-    if slider.logarithmic { slider.app.powi(3) } else { slider.app }
+    if slider_unity(&slider) {
+        1.0
+    } else if slider.logarithmic {
+        slider.app.powi(3)
+    } else {
+        slider.app
+    }
 }
 
 /// A resume can open another output before the loop's usual slider handoff runs.
@@ -1519,6 +1633,9 @@ struct Output {
     want_rate: u32,
     want_channels: u16,
     want_bits: Option<u32>,
+    want_lossless: bool,
+    want_atmos: bool,
+    want_downmixed: bool,
     /// Our mixer's output while no device has it; the device's `Bridge` holds it.
     slot: Arc<std::sync::Mutex<Option<MixerSource>>>,
     sink: Option<MixerDeviceSink>,
@@ -1593,6 +1710,9 @@ impl Output {
             want_rate: rate.get(),
             want_channels: channels.get(),
             want_bits: None,
+            want_lossless: false,
+            want_atmos: false,
+            want_downmixed: false,
             slot: Arc::new(std::sync::Mutex::new(Some(source))),
             sink: None,
             #[cfg(windows)]
@@ -1637,6 +1757,9 @@ impl Output {
             want_rate: 48_000,
             want_channels: 2,
             want_bits: None,
+            want_lossless: false,
+            want_atmos: false,
+            want_downmixed: false,
             slot,
             sink: None,
             #[cfg(windows)]
@@ -1728,15 +1851,47 @@ impl Output {
         }
     }
 
-    fn sync_mode_flags(&self, status: &AudioStatus) {
+    fn sync_mode_flags(&self, status: &AudioStatus) -> bool {
+        self.sync_mode_flags_live(status, false, 1.0, false)
+    }
+
+    fn sync_mode_flags_live(&self, status: &AudioStatus, has_fading: bool, sleep_vol: f32, settling: bool) -> bool {
         let allow = self.exclusive_armed_or_active();
         let bp = allow && status.bit_perfect_pref.load(Ordering::Relaxed);
         let locked = allow && status.lock_volume_pref.load(Ordering::Relaxed);
-        let unity = locked || status.volume.lock().unwrap().app >= 0.999;
         status.active_bit_perfect.store(bp, Ordering::Relaxed);
         status.active_volume_locked.store(locked, Ordering::Relaxed);
         status.speed.set_bypass(bp);
 
+        #[allow(unused_variables)]
+        let check_hw = |hw_rate: u32, hw_channels: u16, hw_precision_bits: u32| -> Result<(), &'static str> {
+            check_bit_perfect(
+                bp,
+                true,
+                self.want_lossless,
+                self.want_atmos,
+                self.want_downmixed,
+                self.want_rate,
+                self.want_channels,
+                self.want_bits,
+                self.mixer_rate,
+                self.mixer_channels,
+                hw_rate,
+                hw_channels,
+                hw_precision_bits,
+                bar_gain(status, self),
+                sleep_vol,
+                has_fading,
+                status.mixing(),
+                status.meter_ramping.load(Ordering::Relaxed),
+                settling,
+                status.active_norm.load(Ordering::Relaxed),
+                status.hushed.load(Ordering::Relaxed),
+                status.faded.load(Ordering::Relaxed),
+            )
+        };
+
+        let buf_ms = status.latency_ms.load(Ordering::Relaxed);
         let info = if self.remote.is_some() {
             ActiveOutput {
                 mode: OutputMode::Shared,
@@ -1744,7 +1899,9 @@ impl Output {
                 sample_rate: self.active_rate,
                 channels: self.active_channels,
                 format_label: self.active_format.clone(),
+                buffer_ms: 0,
                 bit_perfect: false,
+                bit_perfect_block: None,
                 remote: true,
                 fallback_reason: None,
             }
@@ -1755,7 +1912,9 @@ impl Output {
                 sample_rate: self.active_rate,
                 channels: self.active_channels,
                 format_label: self.active_format.clone(),
+                buffer_ms: buf_ms,
                 bit_perfect: false,
+                bit_perfect_block: None,
                 remote: false,
                 fallback_reason: self.fallback_reason.clone(),
             }
@@ -1767,39 +1926,50 @@ impl Output {
                 sample_rate: 0,
                 channels: 0,
                 format_label: String::new(),
-                bit_perfect: bp && unity,
+                buffer_ms: 0,
+                bit_perfect: false,
+                bit_perfect_block: None,
                 remote: false,
                 fallback_reason: self.fallback_reason.clone(),
             };
             #[cfg(windows)]
             if let Some(s) = &self.exclusive {
-                let rate_match = self.want_rate == 0 || s.info.rate == self.want_rate;
+                let res = check_hw(s.info.rate, s.info.channels, s.info.format.precision_bits());
                 active = ActiveOutput {
                     mode: OutputMode::WasapiExclusive,
                     device_name: self.active_device_name.clone(),
                     sample_rate: s.info.rate,
                     channels: s.info.channels,
                     format_label: s.info.format.label().to_owned(),
-                    bit_perfect: bp && unity && rate_match,
+                    buffer_ms: buf_ms,
+                    bit_perfect: res.is_ok(),
+                    bit_perfect_block: res.err().map(str::to_owned),
                     remote: false,
                     fallback_reason: None,
                 };
             } else if let Some(s) = &self.asio {
-                let rate_match = self.want_rate == 0 || s.info.rate == self.want_rate;
+                let res = check_hw(s.info.rate, s.info.channels, s.info.min_precision_bits);
                 active = ActiveOutput {
                     mode: OutputMode::Asio,
                     device_name: s.info.device_name.clone(),
                     sample_rate: s.info.rate,
                     channels: s.info.channels,
                     format_label: s.info.format.label().to_owned(),
-                    bit_perfect: bp && unity && rate_match,
+                    buffer_ms: buf_ms,
+                    bit_perfect: res.is_ok(),
+                    bit_perfect_block: res.err().map(str::to_owned),
                     remote: false,
                     fallback_reason: None,
                 };
             }
             active
         };
-        *status.active_output.lock().unwrap() = info;
+        let mut active = status.active_output.lock().unwrap();
+        let changed = *active != info;
+        if changed {
+            *active = info;
+        }
+        changed
     }
 
     fn close_local(&mut self) {
@@ -2092,8 +2262,8 @@ impl Output {
                 self.fallback_reason = None;
                 self.device = dev_id;
                 self.exclusive = Some(stream);
-                self.sync_mode_flags(status);
                 status.latency_ms.store(buf_ms + ring_ms + if bp { 0 } else { limiter::LOOKAHEAD_MS }, Ordering::Relaxed);
+                self.sync_mode_flags(status);
                 Ok(())
             }
             OutputMode::Asio => {
@@ -2134,22 +2304,27 @@ impl Output {
                 self.fallback_reason = None;
                 self.device = Some(dev_id);
                 self.asio = Some(stream);
-                self.sync_mode_flags(status);
                 status.latency_ms.store(lat_ms + if bp { 0 } else { limiter::LOOKAHEAD_MS }, Ordering::Relaxed);
+                self.sync_mode_flags(status);
                 Ok(())
             }
             OutputMode::Shared => unreachable!(),
         }
     }
 
-    fn set_track_format(&mut self, rate: u32, channels: u16, bits: Option<u32>) {
-        self.want_rate = rate.max(8_000);
-        self.want_channels = channels.max(1);
-        self.want_bits = bits;
+    fn set_track_format(&mut self, spec: TrackSpec) {
+        self.want_rate = spec.rate.max(8_000);
+        self.want_channels = spec.channels.max(1);
+        self.want_bits = spec.bits;
+        self.want_lossless = spec.lossless;
+        self.want_atmos = spec.atmos;
+        self.want_downmixed = spec.downmixed;
     }
 
-    fn matches_exclusive_track(&self, rate: u32, channels: u16, bits: Option<u32>) -> bool {
-        if self.want_rate != rate || self.want_channels != channels || self.want_bits != bits {
+    fn matches_exclusive_track(&self, spec: TrackSpec) -> bool {
+        let rate = spec.rate.max(8_000);
+        let channels = spec.channels.max(1);
+        if self.want_rate != rate || self.want_channels != channels || self.want_bits != spec.bits {
             return false;
         }
         #[cfg(windows)]
@@ -2166,7 +2341,7 @@ impl Output {
         }
     }
 
-    /// Opens or switches hardware output to match `(rate, channels, bits)` on local Exclusive/ASIO,
+    /// Opens or switches hardware output to match `spec` on local Exclusive/ASIO,
     /// rebuilding the internal mixer when the hardware clock changes.
     fn open_for_track(
         &mut self,
@@ -2174,14 +2349,10 @@ impl Output {
         status: &AudioStatus,
         player: &mut Player,
         fading: &mut Vec<Fading>,
-        rate: u32,
-        channels: u16,
-        bits: Option<u32>,
+        spec: TrackSpec,
     ) -> bool {
-        let rate = rate.max(8_000);
-        let channels = channels.max(1);
-        let same_track = self.matches_exclusive_track(rate, channels, bits);
-        self.set_track_format(rate, channels, bits);
+        let same_track = self.matches_exclusive_track(spec);
+        self.set_track_format(spec);
 
         if self.remote_target().is_some() || !self.mode.is_exclusive() {
             if !self.is_open() || self.default_changed() {
@@ -2632,7 +2803,7 @@ pub fn spawn_with_config(volume: f32, log_volume: bool, config: OutputConfig, ev
     status.active_bit_perfect.store(bp, Ordering::Relaxed);
     status.active_volume_locked.store(locked, Ordering::Relaxed);
     status.speed.set_bypass(bp);
-    *status.active_output.lock().unwrap() = ActiveOutput { mode, bit_perfect: bp, ..Default::default() };
+    *status.active_output.lock().unwrap() = ActiveOutput { mode, ..Default::default() };
     let st = status.clone();
     std::thread::Builder::new()
         .name("audio".into())
@@ -2762,10 +2933,13 @@ fn run(
     let mut held = false;
     // Last heard on the old timeline. A successful paused seek supersedes it.
     let mut held_position = None;
+    // Until when pre-bypass DSP / volume / Tempo samples still sit in the hardware ring buffer.
+    let mut pure_from: Option<Instant> = None;
+    let tempo_block_pad = |rate: u32| Duration::from_millis(30).max(Duration::from_secs_f64(1024.0 / rate.max(8_000) as f64));
     'commands: loop {
         // Poll while playing so the position stays fresh and the end is noticed; idle otherwise.
         let timeout = if sleep_rise.is_some() { Duration::from_millis(10) } else if (current != 0 || !fading.is_empty()) && !player.is_paused() { Duration::from_millis(100) } else { Duration::from_secs(3600) };
-        let timeout = [pause_at, sleep.map(|t| t.at), idle_release].into_iter().flatten().fold(timeout, |t, at| t.min(at.saturating_duration_since(Instant::now())));
+        let timeout = [pause_at, sleep.map(|t| t.at), idle_release, pure_from].into_iter().flatten().fold(timeout, |t, at| t.min(at.saturating_duration_since(Instant::now())));
         let output_generation = output.generation;
         match rx.recv_timeout(timeout) {
             Ok(AudioCmd::Start { generation, decoder, shared: s, at }) => {
@@ -2774,9 +2948,8 @@ fn run(
                     continue;
                 }
                 log::debug!("audio: start generation {generation}");
-                let track_rate = rodio::Source::sample_rate(&decoder).get();
-                let track_channels = rodio::Source::channels(&decoder).get();
-                let track_bits = s.info.as_ref().and_then(|i| i.bit_depth);
+                pure_from = None;
+                let track = TrackSpec::from_decoder(&s, &decoder);
                 let had_active_song = current != 0;
                 let drain_until = natural_drain_until.take();
                 idle_release = None;
@@ -2798,7 +2971,7 @@ fn run(
                     && output.remote_target().is_none()
                     && output.mode.is_exclusive()
                     && output.has_exclusive_stream()
-                    && !output.matches_exclusive_track(track_rate, track_channels, track_bits)
+                    && !output.matches_exclusive_track(track)
                     && let Some(until) = drain_until
                 {
                     let rem = until.saturating_duration_since(Instant::now());
@@ -2813,7 +2986,7 @@ fn run(
                     }
                 }
                 let prev_stream = output.has_local_stream();
-                if !output.open_for_track(tx.clone(), &status, &mut player, &mut fading, track_rate, track_channels, track_bits) {
+                if !output.open_for_track(tx.clone(), &status, &mut player, &mut fading, track) {
                     let _ = events.send(AudioEvent::Error("No audio output device".into()));
                     wake();
                 }
@@ -2869,6 +3042,10 @@ fn run(
                 status.mix_active.store(mix, Ordering::Relaxed);
                 status.mix_generation.store(generation, Ordering::Release);
                 song_ms = Arc::new(AtomicU64::new(0));
+                if fading.is_empty() {
+                    status.active_norm.store(gain.to_bits(), Ordering::Relaxed);
+                    status.meter_ramping.store(fade_in > 0, Ordering::Relaxed);
+                }
                 player.append(Meter::new(tempo(decoder, at, &song_ms), status.clone(), fade_in, fade_out.clone(), mix, s.tempo.clone()).with_norm(norm.clone()));
                 player.play();
                 // 0 means the stream didn't say; keep the length the UI already knows.
@@ -2908,12 +3085,10 @@ fn run(
                     // Like clear_queued, leave the backend's staged stream reusable.
                     continue;
                 };
-                let next_rate = rodio::Source::sample_rate(&*next_tempo).get();
-                let next_channels = rodio::Source::channels(&*next_tempo).get();
-                let next_bits = s.info.as_ref().and_then(|i| i.bit_depth);
+                let next_spec = TrackSpec::from_decoder(&s, next_tempo.inner());
                 if output.remote.is_none()
                     && output.mode.is_exclusive()
-                    && (next_rate != output.mixer_rate || next_channels != output.mixer_channels || next_bits != output.want_bits)
+                    && (next_spec.rate != output.mixer_rate || next_spec.channels != output.mixer_channels || next_spec.bits != output.want_bits)
                 {
                     // Differing hardware format: let `Finished` -> `Start` switch the DAC clock.
                     continue;
@@ -2926,7 +3101,7 @@ fn run(
                 let source = pending.slot.clone();
                 player.append(pending);
                 log::debug!("audio: queued gapless generation {generation} behind {after} (norm {gain:.3})");
-                queued = Some(Queued { source, generation, rate: next_rate, channels: next_channels, bits: next_bits, shared: s, fallback_duration_ms, fade_out: next_fade_out, song_ms: next_song_ms, norm: next_norm, phase, metadata });
+                queued = Some(Queued { source, generation, spec: next_spec, shared: s, fallback_duration_ms, fade_out: next_fade_out, song_ms: next_song_ms, norm: next_norm, phase, metadata });
             }
             Ok(AudioCmd::ClearNext) => {
                 if clear_queued(&mut queued, &mut prepare_sent, false) {
@@ -2955,8 +3130,10 @@ fn run(
                     old.cancel();
                 }
                 current = q.generation;
-                output.set_track_format(q.rate, q.channels, q.bits);
+                output.set_track_format(q.spec);
                 output.seek_hold(false);
+                let settling = pure_from.is_some_and(|at| at > Instant::now());
+                output.sync_mode_flags_live(&status, !fading.is_empty(), sleep_vol, settling);
                 fade_out = q.fade_out;
                 song_ms = q.song_ms;
                 norm = q.norm;
@@ -2990,21 +3167,31 @@ fn run(
                 quiet_from = None;
                 clear_queued(&mut queued, &mut prepare_sent, true);
                 clear(&mut player, &output);
-                let track_rate = rodio::Source::sample_rate(&decoder).get();
-                let track_channels = rodio::Source::channels(&decoder).get();
-                let track_bits = shared.as_ref().and_then(|sh| sh.info.as_ref().and_then(|i| i.bit_depth));
+                let track = shared.as_ref().map_or_else(
+                    || TrackSpec {
+                        rate: rodio::Source::sample_rate(&decoder).get(),
+                        channels: rodio::Source::channels(&decoder).get(),
+                        bits: None,
+                        lossless: false,
+                        atmos: false,
+                        downmixed: false,
+                    },
+                    |sh| TrackSpec::from_decoder(sh, &decoder),
+                );
                 if output.remote_target().is_none()
                     && output.mode.is_exclusive()
-                    && (!output.matches_exclusive_track(track_rate, track_channels, track_bits) || output.default_changed())
-                    && !output.open_for_track(tx.clone(), &status, &mut player, &mut fading, track_rate, track_channels, track_bits)
+                    && (!output.matches_exclusive_track(track) || output.default_changed())
+                    && !output.open_for_track(tx.clone(), &status, &mut player, &mut fading, track)
                 {
                     let _ = events.send(AudioEvent::Error("No audio output device".into()));
                     wake();
                 } else {
-                    output.set_track_format(track_rate, track_channels, track_bits);
+                    output.set_track_format(track);
                 }
                 let gain = norm_gain(&status, shared.as_deref());
                 show_norm(&status, shared.as_deref());
+                status.active_norm.store(gain.to_bits(), Ordering::Relaxed);
+                status.meter_ramping.store(false, Ordering::Relaxed);
                 norm = Arc::new(AtomicU32::new(gain.to_bits()));
                 fade_out = Arc::new(AtomicU32::new(0));
                 let analysis = shared.as_ref().expect("a current generation has a stream").tempo.clone();
@@ -3017,6 +3204,7 @@ fn run(
                 }
                 held_position = None;
                 rewind = None;
+                pure_from = None;
                 output.flush();
                 output.seek_hold(false);
                 // Paused, nothing else tells the UI (and the system media controls) where it is now.
@@ -3036,9 +3224,7 @@ fn run(
                     continue;
                 }
                 log::debug!("audio: upgrade generation {generation} to hi-res stream at {at:?}");
-                let track_rate = rodio::Source::sample_rate(&decoder).get();
-                let track_channels = rodio::Source::channels(&decoder).get();
-                let track_bits = s.info.as_ref().and_then(|i| i.bit_depth);
+                let track = TrackSpec::from_decoder(&s, &decoder);
                 if !output.is_open() {
                     output.remote_retry = true;
                 }
@@ -3049,7 +3235,7 @@ fn run(
                     || output.default_changed()
                     || (output.remote_target().is_none()
                         && output.mode.is_exclusive()
-                        && !output.matches_exclusive_track(track_rate, track_channels, track_bits));
+                        && !output.matches_exclusive_track(track));
                 let can_xfade = !paused && !player.empty() && !status.bit_perfect() && !need_reopen;
                 if can_xfade {
                     // The YouTube copy fades out under the hi-res one, like a short crossfade.
@@ -3063,15 +3249,16 @@ fn run(
                         old.cancel();
                     }
                     if need_reopen {
-                        if !output.open_for_track(tx.clone(), &status, &mut player, &mut fading, track_rate, track_channels, track_bits) {
+                        if !output.open_for_track(tx.clone(), &status, &mut player, &mut fading, track) {
                             let _ = events.send(AudioEvent::Error("No audio output device".into()));
                             wake();
                         }
                     } else {
+                        pure_from = None;
                         output.flush();
                     }
                 }
-                output.set_track_format(track_rate, track_channels, track_bits);
+                output.set_track_format(track);
                 let gain = norm_gain(&status, Some(&s));
                 show_norm(&status, Some(&s));
                 log::info!("audio: hi-res loudness {:?} dB, normalization gain {gain:.3}", s.loudness_db);
@@ -3079,6 +3266,10 @@ fn run(
                 norm = Arc::new(AtomicU32::new(gain.to_bits()));
                 fade_out = Arc::new(AtomicU32::new(0));
                 let fade_in = if can_xfade { QUICK_FADE_MS } else { 0 };
+                if fading.is_empty() {
+                    status.active_norm.store(gain.to_bits(), Ordering::Relaxed);
+                }
+                status.meter_ramping.store(fade_in > 0, Ordering::Relaxed);
                 let analysis = s.tempo.clone();
                 status.bpm.store(s.tempo.get().copied().flatten().unwrap_or(0.0).to_bits(), Ordering::Relaxed);
                 song_ms = Arc::new(AtomicU64::new(0));
@@ -3223,6 +3414,8 @@ fn run(
                     }
                     clear(&mut player, &output);
                     fading.clear();
+                    pure_from = None;
+                    status.meter_ramping.store(false, Ordering::Relaxed);
                     if output.remote.is_none() && output.mode.is_exclusive() && !draining_natural_tail {
                         // Release exclusive DAC/ASIO lock on explicit Stop so other apps regain audio.
                         output.close_local();
@@ -3251,8 +3444,12 @@ fn run(
                         output.remote_retry = true;
                         // Headphones may have come back (or gone) while paused.
                         if !output.is_open() || output.default_changed() {
+                            let was_bp = status.bit_perfect();
                             output.open(tx.clone(), &status);
                             sync_players_volume(&player, &fading, &status, &output, sleep_vol);
+                            if status.bit_perfect() != was_bp {
+                                sync_norm_gains(&status, shared.as_deref(), &norm, queued.as_ref(), &fading);
+                            }
                         }
                         if std::mem::take(&mut held) {
                             if output.generation == output_generation {
@@ -3343,9 +3540,11 @@ fn run(
                         resume_players(&mut output, &status, &player, &fading, sleep_vol);
                     }
                     log::debug!("audio: seek to {pos:?} in place");
+                    pure_from = None;
                     status.set_position(pos.as_millis() as u64);
                     status.seek_revision.fetch_add(1, Ordering::Release);
                     let _ = events.send(AudioEvent::Seeked { generation: current, at: pos });
+                    output.sync_mode_flags_live(&status, !fading.is_empty(), sleep_vol, false);
                     wake();
                     continue 'commands;
                 }
@@ -3428,8 +3627,12 @@ fn run(
                         status.remote_gone();
                         output.sync_mode_flags(&status);
                     } else {
+                        let was_bp = status.bit_perfect();
                         output.open(tx.clone(), &status);
                         sync_players_volume(&player, &fading, &status, &output, sleep_vol);
+                        if status.bit_perfect() != was_bp {
+                            sync_norm_gains(&status, shared.as_deref(), &norm, queued.as_ref(), &fading);
+                        }
                     }
                 } else {
                     output.sync_mode_flags(&status);
@@ -3508,18 +3711,28 @@ fn run(
                 wake();
             }
             Ok(AudioCmd::SetBitPerfect(on)) => {
+                let was_bp = status.bit_perfect();
                 status.bit_perfect_pref.store(on, Ordering::Relaxed);
-                output.sync_mode_flags(&status);
+                output.sync_mode_flags_live(&status, !fading.is_empty(), sleep_vol, pure_from.is_some());
                 sync_norm_gains(&status, shared.as_deref(), &norm, queued.as_ref(), &fading);
                 if status.bit_perfect() {
                     clear_queued(&mut queued, &mut prepare_sent, false);
+                    if !was_bp && current != 0 && !player.is_paused() {
+                        pure_from = Some(Instant::now() + status.latency() + tempo_block_pad(output.mixer_rate));
+                    }
+                } else {
+                    pure_from = None;
                 }
                 wake();
             }
             Ok(AudioCmd::SetLockVolume(on)) => {
+                let was_gain = bar_gain(&status, &output);
                 status.lock_volume_pref.store(on, Ordering::Relaxed);
-                output.sync_mode_flags(&status);
+                output.sync_mode_flags_live(&status, !fading.is_empty(), sleep_vol, pure_from.is_some());
                 sync_players_volume(&player, &fading, &status, &output, sleep_vol);
+                if was_gain != 1.0 && bar_gain(&status, &output) == 1.0 && current != 0 && !player.is_paused() && status.bit_perfect() {
+                    pure_from = Some(Instant::now() + status.latency() + tempo_block_pad(output.mixer_rate));
+                }
                 wake();
             }
             Ok(AudioCmd::OpenAsioPanel) => {
@@ -3550,16 +3763,21 @@ fn run(
                     continue;
                 }
                 output.connecting = None;
+                let was_bp = status.bit_perfect();
                 if !output.connected(&name, kind, session, tx.clone(), &status) && !output.open(tx.clone(), &status) {
                     let _ = events.send(AudioEvent::Error("No audio output device".into()));
                 }
                 sync_players_volume(&player, &fading, &status, &output, sleep_vol);
+                if status.bit_perfect() != was_bp {
+                    sync_norm_gains(&status, shared.as_deref(), &norm, queued.as_ref(), &fading);
+                }
                 wake();
             }
             Ok(cmd @ (AudioCmd::Volume { .. } | AudioCmd::LogVolume(_) | AudioCmd::Refresh)) => {
                 match cmd {
                     AudioCmd::LogVolume(on) => status.volume.lock().unwrap().set_curve(on),
                     AudioCmd::Volume { value, speaker, logarithmic } => {
+                        let was_gain = bar_gain(&status, &output);
                         let active = output.remote.as_ref().map(|_| output.generation);
                         if !(speaker.is_none() && status.volume_locked())
                             && status.volume.lock().unwrap().edit(value, speaker, logarithmic, active)
@@ -3567,7 +3785,10 @@ fn run(
                             output.remote.as_ref().inspect(|a| a.set_volume(value));
                         }
                         if speaker.is_none() && output.exclusive_armed_or_active() {
-                            output.sync_mode_flags(&status);
+                            if was_gain != 1.0 && bar_gain(&status, &output) == 1.0 && current != 0 && !player.is_paused() && status.bit_perfect() {
+                                pure_from = Some(Instant::now() + status.latency() + tempo_block_pad(output.mixer_rate));
+                            }
+                            output.sync_mode_flags_live(&status, !fading.is_empty(), sleep_vol, pure_from.is_some());
                         }
                     }
                     _ => {}
@@ -3678,7 +3899,7 @@ fn run(
             });
             if fading.is_empty() {
                 status.mix_active.store(false, Ordering::Relaxed);
-                if current == 0 && idle_release.is_some() && output.remote.is_none() && output.mode.is_exclusive() && output.has_exclusive_stream() {
+                if current == 0 && output.remote.is_none() && output.mode.is_exclusive() && output.has_exclusive_stream() {
                     // Schedule a full hardware drain from when the final fading player empties
                     // rather than closing the stream on an earlier rearmed deadline.
                     let drain = status.latency().max(Duration::from_millis(250)).min(Duration::from_secs(2));
@@ -3814,6 +4035,9 @@ fn run(
         if next == target {
             sleep_rise = None;
         }
+        if pure_from.is_some_and(|at| at <= now) {
+            pure_from = None;
+        }
         if next != sleep_vol {
             sleep_vol = next;
             let v = bar_gain(&status, &output) * sleep_vol;
@@ -3821,6 +4045,9 @@ fn run(
             for f in &fading {
                 f.player.set_volume(v);
             }
+        }
+        if output.sync_mode_flags_live(&status, !fading.is_empty(), sleep_vol, pure_from.is_some()) {
+            wake();
         }
     }
 }
@@ -4758,13 +4985,15 @@ mod tests {
             };
             assert!(handle.status.volume_locked());
             assert_eq!(handle.volume(), 1.0);
-            assert!(handle.active_output().bit_perfect);
+            // Idle (no hardware stream open yet): DSP bypass is armed, not end-to-end bit-perfect.
+            assert!(handle.status.bit_perfect());
+            assert!(!handle.active_output().bit_perfect);
             handle.set_volume(0.1);
             // Queued direct AudioCmd::Volume commands must also respect volume lock before unlock arrives.
             handle.send(AudioCmd::Volume { value: 0.1, speaker: None, logarithmic: false });
             handle.send(AudioCmd::SetLockVolume(false));
             assert!(
-                wait_until(1000, &|| !handle.status.volume_locked() && !handle.active_output().bit_perfect),
+                wait_until(1000, &|| !handle.status.volume_locked() && (handle.own_volume() - 0.35).abs() < 1e-5),
                 "timed out waiting for SetLockVolume(false) to clear lock state"
             );
             assert!(!handle.status.volume_locked());
@@ -4775,6 +5004,68 @@ mod tests {
             assert!(!handle.status.volume_locked());
             assert!((handle.volume() - 0.35).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn check_bit_perfect_enforces_strict_end_to_end_conditions() {
+        let unity = 1.0f32.to_bits();
+        let zero = 0.0f32.to_bits();
+        let ok = || {
+            check_bit_perfect(
+                true,  // bp_bypass
+                true,  // stream_open
+                true,  // want_lossless
+                false, // want_atmos
+                false, // want_downmixed
+                44_100,
+                2,
+                Some(16),
+                44_100,
+                2,
+                44_100,
+                2,
+                pcm::SampleFormat::I32.precision_bits(), // 16-bit FLAC -> 32-bit ASIO
+                1.0,
+                1.0,
+                false,
+                false,
+                false,
+                false,
+                unity,
+                false,
+                zero,
+            )
+        };
+        assert_eq!(ok(), Ok(()));
+
+        // 24-bit Hi-Res FLAC -> 24-bit/32-bit DAC is bit-perfect; -> 16-bit DAC is NOT.
+        assert_eq!(
+            check_bit_perfect(true, true, true, false, false, 96_000, 2, Some(24), 96_000, 2, 96_000, 2, 24, 1.0, 1.0, false, false, false, false, unity, false, zero),
+            Ok(()),
+        );
+        assert!(check_bit_perfect(true, true, true, false, false, 96_000, 2, Some(24), 96_000, 2, 96_000, 2, 16, 1.0, 1.0, false, false, false, false, unity, false, zero).is_err());
+
+        // Lossy sources, Dolby Atmos, unknown bit depth, and 32-bit integer sources fail.
+        assert!(check_bit_perfect(true, true, false, false, false, 48_000, 2, None, 48_000, 2, 48_000, 2, 24, 1.0, 1.0, false, false, false, false, unity, false, zero).is_err());
+        assert!(check_bit_perfect(true, true, false, true, true, 48_000, 2, Some(16), 48_000, 2, 48_000, 2, 24, 1.0, 1.0, false, false, false, false, unity, false, zero).is_err());
+        assert!(check_bit_perfect(true, true, true, false, false, 48_000, 2, None, 48_000, 2, 48_000, 2, 24, 1.0, 1.0, false, false, false, false, unity, false, zero).is_err());
+        assert!(check_bit_perfect(true, true, true, false, false, 48_000, 2, Some(32), 48_000, 2, 48_000, 2, 24, 1.0, 1.0, false, false, false, false, unity, false, zero).is_err());
+
+        // Channel conversions / hardware mismatches fail.
+        assert!(check_bit_perfect(true, true, true, false, true, 44_100, 2, Some(16), 44_100, 2, 44_100, 2, 24, 1.0, 1.0, false, false, false, false, unity, false, zero).is_err());
+        assert!(check_bit_perfect(true, true, true, false, false, 44_100, 1, Some(16), 44_100, 2, 44_100, 2, 24, 1.0, 1.0, false, false, false, false, unity, false, zero).is_err());
+        assert!(check_bit_perfect(true, true, true, false, false, 96_000, 2, Some(24), 48_000, 2, 48_000, 2, 24, 1.0, 1.0, false, false, false, false, unity, false, zero).is_err());
+
+        // Non-unity volume (< 100%, including 99.9% and sleep fade), pauses, fades, ring settle, and active norm glide fail.
+        assert!(check_bit_perfect(true, true, true, false, false, 44_100, 2, Some(16), 44_100, 2, 44_100, 2, 24, 0.999, 1.0, false, false, false, false, unity, false, zero).is_err());
+        assert!(check_bit_perfect(true, true, true, false, false, 44_100, 2, Some(16), 44_100, 2, 44_100, 2, 24, 1.0, 0.95, false, false, false, false, unity, false, zero).is_err());
+        assert!(check_bit_perfect(true, true, true, false, false, 44_100, 2, Some(16), 44_100, 2, 44_100, 2, 24, 1.0, 1.0, true, false, false, false, unity, false, zero).is_err());
+        assert!(check_bit_perfect(true, true, true, false, false, 44_100, 2, Some(16), 44_100, 2, 44_100, 2, 24, 1.0, 1.0, false, true, false, false, unity, false, zero).is_err());
+        assert!(check_bit_perfect(true, true, true, false, false, 44_100, 2, Some(16), 44_100, 2, 44_100, 2, 24, 1.0, 1.0, false, false, true, false, unity, false, zero).is_err());
+        assert!(check_bit_perfect(true, true, true, false, false, 44_100, 2, Some(16), 44_100, 2, 44_100, 2, 24, 1.0, 1.0, false, false, false, true, unity, false, zero).is_err());
+        assert!(check_bit_perfect(true, true, true, false, false, 44_100, 2, Some(16), 44_100, 2, 44_100, 2, 24, 1.0, 1.0, false, false, false, false, 0.7f32.to_bits(), false, zero).is_err());
+        assert!(check_bit_perfect(true, true, true, false, false, 44_100, 2, Some(16), 44_100, 2, 44_100, 2, 24, 1.0, 1.0, false, false, false, false, unity, true, zero).is_err());
+        assert!(check_bit_perfect(true, true, true, false, false, 44_100, 2, Some(16), 44_100, 2, 44_100, 2, 24, 1.0, 1.0, false, false, false, false, unity, false, 0.5f32.to_bits()).is_err());
     }
 
     /// Live Windows hardware E2E test covering real WASAPI Exclusive playback, dynamic

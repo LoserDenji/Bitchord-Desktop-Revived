@@ -554,7 +554,7 @@ impl Client {
                 bitrate_kbps: Some(audio.bitrate_kbps).filter(|k| *k > 0),
                 sample_rate: Some(audio.sample_rate),
                 bit_depth: Some(audio.bit_depth).filter(|b| *b > 0),
-                channels: Some(2),
+                channels: (audio.channels > 0).then_some(audio.channels as u8),
                 atmos: audio.atmos,
                 size,
                 duration_ms: audio.duration_ms,

@@ -47,6 +47,18 @@ impl SampleFormat {
         }
     }
 
+    /// Number of integer-exact bit-depth levels this hardware sample format can preserve
+    /// from the engine's normalized `f32` pipeline (24-bit integer exactness).
+    pub fn precision_bits(self) -> u32 {
+        match self {
+            Self::I16 | Self::I16Be | Self::I32Lsb16 => 16,
+            Self::I32Lsb18 => 18,
+            Self::I32Lsb20 => 20,
+            Self::I24 | Self::I24In32 | Self::I32Lsb24 | Self::I24Be | Self::I32 | Self::I32Be | Self::F32 | Self::F32Be => 24,
+            Self::F64 | Self::F64Be => 53,
+        }
+    }
+
     /// Short human label for Settings and Stats for nerds.
     pub fn label(self) -> &'static str {
         match self {
@@ -655,5 +667,34 @@ mod tests {
         let mut after = [0.0; 4];
         assert_eq!(rx.pop_or_zero(&mut after), 2);
         assert_eq!(after, [7.0, 8.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn precision_bits_match_integer_exactness_through_f32_engine() {
+        assert_eq!(SampleFormat::I16.precision_bits(), 16);
+        assert_eq!(SampleFormat::I32Lsb18.precision_bits(), 18);
+        assert_eq!(SampleFormat::I32Lsb20.precision_bits(), 20);
+        for fmt in [SampleFormat::I24, SampleFormat::I24In32, SampleFormat::I32Lsb24, SampleFormat::I32, SampleFormat::F32] {
+            assert_eq!(fmt.precision_bits(), 24, "{fmt:?}");
+        }
+        assert_eq!(SampleFormat::F64.precision_bits(), 53);
+
+        // 16-bit integer PCM through f32 engine maps bit-exactly into 32-bit ASIO integer containers.
+        for raw in [-32768i16, -12345, -1, 0, 1, 12345, 32767] {
+            let f = raw as f32 / 32768.0;
+            let mut bytes = [0xffu8; 4];
+            write_interleaved(&[f], &mut bytes, SampleFormat::I32);
+            assert_eq!(i32::from_le_bytes(bytes), (raw as i32) << 16);
+        }
+
+        // 24-bit integer PCM through f32 engine cannot preserve low bits in 16-bit hardware,
+        // so `precision_bits() < 24` must fail a bit-perfect check while 32-bit preserves all 24 bits.
+        let fine = 1.0 / 8_388_608.0;
+        let mut trunc16 = [0u8; 2];
+        write_interleaved(&[fine], &mut trunc16, SampleFormat::I16);
+        assert_eq!(i16::from_le_bytes(trunc16), 0);
+        let mut keep32 = [0u8; 4];
+        write_interleaved(&[fine], &mut keep32, SampleFormat::I32);
+        assert_eq!(i32::from_le_bytes(keep32), 1 << 8);
     }
 }
