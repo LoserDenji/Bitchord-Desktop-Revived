@@ -2331,7 +2331,10 @@ impl Output {
     }
 
     fn set_track_format(&mut self, spec: TrackSpec) {
-        self.want_rate = spec.rate.max(8_000);
+        // The raw rate, not the 8 kHz floor the negotiate path applies for itself, so a
+        // sub-floor source can't read as "negotiated at its own rate" and pass
+        // bit-perfect's rate check on hardware that never ran at it.
+        self.want_rate = spec.rate;
         self.want_channels = spec.channels.max(1);
         self.want_bits = spec.bits;
         self.want_lossless = spec.lossless;
@@ -2340,7 +2343,7 @@ impl Output {
     }
 
     fn matches_exclusive_track(&self, spec: TrackSpec) -> bool {
-        let rate = spec.rate.max(8_000);
+        let rate = spec.rate;
         let channels = spec.channels.max(1);
         if self.want_rate != rate || self.want_channels != channels || self.want_bits != spec.bits {
             return false;
@@ -2369,6 +2372,7 @@ impl Output {
         fading: &mut Vec<Fading>,
         spec: TrackSpec,
     ) -> bool {
+        #[cfg(windows)]
         let same_track = self.matches_exclusive_track(spec);
         self.set_track_format(spec);
 
