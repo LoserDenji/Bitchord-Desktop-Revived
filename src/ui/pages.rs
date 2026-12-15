@@ -2597,8 +2597,9 @@ fn settings_audio_output(app: &mut App, ui: &mut Ui) {
             });
         });
         if app.output_mode == OutputMode::Asio {
-            if app.asio_devices.is_empty() && filter_show(ui, "ASIO driver") {
+            if !app.asio_enumerated && filter_show(ui, "ASIO driver") {
                 app.asio_devices = crate::audio::asio_devices();
+                app.asio_enumerated = true;
             }
             divider(ui);
             let current_asio = app

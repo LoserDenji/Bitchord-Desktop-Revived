@@ -751,6 +751,9 @@ pub struct App {
     asio_device: Option<String>,
     asio_device_name: String,
     asio_devices: Vec<crate::audio::OutputDevice>,
+    /// Whether the ASIO driver list has been enumerated, empty result included: an
+    /// empty registry would otherwise re-enumerate on every filtered frame.
+    asio_enumerated: bool,
     bit_perfect: bool,
     lock_volume: bool,
     radio_pending: bool,
@@ -1436,6 +1439,7 @@ impl App {
             asio_device: get("asio_device").filter(|v| !v.is_empty()),
             asio_device_name: get("asio_device_name").unwrap_or_default(),
             asio_devices: Vec::new(),
+            asio_enumerated: false,
             bit_perfect: get("bit_perfect").is_none_or(|v| v == "1"),
             lock_volume: get("lock_volume").is_some_and(|v| v == "1"),
             updater: None,
