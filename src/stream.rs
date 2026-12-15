@@ -1246,10 +1246,10 @@ fn mp4_elst_entry(body: &[u8]) -> Option<(u64, u64)> {
     (crate::video::be32(body, rate_off)? == 0x0001_0000 && mt >= 0).then_some((dur, mt as u64))
 }
 
-/// Extracts `elst` from block 0's MP4 header, tolerating `moov` cut off after `trak`
-/// (e.g. when embedded cover art in `udta` runs past the first 64 KB).
-fn parse_mp4_elst(mut head: &[u8]) -> Option<Mp4Elst> {
-    let moov = loop {
+/// Walks top-level boxes of a file's buffered head to the `moov` body, which files put
+/// first or last (and cover art can push past one block, so `None` is a real answer).
+fn mp4_moov(mut head: &[u8]) -> Option<&[u8]> {
+    loop {
         let raw = crate::video::be32(head, 0)? as u64;
         let kind = head.get(4..8)?;
         let (hdr, size) = match raw {
@@ -1262,10 +1262,32 @@ fn parse_mp4_elst(mut head: &[u8]) -> Option<Mp4Elst> {
         }
         if kind == b"moov" {
             let end = usize::try_from(size).unwrap_or(head.len()).min(head.len());
-            break &head[hdr..end];
+            return Some(&head[hdr..end]);
         }
         head = head.get(usize::try_from(size).ok()?..)?;
-    };
+    }
+}
+
+/// The selected sound track's sample-entry fourcc ("alac", "mp4a", ...): the file's own
+/// boxes, so eligibility never has to infer the codec from addon metadata.
+fn mp4_audio_codec(head: &[u8]) -> Option<&[u8]> {
+    let moov = mp4_moov(head)?;
+    let mut tracks = crate::video::boxes(moov).filter(|(k, trak)| {
+        *k == b"trak" && crate::video::find(trak, &["mdia", "hdlr"]).and_then(|h| h.get(8..12)) == Some(b"soun")
+    });
+    let (_, trak) = tracks.next()?;
+    if tracks.next().is_some() {
+        return None;
+    }
+    let stsd = crate::video::find(trak, &["mdia", "minf", "stbl", "stsd"])?;
+    // version/flags and the entry count precede the first entry, whose fourcc follows its size.
+    stsd.get(12..16)
+}
+
+/// Extracts `elst` from block 0's MP4 header, tolerating `moov` cut off after `trak`
+/// (e.g. when embedded cover art in `udta` runs past the first 64 KB).
+fn parse_mp4_elst(head: &[u8]) -> Option<Mp4Elst> {
+    let moov = mp4_moov(head)?;
     let movie_timescale = mp4_timescale(crate::video::find(moov, &["mvhd"])?)?;
     let mut tracks = crate::video::boxes(moov).filter(|(k, trak)| {
         *k == b"trak" && crate::video::find(trak, &["mdia", "hdlr"]).and_then(|h| h.get(8..12)) == Some(b"soun")
@@ -1306,7 +1328,9 @@ fn probe_head_lossless(head: &[u8]) -> Option<(u32, u16, u32)> {
             let si = &head[8..42];
             let rate = ((si[10] as u32) << 12) | ((si[11] as u32) << 4) | ((si[12] as u32) >> 4);
             let channels = ((si[12] >> 1) & 0x07) as u16 + 1;
-            let bps = (((si[12] & 0x01) as u32) << 4) | ((si[13] >> 4) as u32) + 1;
+            // The 5-bit field is bits-per-sample minus one, so the +1 belongs to the
+            // whole OR, not its high nibble: 32-bit FLAC stores 31, which must read back 32.
+            let bps = ((((si[12] & 0x01) as u32) << 4) | ((si[13] >> 4) as u32)) + 1;
             return (rate > 0 && channels > 0 && bps > 0).then_some((rate, channels, bps));
         }
     }
@@ -1431,19 +1455,40 @@ impl TrackDecoder {
                 }
             }
             Format::DashFlac { .. } => {
-                let dash_downmix = matches!(self, Self::DashFlac(s) if s.downmixed());
+                // The manifest's sample rate is often a guessed fallback, and the decoded
+                // frames carry the true rate anyway, so only a channel conversion says
+                // anything real here. The init's STREAMINFO, not the manifest's stated
+                // depth, is the encoded depth eligibility trusts.
+                let (dash_downmix, encoded_bits, channel_mismatch) = match self {
+                    Self::DashFlac(s) => (
+                        s.downmixed(),
+                        s.encoded_bit_depth(),
+                        info.is_some_and(|i| i.channels.is_some_and(|ch| ch as u16 != decoded_channels)),
+                    ),
+                    _ => (false, None, false),
+                };
                 let lossless = info.is_none_or(|i| !i.atmos && i.lossless());
                 SourceSpec {
                     lossless,
                     atmos: info_atmos,
-                    downmixed: info_atmos || info_mismatch || dash_downmix,
-                    bit_depth: info.and_then(|i| i.bit_depth),
+                    downmixed: info_atmos || channel_mismatch || dash_downmix,
+                    bit_depth: encoded_bits,
                 }
             }
             Format::File { hint, .. } => {
                 let head = shared.head_block().as_deref().and_then(probe_head_lossless);
                 let lossless_hint = matches!(*hint, "flac" | "wav" | "aif" | "aiff" | "alac")
-                    || (*hint == "m4a" && info.is_some_and(|i| !i.atmos && i.lossless() && !i.codec.eq_ignore_ascii_case("aac")));
+                    || (*hint == "m4a" && {
+                        // The container's own boxes decide: a verified ALAC track stays
+                        // eligible, a verified AAC one is rejected whatever the addon's
+                        // lossless label claims; an unreadable header keeps the old
+                        // metadata-based guess.
+                        match shared.head_block().as_deref().and_then(mp4_audio_codec) {
+                            Some(b"alac") => info.is_some_and(|i| !i.atmos && i.lossless()),
+                            Some(_) => false,
+                            None => info.is_some_and(|i| !i.atmos && i.lossless() && !i.codec.eq_ignore_ascii_case("aac")),
+                        }
+                    });
                 if !lossless_hint {
                     return SourceSpec { atmos: info_atmos, ..SourceSpec::default() };
                 }
