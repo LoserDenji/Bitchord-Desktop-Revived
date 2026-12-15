@@ -3715,7 +3715,14 @@ fn run(
                     continue 'commands;
                 }
                 if mode.is_exclusive() {
-                    clear_queued(&mut queued, &mut prepare_sent, false);
+                    // A staged gapless entry was staged over the mixer the switch reopens
+                    // at; only one whose format fits that output can start through the
+                    // gate. The rest are cancelled, and `Finished` starts them through
+                    // open_for_track, which negotiates the hardware for their own format.
+                    let staged_fits = queued.as_ref().is_some_and(|q| q.spec.rate == output.mixer_rate && q.spec.channels == output.mixer_channels);
+                    if !staged_fits {
+                        clear_queued(&mut queued, &mut prepare_sent, false);
+                    }
                 }
                 if !mode.is_exclusive() || (output.want_rate == output.mixer_rate && output.want_channels == output.mixer_channels) {
                     output.open(tx.clone(), &status);
