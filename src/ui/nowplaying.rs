@@ -5,7 +5,7 @@
 use egui::{Color32, Pos2, Rect, Sense, Ui, Vec2, pos2, vec2};
 
 use super::widgets::{self, named, text_at};
-use super::{Action, App, NpTab, Repeat, Sleep, glyphs, karaoke};
+use super::{Action, App, NpTab, Repeat, Sleep, glass, glyphs, karaoke};
 use crate::lyrics::{Lyrics, Sync, SyncKind};
 use crate::shader::Params;
 use crate::theme::{self, icon};
@@ -946,7 +946,7 @@ fn quality_button(app: &mut App, ui: &mut Ui, playing_at: Option<u32>) {
     ui.painter().rect_filled(rect, 16.0, theme::glass(0.10 + 0.08 * h));
     widgets::icon_at(ui, pos2(rect.left() + 17.0, rect.center().y), icon::SETTINGS, 15.0, Color32::WHITE);
     ui.painter().galley(pos2(rect.left() + 30.0, rect.center().y - g.size().y / 2.0), g, Color32::WHITE);
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+    glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| {
         ui.set_width(170.0);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         ui.add_space(4.0);
@@ -1426,7 +1426,7 @@ fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool
 
 /// Romanization and translation for each line, the way the extension picks them: what
 /// the lyrics ship (Apple-style TTML) first, then Unison/Google.
-fn decorations<'a>(
+pub(super) fn decorations<'a>(
     show_roman: bool,
     show_trans: bool,
     target: &'a str,
@@ -1554,7 +1554,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
         }
     };
     let glow_boost = if app.lyric_prefs.glow_boost { app.lyric_prefs.glow_strength } else { 0.0 };
-    let own = karaoke::Own { scale: app.lyric_prefs.text_scale, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false };
+    let own = karaoke::Own { scale: app.lyric_prefs.text_scale, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false, shadow: false };
     let frame = karaoke::Frame { lyrics, key, roman, trans, t, playing, now, rect, style, accent, centered, own, glow_boost, light: app.lyric_light, soft: false };
     // The view lives in `app`; the frame borrows `app` for decorations, so swap it out.
     let mut view = std::mem::take(&mut app.lyric_view);
@@ -1691,7 +1691,7 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
     for dx in [-gap, 0.0, gap] {
         ui.painter().circle_filled(rect.center() + vec2(dx, 0.0), dot, theme::with_alpha(Color32::WHITE, 0.75 + 0.25 * h));
     }
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+    glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| {
         // Kept short: the song's first rows as icons, the lyrics settings under a
         // header, so it fits the window.
         ui.set_width(256.0);
@@ -1705,7 +1705,7 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
         // are up. Collapsed under a header by default, since these settings only matter
         // while the lyrics are up and the menu is tight.
         if lyrics {
-            let key = ui.id().with("np-lyrics-expanded");
+            let key = ui.scope_id().with("np-lyrics-expanded");
             let mut expanded: bool = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
             if lyrics_options_header(ui, expanded) {
                 expanded = !expanded;
@@ -1894,7 +1894,7 @@ fn submenu_row(ui: &mut Ui, label: &str, value: &str, dot: Option<Color32>, open
     widgets::galley_tipped(ui, value_pos, value_g, theme::text_dim(), value);
     if opens {
         widgets::icon_at(ui, pos2(row.right() - 18.0, row.center().y), icon::CHEVRON_RIGHT, 14.0, theme::text_dim());
-        egui::containers::menu::SubMenu::new().show(ui, &resp, contents);
+        glass::sub_menu(ui, &resp, contents);
     }
 }
 
@@ -1947,7 +1947,7 @@ fn quality_mark_aspect(atmos: bool) -> f32 {
 /// The icon as white pixels with its own alpha, so it takes the badge's tint.
 fn quality_icon_texture(ui: &Ui, atmos: bool, mark: bool) -> egui::TextureHandle {
     let ctx = ui.ctx();
-    let id = egui::Id::new(("quality-icon", atmos, mark));
+    let id = egui::Id::unique(("quality-icon", atmos, mark));
     if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         return tex;
     }
@@ -2050,7 +2050,7 @@ pub(super) fn audio_badge(app: &App, ui: &mut Ui, at: egui::Pos2, small: bool) -
         let ink = theme::with_alpha(theme::text_dim(), 0.85 + 0.15 * hover);
         ui.painter().galley(at, g, ink);
         let dsp_bypassed = app.audio.status.bit_perfect();
-        egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| output_only_menu(ui, &active, dsp_bypassed));
+        super::glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| output_only_menu(ui, &active, dsp_bypassed));
         return rect.width();
     };
     let font = badge_font(small);
@@ -2086,7 +2086,7 @@ pub(super) fn audio_badge(app: &App, ui: &mut Ui, at: egui::Pos2, small: bool) -
         ui.painter().galley(pos2(x, at.y + (h - g.size().y) / 2.0), g, ink);
     }
     let dsp_bypassed = app.audio.status.bit_perfect();
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| audio_info_menu(ui, info, &app.audio.active_output(), dsp_bypassed));
+    glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, info, &app.audio.active_output(), dsp_bypassed));
     w
 }
 
@@ -2122,7 +2122,7 @@ pub(super) fn audio_badge_icon(app: &App, ui: &mut Ui, center: egui::Pos2, small
     let tint = theme::with_alpha(accent, 0.85 + 0.15 * hover);
     paint_quality_icon(ui, center, gh, info.atmos, tint, true);
     let dsp_bypassed = app.audio.status.bit_perfect();
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| audio_info_menu(ui, info, &app.audio.active_output(), dsp_bypassed));
+    glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| audio_info_menu(ui, info, &app.audio.active_output(), dsp_bypassed));
 }
 
 /// Output path details alone when the current stream carries no hi-res track badge.

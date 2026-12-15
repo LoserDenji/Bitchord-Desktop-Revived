@@ -2,6 +2,7 @@
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, Vec2, pos2, vec2};
 
+use super::glass;
 use super::row_drag;
 use super::widgets::{self, icon_at, icon_button, named, paint_cover, text_at};
 use super::{Action, App, LibTab, NpTab, Page, Repeat, fmt_time, glyphs};
@@ -111,17 +112,20 @@ pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Opti
     if light {
         painter.rect_filled(screen, 0.0, Color32::from_white_alpha(212));
     } else if mode != BgMode::Solid {
-        // Keep text readable: darken toward the bottom and under the sidebar.
-        vgradient(&painter, screen, theme::shade(0.12), theme::shade(0.55));
+        // Keep text readable: darken toward the bottom and under the sidebar. A gentler
+        // curve than the flat washes of the old theme — the glass surfaces carry their
+        // own contrast now, so the background can afford to stay luminous instead of
+        // sinking to black at the foot of the window.
+        vgradient(&painter, screen, theme::shade(0.06), theme::shade(0.42));
     }
 }
 
 /// The page background's colour at one screen line (`fy`, 0–1 down the screen): the
-/// playing cover's art sampled where the shader paints it, under the page's own
-/// darkening wash — the colour a full-bleed header ends on when it melts into the
-/// page, so the blend follows the cover instead of sitting as a black band over it.
-/// Where no art is up (nothing playing, blur off, a Solid theme), what the fallback
-/// paints instead.
+/// art the background wears ([`App::worn_art`]) sampled where the shader paints it,
+/// under the page's own darkening wash — the colour a full-bleed header ends on when
+/// it melts into the page, so the blend follows the background's colours instead of
+/// sitting as a black band over it. Where no art is up (nothing wearing art, blur
+/// off, a Solid theme), what the fallback paints instead.
 pub fn page_line_color(app: &App, fy: f32) -> Color32 {
     use crate::preset::BgMode;
     let look = app.look();
@@ -143,7 +147,7 @@ pub fn page_line_color(app: &App, fy: f32) -> Color32 {
     let mut c = if art
         && !app.disable_blur
         && app.bg.is_some()
-        && let Some(a) = app.cover_colours()
+        && let Some(a) = app.worn_art()
     {
         // The shader stretches the 64×64 art over the screen, zoomed by `scale` about
         // the centre, so one screen line lands on one band of it. Its warp moves a
@@ -181,7 +185,7 @@ pub fn page_line_color(app: &App, fy: f32) -> Color32 {
     if light {
         c = theme::lerp_color(c, Color32::WHITE, 212.0 / 255.0);
     } else {
-        c = theme::lerp_color(c, Color32::BLACK, 0.12 + (0.55 - 0.12) * fy);
+        c = theme::lerp_color(c, Color32::BLACK, 0.06 + (0.42 - 0.06) * fy);
     }
     c
 }
@@ -293,7 +297,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space(8.0 + shift);
         let (r, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
-        app_logo(ui, r, theme::with_alpha(Color32::WHITE, a));
+        app_logo(ui, r, theme::with_alpha(Color32::WHITE, a), "bitchord-logomark", LOGOMARK);
         let resp = named(resp, "Home");
         let resp = if collapsed { resp } else { resp.on_hover_cursor(egui::CursorIcon::PointingHand) };
         if resp.clicked() && !collapsed {
@@ -367,25 +371,46 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     // Drag-to-reorder and right-click-to-hide results, applied once the rows are done.
     let mut reorder: Option<(String, String)> = None;
     let mut hide: Option<String> = None;
+    let drag_key = egui::Id::unique("sidebar-pl-drag");
 
     let transferring = super::transfer::sidebar_visible(app, ui.input(|i| i.time));
-    // Room under the list: Settings, the app's sign-off, and the transfer card.
-    let bottom_h = if transferring { 112.0 } else { 48.0 };
+    // A downloaded update (Restart), or for a packaged copy a new one that's out (its notes).
+    let (ready, available) = match app.updater.as_ref().map(|u| u.state()) {
+        Some(crate::update::State::Ready { version, .. }) => (Some(version), false),
+        Some(crate::update::State::Available { version, .. }) => (Some(version), true),
+        _ => (None, false),
+    };
+    // Settings' 42 pt row, 8 pt of clearance above it, then the transfer card and the
+    // update's: the list ends above them rather than run under them. Each card is 6 pt
+    // and the gap egui leaves below its row, then the card: the transfer's 58, the
+    // update's 52.
+    let card_h = |h: f32| 6.0 + ui.spacing().item_spacing.y + h;
+    let bottom_h = 42.0 + 8.0 + if transferring { card_h(58.0) } else { 0.0 } + if ready.is_some() { card_h(52.0) } else { 0.0 };
     let list_h = (ui.available_height() - bottom_h).max(0.0);
+    let bars = if t > 0.0 { egui::scroll_area::ScrollBarVisibility::AlwaysHidden } else { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded };
     ui.allocate_ui(vec2(ui.available_width(), list_h), |ui| {
         if !app.logged_in {
-            // Too wide to squeeze: cross-fade the message and the rail's icon.
-            if t < 0.5 {
-                ui.multiply_opacity(1.0 - 2.0 * t);
-                ui.label(egui::RichText::new("Sign in to see your playlists").color(theme::text_dim()));
-                ui.add_space(8.0);
-                if widgets::pill(ui, "Sign in", None, false).clicked() {
-                    app.start_sign_in(ui.ctx());
+            // In a low window it scrolls, as the playlists do, rather than run under Settings: no
+            // taller than the room left (a scroll area is 64 pt at least, unless told otherwise).
+            // The note and the rail's icon scroll apart: the note's offset would clip the icon.
+            egui::ScrollArea::vertical().id_salt(("sidebar-sign-in", t < 0.5)).auto_shrink(false).min_scrolled_height(0.0).scroll_bar_visibility(bars).show(ui, |ui| {
+                // Too wide to squeeze: cross-fade the message and the rail's icon.
+                if t < 0.5 {
+                    ui.multiply_opacity(1.0 - 2.0 * t);
+                    ui.label(egui::RichText::new("Sign in to see your playlists").color(theme::text_dim()));
+                    ui.add_space(8.0);
+                    if widgets::pill(ui, "Sign in", None, false).clicked() {
+                        app.start_sign_in(ui.ctx());
+                    }
+                } else {
+                    ui.multiply_opacity(2.0 * t - 1.0);
+                    nav(ui, glyphs::PERSON_CIRCLE, LUCIDE, "Sign in", Page::Settings, false, &mut go_to);
                 }
-            } else {
-                ui.multiply_opacity(2.0 * t - 1.0);
-                nav(ui, glyphs::PERSON_CIRCLE, LUCIDE, "Sign in", Page::Settings, false, &mut go_to);
-            }
+            });
+            return;
+        }
+        // No room for the heading either: nothing, rather than a heading under Settings.
+        if list_h < 20.0 * (1.0 - t) + ui.spacing().item_spacing.y {
             return;
         }
         // The heading folds away with the labels.
@@ -393,8 +418,8 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         if a > 0.0 {
             ui.painter().text(head.left_top() + vec2(8.0, 0.0), Align2::LEFT_TOP, "PLAYLISTS", theme::semibold(11.0), theme::with_alpha(theme::text_faint(), a));
         }
-        let bars = if t > 0.0 { egui::scroll_area::ScrollBarVisibility::AlwaysHidden } else { egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded };
-        egui::ScrollArea::vertical().id_salt("sidebar-pl").auto_shrink(false).scroll_bar_visibility(bars).show(ui, |ui| {
+        // No taller than the room left, however low the window.
+        egui::ScrollArea::vertical().id_salt("sidebar-pl").auto_shrink(false).min_scrolled_height(0.0).scroll_bar_visibility(bars).show(ui, |ui| {
             // Last launch's list until the library arrives.
             let Some(playlists) = app.library.as_ref().map(|l| &l.playlists).or(app.sidebar_cache.as_ref()) else {
                 // The spinner animates every frame: give up on a request that never answered.
@@ -426,7 +451,6 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 Target::Playlist(id) => app.pinned.iter().position(|p| p == id).unwrap_or(usize::MAX),
                 _ => usize::MAX,
             });
-            let drag_key = egui::Id::unique("sidebar-pl-drag");
             let dragging: Option<String> = ui.data(|d| d.get_temp(drag_key));
             let down = ui.input(|i| i.pointer.any_down());
             let pointer = ui.input(|i| i.pointer.interact_pos());
@@ -490,7 +514,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     text_at(ui, pos2(img.right() + 10.0, rect.top() + 7.0), &c.title, theme::semibold(13.5), theme::with_alpha(theme::text(), a), w);
                     text_at(ui, pos2(img.right() + 10.0, rect.top() + 26.0), &c.subtitle, theme::regular(12.0), theme::with_alpha(theme::text_dim(), a), w);
                 }
-                egui::Popup::context_menu(&resp).show(|ui| {
+                glass::popup(egui::Popup::context_menu(&resp), |ui| {
                     ui.set_min_width(190.0);
                     if ui.button(if pinned { "Unpin playlist" } else { "Pin playlist" }).clicked() {
                         app.actions.push(Action::Pin(id.clone(), !pinned));
@@ -516,9 +540,6 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                     app.actions.push(Action::Open(c.target.clone()));
                 }
             }
-            if ui.input(|i| i.pointer.any_released()) {
-                ui.data_mut(|d| d.remove_temp::<String>(drag_key));
-            }
             match song_dropped {
                 Some((id, t)) if id == LIKED_MUSIC => {
                     app.actions.push(Action::Like(t, true));
@@ -529,6 +550,13 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             }
         });
     });
+    // The release that ends a playlist drag, wherever the list has gone by then: in a low
+    // window the list above is skipped altogether, and the dragged playlist's id left behind
+    // in temp data would reorder it onto the next playlist pressed once the window grows
+    // again. After the rows, so a drop still reads as a drag on its release frame.
+    if ui.input(|i| i.pointer.any_released()) {
+        ui.data_mut(|d| d.remove_temp::<String>(drag_key));
+    }
     if let Some(id) = hide {
         app.hidden_playlists.insert(id);
     }
@@ -538,12 +566,6 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             app.playlist_order.insert(to.min(app.playlist_order.len()), id);
         }
     }
-    // A downloaded update (Restart), or for a packaged copy a new one that's out (its notes).
-    let (ready, available) = match app.updater.as_ref().map(|u| u.state()) {
-        Some(crate::update::State::Ready { version, .. }) => (Some(version), false),
-        Some(crate::update::State::Available { version, .. }) => (Some(version), true),
-        _ => (None, false),
-    };
     let mut restart = false;
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
         nav(ui, glyphs::SETTINGS, LUCIDE, "Settings", Page::Settings, p == Page::Settings, &mut go_to);
@@ -835,11 +857,19 @@ pub fn search_field(app: &mut App, ui: &mut Ui, width: f32) {
     }
 }
 
+/// Whether the suggestions dropdown is on: the field has it (or a remove press holds it
+/// open — its release briefly takes the box's focus), there's something to show, and now
+/// playing isn't over it. The search page stands its "Recently Searched" list down while
+/// it is — the dropdown shows the same searches, and both at once read as stray rows
+/// hanging out of the panel.
+pub fn suggestions_showing(app: &App) -> bool {
+    (app.search_focused || app.forget_held) && suggesting_any(app) && !app.np_open
+}
+
 /// Search suggestions dropdown under the search box.
 pub fn suggestions(app: &mut App, ctx: &egui::Context) {
     let Some(rect) = app.search_rect else { return };
-    // Through a press on a remove button too: its release briefly takes the box's focus.
-    let show = (app.search_focused || app.forget_held) && suggesting_any(app) && !app.np_open;
+    let show = suggestions_showing(app);
     let t = theme::anim_bool(ctx, "suggest-open", show, 0.15);
     if t <= 0.0 {
         return;
@@ -849,11 +879,12 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
         .fixed_pos(rect.left_bottom() + vec2(0.0, 6.0 - 6.0 * (1.0 - t)))
         .show(ctx, |ui| {
             ui.set_opacity(t);
+            // Plain menu fill, not the glass: a frosted card here read as one more
+            // floating box stacked over the field.
             egui::Frame::new()
                 .fill(theme::menu_fill())
                 .corner_radius(14)
                 .inner_margin(6)
-                .shadow(egui::epaint::Shadow { offset: [0, 10], blur: 30, spread: 0, color: theme::shade(0.5) })
                 .show(ui, |ui| {
                     ui.set_width(rect.width() - 12.0);
                     if !ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
@@ -1124,8 +1155,10 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     ui.ctx().data_mut(|d| d.insert_temp(band_id, cap.expand(10.0)));
     let ctx = ui.ctx().clone();
     let fill = theme::surface_fill();
+    // The island keeps its own glass (island_glass.rs), not the material system's: the
+    // pill's backdrop is the page itself, and only a read of the framebuffer frosts it.
     // Read the bare page before the shadow; the glass covers the shadow's interior.
-    let glass = if frosted { app.glass.prepare(ui, cap, !app.disable_blur, fill) } else { None };
+    let glass = if frosted { app.island_glass.prepare(ui, cap, !app.disable_blur, fill) } else { None };
     widgets::soft_shadow(ui, cap, BAR_H / 2.0, 14.0, 0.3);
     if let Some(tex) = glass {
         let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
@@ -1321,7 +1354,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         }
         None => {
             ui.painter().rect_filled(cover, 6.0, theme::glass(0.08));
-            app_logo(ui, cover.shrink(2.0), Color32::WHITE);
+            app_logo(ui, cover.shrink(2.0), Color32::WHITE, "bitchord-logo", crate::appicon::PNG);
         }
     }
 
@@ -1577,7 +1610,7 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
         ui.painter().circle_filled(pos2(r.center().x, (r.bottom() + 3.0).min(dot_floor)), 2.0, accent);
     }
     // A small card over the button: the speed, its slider under it.
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+    glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| {
         use crate::audio::tempo::{MAX_SPEED, MIN_SPEED};
         ui.set_width(248.0);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -1623,17 +1656,22 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
     });
 }
 
-/// The bundled app icon fitted into the sidebar and the idle player sleeve.
-fn app_logo(ui: &Ui, r: Rect, tint: Color32) {
-    let key = egui::Id::unique("bitchord-logo");
-    let tex = match ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+/// The sidebar's logomark: the fork's three waves, white on transparent so the tint
+/// paints it (the app icon keeps its own colours under the same tint).
+const LOGOMARK: &[u8] = include_bytes!("../../assets/icon/logomark.png");
+
+/// An embedded logo fitted into `rect` and tinted, cached by `key`: the sidebar's
+/// logomark and the player bar's idle-sleeve app icon.
+fn app_logo(ui: &Ui, r: Rect, tint: Color32, key: &'static str, bytes: &'static [u8]) {
+    let id = egui::Id::unique(key);
+    let tex = match ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         Some(t) => t,
         None => {
-            let Ok(img) = image::load_from_memory(crate::appicon::PNG) else { return };
+            let Ok(img) = image::load_from_memory(bytes) else { return };
             let img = img.into_rgba8();
             let color = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
-            let t = ui.ctx().load_texture("bitchord-logo", color, egui::TextureOptions::LINEAR);
-            ui.ctx().data_mut(|d| d.insert_temp(key, t.clone()));
+            let t = ui.ctx().load_texture(key, color, egui::TextureOptions::LINEAR);
+            ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
             t
         }
     };
@@ -1646,7 +1684,7 @@ fn app_logo(ui: &Ui, r: Rect, tint: Color32) {
 /// Where Mute keeps the volume to go back to (the player bar's, the mini player's and
 /// the keyboard's — one slot, not one per caller).
 pub fn unmute_id() -> egui::Id {
-    egui::Id::new("unmute")
+    egui::Id::unique("unmute")
 }
 
 /// Mute and back, from the player bar, the mini strip or the keyboard. What the volume
@@ -1914,12 +1952,7 @@ pub fn toast(app: &mut App, ctx: &egui::Context, now: f64) {
         .fixed_pos(Pos2::new(screen.center().x, if screen.height() < 200.0 { screen.center().y + 22.0 } else { screen.bottom() - 104.0 } + 14.0 * (1.0 - t)))
         .show(ctx, |ui| {
             ui.set_opacity(t);
-            egui::Frame::new()
-                .fill(theme::menu_fill())
-                .corner_radius(12)
-                .inner_margin(egui::Margin::symmetric(18, 12))
-                .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: theme::shade(0.45) })
-                .show(ui, |ui| {
+            glass::framed(ui, egui::Margin::symmetric(18, 12), &glass::Material::card(glass::ambient(&ctx)), |ui| {
                     ui.set_max_width(520.0);
                     let color = theme::text();
                     ui.horizontal(|ui| {

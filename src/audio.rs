@@ -138,9 +138,11 @@ pub enum AudioCmd {
     Pause,
     Resume,
     Stop,
+    /// Stop playback and hold the displayed position at `at` (rather than resetting to 0:00).
+    HoldAt(Duration),
     /// Another song is on its way: with crossfade on, fade this one out instead of
     /// stopping it, and fade the next one in when it starts.
-    Handoff,
+    Handoff { natural: Option<Blend> },
     Seek(Duration),
     /// A song was asked for: open the device now, while its stream is still on the way.
     Warm,
@@ -196,7 +198,7 @@ pub enum AudioEvent {
     /// A seek landed here, even if the change is small enough to look like clock drift.
     Seeked { generation: u64, at: Duration },
     /// Close enough to the end that the next song should start, to crossfade into it.
-    Ending { generation: u64 },
+    Ending { generation: u64, blend: Blend },
     /// Close enough to the end that the next song's decoder should be staged for gapless handoff.
     PrepareNext { generation: u64 },
     /// The staged gapless track `generation` is now playing seamlessly after the previous one.
@@ -258,6 +260,10 @@ pub struct AudioStatus {
     pub stop_at_end: AtomicBool,
     /// Chain consecutive songs sample-accurately without a gap (Settings › Playback).
     gapless: AtomicBool,
+    /// The UI's say that the next song chains gaplessly into this one (the transition
+    /// stands aside for the same album's songs): no `Ending` blend preempts the chain,
+    /// and `PrepareNext` stages in spite of a mix window.
+    chain_next: AtomicBool,
     /// Paused, or on the way there: songs fade to silence, and back up when it's cleared
     /// (see `Meter`).
     hushed: AtomicBool,
@@ -270,6 +276,11 @@ pub struct AudioStatus {
     silenced: AtomicU32,
     /// Pausing and playing again are instant, with no fade (Settings › Sound).
     instant_pause: AtomicBool,
+    /// The pause, play and skip fade's length in ms (the Transition section); 0 (as in a
+    /// bare status) stands in for the fifth of a second the fade always was.
+    fade_ms: AtomicU32,
+    /// Blend skips' fade length in ms; 0 = a skip cuts over.
+    skip_fade_ms: AtomicU32,
     /// A song ends where it goes silent for good (Settings › Playback).
     skip_silence: AtomicBool,
     /// The equalizer's settings, applied to everything on its way to the device.
@@ -374,7 +385,13 @@ impl AudioStatus {
         if !self.automix.load(Ordering::Relaxed) {
             return 0.0;
         }
-        mix_ms(self, length) as f32 / 1000.0
+        mix_ms(self, length, true) as f32 / 1000.0
+    }
+
+    /// The UI's say that the next song chains into this one gaplessly: the boundary
+    /// blends nothing, whatever the mode's length would be.
+    pub fn chains_next(&self) -> bool {
+        self.chain_next.load(Ordering::Relaxed)
     }
 
     pub fn mix_duration(&self, generation: u64) -> Option<f32> {
@@ -403,7 +420,7 @@ impl AudioStatus {
         f32::from_bits(self.level.load(Ordering::Relaxed))
     }
 
-    fn set_position(&self, ms: u64) {
+    pub fn set_position(&self, ms: u64) {
         self.position_ms.store(ms, Ordering::Relaxed);
         self.sampled_at.store(now_ms(), Ordering::Relaxed);
     }
@@ -608,10 +625,9 @@ struct Meter<S> {
     ramp: Option<Ramp>,
     gate: Option<GaplessGate>,
     aborted: bool,
-    /// The pause fade's gain, how far it moves each sample (with the fade on, and off),
-    /// and `silenced` as last seen.
+    /// The pause fade's gain and `silenced` as last seen. The fade's length is read from
+    /// the status as the glide goes, so the setting can retarget it mid-fade.
     pause: f32,
-    pause_step: f32,
     instant_step: f32,
     seen_silenced: u32,
     /// Automix's handoff curves rather than the straight-line fade.
@@ -716,7 +732,7 @@ impl<S: rodio::Source> Meter<S> {
         let hop_ms = 2048.0 / (inner.sample_rate().get() as f32 * inner.channels().get() as f32) * 1000.0;
         let mut tempo = Tempo::new(hop_ms);
         tempo.done = analysis.get().is_some();
-        let mut fx = if status.automix.load(Ordering::Relaxed) { MixFx::new(inner.sample_rate().get(), inner.channels().get()) } else { None };
+        let mut fx = if status.automix.load(Ordering::Relaxed) && !status.bit_perfect() { MixFx::new(inner.sample_rate().get(), inner.channels().get()) } else { None };
         if let Some(fx) = &mut fx {
             fx.begin(analysis.get().copied().flatten().unwrap_or(0.0));
         }
@@ -726,9 +742,8 @@ impl<S: rodio::Source> Meter<S> {
         let mut m = Self {
             inner, status, norm: Arc::new(AtomicU32::new(1f32.to_bits())), cur_norm: 1.0, norm_alpha: 1.0,
             fade_out, seen_out: 0, ramp: None, gate: None, aborted: false,
-            pause, pause_step: 0.0, instant_step: 0.0, seen_silenced, mix, acc: 0.0, n: 0, smooth: 0.0, tempo, analysis, analysis_acc: 0.0, fx,
+            pause, instant_step: 0.0, seen_silenced, mix, acc: 0.0, n: 0, smooth: 0.0, tempo, analysis, analysis_acc: 0.0, fx,
         };
-        m.pause_step = 1.0 / m.samples(PAUSE_FADE_MS) as f32;
         m.instant_step = 1.0 / m.samples(INSTANT_FADE_MS) as f32;
         m.norm_alpha = 1.0 - (-1.0 / m.samples(NORM_GLIDE_TAU_MS) as f32).exp();
         if fade_in_ms > 0 {
@@ -828,7 +843,11 @@ impl<S: rodio::Source> Iterator for Meter<S> {
         }
         let target = if self.status.hushed.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
         if self.pause != target {
-            let step = if self.status.instant_pause.load(Ordering::Relaxed) { self.instant_step } else { self.pause_step };
+            let step = if self.status.instant_pause.load(Ordering::Relaxed) {
+                self.instant_step
+            } else {
+                1.0 / self.samples(self.status.fade_ms.load(Ordering::Relaxed).max(PAUSE_FADE_MS)) as f32
+            };
             self.pause = if target > self.pause { (self.pause + step).min(1.0) } else { (self.pause - step).max(0.0) };
             // Not a song fading out: the playing one is what a new decoder follows.
             if self.seen_out == 0 {
@@ -980,8 +999,10 @@ impl AudioHandle {
     }
 
     pub fn set_crossfade(&self, secs: u32) {
-        self.status.crossfade_ms.store(secs * 1000, Ordering::Relaxed);
-        if secs > 0 {
+        // A blend turning on overtakes a staged gapless next track; the same length again
+        // leaves whatever is under way alone, so a frame's re-sync sends nothing.
+        let was = self.status.crossfade_ms.swap(secs * 1000, Ordering::Relaxed);
+        if secs > 0 && was == 0 {
             self.send(AudioCmd::ClearNext);
         }
     }
@@ -994,11 +1015,31 @@ impl AudioHandle {
         }
     }
 
+    /// Whether the next song chains gaplessly into the playing one, the transition
+    /// standing aside for it (see `AudioStatus::chain_next`).
+    pub fn set_chain_next(&self, on: bool) {
+        self.status.chain_next.store(on, Ordering::Relaxed);
+    }
+
     /// Whether pausing fades out and playing again fades back in; off, both are instant.
     pub fn set_pause_fade(&self, on: bool) {
         self.status.instant_pause.store(!on, Ordering::Relaxed);
         // Wakes the audio thread: a pause fading out now finishes quickly.
         self.send(AudioCmd::Refresh);
+    }
+
+    /// The pause, play and skip fade's length, in seconds (Settings › Playback's Transition
+    /// section). Read as the glide goes, so a change retargets a fade under way.
+    pub fn set_fade_secs(&self, secs: f32) {
+        let ms = (secs * 1000.0) as u32;
+        if self.status.fade_ms.swap(ms, Ordering::Relaxed) != ms {
+            self.send(AudioCmd::Refresh);
+        }
+    }
+
+    /// Blend skips' fade length in seconds; 0 = a skip cuts over (the Transition section).
+    pub fn set_skip_fade_secs(&self, secs: f32) {
+        self.status.skip_fade_ms.store((secs * 1000.0) as u32, Ordering::Relaxed);
     }
 
     pub fn set_skip_silence(&self, on: bool) {
@@ -1110,12 +1151,23 @@ struct Fading {
     shared: Option<Arc<Shared>>,
     norm: Arc<AtomicU32>,
     out: Arc<AtomicU32>,
-    /// Still at full volume, waiting for the next song to start (as Morphe does): when
-    /// that was asked for, and how much of this song was left then.
-    waiting: Option<(Instant, Option<Duration>)>,
+    handoff: Option<HandoffFade>,
     /// The song ended on its own rather than being skipped: this handoff gets the whole
     /// musical phrase.
     natural: bool,
+}
+
+enum HandoffFade {
+    /// The outgoing song stays at full volume until the next decoder is ready.
+    Waiting { since: Instant, left: Option<Duration>, blend: Blend },
+    /// Already cutting the outgoing song; ease the incoming song in if it overlaps.
+    TimedOut,
+}
+
+#[derive(Clone, Copy)]
+pub struct Blend {
+    pub ms: u32,
+    pub automix: bool,
 }
 
 type SourceSlot<S> = Arc<std::sync::Mutex<Option<S>>>;
@@ -1178,12 +1230,30 @@ struct Queued {
 const GAPLESS_STAGE_BEFORE: Duration = Duration::from_secs(10);
 
 impl Fading {
-    /// Start the fade-out, over what's left of the song if that's shorter. Returns its length.
-    fn start(&mut self, crossfade: u32, automix: bool) -> u32 {
-        let left = self.waiting.take().and_then(|(at, left)| Some(left?.saturating_sub(at.elapsed())));
-        let len = crossfade.min(left.map_or(u32::MAX, |l| l.as_millis() as u32)).max(QUICK_FADE_MS);
-        self.out.store(len | if automix { AUTOMIX_FADE } else { 0 }, Ordering::Relaxed);
-        len
+    /// Once the wait expires, a long fade would overlap a late decoder at full gain.
+    fn expire_wait(&mut self, now: Instant) {
+        // A manual skip can't lean on the automix wait: a failed playback request never
+        // brings the next decoder, and nothing but the wait's expiry ends the old song.
+        // A natural Automix handoff is at the song's end, so waiting on is its own bound.
+        if matches!(self.handoff, Some(HandoffFade::Waiting { since, blend, .. })
+            if (!blend.automix || !self.natural) && now.duration_since(since) >= HANDOFF_WAIT)
+        {
+            self.out.store(QUICK_FADE_MS, Ordering::Relaxed);
+            self.handoff = Some(HandoffFade::TimedOut);
+            log::debug!("audio: next song not ready, fading out over {QUICK_FADE_MS} ms");
+        }
+    }
+
+    /// Match the incoming fade to the outgoing one while the old song is still playing.
+    fn start(&mut self, now: Instant) -> Option<Blend> {
+        self.expire_wait(now);
+        let HandoffFade::Waiting { since, left, mut blend } = self.handoff.take()? else {
+            return Some(Blend { ms: QUICK_FADE_MS, automix: false });
+        };
+        let left = left.map(|left| left.saturating_sub(now.duration_since(since)));
+        blend.ms = blend.ms.min(left.map_or(u32::MAX, |l| l.as_millis() as u32)).max(QUICK_FADE_MS);
+        self.out.store(blend.ms | if blend.automix { AUTOMIX_FADE } else { 0 }, Ordering::Relaxed);
+        Some(blend)
     }
 }
 
@@ -1226,18 +1296,24 @@ struct GaplessGate {
 }
 
 /// How long after a pause the players really pause: once the fade has gone through the
-/// device's buffer.
-const PAUSE_AFTER: Duration = Duration::from_millis(PAUSE_FADE_MS as u64 + 60);
-/// The same with the fade off.
-const INSTANT_PAUSE_AFTER: Duration = Duration::from_millis(INSTANT_FADE_MS as u64 + 60);
+/// device's buffer. The fade's length is the Transition section's, or the fifth of a
+/// second it always was when nothing has set one.
+fn pause_after(fade_ms: u32) -> Duration {
+    Duration::from_millis(fade_ms as u64 + 60)
+}
 
 /// When a pause due at `pause_at` really pauses the players: with the fade turned off
 /// on the way (`instant`), once the rest of it has gone the quick way.
 fn pause_due(pause_at: Option<Instant>, instant: bool, now: Instant) -> Option<Instant> {
     match instant {
-        true => pause_at.map(|at| at.min(now + INSTANT_PAUSE_AFTER)),
+        true => pause_at.map(|at| at.min(now + pause_after(INSTANT_FADE_MS))),
         false => pause_at,
     }
+}
+
+/// The current gain is the fraction of a full fade still to play at the new rate.
+fn retarget_pause(now: Instant, fade_ms: u32, faded: f32) -> Instant {
+    now + pause_after((fade_ms as f32 * (1.0 - faded).clamp(0.0, 1.0)).ceil() as u32)
 }
 
 /// How long before the sleep timer pauses the music starts turning down, so it fades
@@ -1318,12 +1394,12 @@ const AUTOMIX_MIN_MS: u32 = 4_000;
 
 /// How long the mix runs, in ms. Automix works it out from the bars and the tempo it
 /// hears in the outgoing song; a plain crossfade uses its setting.
-fn mix_ms(status: &AudioStatus, length: Option<Duration>) -> u32 {
+fn mix_ms(status: &AudioStatus, length: Option<Duration>, automix: bool) -> u32 {
     if status.active_bit_perfect.load(Ordering::Relaxed) {
         return 0;
     }
     let crossfade = status.crossfade_ms.load(Ordering::Relaxed);
-    if !status.automix.load(Ordering::Relaxed) {
+    if !automix {
         return crossfade;
     }
     let bpm = f32::from_bits(status.bpm.load(Ordering::Relaxed));
@@ -1906,7 +1982,7 @@ impl Output {
             self.sync_mode_flags(status);
             return false;
         };
-        let id = device.id().map(|i| i.to_string()).ok();
+        let id = device_id(&device);
         let name = cpal_device_name(&device);
         let on_error = move |e: rodio::cpal::StreamError| {
             log::warn!("audio: output device error: {e}");
@@ -2223,7 +2299,7 @@ impl Output {
         }
         // Only follow default device changes for Shared or WASAPI Exclusive (not while in
         // ASIO-failed fallback unless a physical endpoint switch happens in Shared).
-        let want = target(card(&self.destination)).and_then(|d| d.id().ok()).map(|i| i.to_string());
+        let want = target(card(&self.destination)).and_then(|d| device_id(&d));
         want.as_deref().is_some_and(|w| !device_id_matches(Some(w), self.device.as_deref()))
     }
 }
@@ -2296,11 +2372,40 @@ fn card(destination: &Destination) -> Option<&str> {
 fn target(preferred: Option<&str>) -> Option<rodio::cpal::Device> {
     let host = rodio::cpal::default_host();
     if let Some(want) = preferred
-        && let Some(d) = host.output_devices().ok().and_then(|mut all| all.find(|d| d.id().is_ok_and(|i| i.to_string() == want)))
+        && let Some(d) = host.output_devices().ok().and_then(|mut all| all.find(|d| device_id(d).is_some_and(|i| device_id_matches(Some(&i), Some(want)))))
     {
         return Some(d);
     }
     host.default_output_device()
+}
+
+/// cpal's id of `d`, as settings keep the device picked. On Windows cpal 0.17 leaks the
+/// string the system gives it for each one it's asked (cpal#1389, fixed after 0.17), and
+/// `default_changed` asks every second while music plays: there each device's id is asked
+/// once and kept, and found again by comparing devices, which frees theirs.
+fn device_id(d: &rodio::cpal::Device) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use rodio::cpal::platform::DeviceInner;
+        static KNOWN: std::sync::Mutex<Vec<(rodio::cpal::Device, String)>> = std::sync::Mutex::new(Vec::new());
+        let same = |a: &rodio::cpal::Device, b: &rodio::cpal::Device| match (a.as_inner(), b.as_inner()) {
+            (DeviceInner::Wasapi(a), DeviceInner::Wasapi(b)) => a == b,
+            // ASIO or JACK, where cpal has them turned on: asked as they are.
+            #[allow(unreachable_patterns)]
+            _ => false,
+        };
+        let mut known = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, id)) = known.iter().find(|(k, _)| same(k, d)) {
+            return Some(id.clone());
+        }
+        let id = d.id().ok()?.to_string();
+        if matches!(d.as_inner(), DeviceInner::Wasapi(_)) {
+            known.push((d.clone(), id.clone()));
+        }
+        Some(id)
+    }
+    #[cfg(not(windows))]
+    d.id().ok().map(|i| i.to_string())
 }
 
 /// An output device to offer in settings.
@@ -2317,7 +2422,7 @@ pub fn output_devices(picked: Option<&str>) -> Vec<OutputDevice> {
     let Ok(all) = rodio::cpal::default_host().output_devices() else { return Vec::new() };
     let all = all
         .filter_map(|d| {
-            let id = d.id().ok()?.to_string();
+            let id = device_id(&d)?;
             let desc = d.description().ok()?;
             // "Speakers (Realtek(R) Audio)" rather than just "Speakers".
             let name = desc.extended().first().cloned().unwrap_or_else(|| desc.name().to_owned());
@@ -2635,6 +2740,7 @@ fn run(
     let mut dev_lost = std::env::var("YTM_DEVICE_LOST").ok().and_then(|v| v.parse::<f32>().ok()).map(Duration::from_secs_f32);
     // When a pause fading out really pauses the players.
     let mut pause_at: Option<Instant> = None;
+    let mut pause_fade_ms = 0;
     // The sleep timer, whether it has just gone off (see `sleep_gain`), and what it leaves
     // of the volume now.
     let mut sleep: Option<SleepTimer> = None;
@@ -2701,6 +2807,7 @@ fn run(
                         if generation != status.wanted_gen.load(Ordering::Relaxed) {
                             log::debug!("audio: dropping stale generation {generation} after drain wait");
                             natural_drain_until = drain_until;
+                            idle_release = drain_until;
                             continue 'commands;
                         }
                     }
@@ -2745,17 +2852,18 @@ fn run(
                         true
                     }
                 });
-                let skip_len = status.crossfade_ms.load(Ordering::Relaxed);
-                let natural_len = mix_ms(&status, length);
                 let mut fade_in = 0;
-                for f in fading.iter_mut().filter(|f| f.waiting.is_some()) {
-                    // A song that ended on its own gets the full phrase; a skip stays quick.
-                    fade_in = f.start(if f.natural { natural_len } else { skip_len }, status.automix.load(Ordering::Relaxed));
-                    log::debug!("audio: crossfade into generation {generation} over {fade_in} ms");
+                let mut mix = false;
+                let now = Instant::now();
+                for f in &mut fading {
+                    if let Some(blend) = f.start(now) {
+                        fade_in = blend.ms;
+                        mix = blend.automix;
+                        log::debug!("audio: crossfade into generation {generation} over {fade_in} ms");
+                    }
                 }
                 fade_out = Arc::new(AtomicU32::new(0));
                 norm = Arc::new(AtomicU32::new(gain.to_bits()));
-                let mix = fade_in > 0 && status.automix.load(Ordering::Relaxed);
                 status.bpm.store(s.tempo.get().copied().flatten().unwrap_or(0.0).to_bits(), Ordering::Relaxed);
                 status.mix_duration_ms.store(fade_in, Ordering::Relaxed);
                 status.mix_active.store(mix, Ordering::Relaxed);
@@ -2947,7 +3055,7 @@ fn run(
                     // The YouTube copy fades out under the hi-res one, like a short crossfade.
                     fade_out.store(QUICK_FADE_MS, Ordering::Relaxed);
                     let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
-                    fading.push(Fading { player: old, song_ms: song_ms.clone(), shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: None, natural: false });
+                    fading.push(Fading { player: old, song_ms: song_ms.clone(), shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), handoff: None, natural: false });
                 } else {
                     clear(&mut player, &output);
                     fading.clear();
@@ -3025,17 +3133,25 @@ fn run(
                 // With the fade off, it's over in a few ms.
                 status.hushed.store(true, Ordering::Relaxed);
                 if !player.is_paused() && pause_at.is_none() {
-                    let after = if status.instant_pause.load(Ordering::Relaxed) { INSTANT_PAUSE_AFTER } else { PAUSE_AFTER };
-                    pause_at = Some(Instant::now() + after);
+                    pause_fade_ms = if status.instant_pause.load(Ordering::Relaxed) {
+                        INSTANT_FADE_MS
+                    } else {
+                        status.fade_ms.load(Ordering::Relaxed).max(PAUSE_FADE_MS)
+                    };
+                    pause_at = Some(Instant::now() + pause_after(pause_fade_ms));
                 }
                 status.playing.store(false, Ordering::Relaxed);
                 // So the UI (and the system media controls) see it even when idle.
                 wake();
             }
             // One crossfade at a time: skipping again mid-fade cuts over (below) instead
-            // of piling a third song on.
-            Ok(AudioCmd::Handoff)
-                if mix_ms(&status, length) > 0
+            // of piling a third song on. The upcoming boundary's crossfade is unrelated.
+            Ok(AudioCmd::Handoff { natural })
+                if !status.bit_perfect()
+                    && let Some(blend) = natural.or_else(|| {
+                    let ms = status.skip_fade_ms.load(Ordering::Relaxed);
+                    (ms > 0).then(|| Blend { ms, automix: status.automix.load(Ordering::Relaxed) })
+                })
                     && current != 0
                     && !player.is_paused()
                     && !player.empty()
@@ -3048,20 +3164,20 @@ fn run(
                 let left = length.map(|d| d.saturating_sub(song_pos(&song_ms)).div_f32(status.speed()));
                 log::debug!("audio: handing off from generation {current}, {left:?} left");
                 let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
-                fading.push(Fading { player: old, song_ms: song_ms.clone(), shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: Some((Instant::now(), left)), natural: ending_sent });
+                fading.push(Fading { player: old, song_ms: song_ms.clone(), shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), handoff: Some(HandoffFade::Waiting { since: Instant::now(), left, blend }), natural: natural.is_some() });
                 current = 0;
                 output.seek_hold(false);
                 status.playing.store(false, Ordering::Relaxed);
                 status.set_position(0);
             }
-            Ok(cmd @ (AudioCmd::Stop | AudioCmd::Handoff)) => {
+            Ok(cmd @ (AudioCmd::Stop | AudioCmd::Handoff { .. } | AudioCmd::HoldAt(_))) => {
                 clear_queued(&mut queued, &mut prepare_sent, true);
                 // Cut short (a skip, or stop), not a song that ended: a speaker's buffer of
                 // it goes too. One that ended keeps it, the end of the song still to be heard.
                 if (current != 0 && !player.empty()) || fading.iter().any(|f| !f.player.empty()) {
                     output.flush();
                 }
-                let draining_natural_tail = !matches!(cmd, AudioCmd::Handoff)
+                let draining_natural_tail = matches!(cmd, AudioCmd::Stop)
                     && current == 0
                     && fading.is_empty()
                     && output.remote.is_none()
@@ -3076,19 +3192,19 @@ fn run(
                 resume_after_seek = false;
                 held_position = None;
                 output.seek_hold(false);
-                if matches!(cmd, AudioCmd::Handoff) {
+                if !status.bit_perfect() && matches!(cmd, AudioCmd::Handoff { .. }) {
                     // Skipping again mid-crossfade: everything playing goes, quickly enough
                     // to sound like a cut but without a click, and the next song comes in
                     // at full volume.
                     for f in fading.iter_mut() {
-                        f.waiting = None;
+                        f.handoff = None;
                         f.out.store(QUICK_FADE_MS, Ordering::Relaxed);
                     }
                     log::debug!("audio: skipped mid-crossfade, cutting over");
                     if current != 0 && !player.is_paused() && !player.empty() {
                         fade_out.store(QUICK_FADE_MS, Ordering::Relaxed);
                         let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
-                        fading.push(Fading { player: old, song_ms: song_ms.clone(), shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: None, natural: false });
+                        fading.push(Fading { player: old, song_ms: song_ms.clone(), shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), handoff: None, natural: false });
                     } else {
                         clear(&mut player, &output);
                     }
@@ -3119,7 +3235,11 @@ fn run(
                 status.mix_active.store(false, Ordering::Relaxed);
                 status.mix_generation.store(0, Ordering::Release);
                 status.playing.store(false, Ordering::Relaxed);
-                status.set_position(0);
+                let hold_ms = match cmd {
+                    AudioCmd::HoldAt(at) => at.as_millis() as u64,
+                    _ => 0,
+                };
+                status.set_position(hold_ms);
             }
             Ok(cmd @ (AudioCmd::Resume | AudioCmd::Seek(_) | AudioCmd::SeekLive { .. } | AudioCmd::SeekFailed { .. })) => 'seek: {
                 let (pos, live) = match cmd {
@@ -3476,8 +3596,18 @@ fn run(
             let _ = tx.send(AudioCmd::DeviceLost(output.generation));
         }
         // A pause has faded out (the quick way, if the fade was turned off on the way).
-        pause_at = pause_due(pause_at, status.instant_pause.load(Ordering::Relaxed), Instant::now());
-        if pause_at.is_some_and(|at| at <= Instant::now()) {
+        let now = Instant::now();
+        let instant = status.instant_pause.load(Ordering::Relaxed);
+        let fade_ms = status.fade_ms.load(Ordering::Relaxed).max(PAUSE_FADE_MS);
+        if instant {
+            pause_at = pause_due(pause_at, true, now);
+            pause_fade_ms = INSTANT_FADE_MS;
+        } else if pause_at.is_some() && fade_ms != pause_fade_ms {
+            let faded = f32::from_bits(status.faded.load(Ordering::Relaxed));
+            pause_at = Some(retarget_pause(now, fade_ms, faded));
+            pause_fade_ms = fade_ms;
+        }
+        if pause_at.is_some_and(|at| at <= now) {
             pause_at = None;
             status.silence();
             player.pause();
@@ -3532,9 +3662,9 @@ fn run(
                 status.sample_outgoing(song_pos(&f.song_ms), !f.player.is_paused() && !f.player.empty());
             }
             // The next song is taking too long: don't hold this one up any longer.
-            for f in fading.iter_mut().filter(|f| !status.automix.load(Ordering::Relaxed) && f.waiting.is_some_and(|(at, _)| at.elapsed() > HANDOFF_WAIT)) {
-                let len = if f.natural { mix_ms(&status, length) } else { status.crossfade_ms.load(Ordering::Relaxed) };
-                log::debug!("audio: next song not ready, fading out over {} ms", f.start(len, status.automix.load(Ordering::Relaxed)));
+            let now = Instant::now();
+            for f in &mut fading {
+                f.expire_wait(now);
             }
             fading.retain(|f| {
                 if f.player.empty() {
@@ -3548,6 +3678,12 @@ fn run(
             });
             if fading.is_empty() {
                 status.mix_active.store(false, Ordering::Relaxed);
+                if current == 0 && idle_release.is_some() && output.remote.is_none() && output.mode.is_exclusive() && output.has_exclusive_stream() {
+                    // Schedule a full hardware drain from when the final fading player empties
+                    // rather than closing the stream on an earlier rearmed deadline.
+                    let drain = status.latency().max(Duration::from_millis(250)).min(Duration::from_secs(2));
+                    idle_release = Some(Instant::now() + drain);
+                }
                 wake();
                 log::debug!("audio: crossfade done");
             }
@@ -3559,9 +3695,12 @@ fn run(
             // Start the next song early, to crossfade into it. Not for songs barely
             // longer than the fade, nor while a pause fades out (it'd start the next one
             // playing). (The fade's in real time: more of the song when faster.)
-            let crossfade = Duration::from_millis(mix_ms(&status, length) as u64).mul_f32(status.speed());
+            let automix = status.automix.load(Ordering::Relaxed);
+            let blend = Blend { ms: mix_ms(&status, length, automix), automix };
+            let crossfade = Duration::from_millis(blend.ms as u64).mul_f32(status.speed());
             if !ending_sent
                 && !crossfade.is_zero()
+                && !status.chain_next.load(Ordering::Relaxed)
                 && !status.hushed.load(Ordering::Relaxed)
                 && !status.stop_at_end.load(Ordering::Relaxed)
                 && let Some(d) = length
@@ -3571,9 +3710,11 @@ fn run(
                 // than YouTube Music's length, so it plays to its real end.
                 && shared.as_ref().is_some_and(|s| s.error().is_none() && !s.feed)
             {
+                // The UI can advance the queue and publish a new boundary before it
+                // sends Start. Keep the length that triggered this Ending.
                 ending_sent = true;
                 status.sample_outgoing(pos, !player.is_paused());
-                let _ = events.send(AudioEvent::Ending { generation: current });
+                let _ = events.send(AudioEvent::Ending { generation: current, blend });
                 wake();
             }
             // Stage the next song's decoder ahead of the end so it chains sample-accurately.
@@ -3581,7 +3722,7 @@ fn run(
             let stage_before = GAPLESS_STAGE_BEFORE.mul_f32(status.speed());
             if !prepare_sent
                 && queued.is_none()
-                && crossfade.is_zero()
+                && (crossfade.is_zero() || status.chain_next.load(Ordering::Relaxed))
                 && status.gapless.load(Ordering::Relaxed)
                 && !status.stop_at_end.load(Ordering::Relaxed)
                 && !status.hushed.load(Ordering::Relaxed)
@@ -3955,13 +4096,87 @@ mod tests {
 
         // And the audio thread pauses the players once that's through, not the long fade.
         let now = Instant::now();
-        let long = Some(now + PAUSE_AFTER);
+        let long = Some(now + pause_after(PAUSE_FADE_MS));
         assert_eq!(pause_due(long, false, now), long);
-        assert_eq!(pause_due(long, true, now), Some(now + INSTANT_PAUSE_AFTER));
+        assert_eq!(pause_due(long, true, now), Some(now + pause_after(INSTANT_FADE_MS)));
         // One due sooner stays as it is; none stays none.
         let soon = Some(now + Duration::from_millis(1));
         assert_eq!(pause_due(soon, true, now), soon);
         assert_eq!(pause_due(None, true, now), None);
+    }
+
+    #[test]
+    fn changing_pause_fade_length_uses_the_remaining_gain() {
+        let now = Instant::now();
+        assert_eq!(retarget_pause(now, 10_000, 0.5), now + Duration::from_millis(5060));
+        assert_eq!(retarget_pause(now, 1000, 0.75), now + Duration::from_millis(310));
+    }
+
+    #[test]
+    fn waiting_handoff_uses_its_own_blend_after_the_next_boundary_changes() {
+        let status = AudioStatus::default();
+        status.crossfade_ms.store(5000, Ordering::Relaxed);
+        let (output, _) = Output::new(Destination::default());
+        let now = Instant::now();
+        let mut fading = Fading {
+            player: Player::connect_new(&output.mixer), song_ms: Default::default(), shared: None,
+            norm: Default::default(), out: Default::default(), natural: true,
+            handoff: Some(HandoffFade::Waiting { since: now, left: None, blend: Blend { ms: mix_ms(&status, None, false), automix: false } }),
+        };
+
+        status.crossfade_ms.store(0, Ordering::Relaxed);
+        assert_eq!(mix_ms(&status, None, false), 0);
+        let incoming = fading.start(now + HANDOFF_WAIT / 2).unwrap();
+        assert_eq!(incoming.ms, 5000);
+        assert_eq!(fading.out.load(Ordering::Relaxed), incoming.ms);
+    }
+
+    #[test]
+    fn late_decoder_fades_in_over_the_short_timeout_fade() {
+        let (output, _) = Output::new(Destination::default());
+        let now = Instant::now();
+        let mut fading = Fading {
+            player: Player::connect_new(&output.mixer), song_ms: Default::default(), shared: None,
+            norm: Default::default(), out: Default::default(), natural: false,
+            handoff: Some(HandoffFade::Waiting { since: now, left: None, blend: Blend { ms: 10_000, automix: false } }),
+        };
+        let deadline = now + HANDOFF_WAIT;
+        fading.expire_wait(deadline - Duration::from_millis(1));
+        assert_eq!(fading.out.load(Ordering::Relaxed), 0);
+        fading.expire_wait(deadline);
+        assert_eq!(fading.out.load(Ordering::Relaxed), QUICK_FADE_MS);
+
+        let incoming = fading.start(deadline + Duration::from_millis(1)).unwrap();
+        assert_eq!(incoming.ms, QUICK_FADE_MS);
+        assert!(!incoming.automix);
+        assert!(fading.start(deadline + Duration::from_millis(2)).is_none());
+    }
+
+    #[test]
+    fn a_blended_skip_under_automix_still_times_out() {
+        let (output, _) = Output::new(Destination::default());
+        let now = Instant::now();
+        // A manual skip's blend carries automix under CrossMix, but it isn't a natural
+        // Automix handoff: the old song would run on if the request never comes back.
+        let mut fading = Fading {
+            player: Player::connect_new(&output.mixer), song_ms: Default::default(), shared: None,
+            norm: Default::default(), out: Default::default(), natural: false,
+            handoff: Some(HandoffFade::Waiting { since: now, left: None, blend: Blend { ms: 10_000, automix: true } }),
+        };
+        fading.expire_wait(now + HANDOFF_WAIT - Duration::from_millis(1));
+        assert_eq!(fading.out.load(Ordering::Relaxed), 0);
+        fading.expire_wait(now + HANDOFF_WAIT);
+        assert_eq!(fading.out.load(Ordering::Relaxed), QUICK_FADE_MS);
+        assert!(matches!(fading.handoff, Some(HandoffFade::TimedOut)));
+
+        // The natural Automix handoff is the one that waits on.
+        let mut natural = Fading {
+            player: Player::connect_new(&output.mixer), song_ms: Default::default(), shared: None,
+            norm: Default::default(), out: Default::default(), natural: true,
+            handoff: Some(HandoffFade::Waiting { since: now, left: None, blend: Blend { ms: 10_000, automix: true } }),
+        };
+        natural.expire_wait(now + HANDOFF_WAIT * 2);
+        assert_eq!(natural.out.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -4387,7 +4602,7 @@ mod tests {
         }
         let fading = [Fading {
             player: old, song_ms: Default::default(), shared: None, norm: Default::default(),
-            out: Default::default(), waiting: None, natural: false,
+            out: Default::default(), handoff: None, natural: false,
         }];
 
         resume_players(&mut output, &status, &player, &fading, 1.0);
@@ -4493,7 +4708,7 @@ mod tests {
 
         let shared = stream::Shared::new(0, 0, Some(6.0), stream::Format::Opus, None, false);
         assert!(norm_db(&status, Some(&shared)).is_some());
-        assert_eq!(mix_ms(&status, Some(Duration::from_secs(120))), 4_000);
+        assert_eq!(mix_ms(&status, Some(Duration::from_secs(120)), false), 4_000);
         assert!((status.speed() - 1.5).abs() < 1e-4);
 
         // With bit-perfect enabled, normalization, crossfade, speed, and EQ/limiter bypass cleanly.
@@ -4501,7 +4716,8 @@ mod tests {
         status.speed.set_bypass(true);
         assert_eq!(norm_db(&status, Some(&shared)), None);
         assert_eq!(norm_gain(&status, Some(&shared)), 1.0);
-        assert_eq!(mix_ms(&status, Some(Duration::from_secs(120))), 0);
+        assert_eq!(mix_ms(&status, Some(Duration::from_secs(120)), false), 0);
+        assert_eq!(mix_ms(&status, Some(Duration::from_secs(120)), true), 0);
         assert_eq!(status.speed(), 1.0);
 
         let (player_mixer, player_source) = rodio::mixer::mixer(std::num::NonZero::new(1).unwrap(), std::num::NonZero::new(48_000).unwrap());

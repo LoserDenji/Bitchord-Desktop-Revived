@@ -8,7 +8,7 @@ use egui::{Align2, Color32, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
 use super::arrive;
 use super::row_drag;
 use super::widgets::{self, RowOpts, card, chip, h_scroll, named, paint_cover, pill, shelf_header, shelf_header_ext, track_row, video_card};
-use super::{Action, App, Dialog, HomeRows, LibTab, Page, ProviderVerdicts, Selection};
+use super::{Action, App, Dialog, HomeRows, LibTab, Page, ProviderVerdicts, Selection, glass};
 use crate::backend::{PlaylistSort, compact};
 use crate::model::{Card, ShelfKind, Target, Track};
 use crate::theme::{self, icon};
@@ -92,6 +92,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::Settings => {}
             Page::Transfer => super::transfer::page(app, ui, now),
             Page::Jam => super::jam::page(app, ui),
+            Page::Connect => super::connect::page(app, ui),
         }
         // Room to scroll the last rows clear of the player's frosted strip.
         ui.add_space(96.0);
@@ -393,7 +394,7 @@ fn sort_pill_list(ui: &mut Ui, sorts: &mut super::sorts::ListSorts, page: &Page,
         None => "Sort".to_owned(),
     };
     let resp = pill(ui, &label, None, false);
-    egui::Popup::menu(&resp).show(|ui| {
+    glass::popup(egui::Popup::menu(&resp), |ui| {
         ui.set_width(190.0);
         ui.add_space(3.0);
         for (s, name) in options {
@@ -419,7 +420,7 @@ fn saved_sort_pill(ui: &mut Ui, sorts: &mut super::sorts::ListSorts, id: &str, s
         None => "Sort".to_owned(),
     };
     let resp = ui.add_enabled_ui(!busy, |ui| pill(ui, &label, None, false)).inner;
-    egui::Popup::menu(&resp).show(|ui| {
+    glass::popup(egui::Popup::menu(&resp), |ui| {
         ui.set_width(190.0);
         ui.add_space(3.0);
         for s in saved {
@@ -473,12 +474,7 @@ fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
         .pivot(Align2::CENTER_BOTTOM)
         .fixed_pos(pos2(area.center().x, area.bottom() - 18.0))
         .show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(theme::menu_fill())
-                .corner_radius(14)
-                .inner_margin(egui::Margin { left: 20, right: 10, top: 8, bottom: 8 })
-                .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: theme::shade(0.45) })
-                .show(ui, |ui| {
+            glass::framed(ui, egui::Margin { left: 20, right: 10, top: 8, bottom: 8 }, &glass::Material::card(glass::ambient(ctx)), |ui| {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let count = if picked.is_empty() { "Select songs".to_owned() } else { format!("{} selected", picked.len()) };
@@ -849,7 +845,11 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     });
     if q.trim().is_empty() {
         ui.add_space(26.0);
-        recent_searches(ui, app);
+        // The suggestions dropdown shows the same searches; both at once read as stray
+        // rows hanging out of the panel, so the list stands down while it's open.
+        if !super::shell::suggestions_showing(app) {
+            recent_searches(ui, app);
+        }
         return;
     }
     if app.search.as_ref().is_none_or(|r| r.query != q) {
@@ -1025,7 +1025,7 @@ fn recent_searches(ui: &mut Ui, app: &mut App) {
         let x = art.right() + 14.0;
         widgets::text_at(ui, pos2(x, rect.center().y - 17.0), &r.title, theme::semibold(15.0), theme::text(), rect.right() - x - 12.0);
         widgets::text_at(ui, pos2(x, rect.center().y + 4.0), &r.subtitle, theme::regular(13.0), theme::text_dim(), rect.right() - x - 12.0);
-        egui::Popup::context_menu(&resp).show(|ui| {
+        glass::popup(egui::Popup::context_menu(&resp), |ui| {
             ui.set_min_width(200.0);
             if ui.button("Remove from Recently Searched").clicked() {
                 remove = Some(i);
@@ -1084,7 +1084,7 @@ fn top_result(ui: &mut Ui, c: &Card, pick: bool, liked: bool, acts: &mut Vec<Act
         // Right-click the box for the same menu the tile's ⋮ carries, anywhere on it —
         // over the play button and linked names too, which take the click themselves.
         let behavior = if matches!(c.target, Target::Song(_)) { egui::PopupCloseBehavior::CloseOnClickOutside } else { egui::PopupCloseBehavior::CloseOnClick };
-        widgets::right_click_menu(&resp).close_behavior(behavior).show(|ui| widgets::card_menu_contents(ui, c, liked, None, acts));
+        glass::popup(widgets::right_click_menu(&resp).close_behavior(behavior), |ui| widgets::card_menu_contents(ui, c, liked, None, acts));
     });
 }
 
@@ -1122,14 +1122,28 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let mut start_select = false;
     let mut stop_select = false;
     ui.add_space(18.0);
+    // Your own playlist's cover opens Edit playlist, where its picture changes too.
+    let editable = app.logged_in && !is_album && c.owned && !matches!(id, "LM" | "SE");
     ui.horizontal_top(|ui| {
-        let (img, _) = ui.allocate_exact_size(Vec2::splat(232.0), Sense::hover());
+        let (img, img_resp) = ui.allocate_exact_size(Vec2::splat(232.0), if editable { Sense::click() } else { Sense::hover() });
         widgets::soft_shadow(ui, img, 10.0, 40.0, 0.5);
         paint_cover(ui, img, &c.thumbs, theme::card_radius() + 2.0, 1.0);
         if let Some(s) = &sprite {
             widgets::paint_motion(ui, img, theme::card_radius() + 2.0, s);
         }
         widgets::download_veil(ui, img, theme::card_radius() + 2.0, id);
+        // Over the download's veil, so the pencil isn't split by it.
+        if editable {
+            let resp = widgets::named(img_resp, "Edit playlist").on_hover_cursor(egui::CursorIcon::PointingHand);
+            let h = theme::anim_bool(ui.ctx(), resp.id.with("edit"), resp.hovered() || resp.has_focus(), 0.15);
+            if h > 0.0 {
+                ui.painter().rect_filled(img, theme::card_radius() + 2.0, theme::shade(0.45 * h));
+                super::vector::pencil(ui, img.center(), 36.0, theme::with_alpha(Color32::WHITE, h));
+            }
+            if resp.clicked() {
+                acts.push(Action::EditPlaylist);
+            }
+        }
         ui.add_space(26.0);
         ui.vertical(|ui| {
             ui.set_max_width(ui.available_width().min(760.0));
@@ -1197,7 +1211,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                     toggle_search = true;
                 }
                 let more = circle_action(ui, CircleGlyph::More, "More", false);
-                egui::Popup::menu(&more).show(|ui| {
+                glass::popup(egui::Popup::menu(&more), |ui| {
                     ui.set_width(226.0);
                     ui.add_space(3.0);
                     if let Some(first) = tracks.first()
@@ -2330,6 +2344,14 @@ fn settings_account(app: &mut App, ui: &mut Ui) {
         if open_row(ui, "Listen together", &format!("Play the same music at the same moment, on up to {} devices.", crate::jam::DEFAULT_MEMBERS)) {
             app.go(Page::Jam);
         }
+        divider(ui);
+        let connect_desc = match app.connect.active_remote_name() {
+            Some(phone) => format!("Connected to {phone} · control PC playback over local Wi-Fi or Tailscale."),
+            None => "Pair BitChord Android over local Wi-Fi or Tailscale with PIN and QR code to control PC playback.".to_owned(),
+        };
+        if open_row(ui, "Connect (LAN Remote)", &connect_desc) {
+            app.go(Page::Connect);
+        }
     });
     if busy && filter_show(ui, "finish signing in in the window that opened") {
         ui.add_space(6.0);
@@ -2366,7 +2388,7 @@ fn channel_picker(app: &mut App, ui: &mut Ui) {
     let switching = app.switching_to.is_some();
     let btn = dropdown_button(ui, if switching { "Switching…" } else { &shown }, 220.0, "Channel");
     let mut pick = None;
-    egui::Popup::menu(&btn).show(|ui| {
+    glass::popup(egui::Popup::menu(&btn), |ui| {
         ui.set_width(300.0);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
@@ -2388,8 +2410,11 @@ fn channel_picker(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// Settings › Playback, and below it the equalizer in its own section.
+/// Settings › Playback: the Transition section (how songs run into each other, and how
+/// pausing, playing and skipping fade), and below it the playback rows and the equalizer
+/// in its own section.
 fn settings_playback(app: &mut App, ui: &mut Ui) {
+    super::transition::settings(app, ui);
     settings_section(ui, "Playback", None, None, |ui| {
         setting_row(ui, "Autoplay", Some("Keep playing similar songs when the queue ends."), |ui| {
             toggle(ui, &mut app.autoplay, "Autoplay");
@@ -2401,7 +2426,7 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             setting_row(ui, "Volume normalization", Some(&desc), |ui| {
                 use crate::audio::Normalize;
                 let btn = dropdown_button(ui, app.normalize.label(), 120.0, "Volume normalization");
-                egui::Popup::menu(&btn).show(|ui| {
+                glass::popup(egui::Popup::menu(&btn), |ui| {
                     ui.set_width(120.0);
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     ui.add_space(4.0);
@@ -2420,12 +2445,6 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
         setting_row(ui, "Logarithmic volume", Some("Space the volume slider out the way ears hear loudness, so quiet levels aren't squeezed into its first few pixels."), |ui| {
             if toggle(ui, &mut app.log_volume, "Logarithmic volume").changed() {
                 app.audio.set_log_volume(app.log_volume);
-            }
-        });
-        divider(ui);
-        setting_row(ui, "Fade when pausing", Some("Turn the music down when you pause, and back up when you play again, over a fifth of a second. Off, it stops and starts right away."), |ui| {
-            if toggle(ui, &mut app.pause_fade, "Fade when pausing").changed() {
-                app.audio.set_pause_fade(app.pause_fade);
             }
         });
         divider(ui);
@@ -2454,7 +2473,7 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
         setting_row(ui, "Video quality", Some("Music videos play this sharp, or as close below it as the video comes. 1080p takes about three times the work of 720p, which a slower computer may not keep up with."), |ui| {
             let label = |h: u32| format!("{h}p");
             let btn = dropdown_button(ui, &label(app.video_quality), 120.0, "Video quality");
-            egui::Popup::menu(&btn).show(|ui| {
+            glass::popup(egui::Popup::menu(&btn), |ui| {
                 ui.set_width(120.0);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 ui.add_space(4.0);
@@ -2476,45 +2495,6 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
                 app.np_tab = super::NpTab::Art;
             }
         });
-        divider(ui);
-        ui.add_enabled_ui(!bp, |ui| {
-            setting_row(ui, "Automix", Some("Slide from one song into the next the way a DJ would: both hold their level for a moment, then swap in one smooth move, instead of a straight fade. The mix picks its own length, in phrases of 8 or 16 bars (16 on long songs), following the beat it hears."), |ui| {
-                if toggle(ui, &mut app.automix, "Automix").changed() {
-                    app.set_crossfade();
-                }
-            });
-        });
-        if !app.automix || bp {
-            divider(ui);
-            // Off (and shown off) while crossfade is on: songs overlap rather than chaining end to end.
-            ui.add_enabled_ui(!app.crossfade || bp, |ui| {
-                setting_row(ui, "Gapless playback", Some("Play consecutive songs without a pause between them, for albums and live sets that run together."), |ui| {
-                    let mut on = (!app.crossfade || bp) && app.gapless;
-                    if toggle(ui, &mut on, "Gapless playback").changed() {
-                        app.gapless = on;
-                        app.set_gapless();
-                    }
-                });
-            });
-        }
-        if !app.automix {
-            divider(ui);
-            ui.add_enabled_ui(!bp, |ui| {
-                setting_row(ui, "Crossfade songs", Some("Blend the end of each song into the start of the next."), |ui| {
-                    if toggle(ui, &mut app.crossfade, "Crossfade songs").changed() {
-                        app.set_crossfade();
-                    }
-                });
-                if app.crossfade {
-                    divider(ui);
-                    setting_row(ui, "Crossfade length", None, |ui| {
-                        if seconds_slider(ui, &mut app.crossfade_secs, 1..=super::CROSSFADE_MAX, "Crossfade length").changed() {
-                            app.set_crossfade();
-                        }
-                    });
-                }
-            });
-        }
         divider(ui);
         setting_row(ui, "Skip silence at the end", Some("When a song goes quiet for a few seconds in its second half, go on to the next one. Skips long silent endings and the hidden tracks after them."), |ui| {
             if toggle(ui, &mut app.skip_silence, "Skip silence at the end").changed() {
@@ -2589,7 +2569,7 @@ fn settings_audio_output(app: &mut App, ui: &mut Ui) {
             if btn.clicked() && app.asio_devices.is_empty() {
                 app.asio_devices = crate::audio::asio_devices();
             }
-            egui::Popup::menu(&btn).show(|ui| {
+            glass::popup(egui::Popup::menu(&btn), |ui| {
                 ui.set_width(220.0);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 ui.add_space(4.0);
@@ -2638,7 +2618,7 @@ fn settings_audio_output(app: &mut App, ui: &mut Ui) {
                 if btn.clicked() {
                     app.asio_devices = crate::audio::asio_devices();
                 }
-                egui::Popup::menu(&btn).show(|ui| {
+                glass::popup(egui::Popup::menu(&btn), |ui| {
                     ui.set_width(240.0);
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     ui.add_space(4.0);
@@ -2778,7 +2758,7 @@ fn settings_equalizer(app: &mut App, ui: &mut Ui) {
                 setting_row(ui, "Preset", None, |ui| {
                     let btn = dropdown_button(ui, eq::preset_name(&app.eq_gains).unwrap_or("Custom"), 180.0, "Equalizer preset");
                     let mut pick = None;
-                    egui::Popup::menu(&btn).show(|ui| {
+                    glass::popup(egui::Popup::menu(&btn), |ui| {
                         ui.set_width(200.0);
                         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                         ui.add_space(4.0);
@@ -3156,7 +3136,7 @@ fn settings_sources(app: &mut App, ui: &mut Ui) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     let btn = dropdown_button(ui, app.jiosaavn_quality.label(), 200.0, "JioSaavn stream");
-                    egui::Popup::menu(&btn).show(|ui| {
+                    glass::popup(egui::Popup::menu(&btn), |ui| {
                         ui.set_width(200.0);
                         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                         ui.add_space(4.0);
@@ -3428,7 +3408,7 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
             let desc = "Stable: finished releases, ready for everyday listening.\nNightly: experimental. It can break at any time.";
             setting_row(ui, "Update channel", Some(desc), |ui| {
                 let btn = dropdown_button(ui, if app.update_nightly { "Nightly" } else { "Stable" }, 140.0, "Update channel");
-                egui::Popup::menu(&btn).show(|ui| {
+                glass::popup(egui::Popup::menu(&btn), |ui| {
                     ui.set_width(140.0);
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     ui.add_space(4.0);
@@ -3541,6 +3521,10 @@ fn settings_mini(app: &mut App, ui: &mut Ui) {
                 toggle(ui, &mut app.mini.lyrics_autohide, "Auto-hide controls");
             });
             divider(ui);
+            setting_row(ui, "Transparent lyrics background", Some("In card lyrics mode, hide the background and border so only the lyrics float on screen."), |ui| {
+                toggle(ui, &mut app.mini.transparent_lyrics, "Transparent lyrics background");
+            });
+            divider(ui);
             setting_row(ui, "Keep the pill extended in lyrics mode", Some("The mini player stays at its hovered width while lyrics are showing, giving the line more room. Pointing at it still shows the controls."), |ui| {
                 toggle(ui, &mut app.mini.pill_extended, "Keep the pill extended in lyrics mode");
             });
@@ -3611,7 +3595,7 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
             let current = super::lyric_prefs::LANGUAGES.iter().find(|(c, _)| *c == app.lyric_prefs.target).map_or(app.lyric_prefs.target.as_str(), |(_, n)| n);
             let btn = dropdown_button(ui, current, 200.0, "Translate into");
             let just_opened = btn.clicked();
-            egui::Popup::menu(&btn).show(|ui| {
+            glass::popup(egui::Popup::menu(&btn), |ui| {
                 ui.set_width(200.0);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
@@ -3744,7 +3728,7 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
         let mut pick = None;
         setting_row(ui, "Mode", Some(desc), |ui| {
             let btn = dropdown_button(ui, app.appearance.label(), 160.0, "Mode");
-            egui::Popup::menu(&btn).show(|ui| {
+            glass::popup(egui::Popup::menu(&btn), |ui| {
                 ui.set_width(160.0);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 ui.add_space(4.0);
@@ -3767,7 +3751,7 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
         setting_row(ui, "Visual preset", Some("A bundle of the visual settings below. Barebones turns every animation and glow off for older computers — Now playing keeps the theme's own backdrop, held still, and the lyrics take the Light renderer; nothing about playback changes. High visual turns them all on. Changing any of these settings afterwards returns to Custom."), |ui| {
             let mut pick = None;
             let btn = dropdown_button(ui, app.visual.label(), 160.0, "Visual preset");
-            egui::Popup::menu(&btn).show(|ui| {
+            glass::popup(egui::Popup::menu(&btn), |ui| {
                 ui.set_width(160.0);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 ui.add_space(4.0);
@@ -3829,7 +3813,7 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             };
             let mut pick: Option<Option<BgMode>> = None;
             let btn = dropdown_button(ui, &label(app.np_bg), 220.0, "Now playing backdrop");
-            egui::Popup::menu(&btn).show(|ui| {
+            glass::popup(egui::Popup::menu(&btn), |ui| {
                 ui.set_width(220.0);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 ui.add_space(4.0);
@@ -3892,7 +3876,7 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
         setting_row(ui, "Lyrics renderer", Some("How the synced lyrics are drawn. Full is every per-letter animation; Light, ported from Sonora, draws whole words with a plain clipped sweep and one eased scroll — much the same look for a fraction of the work each frame. It gives up the letter waves, the words' sideways pop and the line's swell; Barebones uses it."), |ui| {
             let mut pick = None;
             let btn = dropdown_button(ui, if app.lyric_light { "Light" } else { "Full" }, 160.0, "Lyrics renderer");
-            egui::Popup::menu(&btn).show(|ui| {
+            glass::popup(egui::Popup::menu(&btn), |ui| {
                 ui.set_width(160.0);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 ui.add_space(4.0);
@@ -3914,10 +3898,20 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             toggle(ui, &mut app.accent_controls, "Accent-coloured controls");
         });
         divider(ui);
+        setting_row(ui, "Dynamic colours", Some("The pages take their background and accent from artwork. An artist, album or playlist page wears its own artwork's colours; Home, Search and the rest keep the theme's own. Now playing always follows the song playing, whatever this says. Off, the app keeps its own colours everywhere but Now playing."), |ui| {
+            toggle(ui, &mut app.dynamic_colours, "Dynamic colours");
+        });
+        if app.dynamic_colours {
+            divider(ui);
+            setting_row(ui, "Follow the playing song", Some("On artist, album and playlist pages, the playing song's artwork colours stand in for the page's own — so an artist page wears them even while another artist's songs play."), |ui| {
+                toggle(ui, &mut app.dynamic_playing, "Follow the playing song");
+            });
+        }
+        divider(ui);
         setting_row(ui, "Volume control", Some("How the volume shows at Now playing's left edge. Bar is the slim slider that grows out of the margin; Edge dial is the half disc pressed on the window's border, its level read round the rim. Bar is the app's own look."), |ui| {
             let mut pick = None;
             let btn = dropdown_button(ui, if app.np_vol_dial { "Edge dial" } else { "Bar" }, 160.0, "Volume control");
-            egui::Popup::menu(&btn).show(|ui| {
+            glass::popup(egui::Popup::menu(&btn), |ui| {
                 ui.set_width(160.0);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 ui.add_space(4.0);
@@ -3937,7 +3931,7 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
         setting_row(ui, "Now playing visualizer", Some("The spectrum of what's playing — Sonora's visualizer, ported — drawn at the foot of Now playing, behind whichever tab is showing. Bars rise from the bottom edge; Wave is a line gliding through the bands with a glow; Both layer them."), |ui| {
             let mut pick = None;
             let btn = dropdown_button(ui, app.np_visualizer.label(), 120.0, "Now playing visualizer");
-            egui::Popup::menu(&btn).show(|ui| {
+            glass::popup(egui::Popup::menu(&btn), |ui| {
                 ui.set_width(120.0);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 ui.add_space(4.0);
@@ -3986,7 +3980,7 @@ fn settings_zoom(ui: &mut Ui) {
     let mut pick = None;
     setting_row(ui, "Zoom", Some("Makes everything bigger or smaller. Ctrl + plus and Ctrl + minus do the same, and Ctrl + 0 goes back to 100%."), |ui| {
         let btn = dropdown_button(ui, &pct(zoom), 120.0, "Zoom");
-        egui::Popup::menu(&btn).show(|ui| {
+        glass::popup(egui::Popup::menu(&btn), |ui| {
             ui.set_width(120.0);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             ui.add_space(4.0);
@@ -4083,7 +4077,7 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
             let saved = Choice::load(&dir);
             setting_row(ui, "Title bar", Some("Who draws the window's title bar and buttons. Automatic uses Bitchord's where the desktop draws none (GNOME on Wayland)."), |ui| {
                 let btn = dropdown_button(ui, saved.label(), 120.0, "Title bar");
-                egui::Popup::menu(&btn).show(|ui| {
+                glass::popup(egui::Popup::menu(&btn), |ui| {
                     ui.set_width(120.0);
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     ui.add_space(4.0);
@@ -4201,7 +4195,7 @@ fn network(app: &mut App, ui: &mut Ui) {
     let mut pick = None;
     setting_row(ui, "Proxy", Some("Send everything BitChord fetches through a proxy: songs, lyrics, sign-in and Listen together."), |ui| {
         let btn = dropdown_button(ui, app.proxy_mode.label(), 220.0, "Proxy");
-        egui::Popup::menu(&btn).show(|ui| {
+        glass::popup(egui::Popup::menu(&btn), |ui| {
             ui.set_width(220.0);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             ui.add_space(4.0);
@@ -4325,7 +4319,7 @@ fn font_picker(ui: &mut Ui) -> Option<String> {
     let btn = dropdown_button(ui, if current.is_empty() { "Theme's font" } else { &current }, 220.0, "Font");
     let just_opened = btn.clicked();
     let mut picked = None;
-    egui::Popup::menu(&btn).show(|ui| {
+    glass::popup(egui::Popup::menu(&btn), |ui| {
         ui.set_width(220.0);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
@@ -4469,8 +4463,7 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
     let since = egui::Id::unique("play-on-looking");
     let mut pick: Option<(Destination, String)> = None;
     // It stays open on a pick, to watch the speaker connect or pick again.
-    let popup = egui::Popup::menu(btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-    popup.show(|ui| {
+    glass::popup(egui::Popup::menu(btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| {
         if opened {
             let card = match &app.destination {
                 Destination::Local(id) => id.as_deref(),
@@ -4565,31 +4558,41 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
                     let now = ui.input(|i| i.time);
                     ui.data_mut(|d| d.insert_temp(since, now));
                 }
-                return;
-            }
-            let found = destination::receivers();
-            let state = app.audio.remote_state();
-            for r in &found {
-                if speaker_row(ui, r, app.destination.has(&r.id), &state).clicked() {
-                    pick = Some((Destination::speaker(r), r.name.clone()));
+            } else {
+                let found = destination::receivers();
+                let state = app.audio.remote_state();
+                for r in &found {
+                    if speaker_row(ui, r, app.destination.has(&r.id), &state).clicked() {
+                        pick = Some((Destination::speaker(r), r.name.clone()));
+                    }
+                }
+                // Looking, for a while after it's opened; then nothing, or that there's none.
+                const LOOKING: f64 = 8.0;
+                let now = ui.input(|i| i.time);
+                let looking = ui.data(|d| d.get_temp::<f64>(since)).is_some_and(|t| now - t < LOOKING);
+                let note = match (looking, found.is_empty()) {
+                    (true, true) => Some("Looking for speakers…"),
+                    (true, false) => Some("Looking for more speakers…"),
+                    (false, true) => Some("No speakers found"),
+                    (false, false) => None,
+                };
+                if let Some(note) = note {
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+                    if looking {
+                        spinner(ui, pos2(r.left() + 20.0, r.center().y), 5.0, theme::text_faint());
+                    }
+                    widgets::text_at(ui, pos2(r.left() + 38.0, r.center().y - 8.0), note, theme::regular(13.0), theme::text_faint(), r.width() - 50.0);
                 }
             }
-            // Looking, for a while after it's opened; then nothing, or that there's none.
-            const LOOKING: f64 = 8.0;
-            let now = ui.input(|i| i.time);
-            let looking = ui.data(|d| d.get_temp::<f64>(since)).is_some_and(|t| now - t < LOOKING);
-            let note = match (looking, found.is_empty()) {
-                (true, true) => Some("Looking for speakers…"),
-                (true, false) => Some("Looking for more speakers…"),
-                (false, true) => Some("No speakers found"),
-                (false, false) => None,
+            ui.add_space(4.0);
+            divider(ui);
+            let connect_label = match app.connect.active_remote_name() {
+                Some(phone) => format!("Remote: {phone}"),
+                None => "Connect (LAN Remote)".to_owned(),
             };
-            if let Some(note) = note {
-                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-                if looking {
-                    spinner(ui, pos2(r.left() + 20.0, r.center().y), 5.0, theme::text_faint());
-                }
-                widgets::text_at(ui, pos2(r.left() + 38.0, r.center().y - 8.0), note, theme::regular(13.0), theme::text_faint(), r.width() - 50.0);
+            if option_row_marked(ui, &connect_label, Some(theme::icon::LINK), false).clicked() {
+                app.actions.push(Action::Go(Page::Connect));
+                ui.close();
             }
             ui.add_space(4.0);
         });
@@ -4895,18 +4898,9 @@ pub(super) fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> egui::Response {
     resp
 }
 
-/// Whole seconds on a track like the volume slider's, with the ends labelled and the
-/// value beside it: click or drag to set (scrolling over it scrolls the page).
-fn seconds_slider(ui: &mut Ui, v: &mut u32, range: std::ops::RangeInclusive<u32>, name: &str) -> egui::Response {
-    let mut f = *v as f32;
-    let resp = step_slider(ui, &mut f, (*range.start() as f32, *range.end() as f32, 1.0), None, |v| format!("{v} s"), name);
-    *v = f as u32;
-    resp
-}
-
 /// A slider over `lo..=hi` in steps of `step`, for a settings row: the value, then the
 /// track between its ends. It fills from `from` (`lo` when none) to the knob.
-fn step_slider(ui: &mut Ui, v: &mut f32, range: (f32, f32, f32), from: Option<f32>, text: impl Fn(f32) -> String, name: &str) -> egui::Response {
+pub(super) fn step_slider(ui: &mut Ui, v: &mut f32, range: (f32, f32, f32), from: Option<f32>, text: impl Fn(f32) -> String, name: &str) -> egui::Response {
     step_slider_home(ui, v, range, from, None, text, name)
 }
 

@@ -7,7 +7,7 @@ use crate::model::{Target, Thumb};
 use crate::theme::{self, icon};
 
 use super::pages::SettingsTab;
-use super::{Action, App, LibTab, Page, Repeat, jam, keybinds, notes, widgets};
+use super::{Action, App, LibTab, Page, Repeat, glass, jam, keybinds, notes, widgets};
 
 /// How many commands run lately rank higher.
 const RECENT: usize = 8;
@@ -92,7 +92,7 @@ struct Entry {
 
 /// Settings' categories and sections, by their titles. One named as its category opens
 /// that; any other is looked for with Settings' own search.
-const SECTIONS: [(&str, SettingsTab); 36] = {
+const SECTIONS: [(&str, SettingsTab); 38] = {
     use SettingsTab::*;
     [
         ("Account", Account),
@@ -112,6 +112,8 @@ const SECTIONS: [(&str, SettingsTab); 36] = {
         ("Playback speed", Playback),
         ("Equalizer", Playback),
         ("Song ratings", Playback),
+        ("Transition", Playback),
+        ("Pause, play, forward and backward transitions", Playback),
         ("Music sources", Sources),
         ("How songs play", Sources),
         ("Source priority", Sources),
@@ -186,6 +188,7 @@ fn entries(app: &App) -> Vec<Entry> {
     add(Group::Pages, Command::Go(Page::Library(LibTab::Playlists)), "Library", "", icon::LIBRARY);
     add(Group::Pages, Command::Go(Page::Downloads), "Downloads", "", icon::DOWNLOAD);
     add(Group::Pages, Command::Go(Page::Jam), "Listen together", "", icon::USERS);
+    add(Group::Pages, Command::Go(Page::Connect), "Connect (LAN Remote)", "", icon::LINK);
     add(Group::Pages, Command::Go(Page::Transfer), "Transfer from Spotify", "", icon::UPLOAD);
     add(Group::Pages, Command::Go(Page::Settings), "Settings", "", icon::SETTINGS);
     let song = app.current().is_some();
@@ -318,6 +321,7 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
     let screen = ctx.content_rect();
     let area = egui::Modal::default_area(id()).anchor(Align2::CENTER_TOP, vec2(0.0, (screen.height() * 0.12).max(24.0)));
     let modal = egui::Modal::new(id()).area(area).frame(notes::surface()).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
+        glass::framed(ui, egui::Margin::ZERO, &glass::Material::dialog(glass::ambient(ctx)), |ui| {
         ui.set_width(560.0_f32.min(screen.width() - 32.0));
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
@@ -392,6 +396,7 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
             });
         });
         (edit.id, chosen, run.and_then(|i| list.into_iter().nth(i)))
+        })
     });
     // Screen readers hear the row picked with the arrows, while the text box keeps the focus.
     let (edit, chosen, run) = modal.inner;
@@ -525,13 +530,21 @@ mod tests {
     #[test]
     fn sections_are_in_settings() {
         // A renamed section would else turn into a plain search for its old name.
-        let code = [include_str!("pages.rs"), include_str!("keybinds.rs"), include_str!("presence.rs"), include_str!("storage.rs"), include_str!("transfer.rs")].concat();
+        let code = [include_str!("pages.rs"), include_str!("keybinds.rs"), include_str!("presence.rs"), include_str!("storage.rs"), include_str!("transfer.rs"), include_str!("transition.rs")].concat();
         // Every tab is listed as itself, so running it opens the tab.
         for tab in SettingsTab::ALL {
             assert!(SECTIONS.iter().any(|&(name, t)| t == tab && name == tab.label()), "{:?} isn't listed as its own tab", tab.label());
         }
         for (name, tab) in SECTIONS.into_iter().filter(|(name, tab)| *name != tab.label()) {
-            assert!(code.contains(&format!("(ui, \"{name}\"")), "no section titled {name:?} in {:?}", tab.label());
+            // A section is drawn as a page's own heading call — `(ui, "Name")` — but a row
+            // inside one is too (`setting_row(ui, …)`); the row passes a plain contains
+            // check while naming no section, so it doesn't count here. The prefix goes
+            // without its paren: match_indices hands back the `(`'s own position, so the
+            // text before it ends at the row helper's name.
+            let drawn = code
+                .match_indices(&format!("(ui, \"{name}\""))
+                .any(|(at, _)| !code[..at].ends_with("setting_row"));
+            assert!(drawn, "no section titled {name:?} in {:?}", tab.label());
         }
     }
 

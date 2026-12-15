@@ -3,7 +3,7 @@
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Response, Sense, Ui, Vec2, pos2, vec2};
 
-use super::Action;
+use super::{Action, glass};
 use crate::model::{Card, Link, Target, Thumb, Track, pick_thumb, sized};
 use crate::theme::{self, icon};
 use crate::ytm::SongRating;
@@ -606,21 +606,6 @@ pub fn paint_cover_fill(ui: &Ui, rect: Rect, thumbs: &[Thumb], tint: Color32) {
     paint_remote(ui, &url, rect, 0.0, Rect::from_center_size(uv.center(), size), tint);
 }
 
-/// [`paint_cover_fill`] with rounded corners, dissolving between covers like the
-/// player's sleeve: the hero band's wash of art changes songs without a blink.
-pub fn paint_backdrop(ui: &Ui, site: egui::Id, rect: Rect, radius: f32, thumbs: &[Thumb], tint: Color32) {
-    let ppp = ui.ctx().pixels_per_point();
-    let px = fetch_px((rect.width().max(rect.height()) * ppp) as u32).clamp(200, 1200);
-    let Some(t) = pick_thumb(thumbs, px) else { return };
-    let uv = t.square_uv();
-    let aspect = rect.width() / rect.height().max(1.0);
-    let size = if aspect >= 1.0 { vec2(uv.width(), uv.height() / aspect) } else { vec2(uv.width() * aspect, uv.height()) };
-    let uv = Rect::from_center_size(uv.center(), size);
-    let url = steady_url(ui.ctx(), &t.url, px);
-    let ready = matches!(egui::Image::new(&url).load_for_size(ui.ctx(), rect.size()), Ok(egui::load::TexturePoll::Ready { .. }));
-    dissolve(ui, site, &url, uv, ready, &mut |u, uv, a| paint_remote(ui, u, rect, radius, uv, tint.gamma_multiply(a)));
-}
-
 /// Melt a full-bleed image's edges into the page: ramps of the page's own colour on
 /// the flanks, the top and the foot, so a header reads as a wash of art and not a
 /// photograph pasted over the page. `side`/`top`/`bottom` are the ramp widths.
@@ -806,10 +791,10 @@ pub fn card(ui: &mut Ui, c: &Card, width: f32, liked: bool, pin: Option<bool>, a
     // On the subtitle line, whose width leaves room for it, so a two-line title never sits under it.
     let more_rect = Rect::from_center_size(pos2(rect.right() - 16.0, sub_y + 8.0), Vec2::splat(30.0));
     let more = more_button(ui, more_rect, resp.id.with("more"), "Options");
-    egui::Popup::menu(&more).show(|ui| card_menu_contents(ui, c, liked, pin, acts));
+    glass::popup(egui::Popup::menu(&more), |ui| card_menu_contents(ui, c, liked, pin, acts));
     // Right-click anywhere on the tile opens the same menu, even over the play button,
     // a linked name or the more button, which take the click themselves.
-    right_click_menu(&resp).show(|ui| card_menu_contents(ui, c, liked, pin, acts));
+    glass::popup(right_click_menu(&resp), |ui| card_menu_contents(ui, c, liked, pin, acts));
 
     if play_hit {
         match &c.target {
@@ -860,7 +845,7 @@ pub fn video_card(ui: &mut Ui, c: &Card, width: f32, acts: &mut Vec<Action>) {
         let sub = galley(ui, &c.subtitle, theme::regular(12.0), theme::with_alpha(Color32::WHITE, 0.72), width - 32.0);
         ui.painter().galley(pos2(rect.left() + 16.0, rect.top() + 16.0 + title_h), sub, theme::with_alpha(Color32::WHITE, 0.72));
     }
-    egui::Popup::context_menu(&resp).show(|ui| card_menu_contents(ui, c, false, None, acts));
+    glass::popup(egui::Popup::context_menu(&resp), |ui| card_menu_contents(ui, c, false, None, acts));
     if play_hit {
         match &c.target {
             _ if active.is_some() => acts.push(Action::TogglePlay),
@@ -920,6 +905,22 @@ fn scrim(ui: &Ui, rect: Rect, radius: f32, strength: f32) {
         mesh.add_triangle((i + 1) as u32, (m + i) as u32, (m + i + 1) as u32);
     }
     ui.painter().add(egui::Shape::mesh(mesh));
+}
+
+/// Room the download mark takes at the start of a line, its gap after included.
+pub const DOWNLOAD_MARK_W: f32 = 18.0;
+
+/// The mark of a downloaded song, at the start of a line whose middle is `y`: an arrow
+/// down in a filled circle, as other music apps show it. `alpha` fades it with the
+/// line it's on.
+pub fn download_mark(ui: &Ui, x: f32, y: f32, alpha: f32) {
+    let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
+    let c = pos2(x + 6.5, y);
+    ui.painter().circle_filled(c, 6.5, theme::with_alpha(accent, alpha));
+    // Dark or white, whichever reads better on the accent.
+    let ink = egui::Stroke::new(1.4, theme::with_alpha(theme::on_fill(accent), alpha));
+    ui.painter().line_segment([c + vec2(0.0, -3.5), c + vec2(0.0, 3.2)], ink);
+    ui.painter().line(vec![c + vec2(-2.8, 0.6), c + vec2(0.0, 3.4), c + vec2(2.8, 0.6)], ink);
 }
 
 /// While the album or playlist `id` downloads, its whole cover darkens, then the darkness
@@ -1129,7 +1130,7 @@ pub fn song_actions(ui: &mut Ui, t: &Track, liked: bool, remove: Option<usize>, 
     {
         acts.push(Action::RemoveFromPlaylist(vec![i]));
     }
-    match crate::downloads::path(&t.id) {
+    match crate::downloads::file_for(t) {
         Some(path) => {
             if menu_action(ui, Some(icon::FOLDER_OPEN), "Show in folder") {
                 crate::downloads::show_file(&path);
@@ -1189,7 +1190,7 @@ pub fn song_action_icons(ui: &mut Ui, t: &Track, acts: &mut Vec<Action>) {
         if icon(ui, icon::LIST_PLUS, "Add to playlist") {
             acts.push(Action::AddToPlaylist(vec![t.clone()]));
         }
-        match crate::downloads::path(&t.id) {
+        match crate::downloads::file_for(t) {
             Some(path) => {
                 if icon(ui, icon::FOLDER_OPEN, "Show in folder") {
                     crate::downloads::show_file(&path);
@@ -1459,9 +1460,16 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
         (sub, _) => sub,
     };
     let title_y = if sub.is_some() { cy - 18.0 } else { cy - 9.0 };
-    title_at(ui, pos2(x, title_y), &t.title, t.explicit, theme::semibold(14.5), title_col, title_w);
+    // A downloaded song is marked at the start of its second line (of its only one, with none).
+    let marked = crate::downloads::is_listed(t);
+    let mark_w = if marked { DOWNLOAD_MARK_W } else { 0.0 };
+    let (title_x, title_room) = if sub.is_none() { (x + mark_w, title_w - mark_w) } else { (x, title_w) };
+    if marked {
+        download_mark(ui, x, if sub.is_some() { cy + 10.0 } else { cy }, 1.0);
+    }
+    title_at(ui, pos2(title_x, title_y), &t.title, t.explicit, theme::semibold(14.5), title_col, title_room);
     if let Some(sub) = &sub {
-        linked_text(ui, pos2(x, cy + 2.0), sub, &t.artists, theme::regular(13.0), theme::text_dim(), title_w, acts);
+        linked_text(ui, pos2(x + mark_w, cy + 2.0), sub, &t.artists, theme::regular(13.0), theme::text_dim(), title_w - mark_w, acts);
     }
     if let (Some(px), Some(p)) = (plays_x, &plays) {
         ui.painter().text(pos2(px, cy), Align2::LEFT_CENTER, p, theme::regular(13.5), theme::text_dim());
@@ -1515,9 +1523,9 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     }
     let more_rect = Rect::from_center_size(pos2(rect.right() - 20.0, cy), Vec2::splat(30.0));
     let more = more_button(ui, more_rect, base.id.with("more"), "Song options");
-    egui::Popup::menu(&more).show(|ui| song_menu(ui, t, o.liked, o.remove, acts));
+    glass::popup(egui::Popup::menu(&more), |ui| song_menu(ui, t, o.liked, o.remove, acts));
     // Right-click anywhere on the row opens the same menu.
-    egui::Popup::context_menu(&resp).show(|ui| song_menu(ui, t, o.liked, o.remove, acts));
+    glass::popup(egui::Popup::context_menu(&resp), |ui| song_menu(ui, t, o.liked, o.remove, acts));
     resp
 }
 

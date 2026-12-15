@@ -15,6 +15,7 @@ mod audio;
 mod backend;
 mod bidi;
 mod cache;
+mod connect;
 mod deeplink;
 mod destination;
 mod discord;
@@ -50,6 +51,7 @@ mod stream;
 mod theme;
 mod transfer;
 mod translate;
+mod transition;
 mod tray;
 mod turnstile;
 mod ui;
@@ -356,6 +358,10 @@ fn main() -> eframe::Result {
                 (_, Some(rs)) if shader => Some(shader::Background::new_wgpu(rs)),
                 _ => None,
             };
+            // The glass surfaces' blur backend, matched to the renderer this run draws
+            // with; a context that won't support it leaves the surfaces frosted without
+            // blur (ui/glass.rs).
+            let glass = ui::glass::Glass::install(&ctx, cc.gl.as_deref(), cc.wgpu_render_state.as_ref());
 
             Ok(Box::new(ui::App::new(
                 backend,
@@ -363,6 +369,7 @@ fn main() -> eframe::Result {
                 ui::Channels { resp_rx, audio_rx, media_rx },
                 media,
                 bg,
+                glass,
                 // `--no-tray`: a session with "Close to tray" off, so × quits for real
                 // (for when the tray icon can't be trusted).
                 std::env::args_os().skip(1).any(|a| a == deeplink::NO_TRAY_FLAG),

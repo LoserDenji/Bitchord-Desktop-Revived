@@ -75,6 +75,11 @@ const ATMOS_GRACE: Duration = Duration::from_secs(5);
 /// The size given a stream whose addon and server don't say how big it is: room enough
 /// for ranged reads while the download finds the real end.
 pub const UNKNOWN_SIZE: u64 = 512 * 1024 * 1024;
+/// A copy claimed lossless that comes back smaller than this can't hold what it claims
+/// (a two-channel CD FLAC minute is ~10 MB): the stream behind it is dead or guarded,
+/// as the one in issue #84 was — 32 bytes off a Cloudflare mirror — so the sources after
+/// the addon are asked instead of the song being skipped for its failure.
+pub const SUSPICIOUS_SIZE: u64 = 1024;
 
 /// What the player says about the stream it is playing.
 #[derive(Clone, Debug, PartialEq)]
@@ -186,6 +191,7 @@ pub struct Stream {
     pub info: Info,
     /// Already-decoded audio (Dolby Atmos out of DASH): no download to run.
     pub data: Option<Vec<u8>>,
+    pub segments: Option<(Vec<String>, Vec<f64>)>,
     pub selection: Selection,
 }
 
@@ -516,22 +522,30 @@ impl Client {
         let container = if container.is_empty() && !is_manifest(transport_line) { transport_line } else { container };
         let mime = json.get("mimeType").and_then(Value::as_str).unwrap_or("");
         if is_manifest(transport) {
-            // DASH arrives as an MPD, not a file: the Atmos E-AC-3 rendition (or the
-            // hi-res FLAC one) is fetched whole and decoded to PCM, so it plays and
-            // seeks like any other stream.
+            // DASH arrives as an MPD rather than a directly ranged media file. FLAC
+            // can open with just the manifest and initialization segment.
             let dash = matches!(transport.trim().to_ascii_lowercase().as_str(), "dash" | "mpd" | "application/dash+xml");
-            // Avoid an expensive download while fallback audio can start. When
-            // nothing else can play, the startup lookup can try within its deadline.
-            anyhow::ensure!(matches!(lookup, Lookup::Startup | Lookup::Upgrade { .. } | Lookup::Refresh), "a manifest rendition is deferred until needed for playback or an upgrade");
+            // Allow ordinary playback to open a known FLAC manifest. Atmos can
+            // still require a full download, so defer it when a fallback can play.
+            let progressive_playback = matches!(lookup, Lookup::Playback) && codec.eq_ignore_ascii_case("flac") && !atmos;
+            anyhow::ensure!(
+                progressive_playback || matches!(lookup, Lookup::Startup | Lookup::Upgrade { .. } | Lookup::Refresh),
+                "a manifest rendition is deferred until needed for playback or an upgrade",
+            );
             anyhow::ensure!(dash, "the addon returned a streaming manifest, not a file");
-            let audio = match crate::dash::fetch(http, &stated_url).await {
+            let rate_hint = json.get("sampleRate").and_then(Value::as_f64).filter(|r| *r > 0.0)
+                .map(|r| if r < 1000.0 { (r * 1000.0) as u32 } else { r as u32 });
+            let depth_hint = json.get("bitDepth").and_then(Value::as_f64).filter(|b| *b > 0.0).map(|b| b as u32);
+            let bitrate_hint = json.get("bitrate").and_then(Value::as_f64).filter(|k| *k > 0.0)
+                .map(|k| if k > 3000.0 { (k / 1000.0) as u32 } else { k as u32 });
+            let audio = match crate::dash::fetch_with_hints(http, &stated_url, rate_hint, depth_hint, bitrate_hint).await {
                 Err(e) if !matches!(lookup, Lookup::Refresh) && crate::stream::is_media_rejected(&e) => {
                     selection.invalidate().await;
                     return Box::pin(self.stream(http, manifest, candidate, atmos, Lookup::Refresh)).await;
                 }
                 result => result?,
             };
-            let size = audio.pcm.len() as u64;
+            let size = audio.source_size;
             let info = Info {
                 source: manifest.name.clone().unwrap_or_else(|| host_of(&self.base)),
                 host: host_of(&stated_url),
@@ -545,7 +559,16 @@ impl Client {
                 size,
                 duration_ms: audio.duration_ms,
             };
-            let stream = Stream { url: stated_url, size, duration_ms: audio.duration_ms, format: Format::Pcm { rate: audio.sample_rate, channels: 2 }, info, data: Some(audio.pcm), selection };
+            let mut segments = None;
+            let format = if let Some((init, urls, starts)) = audio.progressive {
+                segments = Some((urls, starts));
+                Format::DashFlac { init, rate: audio.sample_rate }
+            } else if audio.decoded_float {
+                Format::PcmF32 { rate: audio.sample_rate, channels: 2 }
+            } else {
+                Format::Pcm { rate: audio.sample_rate, channels: 2 }
+            };
+            let stream = Stream { url: stated_url, size, duration_ms: audio.duration_ms, format, info, data: segments.is_none().then_some(audio.pcm), segments, selection };
             return Ok(Some(stream));
         }
         let Some(format) = format_of(&codec, container, mime, &stated_url, &label) else {
@@ -582,7 +605,14 @@ impl Client {
             size,
             duration_ms,
         };
-        let stream = Stream { url: stated_url, size, duration_ms, format, info, data: None, selection };
+        // A lossless copy too small to be one is a dead or guarded URL the probe answered
+        // anyway (issue #84: 32 bytes off a Cloudflare mirror, then 403s, then a 401).
+        // Treat it as a fault, not a find, so the next row — or the sources after the
+        // addon — gets asked instead of the song skipping on its failure.
+        if info.lossless() && size < SUSPICIOUS_SIZE {
+            anyhow::bail!("the addon's lossless copy is only {size} bytes, too small to be real");
+        }
+        let stream = Stream { url: stated_url, size, duration_ms, format, info, data: None, segments: None, selection };
         Ok(Some(stream))
     }
 
@@ -1027,6 +1057,8 @@ fn codec_name(codec: &str, format: &Format) -> String {
         Format::Aac => "AAC",
         Format::Opus => "OPUS",
         Format::Pcm { .. } => "PCM",
+        Format::PcmF32 { .. } => "PCM",
+        Format::DashFlac { .. } => "FLAC",
         Format::File { hint, .. } => match *hint {
             "flac" => "FLAC",
             "wav" => "WAV",
@@ -1568,6 +1600,42 @@ mod tests {
         media_server.abort();
     }
 
+    /// A lossless row whose file answers only a handful of bytes (issue #84: a dead
+    /// Cloudflare mirror behind the addon) is a fault, not a find: the addon is passed
+    /// over for that track, so the next row — or the source after the addon — plays.
+    #[tokio::test]
+    async fn a_suspiciously_small_lossless_copy_is_a_fault_not_a_find() {
+        let (base, server) = serve(move |path, origin| {
+            let dead = format!("{origin}/dead.flac");
+            let whole = format!("{origin}/whole.flac");
+            async move {
+                let body = match path.as_str() {
+                    "/manifest.json" => r#"{"id":"test"}"#.to_owned(),
+                    "/search" => r#"{"tracks":[{"id":"dead","title":"Test Song","artist":"Test Artist","quality":"Lossless"},{"id":"whole","title":"Test Song","artist":"Test Artist","quality":"Lossless"}]}"#.to_owned(),
+                    // The dead row's `/stream` answers as well as anything: the file
+                    // behind its URL is what refuses to be a song.
+                    "/stream/dead" => serde_json::json!({"url":dead,"format":"flac","size":32}).to_string(),
+                    "/stream/whole" => serde_json::json!({"url":whole,"format":"flac","size":4096,"bitDepth":16}).to_string(),
+                    "/dead.flac" => "x".repeat(32),
+                    "/whole.flac" => "y".repeat(4096),
+                    _ => panic!("unexpected addon request: {path}"),
+                };
+                (200, body)
+            }
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let track = crate::model::Track {
+            title: "Test Song".into(),
+            artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let stream = find(&http, std::slice::from_ref(&client), &track, false, deadline, Lookup::Playback).await.unwrap();
+        assert_eq!(stream.url, format!("{base}/whole.flac"), "the dead row's copy must be passed over for the live one");
+        server.abort();
+    }
+
     #[tokio::test]
     async fn probe_distinguishes_search_outages_from_rejection() {
         let (base, server) = serve(|path, _| std::future::ready(match path.as_str() {
@@ -1618,7 +1686,7 @@ mod tests {
                 let body = match path.as_str() {
                     "/manifest.json" => r#"{"id":"test"}"#,
                     "/search" => r#"{"tracks":[{"id":"first","title":"Test Song","artist":"Test Artist"},{"id":"slow","title":"Test Song","artist":"Test Artist"}]}"#,
-                    "/stream/first" => r#"{"url":"https://example.invalid/first.flac","format":"flac","size":100}"#,
+                    "/stream/first" => r#"{"url":"https://example.invalid/first.flac","format":"flac","size":4096}"#,
                     "/stream/slow" => {
                         asked.send(()).unwrap();
                         return std::future::pending().await;
@@ -1658,8 +1726,8 @@ mod tests {
             let body = match path.as_str() {
                 "/manifest.json" => r#"{"id":"test"}"#,
                 "/stream/slow" => return std::future::pending().await,
-                "/stream/cd" => r#"{"url":"https://example.invalid/cd.flac","size":100,"bitDepth":16}"#,
-                "/stream/hires" => r#"{"url":"https://example.invalid/hires.flac","size":100,"bitDepth":24}"#,
+                "/stream/cd" => r#"{"url":"https://example.invalid/cd.flac","size":4096,"bitDepth":16}"#,
+                "/stream/hires" => r#"{"url":"https://example.invalid/hires.flac","size":4096,"bitDepth":24}"#,
                 _ => panic!("unexpected addon request: {path}"),
             };
             (200, body.to_owned())
@@ -1685,7 +1753,7 @@ mod tests {
             "/manifest.json" => (200, r#"{"id":"test"}"#.to_owned()),
             "/stream/first" => {
                 sent.send(tokio::time::Instant::now()).unwrap();
-                (200, r#"{"url":"https://example.invalid/first.flac","size":100}"#.to_owned())
+                (200, r#"{"url":"https://example.invalid/first.flac","size":4096}"#.to_owned())
             }
             "/stream/second" | "/stream/third" => (404, String::new()),
             _ => panic!("unexpected addon request: {path}"),
@@ -1762,6 +1830,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         use crate::stream::{self, Media, Ranging, Refresh, Shared};
 
+        let size = SUSPICIOUS_SIZE + 1;
         let mints = Arc::new(AtomicUsize::new(0));
         let old_requests = Arc::new(AtomicUsize::new(0));
         let (base, server) = serve({
@@ -1775,10 +1844,10 @@ mod tests {
                             1 => format!("{origin}/old.flac"),
                             _ => format!("{origin}/fresh.flac"),
                         };
-                        (200, serde_json::json!({"url":url,"size":4}).to_string())
+                        (200, serde_json::json!({"url":url,"size":size}).to_string())
                     }
                     "/old.flac" if old_requests.fetch_add(1, Ordering::SeqCst) > 0 => (403, String::new()),
-                    "/old.flac" | "/fresh.flac" => (200, "data".to_owned()),
+                    "/old.flac" | "/fresh.flac" => (200, "x".repeat(size as usize)),
                     _ => panic!("unexpected addon request: {path}"),
                 })
             }
@@ -1791,7 +1860,8 @@ mod tests {
         let cached = client.open(&http, &row, false, Lookup::Playback).await.unwrap().unwrap();
         assert_eq!(first.url, cached.url);
         assert_eq!(mints.load(Ordering::SeqCst), 2);
-        let shared = Shared::new(cached.size, 0, None, cached.format, None, false);
+        assert_eq!(cached.size, size);
+        let shared = Shared::new(size, 0, None, cached.format, None, false);
         let refresh = Refresh { once: true, callback: Arc::new({
             let http = http.clone();
             move || {
@@ -1863,16 +1933,16 @@ mod tests {
                 let body = match path.as_str() {
                     "/fast/manifest.json" | "/fine/manifest.json" => r#"{"id":"test"}"#,
                     "/fast/search" => return (200, serde_json::json!({"tracks":[{"id":"song","title":"Test Song","artist":"Test Artist","streamURL":direct}]}).to_string()),
-                    "/fast.flac" => "test audio",
+                    "/fast.flac" => return (200, "x".repeat((SUSPICIOUS_SIZE + 1) as usize)),
                     "/fine/search" => r#"{"tracks":[{"id":"song","title":"Test Song","artist":"Test Artist"}]}"#,
                     "/fast/stream/song" => return (404, String::new()),
                     "/fine/stream/song" => {
                         let stage = *fine_ready.wait_for(|stage| *stage > 0).await.unwrap();
                         tokio::time::sleep(Duration::from_millis(150)).await;
                         match stage {
-                            1 => r#"{"url":"https://example.invalid/fine.flac","format":"flac","size":200,"bitDepth":24}"#,
-                            2 => r#"{"url":"https://example.invalid/fine.flac?refreshed","format":"flac","size":200,"bitDepth":24}"#,
-                            _ => r#"{"url":"https://example.invalid/atmos.m4a","format":"m4a","size":300,"audioMode":"Atmos"}"#,
+                            1 => r#"{"url":"https://example.invalid/fine.flac","format":"flac","size":4096,"bitDepth":24}"#,
+                            2 => r#"{"url":"https://example.invalid/fine.flac?refreshed","format":"flac","size":4096,"bitDepth":24}"#,
+                            _ => r#"{"url":"https://example.invalid/atmos.m4a","format":"m4a","size":4096,"audioMode":"Atmos"}"#,
                         }
                     }
                     _ => panic!("unexpected addon request: {path}"),

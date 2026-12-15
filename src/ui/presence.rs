@@ -3,7 +3,7 @@
 use egui::{Align2, Color32, Id, Layout, Rect, RichText, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
 
 use super::pages::{divider, dropdown_button, filtering, option_row, section_label, setting_row, setting_row_wide, settings_card, settings_section, toggle};
-use super::{App, widgets};
+use super::{App, glass, widgets};
 use crate::discord::{self, Card, Kind, Page, Prefs, Presence, Show, Status};
 use crate::discord_artwork::{self, Mode, Picture};
 use crate::theme::{self, icon};
@@ -355,7 +355,7 @@ fn reveal(ui: &mut Ui, id: &str, shown: f32, body: impl FnOnce(&mut Ui)) {
 
 fn dropdown<T: Copy + PartialEq>(ui: &mut Ui, name: &str, value: &mut T, all: &[T], label: impl Fn(T) -> String) {
     let btn = dropdown_button(ui, &label(*value), CONTROL_W, name);
-    egui::Popup::menu(&btn).show(|ui| {
+    glass::popup(egui::Popup::menu(&btn), |ui| {
         ui.set_width(CONTROL_W);
         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
         ui.add_space(4.0);
