@@ -1346,11 +1346,11 @@ fn play_glyph(app: &App, ui: &Ui, c: Pos2, k: f32, glyph: Color32, now: f64) {
 fn song_pos(app: &App) -> (f64, bool) {
     let playing = if app.mix_hold().is_some() { app.audio.status.outgoing_playing() } else { app.playing() };
     let pos = match app.mix_hold() {
-        Some(h) => app.mix_hold_pos(h) as f64 - app.audio.status.latency().as_secs_f64(),
+        Some(h) => app.mix_hold_pos(h) as f64 - app.audio.status.lyric_latency().as_secs_f64(),
         None => {
             let pos = app.audio.status.position_smooth().as_secs_f64();
             // A paused position already reflects the last heard audio or a seek target.
-            if playing { pos - app.audio.status.latency().as_secs_f64() } else { pos }
+            if playing { pos - app.audio.status.lyric_latency().as_secs_f64() } else { pos }
         }
     };
     (pos, playing)
@@ -1932,7 +1932,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     if let Some(s) = out.seek && app.mix_hold().is_none() {
         // A line clicked in the card seeks like one in Now playing: leave any reader
         // scrolling behind, and put the line's time on the player's clock.
-        let at = s + app.lyric_prefs.offset(&id, provider, is_word_sync) + app.audio.status.latency().as_secs_f64();
+        let at = s + app.lyric_prefs.offset(&id, provider, is_word_sync) + app.audio.status.lyric_latency().as_secs_f64();
         app.mini.lyric_view.resume();
         app.actions.push(Action::Seek(at.max(0.0) as f32));
     }

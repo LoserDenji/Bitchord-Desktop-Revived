@@ -598,6 +598,7 @@ dependencies = [
  "miniz_oxide 0.9.1",
  "mp4ameta",
  "mpeg2ts-reader",
+ "native-tls",
  "num-bigint",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

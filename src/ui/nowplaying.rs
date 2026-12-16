@@ -1532,11 +1532,11 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
         // Audible position: the device plays what the player hands it a buffer later. A
         // handoff's first half is still the outgoing song's tail, which lines up with it.
         let pos = match app.mix_hold() {
-            Some(h) => app.mix_hold_pos(h) as f64 - app.audio.status.latency().as_secs_f64(),
+            Some(h) => app.mix_hold_pos(h) as f64 - app.audio.status.lyric_latency().as_secs_f64(),
             None => {
                 let pos = app.audio.status.position_smooth().as_secs_f64();
                 // A paused position already reflects the last heard audio or a seek target.
-                if playing { pos - app.audio.status.latency().as_secs_f64() } else { pos }
+                if playing { pos - app.audio.status.lyric_latency().as_secs_f64() } else { pos }
             }
         };
         (pos, playing, app.audio.status.speed() as f64)
