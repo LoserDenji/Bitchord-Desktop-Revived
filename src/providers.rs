@@ -19,6 +19,14 @@ use crate::model::Track;
 use crate::stream::Format;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+/// Monochrome cold `/track` responses fetch upstream FLAC on demand and need up to ~13 s;
+/// if an upstream proxy drops or stalls the first body, a fresh retry usually warms fast.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(14);
+const OPEN_RETRY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Header bytes inspected on `/track` to read FLAC `fLaC` magic and `STREAMINFO`.
+const HEAD_LEN: usize = 42;
+/// How many ranked Monochrome catalog matches to try before giving up on a song.
+const CANDIDATE_TRIES: usize = 3;
 /// How long a search's answer is trusted before the same song asks again.
 const MISS_MEMORY: Duration = Duration::from_secs(30 * 60);
 /// How long a server that didn't answer is left alone before it's tried again.
@@ -233,12 +241,16 @@ fn decoration_bracket(text: &str) -> Option<(usize, usize)> {
 /// Where a `" - Remastered 2011"` style tail starts, if it names packaging.
 fn dash_tail(text: &str) -> Option<usize> {
     let mut from = 0;
-    while let Some(at) = [" - ", " – "].iter().filter_map(|d| text[from..].find(d).map(|at| from + at)).next() {
+    while let Some((at, len)) = [" - ", " – "]
+        .iter()
+        .filter_map(|d| text[from..].find(d).map(|pos| (from + pos, d.len())))
+        .min_by_key(|&(pos, _)| pos)
+    {
         let tail = &text[at..];
         if DASH_WORDS.iter().any(|w| has_word(tail, w)) {
             return Some(at);
         }
-        from = at + 3;
+        from = at + len;
     }
     None
 }
@@ -427,10 +439,19 @@ fn headers_of(list: &[(&str, &str)]) -> reqwest::header::HeaderMap {
 /// the file's first bytes: `(total size, first bytes, headers)`. Fails when the server
 /// says anything but yes.
 async fn head_bytes(http: &reqwest::Client, url: &str, headers: &[(&str, &str)]) -> anyhow::Result<(Option<u64>, Vec<u8>, reqwest::header::HeaderMap)> {
-    let response = http
+    head_bytes_with_timeout(http, url, headers, REQUEST_TIMEOUT).await
+}
+
+async fn head_bytes_with_timeout(
+    http: &reqwest::Client,
+    url: &str,
+    headers: &[(&str, &str)],
+    timeout: Duration,
+) -> anyhow::Result<(Option<u64>, Vec<u8>, reqwest::header::HeaderMap)> {
+    let mut response = http
         .get(url)
-        .timeout(REQUEST_TIMEOUT)
-        .header("Range", "bytes=0-41")
+        .timeout(timeout)
+        .header("Range", format!("bytes=0-{}", HEAD_LEN - 1))
         .header("Accept-Encoding", "identity")
         .headers(headers_of(headers))
         .send()
@@ -443,7 +464,18 @@ async fn head_bytes(http: &reqwest::Client, url: &str, headers: &[(&str, &str)])
         .and_then(|v| v.to_str().ok())
         .and_then(|r| r.rsplit('/').next().and_then(|s| s.trim().parse::<u64>().ok()))
         .or_else(|| head.get(reqwest::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()));
-    let body = response.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
+    // Stop after the 42-byte header even if an origin ignores Range and sends 200 OK.
+    let mut body = Vec::with_capacity(HEAD_LEN);
+    while body.len() < HEAD_LEN {
+        match response.chunk().await? {
+            Some(chunk) => body.extend_from_slice(&chunk[..chunk.len().min(HEAD_LEN - body.len())]),
+            None => break,
+        }
+    }
+    // Prematurely closed 206/200 bodies (e.g. cold proxy dropping headers with 0 bytes) must
+    // fail so the caller retries cleanly instead of rejecting the file as non-FLAC.
+    let expected = total.filter(|n| *n > 0).map_or(HEAD_LEN, |n| (n as usize).min(HEAD_LEN));
+    anyhow::ensure!(body.len() >= expected, "incomplete header ({} of {} bytes)", body.len(), expected);
     Ok((total.filter(|n| *n > 0), body, head))
 }
 
@@ -837,36 +869,41 @@ impl Monochrome {
         if cached.0 {
             return None;
         }
-        let catalog = match cached.1 {
-            Some(c) => c,
-            None => {
-                let search = format!("{} {}", query.first_artist(), core(query.title)).trim().to_owned();
-                let url = search_url(server, &search);
-                let text = match get_text(http, &url, &search_headers(server.kind)).await {
-                    Ok(text) => {
-                        self.inner.lock().unwrap().outage.clear(&server.url);
-                        text
-                    }
-                    Err(e) => {
-                        let reason = format!("{} didn't answer ({e:#})", server.name);
-                        self.inner.lock().unwrap().outage.mark(&server.url, reason.clone());
-                        log::info!("monochrome {}: {reason}", server.url);
-                        return None;
-                    }
-                };
-                let tracks = tracks_in(server.kind, &text);
-                let Some(best) = ranked(query, tracks).into_iter().next() else {
-                    MEMORY.lock().unwrap().mark_miss(&key);
-                    log::info!("monochrome {}: no matching recording of \u{201c}{}\u{201d}", server.name, query.title);
-                    return None;
-                };
-                MEMORY.lock().unwrap().remember(&key, best.clone());
-                best
+        if let Some(catalog) = cached.1 {
+            log::info!("monochrome {}: \u{201c}{}\u{201d} by {}{}", server.name, catalog.title, catalog.artist, catalog.album.as_ref().map(|a| format!(" ({a})")).unwrap_or_default());
+            if let Some(found) = self.open_on(http, server, &catalog).await {
+                return Some(found);
+            }
+        }
+        let search = format!("{} {}", query.first_artist(), core(query.title)).trim().to_owned();
+        let url = search_url(server, &search);
+        let text = match get_text(http, &url, &search_headers(server.kind)).await {
+            Ok(text) => {
+                self.inner.lock().unwrap().outage.clear(&server.url);
+                text
+            }
+            Err(e) => {
+                let reason = format!("{} didn't answer ({e:#})", server.name);
+                self.inner.lock().unwrap().outage.mark(&server.url, reason.clone());
+                log::info!("monochrome {}: {reason}", server.url);
+                return None;
             }
         };
-        log::info!("monochrome {}: \u{201c}{}\u{201d} by {}{}", server.name, catalog.title, catalog.artist, catalog.album.as_ref().map(|a| format!(" ({a})")).unwrap_or_default());
-
-        self.open_on(http, server, &catalog).await
+        let tracks = tracks_in(server.kind, &text);
+        let candidates = ranked(query, tracks);
+        if candidates.is_empty() {
+            MEMORY.lock().unwrap().mark_miss(&key);
+            log::info!("monochrome {}: no matching recording of \u{201c}{}\u{201d}", server.name, query.title);
+            return None;
+        }
+        for catalog in candidates.into_iter().take(CANDIDATE_TRIES) {
+            log::info!("monochrome {}: \u{201c}{}\u{201d} by {}{}", server.name, catalog.title, catalog.artist, catalog.album.as_ref().map(|a| format!(" ({a})")).unwrap_or_default());
+            if let Some(found) = self.open_on(http, server, &catalog).await {
+                MEMORY.lock().unwrap().remember(&key, catalog);
+                return Some(found);
+            }
+        }
+        None
     }
 
     async fn open_on(&self, http: &reqwest::Client, server: &Server, catalog: &Catalog) -> Option<Found> {
@@ -878,10 +915,36 @@ impl Monochrome {
             Kind::Streamer => vec![("User-Agent", MONOCHROME_UA)],
             Kind::Relay => vec![("User-Agent", MONOCHROME_UA), ("X-Relay-Client", RELAY_CLIENT)],
         };
-        let (total, head, response_headers) = match head_bytes(http, &ask, &head_headers).await {
-            Ok(answer) => answer,
-            Err(e) => {
-                self.inner.lock().unwrap().outage.mark(&server.url, format!("{} gave no stream", server.name));
+        let mut last_err = None;
+        let mut answer = None;
+        let timeouts = [OPEN_TIMEOUT, OPEN_RETRY_TIMEOUT];
+        for (idx, timeout) in timeouts.iter().copied().enumerate() {
+            match head_bytes_with_timeout(http, &ask, &head_headers, timeout).await {
+                Ok(ok) => {
+                    answer = Some(ok);
+                    break;
+                }
+                Err(e) => {
+                    let retry = idx + 1 < timeouts.len() && is_retryable_head_error(&e);
+                    if retry {
+                        log::info!("monochrome {}: attempt {} failed ({e:#}); retrying", server.url, idx + 1);
+                    }
+                    last_err = Some(e);
+                    if !retry {
+                        break;
+                    }
+                }
+            }
+        }
+        let (total, head, response_headers) = match answer {
+            Some(answer) => answer,
+            None => {
+                let e = last_err.unwrap();
+                // Search just answered on this host, so only a connect refusal indicates an
+                // outage; a single track timing out or 404ing must not disable future tracks.
+                if e.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_connect) {
+                    self.inner.lock().unwrap().outage.mark(&server.url, format!("{} gave no stream", server.name));
+                }
                 log::info!("monochrome {}: {e:#}", server.url);
                 return None;
             }
@@ -931,6 +994,17 @@ impl Monochrome {
             found
         })
     }
+}
+
+fn is_retryable_head_error(err: &anyhow::Error) -> bool {
+    if let Some(re) = err.downcast_ref::<reqwest::Error>() {
+        return !re.is_connect();
+    }
+    let msg = err.to_string();
+    if let Some(code) = msg.strip_prefix("HTTP ").and_then(|s| s.parse::<u16>().ok()) {
+        return code == 408 || code == 429 || code >= 500;
+    }
+    true
 }
 
 fn parse_server_line(line: &str) -> Option<(String, Kind, String)> {
@@ -1277,5 +1351,113 @@ mod tests {
         assert_eq!(builtin.len(), 1);
         assert_eq!(builtin[0].url, MONO_STREAMER);
         assert_eq!(builtin[0].kind, Kind::Streamer);
+    }
+
+    #[test]
+    fn dash_tail_handles_en_dash_without_panicking() {
+        // En-dash (" – ") is 5 UTF-8 bytes; non-packaging tails must not slice mid-char.
+        assert_eq!(core("Afreen Afreen \u{2013} Coke Studio"), "afreen afreen coke studio");
+        assert_eq!(core("Afreen Afreen \u{2013} Unplugged \u{2013} Live"), "afreen afreen unplugged live");
+        assert_eq!(core("Afreen Afreen \u{2013} Unplugged \u{2013} Remastered 2020"), "afreen afreen");
+        assert_eq!(core("Song \u{2013} Intro - Official Video"), "song");
+        assert_eq!(core("Track \u{2013} Official Audio"), "track");
+    }
+
+    #[tokio::test]
+    async fn monochrome_tries_next_candidate_and_keeps_server_alive_after_single_track_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut flac_head = Vec::from(&b"fLaC\0\0\0\x22"[..]);
+            flac_head.resize(42, 0);
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let head = flac_head.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("");
+                    if path.starts_with("/search/tracks") {
+                        let body = r#"{"tracks":[{"trackId":"bad1","title":"Test Song","artistNames":["Artist"],"duration":200,"playable":true},{"trackId":"good2","title":"Test Song","artistNames":["Artist"],"duration":200,"playable":true}]}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if path == "/track/bad1" {
+                        let _ = socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+                    } else if path == "/track/good2" {
+                        let mut resp = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-41/1000\r\nContent-Length: 42\r\n\r\n".to_vec();
+                        resp.extend_from_slice(&head);
+                        let _ = socket.write_all(&resp).await;
+                    }
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let mono = Monochrome::new();
+        mono.set_servers(&format!("{base}|Streamer|mock"));
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let q = Query { title: "Test Song", artists: vec!["Artist".into()], duration_ms: Some(200_000) };
+
+        let found = mono.find_on(&http, Which::Added, &q).await.unwrap().expect("candidate #2 should load");
+        assert!(found.url.ends_with("/track/good2"));
+        assert!(mono.inner.lock().unwrap().outage.reason(&base).is_none(), "single track failure must not mark outage");
+
+        // Failing open on an unrelated track must not mark the server down either.
+        let missing = Catalog { id: "bad1".into(), title: "Other".into(), artist: "Artist".into(), album: None, duration_ms: None };
+        let srv = Server { url: base.clone(), kind: Kind::Streamer, name: "mock".into() };
+        assert!(mono.open_on(&http, &srv, &missing).await.is_none());
+        assert!(mono.inner.lock().unwrap().outage.reason(&base).is_none());
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn monochrome_retries_transient_truncated_header() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let server_task = tokio::spawn(async move {
+            let mut flac_head = Vec::from(&b"fLaC\0\0\0\x22"[..]);
+            flac_head.resize(42, 0);
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let head = flac_head.clone();
+                let hits = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let attempt = hits.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        // Simulate a cold upstream dropping the 206 body immediately (0 of 42 bytes).
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-41/1000\r\nContent-Length: 42\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let mut resp = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-41/1000\r\nContent-Length: 42\r\n\r\n".to_vec();
+                        resp.extend_from_slice(&head);
+                        let _ = socket.write_all(&resp).await;
+                    }
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let mono = Monochrome::new();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cat = Catalog { id: "cold1".into(), title: "Chidiya".into(), artist: "Vilen".into(), album: None, duration_ms: None };
+        let srv = Server { url: base.clone(), kind: Kind::Streamer, name: "mock".into() };
+        let found = mono.open_on(&http, &srv, &cat).await.expect("second attempt should succeed after truncated 206");
+        assert!(found.info.lossless());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(mono.inner.lock().unwrap().outage.reason(&base).is_none());
+
+        server_task.abort();
     }
 }
