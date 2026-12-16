@@ -33,6 +33,7 @@ mod lastfm;
 mod link;
 mod mochy_link;
 mod listening;
+mod listening_stats;
 mod local;
 mod logging;
 mod login;
