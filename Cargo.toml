@@ -102,9 +102,12 @@ p256 = { version = "0.13", default-features = false, features = ["ecdh"] }
 # Mochy Link: this computer's own LAN addresses, read off its network interfaces.
 if-addrs = "0.13"
 mp4ameta = "0.13.0"
+# Tags of Opus downloads (Vorbis comments in Ogg), and the Ogg pages they are written in.
+lofty = "0.25.5"
+ogg = "0.9.2"
 md-5 = "0.10"
 unicode-normalization = "0.1.26"
-symphonia = { version = "0.5.5", default-features = false, features = ["mkv", "isomp4", "flac", "aac"] }
+symphonia = { version = "0.5.5", default-features = false, features = ["mkv", "ogg", "isomp4", "flac", "aac"] }
 # The Safari HLS backup stream: AAC muxed into MPEG-TS video segments (hls/transport.rs).
 mpeg2ts-reader = "0.18.2"
 rusty-opus = "1.0.2"

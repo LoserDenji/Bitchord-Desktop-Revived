@@ -269,8 +269,9 @@ impl Shared {
 
     /// A buffer that already holds the whole file (a downloaded song).
     pub fn from_bytes(data: Vec<u8>, duration_ms: u64, loudness_db: Option<f32>) -> Arc<Self> {
-        // Saved songs are AAC (downloads take that stream).
-        Self::from_bytes_with_format(data, duration_ms, loudness_db, Format::Aac, None)
+        // A saved song is AAC in an .m4a, or Opus: an .opus (Ogg), or WebM as YouTube sent it.
+        let opus = data.starts_with(b"OggS") || data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]);
+        Self::from_bytes_with_format(data, duration_ms, loudness_db, if opus { Format::Opus } else { Format::Aac }, None)
     }
 
     /// A buffer that's already whole, in whatever container it was decoded to.

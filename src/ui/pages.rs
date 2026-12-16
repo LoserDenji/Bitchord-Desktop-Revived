@@ -3952,6 +3952,50 @@ fn settings_downloads(ui: &mut Ui) {
                 crate::downloads::open_folder();
             }
         });
+        divider(ui);
+        {
+            use crate::downloads::FileFormat;
+            let label = |f: FileFormat| match f {
+                FileFormat::Aac => "AAC (.m4a)",
+                FileFormat::Opus => "Opus (.opus)",
+            };
+            let now = crate::downloads::format();
+            setting_row(ui, "File format", Some("What songs are downloaded as. Opus is YouTube's best stream for most songs, in a tagged .opus; AAC, in a tagged .m4a, plays in nearly every player."), |ui| {
+                let btn = dropdown_button(ui, label(now), 160.0, "File format");
+                glass::popup(egui::Popup::menu(&btn), |ui| {
+                    ui.set_width(160.0);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ui.add_space(4.0);
+                    for f in FileFormat::ALL {
+                        if option_row(ui, label(f), f == now).clicked() {
+                            crate::downloads::set_format(f);
+                            ui.close();
+                        }
+                    }
+                    ui.add_space(4.0);
+                });
+            });
+            if now == FileFormat::Opus {
+                divider(ui);
+                let label = |only: bool| if only { "Skip the song" } else { "Save it as AAC" };
+                let only = crate::downloads::opus_only();
+                setting_row(ui, "A song without Opus", Some("Most songs have an Opus stream; some (Premium-only and otherwise) have only AAC."), |ui| {
+                    let btn = dropdown_button(ui, label(only), 160.0, "A song without Opus");
+                    glass::popup(egui::Popup::menu(&btn), |ui| {
+                        ui.set_width(160.0);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        ui.add_space(4.0);
+                        for o in [false, true] {
+                            if option_row(ui, label(o), o == only).clicked() {
+                                crate::downloads::set_opus_only(o);
+                                ui.close();
+                            }
+                        }
+                        ui.add_space(4.0);
+                    });
+                });
+            }
+        }
     });
 }
 
