@@ -2862,6 +2862,9 @@ impl eframe::App for App {
                 .show_separator_line(false)
                 .show(ui, |ui| shell::player_bar(self, ui, now, false, page));
         }
+        if self.fullscreen || covered {
+            shell::sidebar_resize_settle(self, &ctx);
+        }
         if !self.fullscreen && !covered {
             use crate::preset::SidebarStyle;
             let side_alpha = app_style.sidebar_alpha.clamp(0.0, 1.0);
@@ -2890,10 +2893,12 @@ impl eframe::App for App {
                 }
             };
             // As wide as it's drawn: the rail's width once collapsed.
-            let side_w = shell::SIDEBAR_W - (shell::SIDEBAR_W - shell::rail_w()) * shell::sidebar_collapse(self, &ctx);
+            let full_side = shell::sidebar_w(self, &ctx);
+            let side_w = full_side - (full_side - shell::rail_w()) * shell::sidebar_collapse(self, &ctx);
             // The sidebar first, so it runs the window's full height: the player floats
             // over the main section only, and the page content scrolls under it.
-            egui::Panel::left("nav").resizable(false)
+            let side_outer = side_frame.outer_margin;
+            let side = egui::Panel::left("nav").resizable(false)
                 .exact_size(side_w)
                 .frame(side_frame)
                 .show_separator_line(false)
@@ -2903,6 +2908,12 @@ impl eframe::App for App {
                     }
                     shell::sidebar(self, ui)
                 });
+            // Once it's all the way open, and Now playing isn't over it: its edge drags.
+            if !self.sidebar_collapsed && (np == 0.0 || shell::sidebar_resizing(&ctx)) {
+                shell::sidebar_resize_handle(self, &ctx, side.response.rect - side_outer);
+            } else {
+                shell::sidebar_resize_settle(self, &ctx);
+            }
             let section = ui.available_rect_before_wrap();
             let q = theme::anim_bool(&ctx, "queue-drawer", self.queue_open && !self.np_open, 0.25);
             if q > 0.01 {
