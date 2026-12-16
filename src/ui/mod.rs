@@ -38,6 +38,7 @@ mod row_drag;
 mod seek_wheel;
 mod shell;
 mod sorts;
+mod stats;
 mod steer;
 mod storage;
 mod titlebar;
@@ -97,6 +98,8 @@ pub enum Page {
     /// id and `title` names the shelf (Albums / Singles / Songs).
     ArtistShelf { artist: String, title: String },
     Settings,
+    /// Listening stats: the port of Mochy's stats page.
+    Stats,
     /// Transfer from Spotify.
     Transfer,
     /// Listen together.
@@ -697,6 +700,9 @@ pub struct App {
     /// the signed-in session it was loaded for, swapped with it at each sign-in and
     /// sign-out (see `responses.rs`), so the writes land in that scope's own file.
     listening_scope: Option<String>,
+    /// The Listening stats page's own state: the period picked, its stats, which
+    /// cards stand open, and the genre answers iTunes gave (`ui/stats.rs`).
+    stats: stats::Stats,
     /// The song being watched for its event, and how much of it has actually played
     /// (pauses and buffering don't count), for [`App::watch_listening`].
     watched: Option<Watched>,
@@ -1416,6 +1422,7 @@ impl App {
             autoplay: get("autoplay").is_none_or(|v| v == "1"),
             listening: crate::listening::Listening::load(&data_dir, listening_scope.as_deref()),
             listening_scope,
+            stats: Default::default(),
             watched: None,
             watched_frame: 0.0,
             normalize: get("normalize").map_or_else(Default::default, |v| crate::audio::Normalize::from_key(&v)),
@@ -1697,6 +1704,7 @@ impl App {
             Ok("liked") => app.go(Page::Library(LibTab::Songs)),
             Ok("history") => app.go(Page::Library(LibTab::History)),
             Ok("settings") => app.go(Page::Settings),
+            Ok("stats") => app.go(Page::Stats),
             Ok("transfer") => app.go(Page::Transfer),
             Ok("jam") => app.go(Page::Jam),
             Ok("connect") => app.go(Page::Connect),
