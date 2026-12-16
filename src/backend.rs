@@ -3216,6 +3216,19 @@ impl Backend {
                 } else {
                     log::info!("{video_id}: the public player failed ({e:#}); trying the signed-in players");
                 }
+                // visionOS answers the same for a video that's gone, one blocked where the
+                // user is, a Made for Kids song, and an RSS episode: the last plays as direct
+                // AAC from iOS Producer, no solver or sign-in. Signed out there is nothing
+                // else to try, so it comes now; signed in, the players below go first.
+                if !restricted && not_available(&e) && self.api.account().is_none() {
+                    match self.resolve_from(Source::IosProducer, video_id, Want::Aac).await {
+                        Ok(s) => {
+                            log::info!("{video_id}: visionOS said {e}; iOS Producer plays it");
+                            return Ok((Source::IosProducer, s));
+                        }
+                        Err(ios) => log::info!("{video_id}: iOS Producer can't play it either ({ios:#})"),
+                    }
+                }
                 let Some(session) = self.api.account() else {
                     // Nothing signed in to fall back on: the public player's answer stands.
                     return Err(if restricted { anyhow::anyhow!("sign in to play this song") } else { e });
@@ -3238,6 +3251,19 @@ impl Backend {
                     match self.resolve_from(Source::SafariHls, video_id, stream::Format::Aac).await {
                         Ok(s) => return Ok((Source::SafariHls, s)),
                         Err(e) => log::warn!("Safari HLS failed for {video_id} ({e:#}); trying the file stream"),
+                    }
+                }
+                // visionOS answers the same for a video that's gone, one blocked where the
+                // user is, a Made for Kids song, and an RSS episode: the last plays as direct
+                // AAC from iOS Producer, no solver or sign-in. Last before yt-dlp, so the
+                // others don't wait for it.
+                if not_available(&e) {
+                    match self.resolve_from(Source::IosProducer, video_id, stream::Format::Aac).await {
+                        Ok(s) => {
+                            log::info!("{video_id}: visionOS said {e}; iOS Producer plays it");
+                            return Ok((Source::IosProducer, s));
+                        }
+                        Err(ios) => log::info!("{video_id}: iOS Producer can't play it either ({ios:#})"),
                     }
                 }
                 let source = if blocked { Source::YtDlpAfterBotCheck } else { Source::YtDlp };
@@ -3279,6 +3305,10 @@ impl Backend {
         };
         Ok(match source {
             Source::VisionOs => plain(self.visionos_stream(video_id, format == stream::Format::Opus).await?, innertube::UA),
+            Source::IosProducer => {
+                let vd = self.api.visitor_data(false).await?;
+                plain(innertube::ios_producer_audio_stream(&self.http(), video_id, &vd).await?, innertube::IOS_PRODUCER_UA)
+            }
             Source::VisionOsHls => {
                 let s = self.visionos_hls(video_id).await?;
                 let (starts, urls) = s.segments.into_iter().unzip();
@@ -3935,6 +3965,8 @@ enum Source {
     VisionOs,
     /// The visionOS player's HLS segments: where its file URLs are cut off at 1 MiB.
     VisionOsHls,
+    /// iOS Producer's file, for a Made for Kids song visionOS refuses.
+    IosProducer,
     WebMusic,
     /// An RSS podcast episode's file, which the web player finds without Premium.
     Feed,
