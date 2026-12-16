@@ -1097,6 +1097,11 @@ pub struct App {
     /// Launch at login, read from the OS once at startup and written through
     /// `crate::autostart` (the OS keeps the truth; see `autostart.rs`).
     launch_at_login: bool,
+    /// How the app opens when the system starts it (Settings › General), kept in the
+    /// settings; the entry only says to start, so changing this needs no new one.
+    autostart_start: crate::autostart::Start,
+    /// A launch at sign-in that opens minimized or in the tray, until the first frame does it.
+    start_hidden: Option<crate::autostart::Start>,
     /// Settings › Window: draw with wgpu (Vulkan) from the next start (renderer.rs).
     pub(super) wgpu_renderer: bool,
     /// The app icon (`appicon::ALL` id) shown on the window and in the tray.
@@ -1462,6 +1467,10 @@ impl App {
             close_to_tray: !no_tray && get("close_to_tray").is_none_or(|v| v == "1"),
             mini_x11: get("mini_x11").is_some_and(|v| v == "1"),
             launch_at_login: crate::autostart::enabled(),
+            autostart_start: crate::autostart::Start::from_key(&get("autostart").unwrap_or_default()),
+            start_hidden: (crate::autostart::launched()
+                && matches!(crate::autostart::Start::from_key(&get("autostart").unwrap_or_default()), crate::autostart::Start::Minimized | crate::autostart::Start::Tray))
+                .then_some(crate::autostart::Start::from_key(&get("autostart").unwrap_or_default())),
             wgpu_renderer,
             app_icon,
             tray: None,
@@ -1770,6 +1779,10 @@ impl App {
         app.set_transition();
         app.audio.set_skip_silence(app.skip_silence);
         app.set_eq();
+        // The entry starts the copy that wrote it: point it at this one, in case it moved.
+        if app.autostart_start != crate::autostart::Start::Off {
+            crate::autostart::set(true);
+        }
         // The saved repeat goes out now, not on the first frame: a widget can ask as soon
         // as the name appears.
         if let Some(m) = &mut app.media {
@@ -2566,10 +2579,13 @@ impl eframe::App for App {
         transfer::poll(self, ctx, now);
         let wayland = integrations::is_wayland(frame);
         self.wayland = wayland;
+        // Opened again, or a link, before a launch at sign-in has hidden itself: it stays out.
         if crate::deeplink::take_show() {
+            self.start_hidden = None;
             self.bring_back(ctx, wayland);
         }
         for invite in crate::deeplink::take() {
+            self.start_hidden = None;
             self.bring_back(ctx, wayland);
             match invite {
                 crate::deeplink::Invite::Jam(code) => jam::open_link(self, code, None),
@@ -3140,6 +3156,7 @@ impl eframe::App for App {
             self.good_window = Some(w);
         }
         storage.set_string("close_to_tray", b(self.close_to_tray));
+        storage.set_string("autostart", self.autostart_start.key().to_owned());
         storage.set_string("mini_x11", b(self.mini_x11));
         storage.set_string("song_notifications", b(self.song_notifications));
         storage.set_string("sidebar_collapsed", b(self.sidebar_collapsed));

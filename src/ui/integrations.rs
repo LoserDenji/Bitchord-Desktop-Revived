@@ -450,6 +450,22 @@ impl App {
         self.quit(ctx);
     }
 
+    /// Settings › General › Open when you sign in: the OS entry (on unless Off), the
+    /// mode kept in the settings.
+    pub(super) fn set_autostart(&mut self, start: crate::autostart::Start) {
+        use crate::autostart::Start;
+        crate::autostart::set(start != Start::Off);
+        self.autostart_start = start;
+        self.launch_at_login = crate::autostart::enabled();
+        if let Some(t) = &self.tray {
+            t.set_autostart(self.launch_at_login);
+        }
+        // The tray is where it opens: × should keep it there too.
+        if start == Start::Tray {
+            self.close_to_tray = true;
+        }
+    }
+
     /// Close the app for real, even with "Close to tray" on.
     pub(super) fn quit(&mut self, ctx: &egui::Context) {
         self.exiting = true;
@@ -517,6 +533,17 @@ impl App {
         if let Some(t) = &mut self.tray {
             t.set_now(song.as_ref().map(|(title, artist)| (title.as_str(), artist.as_str())), playing);
         }
+        // A launch at sign-in: into the tray once it's there, else minimized.
+        if let Some(start) = self.start_hidden.take() {
+            if start == crate::autostart::Start::Tray && self.tray.is_some() {
+                log::info!("started at sign-in, into the tray");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.hidden_to_tray = true;
+            } else {
+                log::info!("started at sign-in, minimized");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested()) && self.close_to_tray && !self.exiting {
             // A real click on × needs the app to have been up for a moment. The
             // upgrade/install path has been seen to deliver a close request right at
@@ -570,6 +597,13 @@ impl App {
                     let on = crate::autostart::toggle();
                     if let Some(t) = &self.tray {
                         t.set_autostart(on);
+                    }
+                    // The stored mode and the OS entry are one switch: off here means Off
+                    // for the next launch too, not a silent re-enable from the mode.
+                    if !on {
+                        self.autostart_start = crate::autostart::Start::Off;
+                    } else if self.autostart_start == crate::autostart::Start::Off {
+                        self.autostart_start = crate::autostart::Start::Window;
                     }
                 }
                 crate::tray::Cmd::Quit => {

@@ -4420,11 +4420,30 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
             });
         }
         divider(ui);
-        setting_row(ui, "Launch at login", Some("Start BitChord when the computer does. The OS keeps this: the Run key on Windows, an autostart entry on Linux, a launch agent on macOS — and the tray menu's own Launch at login item flips the same switch."), |ui| {
-            if toggle(ui, &mut app.launch_at_login, "Launch at login").changed() {
-                crate::autostart::set(app.launch_at_login);
-            }
-        });
+        {
+            use crate::autostart::Start;
+            let label = |s: Start| match s {
+                Start::Off => "Off",
+                Start::Window => "In a window",
+                Start::Minimized => "Minimized",
+                Start::Tray => "In the tray",
+            };
+            setting_row(ui, "Open when you sign in", Some("Starts BitChord when you sign in to your computer, opening as this says. The OS keeps the entry: the Run key on Windows, an autostart entry on Linux, a launch agent on macOS — and the tray menu's own Launch at login item flips the same switch. In the tray turns on Close to tray as well."), |ui| {
+                let btn = dropdown_button(ui, label(app.autostart_start), 200.0, "Open when you sign in");
+                glass::popup(egui::Popup::menu(&btn), |ui| {
+                    ui.set_width(200.0);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ui.add_space(4.0);
+                    for s in Start::ALL {
+                        if option_row(ui, label(s), s == app.autostart_start).clicked() {
+                            app.set_autostart(s);
+                            ui.close();
+                        }
+                    }
+                    ui.add_space(4.0);
+                });
+            });
+        }
         divider(ui);
         setting_row(ui, "Collapse sidebar", Some("Show only icons in the sidebar, for narrow windows. The menu button at its top does the same."), |ui| {
             toggle(ui, &mut app.sidebar_collapsed, "Collapse sidebar");
