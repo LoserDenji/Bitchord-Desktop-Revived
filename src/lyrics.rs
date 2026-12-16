@@ -135,13 +135,15 @@ impl Provider {
             Provider::BLyricsRich | Provider::BLyricsSynced => "Better Lyrics",
             Provider::UnisonRich | Provider::UnisonWord | Provider::UnisonSynced | Provider::UnisonPlain => "Unison",
             Provider::BinimumRich | Provider::BinimumSynced => "BiniLyrics",
-            Provider::PortatoRich => "Better Lyrics Portato",
+            // Named by where they come from, as Musixmatch and LRCLib through the same API
+            // are: Better Lyrics' names for them don't say it.
+            Provider::PortatoRich => "QQ Music (Portato)",
             Provider::PaxsenixRich => "PaxSenix",
             Provider::LyricsPlusRich => "LyricsPlus",
             Provider::MusixmatchRich | Provider::MusixmatchSynced => "Musixmatch",
             Provider::LrclibSynced | Provider::LrclibPlain => "LRCLib",
             Provider::LrcredRich | Provider::LrcredSynced => "lrc.red",
-            Provider::LegatoSynced => "Better Lyrics Legato",
+            Provider::LegatoSynced => "KuGou (Legato)",
             Provider::YoutubeCaptions => "YouTube captions",
             Provider::YoutubePlain => "YouTube Music",
             Provider::GeniusPlain => "Genius",
