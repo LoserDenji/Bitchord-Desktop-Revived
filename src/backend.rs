@@ -41,6 +41,9 @@ pub enum Req {
     GenreRows { artists: Vec<(String, u64)>, taste: crate::recommend::TasteLite },
     /// This year's and last's releases from the artists you play most, their ids.
     NewFromArtists(Vec<String>),
+    /// The Listening stats page's genre ask: iTunes' main genre for each artist
+    /// name, asked the same way Home's genre rows ask and cached beside them.
+    GenreLookup { artists: Vec<String> },
     /// The hero's discoveries: one unheard song (if there is one) off each seed
     /// song's radio, with what grew it.
     DailyDiscover { seeds: Vec<Track>, taste: crate::recommend::TasteLite },
@@ -187,6 +190,7 @@ impl Req {
             Req::MoreLike { .. } => "Growing your artist rows",
             Req::GenreRows { .. } => "Growing your genre rows",
             Req::NewFromArtists(_) => "Loading new releases",
+            Req::GenreLookup { .. } => "Sorting your genres",
             Req::DailyDiscover { .. } => "Growing the hero's picks",
             Req::AllTimeHits => "Loading all-time hits",
             Req::CommunityPlaylists(_) => "Finding community playlists",
@@ -242,7 +246,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Canvas { .. } | Req::SpotifyCanvas { .. } | Req::ArtistSignature { .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::SeedTaste | Req::BecauseYouLike { .. } | Req::MoreLike { .. } | Req::GenreRows { .. } | Req::NewFromArtists(_) | Req::DailyDiscover { .. } | Req::AllTimeHits | Req::CommunityPlaylists(_) | Req::ArtistVideos(_) | Req::MusicVideo(_) | Req::AutoRadio { .. } | Req::Lyrics(_) | Req::Segments { .. } | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. })
+        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Canvas { .. } | Req::SpotifyCanvas { .. } | Req::ArtistSignature { .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::SeedTaste | Req::BecauseYouLike { .. } | Req::MoreLike { .. } | Req::GenreRows { .. } | Req::NewFromArtists(_) | Req::GenreLookup { .. } | Req::DailyDiscover { .. } | Req::AllTimeHits | Req::CommunityPlaylists(_) | Req::ArtistVideos(_) | Req::MusicVideo(_) | Req::AutoRadio { .. } | Req::Lyrics(_) | Req::Segments { .. } | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. })
     }
 }
 
@@ -473,6 +477,8 @@ pub enum Resp {
     History(Vec<Track>),
     /// The account's history and newest likes, to seed the local taste from.
     SeedTaste { history: Vec<Track>, liked: Vec<Track> },
+    /// iTunes' genres for the artists the stats page asked about, by artist key.
+    GenreLookup(Vec<(String, String)>),
     /// Rows for Home, grown from the listening (see `crate::recommend`); a failed
     /// fetch answers with nothing, and the rows already on screen stay.
     RecoRows(Vec<crate::recommend::Row>),
@@ -1466,6 +1472,24 @@ impl Backend {
                     Some(cards) => Resp::NewFromArtists(cards),
                     None => return Ok(None),
                 },
+                Req::GenreLookup { artists } => {
+                    // The stats page's own ask, its own pacing: iTunes allows about
+                    // twenty searches a minute, so the rest wait for the next visit.
+                    let http = self.http();
+                    let mut found: Vec<(String, String)> = Vec::new();
+                    for (i, name) in artists.iter().enumerate() {
+                        if i >= 12 {
+                            break;
+                        }
+                        if i > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+                        }
+                        if let Some(genre) = itunes_genre(&http, name).await {
+                            found.push((name.trim().to_lowercase(), genre));
+                        }
+                    }
+                    Resp::GenreLookup(found)
+                }
                 Req::DailyDiscover { seeds, taste } => {
                     // anything already heard isn't much of a discovery: the first unheard
                     // shuffled song off each seed's radio, else any of them

@@ -484,6 +484,14 @@ impl App {
                 self.rebuild_home_rows();
             }
             Resp::RecoRows(rows) => self.reco.land(rows),
+            Resp::GenreLookup(found) => {
+                // The stats page's genre answers, by artist key; kept for the next
+                // visit the way Mochy's `ArtistGenres` keeps its cache on disk.
+                for (key, genre) in found {
+                    self.stats.genres.insert(key, genre);
+                }
+                self.stats.genres_done = true;
+            }
             Resp::NewFromArtists(cards) => {
                 // An empty answer is a thin one, not nothing to show: keep what's there.
                 if !cards.is_empty() {
