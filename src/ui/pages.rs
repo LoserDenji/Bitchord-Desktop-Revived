@@ -3952,6 +3952,50 @@ fn settings_downloads(ui: &mut Ui) {
                 crate::downloads::open_folder();
             }
         });
+        divider(ui);
+        {
+            use crate::downloads::FileFormat;
+            let label = |f: FileFormat| match f {
+                FileFormat::Aac => "AAC (.m4a)",
+                FileFormat::Opus => "Opus (.opus)",
+            };
+            let now = crate::downloads::format();
+            setting_row(ui, "File format", Some("What songs are downloaded as. Opus is YouTube's best stream for most songs, in a tagged .opus; AAC, in a tagged .m4a, plays in nearly every player."), |ui| {
+                let btn = dropdown_button(ui, label(now), 160.0, "File format");
+                glass::popup(egui::Popup::menu(&btn), |ui| {
+                    ui.set_width(160.0);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ui.add_space(4.0);
+                    for f in FileFormat::ALL {
+                        if option_row(ui, label(f), f == now).clicked() {
+                            crate::downloads::set_format(f);
+                            ui.close();
+                        }
+                    }
+                    ui.add_space(4.0);
+                });
+            });
+            if now == FileFormat::Opus {
+                divider(ui);
+                let label = |only: bool| if only { "Skip the song" } else { "Save it as AAC" };
+                let only = crate::downloads::opus_only();
+                setting_row(ui, "A song without Opus", Some("Most songs have an Opus stream; some (Premium-only and otherwise) have only AAC."), |ui| {
+                    let btn = dropdown_button(ui, label(only), 160.0, "A song without Opus");
+                    glass::popup(egui::Popup::menu(&btn), |ui| {
+                        ui.set_width(160.0);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        ui.add_space(4.0);
+                        for o in [false, true] {
+                            if option_row(ui, label(o), o == only).clicked() {
+                                crate::downloads::set_opus_only(o);
+                                ui.close();
+                            }
+                        }
+                        ui.add_space(4.0);
+                    });
+                });
+            }
+        }
     });
 }
 
@@ -4420,11 +4464,30 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
             });
         }
         divider(ui);
-        setting_row(ui, "Launch at login", Some("Start BitChord when the computer does. The OS keeps this: the Run key on Windows, an autostart entry on Linux, a launch agent on macOS — and the tray menu's own Launch at login item flips the same switch."), |ui| {
-            if toggle(ui, &mut app.launch_at_login, "Launch at login").changed() {
-                crate::autostart::set(app.launch_at_login);
-            }
-        });
+        {
+            use crate::autostart::Start;
+            let label = |s: Start| match s {
+                Start::Off => "Off",
+                Start::Window => "In a window",
+                Start::Minimized => "Minimized",
+                Start::Tray => "In the tray",
+            };
+            setting_row(ui, "Open when you sign in", Some("Starts BitChord when you sign in to your computer, opening as this says. The OS keeps the entry: the Run key on Windows, an autostart entry on Linux, a launch agent on macOS — and the tray menu's own Launch at login item flips the same switch. In the tray turns on Close to tray as well."), |ui| {
+                let btn = dropdown_button(ui, label(app.autostart_start), 200.0, "Open when you sign in");
+                glass::popup(egui::Popup::menu(&btn), |ui| {
+                    ui.set_width(200.0);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ui.add_space(4.0);
+                    for s in Start::ALL {
+                        if option_row(ui, label(s), s == app.autostart_start).clicked() {
+                            app.set_autostart(s);
+                            ui.close();
+                        }
+                    }
+                    ui.add_space(4.0);
+                });
+            });
+        }
         divider(ui);
         setting_row(ui, "Collapse sidebar", Some("Show only icons in the sidebar, for narrow windows. The menu button at its top does the same."), |ui| {
             toggle(ui, &mut app.sidebar_collapsed, "Collapse sidebar");

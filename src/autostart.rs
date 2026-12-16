@@ -2,10 +2,49 @@
 //! switch) toggle it. Like ForkChord's, the OS keeps the state and nothing is stored
 //! in the app's settings: the registry holds it on Windows, an XDG autostart entry
 //! on Linux, and a launch agent on macOS — so any launcher that looks shows the truth.
+//!
+//! The system starts the app with [`FLAG`], and how it opens then — a window,
+//! minimized or in the tray — is read from the settings at launch, so changing that
+//! needs no new entry.
 
 /// The value name in the Run key (also the .desktop entry's file name and the
 /// launch agent's Label).
 const NAME: &str = "BitChord";
+
+/// What the system starts the app with, so it knows the user didn't.
+pub const FLAG: &str = "--autostart";
+
+/// How the app opens when the system starts it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Start {
+    #[default]
+    Off,
+    Window,
+    Minimized,
+    Tray,
+}
+
+impl Start {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Window, Self::Minimized, Self::Tray];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Window => "window",
+            Self::Minimized => "minimized",
+            Self::Tray => "tray",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Self {
+        Self::ALL.into_iter().find(|s| s.key() == key).unwrap_or_default()
+    }
+}
+
+/// Whether the system started this launch (see [`FLAG`]).
+pub fn launched() -> bool {
+    std::env::args_os().skip(1).any(|a| a == FLAG)
+}
 
 /// Whether the OS would start BitChord at login.
 pub fn enabled() -> bool {
@@ -74,10 +113,11 @@ pub fn toggle() -> bool {
     on
 }
 
-/// This exe, which the OS is told to start. Quoted, for the Windows Run key.
+/// This exe, which the OS is told to start, with the flag it starts it with. Quoted,
+/// for the Windows Run key.
 #[cfg(windows)]
 fn command() -> Option<String> {
-    std::env::current_exe().ok().map(|p| format!("\"{}\"", p.display()))
+    std::env::current_exe().ok().map(|p| format!("\"{}\" {}", p.display(), FLAG))
 }
 
 // ------------------------------------------------------------------- Windows
@@ -163,7 +203,7 @@ fn desktop_entry() -> String {
          Version=1.0\n\
          Name=BitChord\n\
          Comment=Native BitChord client\n\
-         Exec={exe}\n\
+         Exec={exe} {FLAG}\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n"
     )
@@ -188,7 +228,7 @@ fn agent() -> String {
          <dict>\n\
          \x20 <key>Label</key><string>com.bitchord.{NAME}</string>\n\
          \x20 <key>ProgramArguments</key>\n\
-         \x20 <array><string>{exe}</string></array>\n\
+         \x20 <array><string>{exe}</string><string>{FLAG}</string></array>\n\
          \x20 <key>RunAtLoad</key><true/>\n\
          </dict>\n\
          </plist>\n"

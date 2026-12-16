@@ -6,6 +6,7 @@
 mod account;
 mod actions;
 mod arrive;
+mod autoscroll;
 mod bar_swipe;
 mod collections;
 mod comments;
@@ -959,6 +960,8 @@ pub struct App {
     forgetting: Option<(String, f64)>,
     /// Smooth scrolling: wheel distance still to be scrolled, or a touchpad coast.
     wheel: wheel::Glide,
+    /// Middle-click autoscroll.
+    autoscroll: autoscroll::Autoscroll,
 
     // now playing
     np_open: bool,
@@ -1094,6 +1097,11 @@ pub struct App {
     /// Launch at login, read from the OS once at startup and written through
     /// `crate::autostart` (the OS keeps the truth; see `autostart.rs`).
     launch_at_login: bool,
+    /// How the app opens when the system starts it (Settings › General), kept in the
+    /// settings; the entry only says to start, so changing this needs no new one.
+    autostart_start: crate::autostart::Start,
+    /// A launch at sign-in that opens minimized or in the tray, until the first frame does it.
+    start_hidden: Option<crate::autostart::Start>,
     /// Settings › Window: draw with wgpu (Vulkan) from the next start (renderer.rs).
     pub(super) wgpu_renderer: bool,
     /// The app icon (`appicon::ALL` id) shown on the window and in the tray.
@@ -1215,7 +1223,12 @@ impl App {
         // Updates reinstall the shortcuts with the classic icon: always put ours back,
         // and keep the Start menu link pointing at this exe.
         crate::appicon::sync_shortcuts(app_icon, backend.data_dir());
-        crate::downloads::init(backend.data_dir(), &get("download_dir").unwrap_or_default());
+        crate::downloads::init(
+            backend.data_dir(),
+            &get("download_dir").unwrap_or_default(),
+            crate::downloads::FileFormat::from_key(&get("download_format").unwrap_or_default()),
+            get("download_opus_only").is_some_and(|v| v == "1"),
+        );
         crate::lastfm::init(backend.data_dir());
         crate::local::init(backend.data_dir());
         let logged_in = backend.is_logged_in();
@@ -1459,6 +1472,10 @@ impl App {
             close_to_tray: !no_tray && get("close_to_tray").is_none_or(|v| v == "1"),
             mini_x11: get("mini_x11").is_some_and(|v| v == "1"),
             launch_at_login: crate::autostart::enabled(),
+            autostart_start: crate::autostart::Start::from_key(&get("autostart").unwrap_or_default()),
+            start_hidden: (crate::autostart::launched()
+                && matches!(crate::autostart::Start::from_key(&get("autostart").unwrap_or_default()), crate::autostart::Start::Minimized | crate::autostart::Start::Tray))
+                .then_some(crate::autostart::Start::from_key(&get("autostart").unwrap_or_default())),
             wgpu_renderer,
             app_icon,
             tray: None,
@@ -1600,6 +1617,7 @@ impl App {
             forget_held: false,
             forgetting: None,
             wheel: wheel::Glide::default(),
+            autoscroll: autoscroll::Autoscroll::default(),
             np_open: false,
             np_tab: if get("np_art").is_some_and(|v| v == "1") { NpTab::Art } else { NpTab::Lyrics },
             np_bg: get("np_bg").and_then(|v| crate::preset::BgMode::from_name(&v)),
@@ -1766,6 +1784,10 @@ impl App {
         app.set_transition();
         app.audio.set_skip_silence(app.skip_silence);
         app.set_eq();
+        // The entry starts the copy that wrote it: point it at this one, in case it moved.
+        if app.autostart_start != crate::autostart::Start::Off {
+            crate::autostart::set(true);
+        }
         // The saved repeat goes out now, not on the first frame: a widget can ask as soon
         // as the name appears.
         if let Some(m) = &mut app.media {
@@ -1892,6 +1914,8 @@ impl App {
     /// showing the cached copy meanwhile.
     fn page_loaded(&mut self) {
         self.page_changed = -1.0; // stamped with the frame time on the next pass
+        // Its marker was over the page that went.
+        self.autoscroll.cancel();
         // A new visit may ask again for colours a fetch missed last time; within the
         // visit the set still dedupes, so a failure isn't a request a frame.
         self.page_art_asked.clear();
@@ -2560,10 +2584,13 @@ impl eframe::App for App {
         transfer::poll(self, ctx, now);
         let wayland = integrations::is_wayland(frame);
         self.wayland = wayland;
+        // Opened again, or a link, before a launch at sign-in has hidden itself: it stays out.
         if crate::deeplink::take_show() {
+            self.start_hidden = None;
             self.bring_back(ctx, wayland);
         }
         for invite in crate::deeplink::take() {
+            self.start_hidden = None;
             self.bring_back(ctx, wayland);
             match invite {
                 crate::deeplink::Invite::Jam(code) => jam::open_link(self, code, None),
@@ -2813,6 +2840,7 @@ impl eframe::App for App {
             }
             self.mini.fade_in(&ctx, now, Color32::BLACK);
             dev_screenshot(&ctx, now);
+            self.autoscroll.after_frame(&ctx);
             return;
         }
         // The pill draws itself, its card, its shape and the toast.
@@ -2820,6 +2848,7 @@ impl eframe::App for App {
             mini::pill(self, ui, now);
             self.draw_backup_prompt(&ctx, true);
             dev_screenshot(&ctx, now);
+            self.autoscroll.after_frame(&ctx);
             return;
         }
         // The strip's window is cut to the same corner as the artwork it frames; the
@@ -2836,6 +2865,8 @@ impl eframe::App for App {
                 self.mini.fade_in(&ctx, now, shell::base_color(self));
             }
             dev_screenshot(&ctx, now);
+            // The mini player's middle clicks too.
+            self.autoscroll.after_frame(&ctx);
             return;
         }
         shell::background(self, ui, screen, now, covered.then_some(bar_strip));
@@ -2851,6 +2882,9 @@ impl eframe::App for App {
                 .frame(egui::Frame::new())
                 .show_separator_line(false)
                 .show(ui, |ui| shell::player_bar(self, ui, now, false, page));
+        }
+        if self.fullscreen || covered {
+            shell::sidebar_resize_settle(self, &ctx);
         }
         if !self.fullscreen && !covered {
             use crate::preset::SidebarStyle;
@@ -2880,10 +2914,12 @@ impl eframe::App for App {
                 }
             };
             // As wide as it's drawn: the rail's width once collapsed.
-            let side_w = shell::SIDEBAR_W - (shell::SIDEBAR_W - shell::rail_w()) * shell::sidebar_collapse(self, &ctx);
+            let full_side = shell::sidebar_w(self, &ctx);
+            let side_w = full_side - (full_side - shell::rail_w()) * shell::sidebar_collapse(self, &ctx);
             // The sidebar first, so it runs the window's full height: the player floats
             // over the main section only, and the page content scrolls under it.
-            egui::Panel::left("nav").resizable(false)
+            let side_outer = side_frame.outer_margin;
+            let side = egui::Panel::left("nav").resizable(false)
                 .exact_size(side_w)
                 .frame(side_frame)
                 .show_separator_line(false)
@@ -2893,6 +2929,12 @@ impl eframe::App for App {
                     }
                     shell::sidebar(self, ui)
                 });
+            // Once it's all the way open, and Now playing isn't over it: its edge drags.
+            if !self.sidebar_collapsed && (np == 0.0 || shell::sidebar_resizing(&ctx)) {
+                shell::sidebar_resize_handle(self, &ctx, side.response.rect - side_outer);
+            } else {
+                shell::sidebar_resize_settle(self, &ctx);
+            }
             let section = ui.available_rect_before_wrap();
             let q = theme::anim_bool(&ctx, "queue-drawer", self.queue_open && !self.np_open, 0.25);
             if q > 0.01 {
@@ -2980,6 +3022,8 @@ impl eframe::App for App {
         } else {
             dev_screenshot(&ctx, now);
         }
+        // Whether anything took the autoscroll's nudge, and its marker over everything.
+        self.autoscroll.after_frame(&ctx);
     }
 
     /// Dev hook: `YTM_FAKE_POINTER=x,y` parks a synthetic pointer there, for testing
@@ -3015,10 +3059,24 @@ impl eframe::App for App {
         }
         let viewport_h = raw.screen_rect.map_or(800.0, |r| r.height());
         // Ahead of smooth scrolling: the wheel over a seek bar seeks rather than scrolls.
-        self.seek_by_wheel(ctx, &mut raw.events, raw.time.unwrap_or(0.0));
+        // Not while autoscroll is on, which drops the wheel.
+        if !self.autoscroll.active() {
+            self.seek_by_wheel(ctx, &mut raw.events, raw.time.unwrap_or(0.0));
+        }
         if self.wheel.filter(&mut raw.events, raw.time.unwrap_or(0.0), raw.predicted_dt, viewport_h) {
             ctx.request_repaint();
         }
+        // After the wheel's glide, whose moves it leaves alone; its own go straight to egui.
+        // The fork always smooth-scrolls (the mouse-wheel glide has no off switch).
+        self.autoscroll.smooth = true;
+        if self.autoscroll.filter(&mut raw.events, raw.time, raw.predicted_dt) {
+            ctx.request_repaint();
+        }
+        // A wheel turned meanwhile is dropped, and doesn't glide on once it's over.
+        if self.autoscroll.active() {
+            self.wheel.stop();
+        }
+        self.autoscroll.tell(ctx);
         if let Some((x, y)) = dev_var("YTM_FAKE_POINTER").and_then(|v| {
             let (x, y) = v.split_once(',')?;
             Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?))
@@ -3080,6 +3138,8 @@ impl eframe::App for App {
         storage.set_string("restricted_mode", b(self.restricted_mode));
         let folder = crate::downloads::folder();
         storage.set_string("download_dir", if folder == crate::downloads::default_folder() { String::new() } else { folder.display().to_string() });
+        storage.set_string("download_format", crate::downloads::format().key().to_owned());
+        storage.set_string("download_opus_only", b(crate::downloads::opus_only()));
         storage.set_string("output_device", self.destination.key());
         storage.set_string("output_device_name", self.destination_name.clone());
         storage.set_string("output_mode", self.output_mode.key().to_owned());
@@ -3103,6 +3163,7 @@ impl eframe::App for App {
             self.good_window = Some(w);
         }
         storage.set_string("close_to_tray", b(self.close_to_tray));
+        storage.set_string("autostart", self.autostart_start.key().to_owned());
         storage.set_string("mini_x11", b(self.mini_x11));
         storage.set_string("song_notifications", b(self.song_notifications));
         storage.set_string("sidebar_collapsed", b(self.sidebar_collapsed));

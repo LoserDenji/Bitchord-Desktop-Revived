@@ -10,6 +10,7 @@ mod proxy;
 mod renderer;
 mod recognize;
 mod airplay;
+mod chromecast;
 mod art;
 mod audio;
 mod backend;
@@ -37,6 +38,7 @@ mod local;
 mod logging;
 mod login;
 mod lyrics;
+mod m4a;
 mod media;
 mod model;
 mod motion;
@@ -196,6 +198,11 @@ fn main() -> eframe::Result {
         .with_icon(appicon::get(appicon::load(&data_dir())).icon_data().expect("bundled icons are valid PNGs"));
     if background {
         viewport = viewport.with_position([-4000.0, 0.0]).with_inner_size([1920.0, 1057.0]).with_active(false).with_taskbar(false);
+    }
+    // Started at sign-in: open without taking focus from whatever the user opened first,
+    // also for the moment a start minimized or in the tray shows before it goes there.
+    if crate::autostart::launched() {
+        viewport = viewport.with_active(false);
     }
     let renderer = renderer::init(&data_dir());
     // The pill's window is see-through around its shape, which only OpenGL's can be.

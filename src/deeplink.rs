@@ -25,6 +25,9 @@ static SHOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 static WAKE: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 /// What a plain later launch sends instead of a code.
 const SHOW_MSG: &str = "show";
+/// What a launch at sign-in sends: the app is running already, so this one only leaves.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+const HERE_MSG: &str = "here";
 /// The updater's relaunch passes this: the old copy may still be exiting, so don't hand over to it.
 pub const RELAUNCH_FLAG: &str = "--relaunch";
 /// Ask a running copy to bring its window up: `--show`. A plain launch already does
@@ -209,7 +212,7 @@ pub fn forward_show() -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
-    forward(SHOW_MSG)
+    forward(if crate::autostart::launched() { HERE_MSG } else { SHOW_MSG })
 }
 
 /// Per-user channel name. A dev profile (`YTM_DATA_DIR`) gets its own, so test runs
@@ -387,6 +390,10 @@ mod unix {
 /// What a hand-off channel delivered, once it's trimmed of its line ending: the window,
 /// or a room to join.
 fn received(msg: String) {
+    if msg == HERE_MSG {
+        // A launch at sign-in: the app's open already, so this one only leaves.
+        return;
+    }
     if msg == SHOW_MSG {
         log::info!("another launch asked for the window");
         SHOW.store(true, std::sync::atomic::Ordering::Relaxed);

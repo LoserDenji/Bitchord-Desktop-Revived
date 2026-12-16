@@ -269,8 +269,9 @@ impl Shared {
 
     /// A buffer that already holds the whole file (a downloaded song).
     pub fn from_bytes(data: Vec<u8>, duration_ms: u64, loudness_db: Option<f32>) -> Arc<Self> {
-        // Saved songs are AAC (downloads take that stream).
-        Self::from_bytes_with_format(data, duration_ms, loudness_db, Format::Aac, None)
+        // A saved song is AAC in an .m4a, or Opus: an .opus (Ogg), or WebM as YouTube sent it.
+        let opus = data.starts_with(b"OggS") || data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]);
+        Self::from_bytes_with_format(data, duration_ms, loudness_db, if opus { Format::Opus } else { Format::Aac }, None)
     }
 
     /// A buffer that's already whole, in whatever container it was decoded to.
@@ -1323,16 +1324,37 @@ fn mp4_audio_codec(head: &[u8]) -> Option<&[u8]> {
 
 /// Extracts `elst` from block 0's MP4 header, tolerating `moov` cut off after `trak`
 /// (e.g. when embedded cover art in `udta` runs past the first 64 KB).
+/// The boxes of `b`, the last one as much of it as there is: a box cut off by the end of
+/// block 0 still has its first children.
+fn mp4_children_clipped(mut b: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    std::iter::from_fn(move || {
+        let size = crate::video::be32(b, 0)? as usize;
+        let kind = b.get(4..8)?;
+        if size < 8 {
+            return None;
+        }
+        let body = &b[8..size.min(b.len())];
+        b = b.get(size..).unwrap_or_default();
+        Some((kind, body))
+    })
+}
+
 fn parse_mp4_elst(head: &[u8]) -> Option<Mp4Elst> {
     let moov = mp4_moov(head)?;
     let movie_timescale = mp4_timescale(crate::video::find(moov, &["mvhd"])?)?;
-    let mut tracks = crate::video::boxes(moov).filter(|(k, trak)| {
-        *k == b"trak" && crate::video::find(trak, &["mdia", "hdlr"]).and_then(|h| h.get(8..12)) == Some(b"soun")
+    // A moov cut off inside its trak (a plain file's sample table runs past block 0)
+    // still has the trak's head: read the children it has, the last as much of it as
+    // there is.
+    fn child<'a>(b: &'a [u8], kind: &[u8]) -> Option<&'a [u8]> {
+        mp4_children_clipped(b).find(|(k, _)| *k == kind).map(|(_, body)| body)
+    }
+    let mut tracks = mp4_children_clipped(moov).filter(|(k, trak)| {
+        *k == b"trak" && child(trak, b"mdia").and_then(|m| crate::video::find(m, &["hdlr"])).and_then(|h| h.get(8..12)) == Some(b"soun")
     });
     let (_, trak) = tracks.next()?;
     if tracks.next().is_some() { return None; }
-    let (segment_duration, media_time) = mp4_elst_entry(crate::video::find(trak, &["edts", "elst"])?)?;
-    let media_timescale = mp4_timescale(crate::video::find(trak, &["mdia", "mdhd"])?)?;
+    let (segment_duration, media_time) = mp4_elst_entry(child(trak, b"edts").and_then(|e| crate::video::find(e, &["elst"]))?)?;
+    let media_timescale = mp4_timescale(child(child(trak, b"mdia")?, b"mdhd")?)?;
     Some(Mp4Elst { movie_timescale, media_timescale, segment_duration, media_time })
 }
 

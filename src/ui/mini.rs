@@ -1313,7 +1313,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     glyphs::draw(ui, vpos, 18.0, vglyph, glyph_ink);
     if !locked {
         if vresp.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            let scroll = super::autoscroll::wheel_y(ui);
             if scroll != 0.0 {
                 app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
             }
@@ -1346,11 +1346,11 @@ fn play_glyph(app: &App, ui: &Ui, c: Pos2, k: f32, glyph: Color32, now: f64) {
 fn song_pos(app: &App) -> (f64, bool) {
     let playing = if app.mix_hold().is_some() { app.audio.status.outgoing_playing() } else { app.playing() };
     let pos = match app.mix_hold() {
-        Some(h) => app.mix_hold_pos(h) as f64 - app.audio.status.latency().as_secs_f64(),
+        Some(h) => app.mix_hold_pos(h) as f64 - app.audio.status.lyric_latency().as_secs_f64(),
         None => {
             let pos = app.audio.status.position_smooth().as_secs_f64();
             // A paused position already reflects the last heard audio or a seek target.
-            if playing { pos - app.audio.status.latency().as_secs_f64() } else { pos }
+            if playing { pos - app.audio.status.lyric_latency().as_secs_f64() } else { pos }
         }
     };
     (pos, playing)
@@ -1932,7 +1932,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     if let Some(s) = out.seek && app.mix_hold().is_none() {
         // A line clicked in the card seeks like one in Now playing: leave any reader
         // scrolling behind, and put the line's time on the player's clock.
-        let at = s + app.lyric_prefs.offset(&id, provider, is_word_sync) + app.audio.status.latency().as_secs_f64();
+        let at = s + app.lyric_prefs.offset(&id, provider, is_word_sync) + app.audio.status.lyric_latency().as_secs_f64();
         app.mini.lyric_view.resume();
         app.actions.push(Action::Seek(at.max(0.0) as f32));
     }
@@ -2114,7 +2114,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
         let locked = app.volume_locked();
         let zone = Rect::from_min_max(pos2(cr.right() - 36.0, area_top), pos2(cr.right() - 6.0, area_bottom));
         let zresp = ui.interact(zone, ui.scope_id().with("card-vol"), Sense::hover());
-        let scroll = if !locked && zresp.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+        let scroll = if !locked && zresp.hovered() { super::autoscroll::wheel_y(ui) } else { 0.0 };
         if scroll != 0.0 {
             let vol = (app.audio.volume() + scroll / 600.0).clamp(0.0, 1.0);
             app.audio.set_volume(vol);

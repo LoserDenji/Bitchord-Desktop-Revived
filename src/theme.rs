@@ -548,6 +548,7 @@ pub mod icon {
     /// Lucide 0.460's, added to the subset (the font's own codepoint): an AirPlay
     /// speaker's mark in the output-device menu. The bar's button is the PNG glyph.
     pub const AIRPLAY: char = '\u{e039}';
+    pub const CAST: char = '\u{e06a}';
     pub const MIC_VOCAL: char = '\u{e349}';
     pub const X: char = '\u{e1b2}';
     pub const HISTORY: char = '\u{e1f5}';
