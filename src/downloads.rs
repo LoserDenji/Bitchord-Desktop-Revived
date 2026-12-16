@@ -86,8 +86,55 @@ pub fn init(data_dir: &Path, folder: &str) {
             let st = STATE.read().unwrap();
             (st.index.iter().map(|(id, e)| (id.clone(), e.path.clone())).collect::<Vec<_>>(), st.saved.len())
         };
+        let mut paths: Vec<PathBuf> = entries.iter().filter(|(_, p)| p.is_file()).map(|(_, p)| p.clone()).collect();
         set_gone(entries.into_iter().filter(|(_, p)| !p.is_file()).collect(), since);
+        paths.sort();
+        paths.dedup();
+        unfragment_all(paths);
     });
+}
+
+/// One write to a downloaded file at a time: a save replacing it, or its layout fixed.
+static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Lay out plain the .m4a files that are fragmented as YouTube sends them (saved before
+/// they were laid out on download), which Windows' own player can't play. The audio and
+/// tags stay, and so does when the file was last changed, which the library sorts by.
+fn unfragment_all(paths: Vec<PathBuf>) {
+    let mut fixed = 0;
+    for path in paths.iter().filter(|p| p.extension().is_some_and(|e| e == "m4a")) {
+        let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        if !crate::m4a::is_fragmented(path).unwrap_or(false) {
+            continue;
+        }
+        let part = path.with_extension("m4a.plain.part");
+        let done = (|| -> anyhow::Result<Option<&str>> {
+            let was = |m: std::fs::Metadata| anyhow::Ok((m.len(), m.modified()?));
+            let before = was(std::fs::metadata(path)?)?;
+            let data = std::fs::read(path)?;
+            let Some(plain) = crate::m4a::unfragment(&data) else { return Ok(Some("laid out unlike YouTube's")) };
+            std::fs::write(&part, plain)?;
+            std::fs::File::options().write(true).open(&part)?.set_modified(before.1)?;
+            // Another program (a tag editor) changed it meanwhile: its change stays.
+            if was(std::fs::metadata(path)?)? != before {
+                std::fs::remove_file(&part)?;
+                return Ok(Some("changed meanwhile"));
+            }
+            std::fs::rename(&part, path)?;
+            Ok(None)
+        })();
+        match done {
+            Ok(None) => fixed += 1,
+            Ok(Some(why)) => log::warn!("{}: fragmented, but {why}; left as it is", path.display()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                log::warn!("couldn't lay out {} plain: {e:#}", path.display());
+            }
+        }
+    }
+    if fixed > 0 {
+        log::info!("laid out {fixed} downloaded songs plain, for players that need it");
+    }
 }
 
 /// Remember these songs' files as gone, from a look begun when `since` songs had been
@@ -414,12 +461,22 @@ pub fn save(t: &Track, audio: &[u8], duration_ms: u64, loudness_db: Option<f32>,
         n += 1;
     }
     let part = path.with_extension(format!("{ext}.part"));
-    // YouTube's files say they're DASH segments ("dash" brand); as a file of its own,
-    // call it audio, which some players and Explorer go by.
-    let mut audio = audio.to_vec();
-    if audio.get(8..12) == Some(b"dash") {
-        audio[8..12].copy_from_slice(b"M4A ");
-    }
+    let audio = match ext {
+        // Laid out plain, so Windows' own player plays it and Explorer shows its bitrate.
+        "m4a" => crate::m4a::unfragment(audio).unwrap_or_else(|| {
+            // YouTube's files say they're DASH segments ("dash" brand); as a file of its
+            // own, call it audio, which some players and Explorer go by.
+            let mut audio = audio.to_vec();
+            if audio.get(8..12) == Some(b"dash") {
+                log::warn!("{}: kept fragmented, laid out unlike YouTube's", t.id);
+                audio[8..12].copy_from_slice(b"M4A ");
+            }
+            audio
+        }),
+        _ => audio.to_vec(),
+    };
+    // A layout fix of the file this replaces doesn't land between.
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     std::fs::write(&part, &audio)?;
     if ext == "m4a"
         && let Err(e) = tag(&part, t, cover)

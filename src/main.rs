@@ -38,6 +38,7 @@ mod local;
 mod logging;
 mod login;
 mod lyrics;
+mod m4a;
 mod media;
 mod model;
 mod motion;
