@@ -1,7 +1,7 @@
 //! Vector icons the icon font's subset hasn't got: SVG path data, filled or stroked
 //! and drawn into a texture once per size.
 
-use egui::{ColorImage, Pos2, Rect, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2};
+use egui::{Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2};
 
 /// Paths as closed polygons in the path's own units.
 #[cfg(test)]
@@ -311,6 +311,58 @@ pub fn lucide(ui: &Ui, d: &'static str, center: Pos2, size: f32, color: egui::Co
         Box::leak(Box::new(crate::preset::VectorIcon { view: [24.0, 24.0], origin: [0.0, 0.0], d: d.to_owned(), flip: false, stroke: 2.0 }))
     });
     paint_icon(ui, "lucide", icon, center, size, color);
+}
+
+/// The heart's curve, x = 16 sin³ t, y = 13 cos t − 5 cos 2t − 2 cos 3t − cos 4t, in a box
+/// 34 units wide with its middle at 0, y flipped for the screen.
+fn heart_curve() -> &'static [[f32; 2]] {
+    static CURVE: std::sync::OnceLock<Vec<[f32; 2]>> = std::sync::OnceLock::new();
+    CURVE.get_or_init(|| {
+        (0..64)
+            .map(|i| {
+                let t = i as f32 / 64.0 * std::f32::consts::TAU;
+                let y = 13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos();
+                [16.0 * t.sin().powi(3), -y - 2.5]
+            })
+            .collect()
+    })
+}
+
+/// How much bigger than the heart its texture is: the outline lies on the curve, and half
+/// of it would be cut off at the widest point.
+const HEART_ROOM: f32 = 1.25;
+
+/// The heart in a texture `px` wide, its inside or its outline `line` pixels wide.
+fn heart_image(px: usize, filled: bool, line: f32) -> ColorImage {
+    let s = px as f32 / HEART_ROOM / 34.0;
+    let mut pts: Vec<[f32; 2]> = heart_curve().iter().map(|p| [p[0] * s + px as f32 / 2.0, p[1] * s + px as f32 / 2.0]).collect();
+    let polys = if filled {
+        vec![pts]
+    } else {
+        pts.push(pts[0]);
+        stroke_outline(&[pts], line)
+    };
+    let pixels = coverage(&polys, px, px).iter().map(|c| Color32::from_white_alpha((c.clamp(0.0, 1.0) * 255.0) as u8)).collect();
+    ColorImage { size: [px, px], source_size: Vec2::splat(px as f32), pixels }
+}
+
+/// The heart, its inside or its 1.7-point outline. Drawn into a texture like the icons above:
+/// as egui lines, each of its 64 pieces was smoothed on its own and the edge came out soft.
+pub fn heart(ui: &Ui, center: Pos2, size: f32, filled: bool, color: Color32) {
+    let ppp = ui.ctx().pixels_per_point();
+    let side = size * HEART_ROOM;
+    // Sizes in steps of two pixels, so a growing heart doesn't make a texture every frame.
+    let px = (((side * ppp) as usize + 1) & !1).clamp(8, 320);
+    let key = egui::Id::unique(("vector-heart", filled, px, (ppp * 100.0) as u32));
+    let tex = ui.ctx().data_mut(|d| d.get_temp::<TextureHandle>(key)).unwrap_or_else(|| {
+        let tex = ui.ctx().load_texture(format!("icon-heart-{px}"), heart_image(px, filled, 1.7 * ppp), TextureOptions::LINEAR);
+        ui.ctx().data_mut(|d| d.insert_temp(key, tex.clone()));
+        tex
+    });
+    // One texel on one screen pixel: anywhere in between, the smoothing blurs the line again.
+    let min = ((center.to_vec2() * ppp - Vec2::splat(px as f32 / 2.0)).round() / ppp).to_pos2();
+    let rect = Rect::from_min_size(min, Vec2::splat(px as f32 / ppp));
+    ui.painter().image(tex.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), color);
 }
 
 fn paint_icon(ui: &Ui, name: &str, icon: &crate::preset::VectorIcon, center: Pos2, size: f32, color: egui::Color32) {

@@ -339,6 +339,11 @@ pub fn linked_text(
 }
 
 pub fn icon_at(ui: &Ui, center: Pos2, glyph: char, size: f32, color: Color32) {
+    // The same sharp heart a filled one shows, not the font's: menus show both.
+    if glyph == theme::icon::HEART {
+        heart(ui, center, size, 0.0, color, color);
+        return;
+    }
     // Centred on the drawn shape: egui places these glyphs flush left in their box
     // (dropping the font's side bearing) and a little high, so box-centring is off.
     let g = ui.painter().layout_no_wrap(glyph.to_string(), theme::icon_font(size), color);
@@ -352,44 +357,10 @@ pub fn icon_at(ui: &Ui, center: Pos2, glyph: char, size: f32, color: Color32) {
 /// Heart drawn from its parametric curve: an outline, filled by `fill` (0..1). The
 /// icon font only has the outline, and a liked song needs to read at a glance.
 pub fn heart(ui: &Ui, center: Pos2, size: f32, fill: f32, outline: Color32, fill_color: Color32) {
-    use std::f32::consts::TAU;
-    // x = 16 sin^3 t, y = 13 cos t - 5 cos 2t - 2 cos 3t - cos 4t spans x ±16, y -17..12;
-    // shift so the box is centred, flip y for screen space.
-    static UNIT: std::sync::OnceLock<Vec<Vec2>> = std::sync::OnceLock::new();
-    let unit = UNIT.get_or_init(|| {
-        (0..64)
-            .map(|i| {
-                let t = i as f32 / 64.0 * TAU;
-                let x = 16.0 * t.sin().powi(3);
-                let y = 13.0 * t.cos() - 5.0 * (2.0 * t).cos() - 2.0 * (3.0 * t).cos() - (4.0 * t).cos();
-                vec2(x, -y - 2.5)
-            })
-            .collect()
-    });
-    let s = size / 34.0;
-    let pts: Vec<Pos2> = unit.iter().map(|v| center + *v * s).collect();
     if fill > 0.0 {
-        // The heart is star-shaped around a point just below its middle, so a fan fills it.
-        let mut mesh = egui::Mesh::default();
-        let c = theme::with_alpha(fill_color, fill * fill_color.a() as f32 / 255.0);
-        mesh.colored_vertex(center + vec2(0.0, 1.0 * s), c);
-        for p in &pts {
-            mesh.colored_vertex(*p, c);
-        }
-        let n = pts.len() as u32;
-        for i in 0..n {
-            mesh.add_triangle(0, 1 + i, 1 + (i + 1) % n);
-        }
-        ui.painter().add(egui::Shape::mesh(mesh));
+        super::vector::heart(ui, center, size, true, theme::with_alpha(fill_color, fill * fill_color.a() as f32 / 255.0));
     }
-    // Separate segments with round joins: a closed polyline mitres the tip and the
-    // notch into long spikes.
-    let w = 1.7;
-    for (i, p) in pts.iter().enumerate() {
-        let q = pts[(i + 1) % pts.len()];
-        ui.painter().line_segment([*p, q], egui::Stroke::new(w, outline));
-        ui.painter().circle_filled(*p, w / 2.0, outline);
-    }
+    super::vector::heart(ui, center, size, false, outline);
 }
 
 /// Circular icon button with an animated hover halo.
