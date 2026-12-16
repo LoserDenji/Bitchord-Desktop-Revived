@@ -1313,7 +1313,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     glyphs::draw(ui, vpos, 18.0, vglyph, glyph_ink);
     if !locked {
         if vresp.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            let scroll = super::autoscroll::wheel_y(ui);
             if scroll != 0.0 {
                 app.audio.set_volume((vol + scroll / 600.0).clamp(0.0, 1.0));
             }
@@ -2114,7 +2114,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
         let locked = app.volume_locked();
         let zone = Rect::from_min_max(pos2(cr.right() - 36.0, area_top), pos2(cr.right() - 6.0, area_bottom));
         let zresp = ui.interact(zone, ui.scope_id().with("card-vol"), Sense::hover());
-        let scroll = if !locked && zresp.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+        let scroll = if !locked && zresp.hovered() { super::autoscroll::wheel_y(ui) } else { 0.0 };
         if scroll != 0.0 {
             let vol = (app.audio.volume() + scroll / 600.0).clamp(0.0, 1.0);
             app.audio.set_volume(vol);

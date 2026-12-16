@@ -6,6 +6,7 @@
 mod account;
 mod actions;
 mod arrive;
+mod autoscroll;
 mod bar_swipe;
 mod collections;
 mod comments;
@@ -959,6 +960,8 @@ pub struct App {
     forgetting: Option<(String, f64)>,
     /// Smooth scrolling: wheel distance still to be scrolled, or a touchpad coast.
     wheel: wheel::Glide,
+    /// Middle-click autoscroll.
+    autoscroll: autoscroll::Autoscroll,
 
     // now playing
     np_open: bool,
@@ -1600,6 +1603,7 @@ impl App {
             forget_held: false,
             forgetting: None,
             wheel: wheel::Glide::default(),
+            autoscroll: autoscroll::Autoscroll::default(),
             np_open: false,
             np_tab: if get("np_art").is_some_and(|v| v == "1") { NpTab::Art } else { NpTab::Lyrics },
             np_bg: get("np_bg").and_then(|v| crate::preset::BgMode::from_name(&v)),
@@ -1892,6 +1896,8 @@ impl App {
     /// showing the cached copy meanwhile.
     fn page_loaded(&mut self) {
         self.page_changed = -1.0; // stamped with the frame time on the next pass
+        // Its marker was over the page that went.
+        self.autoscroll.cancel();
         // A new visit may ask again for colours a fetch missed last time; within the
         // visit the set still dedupes, so a failure isn't a request a frame.
         self.page_art_asked.clear();
@@ -2813,6 +2819,7 @@ impl eframe::App for App {
             }
             self.mini.fade_in(&ctx, now, Color32::BLACK);
             dev_screenshot(&ctx, now);
+            self.autoscroll.after_frame(&ctx);
             return;
         }
         // The pill draws itself, its card, its shape and the toast.
@@ -2820,6 +2827,7 @@ impl eframe::App for App {
             mini::pill(self, ui, now);
             self.draw_backup_prompt(&ctx, true);
             dev_screenshot(&ctx, now);
+            self.autoscroll.after_frame(&ctx);
             return;
         }
         // The strip's window is cut to the same corner as the artwork it frames; the
@@ -2836,6 +2844,8 @@ impl eframe::App for App {
                 self.mini.fade_in(&ctx, now, shell::base_color(self));
             }
             dev_screenshot(&ctx, now);
+            // The mini player's middle clicks too.
+            self.autoscroll.after_frame(&ctx);
             return;
         }
         shell::background(self, ui, screen, now, covered.then_some(bar_strip));
@@ -2980,6 +2990,8 @@ impl eframe::App for App {
         } else {
             dev_screenshot(&ctx, now);
         }
+        // Whether anything took the autoscroll's nudge, and its marker over everything.
+        self.autoscroll.after_frame(&ctx);
     }
 
     /// Dev hook: `YTM_FAKE_POINTER=x,y` parks a synthetic pointer there, for testing
@@ -3015,10 +3027,24 @@ impl eframe::App for App {
         }
         let viewport_h = raw.screen_rect.map_or(800.0, |r| r.height());
         // Ahead of smooth scrolling: the wheel over a seek bar seeks rather than scrolls.
-        self.seek_by_wheel(ctx, &mut raw.events, raw.time.unwrap_or(0.0));
+        // Not while autoscroll is on, which drops the wheel.
+        if !self.autoscroll.active() {
+            self.seek_by_wheel(ctx, &mut raw.events, raw.time.unwrap_or(0.0));
+        }
         if self.wheel.filter(&mut raw.events, raw.time.unwrap_or(0.0), raw.predicted_dt, viewport_h) {
             ctx.request_repaint();
         }
+        // After the wheel's glide, whose moves it leaves alone; its own go straight to egui.
+        // The fork always smooth-scrolls (the mouse-wheel glide has no off switch).
+        self.autoscroll.smooth = true;
+        if self.autoscroll.filter(&mut raw.events, raw.time, raw.predicted_dt) {
+            ctx.request_repaint();
+        }
+        // A wheel turned meanwhile is dropped, and doesn't glide on once it's over.
+        if self.autoscroll.active() {
+            self.wheel.stop();
+        }
+        self.autoscroll.tell(ctx);
         if let Some((x, y)) = dev_var("YTM_FAKE_POINTER").and_then(|v| {
             let (x, y) = v.split_once(',')?;
             Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?))

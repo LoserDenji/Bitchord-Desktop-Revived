@@ -1681,7 +1681,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     glyphs::draw(ui, r.rect.center(), 18.0, glyphs::VOLUME[step], icon_color);
     if !vol_locked {
         if r.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            let scroll = super::autoscroll::wheel_y(ui);
             if scroll != 0.0 {
                 set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
             }
@@ -1902,7 +1902,7 @@ pub(super) fn volume_slider(app: &mut App, ui: &mut Ui, slider: Rect, salt: &str
             set_volume(app, ((p.x - track_r.left()) / track_r.width()).clamp(0.0, 1.0));
         }
         if vresp.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            let scroll = super::autoscroll::wheel_y(ui);
             if scroll != 0.0 {
                 set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
             }

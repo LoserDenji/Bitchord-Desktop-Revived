@@ -477,7 +477,7 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
                 super::shell::set_volume(app, ((track.bottom() - p.y) / track.height()).clamp(0.0, 1.0));
             }
             if resp.hovered() {
-                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                let scroll = super::autoscroll::wheel_y(ui);
                 if scroll != 0.0 {
                     super::shell::set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
                 }
@@ -579,7 +579,7 @@ fn volume_dial(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
             super::shell::set_volume(app, ((std::f32::consts::FRAC_PI_2 - a) / std::f32::consts::PI).clamp(0.0, 1.0));
         }
         if resp.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            let scroll = super::autoscroll::wheel_y(ui);
             if scroll != 0.0 {
                 super::shell::set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
             }
@@ -638,7 +638,7 @@ fn volume_dial(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     ui.set_clip_rect(outer);
     if !locked {
         if mresp.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            let scroll = super::autoscroll::wheel_y(ui);
             if scroll != 0.0 {
                 super::shell::set_volume(app, (vol + scroll / 600.0).clamp(0.0, 1.0));
             }
