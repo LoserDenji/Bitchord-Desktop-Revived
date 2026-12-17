@@ -90,8 +90,9 @@ pub struct ConnectUi {
     pending_handoff: Option<PendingHandoff>,
     /// Optimistic play/pause state sent to a remote phone so rapid double-toggles don't repeat.
     pending_play_intent: Option<(String, bool, Instant)>,
-    /// Set when initiating a switch to Mochy Link; Connect is released only once Mochy accepts.
-    release_on_mochy_accept: bool,
+    /// Target Mochy phone ID when initiating a switch from Connect; Connect is released
+    /// only once that Mochy target exposes its remote view.
+    release_on_mochy_accept: Option<String>,
     /// Start index in `app.queue.tracks` of the last `Queue` window published to phones.
     window_start: usize,
     last_state: Option<ConnectState>,
@@ -145,7 +146,7 @@ impl ConnectUi {
             remote_peer: None,
             pending_handoff: None,
             pending_play_intent: None,
-            release_on_mochy_accept: false,
+            release_on_mochy_accept: None,
             window_start: 0,
             last_state: None,
             last_state_at: None,
@@ -175,16 +176,16 @@ impl ConnectUi {
         self.manager.rescan();
     }
 
-    /// Defers releasing the active Connect phone until Mochy Link actually accepts steering.
-    pub fn defer_release_for_mochy(&mut self) {
+    /// Defers releasing the active Connect phone until `mochy_peer` exposes its remote view.
+    pub fn defer_release_for_mochy(&mut self, mochy_peer: &str) {
         if self.remote_peer.is_some() {
-            self.release_on_mochy_accept = true;
+            self.release_on_mochy_accept = Some(mochy_peer.to_owned());
         }
     }
 
     /// Releases any active BitChord Connect remote phone without importing playback locally.
     pub fn release_remote_phone(&mut self) {
-        self.release_on_mochy_accept = false;
+        self.release_on_mochy_accept = None;
         self.pending_play_intent = None;
         if let Some(PendingHandoff::Transfer { prev_phone: Some(prev), .. }) = self.pending_handoff.take() {
             self.manager.send(&prev, SessionMessage::Release { stop: true });
@@ -275,7 +276,7 @@ fn tick_connect(app: &mut App, ctx: &egui::Context) {
         app.connect.serving_for = None;
         app.connect.remote_peer = None;
         app.connect.pending_play_intent = None;
-        app.connect.release_on_mochy_accept = false;
+        app.connect.release_on_mochy_accept = None;
         app.end_steer_now();
         if should_resume && !app.playing() && !app.buffering {
             app.toggle();
@@ -313,8 +314,10 @@ fn tick_link(app: &mut App, ctx: &egui::Context) {
         }
     }
     // If a Mochy Link handoff was initiated while Connect was active, release Connect
-    // only now that Mochy has actually accepted and exposed its remote view.
-    if app.connect.release_on_mochy_accept && app.connect.link.remote_view().is_some() {
+    // only now that the addressed Mochy target has accepted and exposed its remote view.
+    if let Some(target) = app.connect.release_on_mochy_accept.as_deref()
+        && app.connect.link.remote_view().is_some_and(|v| v.id == target)
+    {
         app.connect.release_remote_phone();
     }
     // The steered phone comes first: what plays decides everything else this frame.
@@ -406,9 +409,6 @@ fn tick_link(app: &mut App, ctx: &egui::Context) {
             LinkEvent::Paired { name } => app.connect.on_paired(name),
             LinkEvent::Toast { message } => app.toast(message),
             LinkEvent::RemotePlay { offer, phone, ok } => {
-                if !ok {
-                    app.connect.release_on_mochy_accept = false;
-                }
                 app.steer_play_answered(offer, &phone, ok);
             }
             LinkEvent::Unreachable => {
@@ -1485,7 +1485,7 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
         app.toast(format!("Couldn't reach {name}."));
         return;
     }
-    app.connect.release_on_mochy_accept = false;
+    app.connect.release_on_mochy_accept = None;
     // Stop any active Mochy Link steering so only one remote owner stays active.
     app.connect.link.remote_stop();
     let prev_remote = app.connect.remote_peer.clone().filter(|p| p != phone_id);
@@ -2325,7 +2325,7 @@ fn render_main(app: &mut App, ui: &mut Ui) {
                     if steered {
                         app.connect.link.remote_stop();
                     } else {
-                        app.connect.defer_release_for_mochy();
+                        app.connect.defer_release_for_mochy(&dev.id);
                         app.connect.link.remote_start_async(&dev.id);
                     }
                 }
@@ -2626,7 +2626,7 @@ fn render_detail(app: &mut App, ui: &mut Ui, dev_id: &str) {
             if steering {
                 app.connect.link.remote_stop();
             } else {
-                app.connect.defer_release_for_mochy();
+                app.connect.defer_release_for_mochy(&dev.id);
                 app.connect.link.remote_start_async(&dev.id);
             }
         }

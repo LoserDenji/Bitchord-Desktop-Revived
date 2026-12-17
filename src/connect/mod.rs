@@ -292,6 +292,7 @@ struct LiveEntry {
     state_at: Option<Instant>,
     queue: Option<ConnectQueue>,
     addons: Option<Vec<ConnectAddon>>,
+    expect_state: bool,
 }
 
 struct SharedState {
@@ -681,12 +682,15 @@ async fn run_manager(
                         }
                     }
                     ManagerCmd::Send { id, message } => {
-                        let link = state
-                            .lock()
-                            .unwrap()
-                            .live
-                            .get(&id)
-                            .and_then(|e| e.link.clone());
+                        let link = {
+                            let mut guard = state.lock().unwrap();
+                            guard.live.get_mut(&id).and_then(|e| {
+                                if e.link.is_some() && matches!(message, SessionMessage::Load(_)) {
+                                    e.expect_state = true;
+                                }
+                                e.link.clone()
+                            })
+                        };
                         if let Some(link) = link {
                             link.send(message);
                         }
@@ -721,6 +725,7 @@ async fn run_manager(
                                 entry.state = None;
                                 entry.queue = None;
                                 entry.addons = None;
+                                entry.expect_state = false;
                             }
                             let before = guard.config.phones.len();
                             guard.config.phones.retain(|p| p.id != id);
@@ -849,6 +854,7 @@ async fn run_manager(
                                 entry.state = None;
                                 entry.state_at = None;
                                 entry.queue = None;
+                                entry.expect_state = false;
                                 true
                             } else {
                                 false
@@ -915,7 +921,10 @@ fn handle_incoming_message(
                     });
                     entry.state = Some(s.clone());
                     entry.state_at = Some(Instant::now());
-                    forward = changed;
+                    // Always forward the first active State after a Load so handoff confirmation
+                    // completes even when active/playing/track.id match the previous State.
+                    let expected = s.active && std::mem::take(&mut entry.expect_state);
+                    forward = changed || expected;
                 }
                 SessionMessage::Queue(q) => {
                     entry.queue = Some(q.clone());

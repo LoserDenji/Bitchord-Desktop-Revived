@@ -5008,7 +5008,7 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
                         // phone turns the queue away, and "Playing on …" only
                         // once it has taken them.
                         // Defer Connect release until Mochy actually accepts the handoff.
-                        app.connect.defer_release_for_mochy();
+                        app.connect.defer_release_for_mochy(&d.id);
                         app.connect.link.hand_over(&d.id, songs, app.queue.index.unwrap_or(0), position);
                         ui.close();
                     }
