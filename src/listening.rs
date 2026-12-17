@@ -26,6 +26,11 @@ pub struct Event {
     pub at: u64,
     /// Seconds of it that played (pauses don't count).
     pub played: u32,
+    /// A stand-in seeded from the account's history (`seed_from`), not a play
+    /// that happened here. Recommendations read it like any other; the stats
+    /// page doesn't count it as listening that happened.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seed: bool,
 }
 
 /// A song left in its first half, kept for a fortnight so it stays out of
@@ -70,6 +75,10 @@ pub struct Listening {
     plays_since_refresh: u32,
     #[serde(skip)]
     skips_since_refresh: u32,
+    /// Bumped whenever the events change, so the stats page can tell its cached
+    /// aggregate from a fresh one. Not stored: it starts over each launch.
+    #[serde(skip)]
+    pub revision: u64,
 }
 
 /// A skip older than this is forgotten.
@@ -107,11 +116,12 @@ impl Listening {
                 self.skips_since_refresh += 1;
             }
             Some(false) => {
-                self.events.push_back(Event { track, at: started_at, played: listened.max(0.0) as u32 });
+                self.events.push_back(Event { track, at: started_at, played: listened.max(0.0) as u32, seed: false });
                 while self.events.len() > MAX_EVENTS {
                     self.events.pop_front();
                 }
                 self.plays_since_refresh += 1;
+                self.revision += 1;
             }
             None => {}
         }
@@ -125,6 +135,7 @@ impl Listening {
         }
         self.skips.retain(|s| s.song != id);
         self.events.retain(|e| e.track.id != id);
+        self.revision += 1;
     }
 
     /// An unlike takes the song out of the likes the taste reads.
@@ -287,13 +298,14 @@ impl Listening {
         let at = crate::unix_secs() - 1;
         for (i, t) in history.into_iter().enumerate() {
             // One event each: the list only names songs, not how often they played.
-            self.events.push_back(Event { at: at - i as u64 * 60, played: t.duration.unwrap_or(180), track: t });
+            self.events.push_back(Event { at: at - i as u64 * 60, played: t.duration.unwrap_or(180), seed: true, track: t });
         }
         while self.events.len() > MAX_EVENTS {
             self.events.pop_front();
         }
         self.liked = liked.into_iter().take(50).collect();
         self.seeded = true;
+        self.revision += 1;
     }
 
     /// Read the store for `account` from the data dir; missing or unreadable is an
@@ -302,13 +314,14 @@ impl Listening {
         let path = file(dir, account);
         let pending = PENDING.lock().unwrap().get(&path).cloned();
         if let Some(json) = pending {
-            return serde_json::from_slice(&json).unwrap_or_default();
+            return mark_legacy_seeds(serde_json::from_slice(&json).unwrap_or_default());
         }
         take_over(dir, account);
-        std::fs::read(path)
+        let l = std::fs::read(path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        mark_legacy_seeds(l)
     }
 
     /// Write it off the UI thread: a later write always lands, and a half-written
@@ -371,6 +384,25 @@ fn take_over(dir: &Path, account: Option<&str>) {
     {
         let _ = std::fs::create_dir_all(parent).and_then(|_| std::fs::rename(&old, &new));
     }
+}
+
+/// A store seeded before `seed_from` could mark its stand-ins leaves them the only
+/// way they can be told apart: `seed_from` lays its events out backwards, a minute
+/// apart, and real plays only ever follow one another later in time — so a step
+/// back by exactly a minute can only be two of them. Mark those, or every store
+/// from before the marker counts its seeds as listening that happened. Already
+/// marked seeds meet the same steps, so this is safe to run on every load.
+fn mark_legacy_seeds(mut l: Listening) -> Listening {
+    if !l.seeded {
+        return l;
+    }
+    for i in 1..l.events.len() {
+        if l.events[i].at + 60 == l.events[i - 1].at {
+            l.events[i - 1].seed = true;
+            l.events[i].seed = true;
+        }
+    }
+    l
 }
 
 #[cfg(test)]
@@ -462,10 +494,42 @@ mod tests {
         let mut l = Listening::default();
         l.seed_from(vec![song("h1", "X", None), song("h2", "X", None)], vec![song("l1", "X", None)]);
         assert!(l.seeded);
+        assert!(l.events.iter().all(|e| e.seed));
         let before = l.events.len();
         l.seed_from(vec![song("h3", "X", None)], vec![]);
         assert_eq!(l.events.len(), before);
         assert_eq!(l.liked.len(), 1);
+    }
+
+    #[test]
+    fn seeds_survive_the_round_trip_and_plays_stay_plain() {
+        let mut l = Listening::default();
+        l.seed_from(vec![song("h1", "X", None), song("h2", "X", None)], vec![]);
+        l.note_left(song("a", "X", Some(200)), at(0.0), 90.0);
+        let json = serde_json::to_vec(&l).unwrap();
+        let text = String::from_utf8(json).unwrap();
+        // the marker rides with the stand-ins only: measured plays keep their shape
+        assert_eq!(text.matches("\"seed\":true").count(), 2);
+        let back: Listening = serde_json::from_slice(text.as_bytes()).unwrap();
+        assert!(back.events[0].seed && back.events[1].seed && !back.events[2].seed);
+        assert_eq!(back.revision, 0, "the revision isn't stored");
+    }
+
+    #[test]
+    fn a_store_from_before_the_marker_has_its_seeds_found_again() {
+        // An older version's seed_from left unmarked events laid out backwards a
+        // minute apart; what played here since follows later in time.
+        let at = crate::unix_secs() - 1;
+        let mut legacy = Listening::default();
+        for i in 0..3 {
+            legacy.events.push_back(Event { track: song(&format!("h{i}"), "X", None), at: at - i as u64 * 60, played: 180, seed: false });
+        }
+        legacy.seeded = true;
+        legacy.note_left(song("real", "X", Some(200)), at + 400, 90.0);
+        let back: Listening = serde_json::from_slice(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let back = mark_legacy_seeds(back);
+        assert!(back.events[0].seed && back.events[1].seed && back.events[2].seed);
+        assert!(!back.events[3].seed, "what played here isn't a seed");
     }
 
     #[test]

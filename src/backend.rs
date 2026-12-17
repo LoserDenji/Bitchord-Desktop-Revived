@@ -43,7 +43,9 @@ pub enum Req {
     NewFromArtists(Vec<String>),
     /// The Listening stats page's genre ask: iTunes' main genre for each artist
     /// name, asked the same way Home's genre rows ask and cached beside them.
-    GenreLookup { artists: Vec<String> },
+    /// `token` names the ask, so a late answer for a superseded one doesn't end
+    /// the waiting for the ask out now.
+    GenreLookup { token: u64, artists: Vec<String> },
     /// The hero's discoveries: one unheard song (if there is one) off each seed
     /// song's radio, with what grew it.
     DailyDiscover { seeds: Vec<Track>, taste: crate::recommend::TasteLite },
@@ -477,8 +479,9 @@ pub enum Resp {
     History(Vec<Track>),
     /// The account's history and newest likes, to seed the local taste from.
     SeedTaste { history: Vec<Track>, liked: Vec<Track> },
-    /// iTunes' genres for the artists the stats page asked about, by artist key.
-    GenreLookup(Vec<(String, String)>),
+    /// iTunes' genres for the artists the stats page asked about, by artist key;
+    /// `token` is the ask's, so only the one being waited for ends its waiting.
+    GenreLookup { token: u64, found: Vec<(String, String)> },
     /// Rows for Home, grown from the listening (see `crate::recommend`); a failed
     /// fetch answers with nothing, and the rows already on screen stay.
     RecoRows(Vec<crate::recommend::Row>),
@@ -1472,7 +1475,7 @@ impl Backend {
                     Some(cards) => Resp::NewFromArtists(cards),
                     None => return Ok(None),
                 },
-                Req::GenreLookup { artists } => {
+                Req::GenreLookup { token, artists } => {
                     // The stats page's own ask, its own pacing: iTunes allows about
                     // twenty searches a minute, so the rest wait for the next visit.
                     let http = self.http();
@@ -1488,7 +1491,7 @@ impl Backend {
                             found.push((name.trim().to_lowercase(), genre));
                         }
                     }
-                    Resp::GenreLookup(found)
+                    Resp::GenreLookup { token, found }
                 }
                 Req::DailyDiscover { seeds, taste } => {
                     // anything already heard isn't much of a discovery: the first unheard

@@ -1903,6 +1903,11 @@ impl App {
         // A new visit may ask again for colours a fetch missed last time; within the
         // visit the set still dedupes, so a failure isn't a request a frame.
         self.page_art_asked.clear();
+        // The stats page's genre ask starts over each visit — a lookup that missed
+        // last time gets another chance — while the answers stay cached; within
+        // the visit the ask is still made once, not a request a frame.
+        self.stats.genres_asked = None;
+        self.stats.genres_done = false;
         self.reset_search();
         // A page still looked up from a link isn't the newest place to go any more.
         self.link_pending.take_if(|l| matches!(l, Link::Resolve(_)));

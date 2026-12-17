@@ -189,6 +189,9 @@ pub struct Stats {
     pub range: Option<StatsRange>,
     /// The aggregated stats of the chosen period; `None` while (re)computing.
     pub stats: Option<ListeningStats>,
+    /// `(period, history revision, local day)`: what `stats` was computed from —
+    /// a moved pick, a grown history or a rolled-over day recomputes it.
+    pub stats_key: Option<(StatsRange, u64, Civil)>,
     /// The first day anything was played, for the ruler's run of months.
     pub first_day: Option<Civil>,
     /// Which cards stand open (the rest of the page's keys are closed).
@@ -200,6 +203,9 @@ pub struct Stats {
     pub genres_asked: Option<(StatsRange, usize)>,
     /// The ask for this period came back (nothing more is coming this visit).
     pub genres_done: bool,
+    /// The token of the genre ask out now, named so a late answer for a
+    /// superseded one doesn't end the waiting for it.
+    pub genres_token: u64,
     /// The ruler's drag: dragging, its fractional position along the items,
     /// where the drag started, and the settle glide after letting go.
     pub ruler_dragging: bool,
@@ -232,12 +238,13 @@ fn ruler_items(range: StatsRange, first: Civil, today: Civil) -> Vec<StatsRange>
     }
 }
 
-/// The periods with anything played in them, as the ruler's lit ticks.
+/// The periods with anything played in them, as the ruler's lit ticks — seeded
+/// stand-ins aside, which aren't listening that happened.
 fn available(app: &App) -> std::collections::HashSet<StatsRange> {
     // A month is available when any event falls in it; whole years likewise.
     let mut months: std::collections::HashSet<(i32, u32)> = Default::default();
     let mut years: std::collections::HashSet<i32> = Default::default();
-    for e in &app.listening.events {
+    for e in app.listening.events.iter().filter(|e| !e.seed) {
         let c = listening_stats::civil_from_epoch_day(listening_stats::local_day(e.at));
         months.insert((c.y, c.m));
         years.insert(c.y);
@@ -254,29 +261,37 @@ fn available(app: &App) -> std::collections::HashSet<StatsRange> {
 pub fn page(app: &mut App, ui: &mut Ui) {
     let now = today();
     let range = *app.stats.range.get_or_insert_with(|| StatsRange::month_of(now.y, now.m));
-    // The first play day, once: the ruler starts there.
-    if app.stats.first_day.is_none() {
+    // The stats of the chosen period, recomputed when the pick moves, the history
+    // grows, or the day rolls over — with the first play day from the same
+    // history (a seed isn't a play, so the first day isn't the seeding's).
+    let key = (range, app.listening.revision, now);
+    if app.stats.stats_key.as_ref().map(|k| k.0) != Some(range) {
+        app.stats.genres_asked = None;
+        app.stats.genres_done = false;
+    }
+    if app.stats.stats_key != Some(key) {
         app.stats.first_day = Some(
             app.listening
                 .events
-                .front()
+                .iter()
+                .find(|e| !e.seed)
                 .map(|e| listening_stats::civil_from_epoch_day(listening_stats::local_day(e.at)))
                 .unwrap_or(now),
         );
-    }
-    // The stats of the chosen period, recomputed when the pick moves.
-    if app.stats.stats.as_ref().map(|s| s.range) != Some(range) {
         app.stats.stats = Some(listening_stats::aggregate(&app.listening, range, now));
-        app.stats.genres_asked = None;
-        app.stats.genres_done = false;
+        app.stats.stats_key = Some(key);
     }
     ask_genres(app);
 
     ui.add_space(64.0);
 
+    // The page's own left edge: the sidebar and the page's inset sit to the left
+    // of it, so everything the page draws starts there, not at the screen's.
+    let left = ui.cursor().left() + PAD;
+
     // Title: "Stats", the year's recap link after it.
     let title = galley(ui, "Stats", bold(44.0), INK);
-    let title_at = pos2(PAD, ui.cursor().top());
+    let title_at = pos2(left, ui.cursor().top());
     let title_size = title.size();
     ui.painter().galley(title_at, title, INK);
     let link_at = pos2(title_at.x + title_size.x + 8.0, title_at.y + title_size.y - 6.0 - 22.0);
@@ -298,7 +313,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
     let label = if all_open { "Collapse all" } else { "Expand all" };
     let g = galley(ui, label, bold(13.0), INK);
     let gs = g.size();
-    let chip = Rect::from_min_size(pos2(PAD, ui.cursor().top() + 4.0), vec2(gs.x + 14.0 + 4.0 + 18.0 + 10.0, gs.y + 14.0));
+    let chip = Rect::from_min_size(pos2(left, ui.cursor().top() + 4.0), vec2(gs.x + 14.0 + 4.0 + 18.0 + 10.0, gs.y + 14.0));
     let resp = ui
         .interact(chip, egui::Id::new("stats-expand-all"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -345,7 +360,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
     if s.new_song_count >= 1 && s.new_song_count < s.song_count {
         new_finds_card(app, ui, &s);
     }
-    text(ui, pos2(PAD, ui.cursor().top() + 18.0), Align2::LEFT_TOP, "Let's see how often you like to listen to music", bold(16.0), INK);
+    text(ui, pos2(ui.cursor().left() + PAD, ui.cursor().top() + 18.0), Align2::LEFT_TOP, "Let's see how often you like to listen to music", bold(16.0), INK);
     ui.add_space(18.0 + 12.0 + 6.0);
     weekday_card(app, ui, &s);
     hour_card(app, ui, &s);
@@ -363,7 +378,7 @@ fn privacy_note(ui: &mut Ui) {
     let w = (ui.available_width() - PAD - 4.0 - PAD).max(100.0);
     let h = wrapped(
         ui,
-        pos2(PAD + 4.0, ui.cursor().top() + 10.0),
+        pos2(ui.cursor().left() + PAD + 4.0, ui.cursor().top() + 10.0),
         "Everything here is collected by your usage on this app and WILL NEVER BE SENT to some random server! (Genres are looked up by artist name only.)",
         font,
         INK_MUTED,
@@ -394,7 +409,10 @@ fn ask_genres(app: &mut App) {
         .filter(|n| !app.stats.genres.contains_key(&n.trim().to_lowercase()))
         .collect();
     if !asked.is_empty() {
-        app.backend.request(crate::backend::Req::GenreLookup { artists: asked });
+        // The token names this ask, so an earlier one's late answer feeds the
+        // cache without ending this one's waiting.
+        app.stats.genres_token = app.stats.genres_token.wrapping_add(1);
+        app.backend.request(crate::backend::Req::GenreLookup { token: app.stats.genres_token, artists: asked });
     }
 }
 
@@ -422,23 +440,30 @@ fn card(
     let id = fold_key.map(|k| egui::Id::new("stats-fold").with(k));
 
     ui.add_space(7.0);
-    let left = PAD + 20.0;
+    // The card starts at the page's left edge (the sidebar and the page's inset
+    // sit to the left of that), not at the screen's.
+    let x0 = ui.cursor().left() + PAD;
+    let left = x0 + 20.0;
     let right_pad = 16.0;
     let width = (ui.available_width() - PAD - right_pad).max(10.0);
 
-    // Measure the body and the detail by drawing each into a probe child.
+    // Measure the body and the detail by laying each out in an invisible
+    // probe child — invisible, so the probe neither paints nor answers input —
+    // and take the height from what the probe laid out (`min_rect`), the
+    // cursor's advancing edge being no measure of it.
     let body_top = ui.cursor().top() + 18.0;
     let body_h = {
-        let probe = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(left, body_top), pos2(left + width - 30.0, body_top + 6000.0))));
+        let probe = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(left, body_top), pos2(left + width - 30.0, body_top + 6000.0))).invisible());
         let mut p = probe;
         body(&mut p);
-        (p.cursor().max.y - body_top).max(0.0)
+        (p.min_rect().bottom() - body_top).max(0.0)
     };
     let detail_h = if let (Some(_), Some(detail)) = (id, detail.as_ref()) {
-        let probe = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(left, body_top + body_h + 18.0), pos2(left + width, body_top + body_h + 18.0 + 6000.0))));
+        let dtop = body_top + body_h + 18.0;
+        let probe = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(left, dtop), pos2(left + width, dtop + 6000.0))).invisible());
         let mut p = probe;
         detail(&mut p);
-        (p.cursor().max.y - (body_top + body_h + 18.0)).max(0.0) + 18.0
+        (p.min_rect().bottom() - dtop).max(0.0) + 18.0
     } else {
         0.0
     };
@@ -457,7 +482,7 @@ fn card(
     let shown = detail_h * fold;
 
     // The box itself; clicking the content toggles the fold.
-    let rect = Rect::from_min_size(pos2(PAD, ui.cursor().top()), vec2(ui.available_width() - PAD, 18.0 + body_h + 14.0 + shown));
+    let rect = Rect::from_min_size(pos2(x0, ui.cursor().top()), vec2(ui.available_width() - PAD, 18.0 + body_h + 14.0 + shown));
     if let Some(key) = fold_key {
         let hit = Rect::from_min_max(rect.left_top(), pos2(rect.right(), rect.top() + 18.0 + body_h + 14.0));
         let resp = ui
@@ -476,14 +501,21 @@ fn card(
         let mut p = pane;
         body(&mut p);
     }
-    // The detail, clipped to what the fold has opened of it.
+    // The detail, clipped to what the fold has opened of it. `max_rect` bounds
+    // only the child's layout — its painter clips to the parent's — so the
+    // painter has to be clipped to the fold's opening too, and the draw
+    // skipped while there's nothing revealed.
     if detail.is_some() && fold > 0.001 {
         let dtop = body_top + body_h + 18.0;
         let clip = Rect::from_min_max(pos2(left, dtop), pos2(rect.right() - 4.0, rect.bottom() - 14.0 * (1.0 - fold)));
-        let pane = ui.new_child(egui::UiBuilder::new().max_rect(clip));
-        let mut p = pane;
-        if let Some(detail) = detail {
-            detail(&mut p);
+        let clip = ui.clip_rect().intersect(clip);
+        if clip.is_positive() {
+            let pane = ui.new_child(egui::UiBuilder::new().max_rect(clip));
+            let mut p = pane;
+            p.set_clip_rect(p.painter().clip_rect().intersect(clip));
+            if let Some(detail) = detail {
+                detail(&mut p);
+            }
         }
     }
     // The chevron, at the content's bottom-right corner (26 pt on the chip grey).
@@ -587,25 +619,27 @@ fn bar(ui: &Ui, x: f32, bottom: f32, w: f32, h: f32, color: Color32) {
     ui.painter().rect_filled(mid, 0.0, color);
 }
 
-/// The tooltip above a chart point: a dark pill, the text centred in it.
-fn tooltip(ui: &Ui, s: &str, anchor: Pos2, w: f32) {
+/// The tooltip above a chart point: a dark pill, the text centred in it, kept
+/// within `chart`'s own edges.
+fn tooltip(ui: &Ui, s: &str, anchor: Pos2, chart: Rect) {
     let g = galley(ui, s, medium(12.0), INK);
     let pad_h = 8.0;
     let pad_v = 4.0;
     let tw = g.size().x + pad_h * 2.0;
     let th = g.size().y + pad_v * 2.0;
-    let x = (anchor.x - tw / 2.0).clamp(0.0, (w - tw).max(0.0));
+    let x = (anchor.x - tw / 2.0).clamp(chart.left(), (chart.right() - tw).max(chart.left()));
     let y = (anchor.y - th - 8.0).max(0.0);
     let r = Rect::from_min_size(pos2(x, y), vec2(tw, th));
     ui.painter().rect_filled(r, th / 2.0, TOOLTIP_BG);
     ui.painter().galley(pos2(x + pad_h, y + pad_v), g, INK);
 }
 
-/// Axis text under a chart, dim; `center` centres it on `at` (clamped in).
-fn axis_text(ui: &Ui, s: &str, at: Pos2, w: f32, center: bool, color: Color32) {
+/// Axis text under a chart, dim; `center` centres it on `at` (clamped within
+/// `chart`'s own edges).
+fn axis_text(ui: &Ui, s: &str, at: Pos2, chart: Rect, center: bool, color: Color32) {
     let g = galley(ui, s, medium(11.0), color);
     let x = if center {
-        (at.x - g.size().x / 2.0).clamp(0.0, (w - g.size().x).max(0.0))
+        (at.x - g.size().x / 2.0).clamp(chart.left(), (chart.right() - g.size().x).max(chart.left()))
     } else {
         at.x
     };
@@ -638,29 +672,33 @@ fn listening_line(ui: &mut Ui, values: &[u64], labels: &[String], names: &[Strin
         vec![pos2(rect.left(), (top + bottom) / 2.0), pos2(rect.right(), (top + bottom) / 2.0)],
         egui::epaint::PathStroke::new(1.0, GRID),
     )));
-    axis_text(ui, &listening_stats::short_duration(max_v as u64), pos2(rect.left(), top - 16.0), w, false, INK_MUTED);
+    axis_text(ui, &listening_stats::short_duration(max_v as u64), pos2(rect.left(), top - 16.0), rect, false, INK_MUTED);
 
-    // The line: gentle cubics through the points, never overshooting them.
-    let mut pts: Vec<Pos2> = Vec::with_capacity(values.len() * 3);
-    let mut area: Vec<Pos2> = Vec::with_capacity(values.len() * 3 + 2);
+    // The line: a gentle cubic per pair of points, horizontal at each of them,
+    // sampled — `PathShape` joins its points with straight runs, so the cubics
+    // are flattened by hand, and the fill's top edge follows the same samples
+    // or it would show a straighter curve than the stroke.
+    let bez = |t: f32, p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2| -> Pos2 {
+        let u = 1.0 - t;
+        pos2(
+            u * u * u * p0.x + 3.0 * u * u * t * p1.x + 3.0 * u * t * t * p2.x + t * t * t * p3.x,
+            u * u * u * p0.y + 3.0 * u * u * t * p1.y + 3.0 * u * t * t * p2.y + t * t * t * p3.y,
+        )
+    };
+    let mut curve: Vec<Pos2> = Vec::with_capacity(values.len() * 9);
     for i in 0..values.len() {
         let p = pt(i);
         if i == 0 {
-            pts.push(p);
-            area.push(pos2(p.x, bottom));
-            area.push(p);
+            curve.push(p);
         } else {
             let prev = pt(i - 1);
             let mid = (prev.x + p.x) / 2.0;
-            pts.push(pos2(mid, prev.y));
-            pts.push(pos2(mid, p.y));
-            pts.push(p);
-            area.push(pos2(mid, prev.y));
-            area.push(pos2(mid, p.y));
-            area.push(p);
+            let (c1, c2) = (pos2(mid, prev.y), pos2(mid, p.y));
+            for k in 1..=8 {
+                curve.push(bez(k as f32 / 8.0, prev, c1, c2, p));
+            }
         }
     }
-    area.push(pos2(rect.left() + (values.len() - 1) as f32 * step, bottom));
 
     let shown = (w * grow).max(0.0);
     let clip = Rect::from_min_max(rect.left_top(), pos2(rect.left() + shown, rect.bottom()));
@@ -671,26 +709,26 @@ fn listening_line(ui: &mut Ui, values: &[u64], labels: &[String], names: &[Strin
     let mut mesh = egui::epaint::Mesh::default();
     let vert = |p: Pos2, c: Color32| egui::epaint::Vertex { pos: p, uv: egui::epaint::WHITE_UV, color: c };
     let base = mesh.vertices.len() as u32;
-    for i in 0..values.len() {
-        mesh.vertices.push(vert(pt(i), alpha(ACCENT, alpha_at(pt(i).y))));
+    for p in &curve {
+        mesh.vertices.push(vert(*p, alpha(ACCENT, alpha_at(p.y))));
     }
-    for i in 0..values.len() {
-        mesh.vertices.push(vert(pos2(pt(i).x, bottom), Color32::TRANSPARENT));
+    for p in &curve {
+        mesh.vertices.push(vert(pos2(p.x, bottom), Color32::TRANSPARENT));
     }
-    for i in 0..values.len().saturating_sub(1) {
+    for i in 0..curve.len().saturating_sub(1) {
         let (c0, c1) = (base + i as u32, base + (i + 1) as u32);
-        let (b0, b1) = (base + values.len() as u32 + i as u32, base + values.len() as u32 + (i + 1) as u32);
+        let (b0, b1) = (base + curve.len() as u32 + i as u32, base + curve.len() as u32 + (i + 1) as u32);
         mesh.indices.extend_from_slice(&[c0, c1, b1, c0, b1, b0]);
     }
     if mesh.vertices.len() >= 3 {
         painter.add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
     }
-    painter.add(egui::Shape::Path(egui::epaint::PathShape::line(pts.clone(), egui::epaint::PathStroke::new(2.0, ACCENT))));
+    painter.add(egui::Shape::Path(egui::epaint::PathShape::line(curve, egui::epaint::PathStroke::new(2.0, ACCENT))));
 
     // The axis labels under the line.
     for (i, l) in labels.iter().enumerate() {
         if !l.is_empty() {
-            axis_text(ui, l, pos2(rect.left() + i as f32 * step, bottom + 4.0), w, true, INK_MUTED);
+            axis_text(ui, l, pos2(rect.left() + i as f32 * step, bottom + 4.0), rect, true, INK_MUTED);
         }
     }
 
@@ -707,7 +745,7 @@ fn listening_line(ui: &mut Ui, values: &[u64], labels: &[String], names: &[Strin
         }
         ui.painter().circle_filled(p, 6.0, CARD);
         ui.painter().circle_filled(p, 4.0, ACCENT);
-        tooltip(ui, &format!("{} · {}", names[shown_i], listening_stats::short_duration(values[shown_i])), p, w);
+        tooltip(ui, &format!("{} · {}", names[shown_i], listening_stats::short_duration(values[shown_i])), p, rect);
     }
     ui.advance_cursor_after_rect(rect);
 }
@@ -729,12 +767,12 @@ fn weekday_bars(ui: &mut Ui, values: &[u64; 7], labels: &[&str], id: egui::Id) {
         let bh = (*v as f32 / max_v) * (bottom - top) * grow;
         let x = rect.left() + slot * i as f32 + (slot - bar_w) / 2.0;
         bar(ui, x, bottom, bar_w, bh, if i == peak { ACCENT } else { BAR_REST });
-        axis_text(ui, labels[i], pos2(rect.left() + slot * i as f32 + slot / 2.0, bottom + 4.0), w, true, INK_MUTED);
+        axis_text(ui, labels[i], pos2(rect.left() + slot * i as f32 + slot / 2.0, bottom + 4.0), rect, true, INK_MUTED);
     }
     // The peak's read-out, above its bar.
     if grow > 0.98 {
         let bh = (values[peak] as f32 / max_v) * (bottom - top);
-        tooltip(ui, &listening_stats::short_duration(values[peak]), pos2(rect.left() + slot * peak as f32 + slot / 2.0, bottom - bh), w);
+        tooltip(ui, &listening_stats::short_duration(values[peak]), pos2(rect.left() + slot * peak as f32 + slot / 2.0, bottom - bh), rect);
     }
     ui.advance_cursor_after_rect(rect);
 }
@@ -859,7 +897,7 @@ fn ruler(app: &mut App, ui: &mut Ui, selected: StatsRange, today: Civil) {
     let items = ruler_items(selected, app.stats.first_day.unwrap_or(today), today);
     let avail = available(app);
     let w = ui.available_width();
-    let rect = Rect::from_min_size(pos2(PAD, ui.cursor().top()), vec2(w - PAD, H));
+    let rect = Rect::from_min_size(pos2(ui.cursor().left() + PAD, ui.cursor().top()), vec2(w - PAD, H));
     let id = egui::Id::new("stats-ruler");
     let resp = ui
         .interact(rect, id, Sense::click_and_drag())
@@ -967,7 +1005,9 @@ fn ruler(app: &mut App, ui: &mut Ui, selected: StatsRange, today: Civil) {
             let g = galley(ui, &name, bold(30.0 * k), alpha(color, a));
             let gw = g.size().x;
             let gh = g.size().y;
-            let aligned = x0 - (REST_ANCHOR - PAD);
+            // the ruler's own left edge is the title's, so the name lines up
+            // with it once the anchor is taken back out
+            let aligned = x0 - REST_ANCHOR;
             let left = (x0 - gw / 2.0 + (aligned - (x0 - gw / 2.0)) * near * (1.0 - lift)).max(rect.left() + 6.0);
             ui.painter().galley(pos2(left, label_bottom - gh), g, alpha(color, a));
         }
@@ -1054,8 +1094,10 @@ fn total_card(app: &mut App, ui: &mut Ui, s: &ListeningStats) {
             let mins = format!("{:02}", minutes % 60);
             let h_r = odometer(ui, at, &hrs, 52.0, INK, egui::Id::new("stats-odometer"));
             let colon = galley(ui, ":", bold(52.0), INK);
-            let m_r = odometer(ui, pos2(h_r.right(), at.y), &mins, 52.0, INK, egui::Id::new("stats-odometer").with("m"));
-            ui.painter().galley(pos2(h_r.right(), at.y), colon.clone(), INK);
+            // The minutes start past the colon's own width, so the two never
+            // sit on each other.
+            let m_r = odometer(ui, pos2(h_r.right() + colon.size().x, at.y), &mins, 52.0, INK, egui::Id::new("stats-odometer").with("m"));
+            ui.painter().galley(pos2(h_r.right(), at.y), colon, INK);
             let hh = galley(ui, "h", bold(22.0), INK);
             let mm = galley(ui, "m", bold(22.0), INK);
             ui.painter().galley(pos2(m_r.right(), at.y + 52.0 - 22.0 - 8.0), hh.clone(), INK);
@@ -1145,8 +1187,11 @@ fn genre_card(app: &mut App, ui: &mut Ui, s: &ListeningStats) {
         has.then(|| {
             let shares = shares.clone();
             Box::new(move |ui: &mut Ui| {
+                // The ranking caps at ten rows; the donut above gets every share
+                // there is, or its ring wouldn't close.
                 let rows: Vec<RankRow> = shares
                     .iter()
+                    .take(10)
                     .enumerate()
                     .map(|(i, g)| RankRow {
                         title: g.name.clone(),
@@ -1162,7 +1207,10 @@ fn genre_card(app: &mut App, ui: &mut Ui, s: &ListeningStats) {
         |ui: &mut Ui| {
             line(ui, "Dominant Genre", bold(15.0), INK);
             if !has {
-                if waiting {
+                if s.top_artists.is_empty() {
+                    line(ui, "No artists in your listening yet, so there are no genres to name.", medium(14.0), INK_MUTED);
+                    ui.add_space(18.0);
+                } else if waiting {
                     line(ui, "Sorting your genres…", medium(14.0), INK_MUTED);
                     ui.add_space(30.0);
                 } else {
@@ -1228,7 +1276,7 @@ fn artist_card(app: &mut App, ui: &mut Ui, s: &ListeningStats, top: &StatArtist)
         Some("artist"),
         &mut app.stats.expanded,
         Some(Box::new(move |ui: &mut Ui| {
-            rank_list(ui, &rows, true, egui::Id::new("stats-artist-rank"));
+            rank_list(ui, &rows, true);
         })),
         |ui: &mut Ui| {
             line(ui, "You really love listening to this artist", bold(15.0), INK);
@@ -1319,13 +1367,13 @@ fn new_finds_card(app: &mut App, ui: &mut Ui, s: &ListeningStats) {
         Some("new"),
         &mut app.stats.expanded,
         Some(Box::new(move |ui: &mut Ui| {
-            rank_list(ui, &rows, false, egui::Id::new("stats-new-rank"));
+            rank_list(ui, &rows, false);
         })),
         |ui: &mut Ui| {
             line(ui, "You found new music along the way", bold(15.0), INK);
             line(ui, &plural(s.new_song_count, "new song", "new songs"), bold(32.0), INK);
             ui.add_space(2.0);
-            line(ui, &format!("{share}% of your listening was music you'd never played before"), medium(12.0), INK_SECONDARY);
+            line(ui, &format!("{share}% of your listening was music you hadn't played here before"), medium(12.0), INK_SECONDARY);
             if let Some(best) = s.new_songs.first() {
                 ui.add_space(14.0);
                 let at = ui.cursor().left_top();
@@ -1441,7 +1489,9 @@ fn picker_sheet(app: &mut App, ui: &mut Ui, today: Civil) {
         return;
     }
     let layer = egui::Id::new("stats-picker");
-    let screen = ui.max_rect();
+    // The viewport the page scrolls in, not the page's scrolling content —
+    // the sheet stands over what's visible, whatever the scroll.
+    let screen = ui.clip_rect();
     let scrim = screen;
     let w = 440.0f32.min(screen.width() - 60.0);
     let h = (screen.height() - 120.0).min(620.0f32);
@@ -1462,63 +1512,70 @@ fn picker_sheet(app: &mut App, ui: &mut Ui, today: Civil) {
     let mut sheet = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(panel.min, pos2(panel.right(), panel.bottom() - 22.0 - 54.0 - 10.0))).id_salt(layer));
     let st = &mut app.stats;
 
-    sheet.add_space(22.0);
-    line(&mut sheet, "Show by", bold(36.0), INK);
-    sheet.add_space(10.0);
-    for (kind, label) in [(Kind::Month, "Month"), (Kind::Year, "Year")] {
-        let on = st.picking_kind == kind;
-        let g = galley(&sheet, label, bold(18.0), INK);
-        let row = Rect::from_min_size(sheet.cursor().left_top(), vec2(sheet.available_width(), g.size().y + 24.0));
-        let resp = sheet
-            .interact(row, layer.with(("kind", kind)), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        sheet.painter().rect_filled(row, 14.0, if on { PICK_ON } else { CHIP });
-        if on {
-            sheet.painter().rect_stroke(row, 14.0, Stroke::new(1.0, alpha(INK, 0.45)), egui::StrokeKind::Inside);
-        }
-        sheet.painter().circle_filled(pos2(row.left() + 30.0, row.center().y), 14.0, FACT_SQUARE);
-        if on {
-            sheet.painter().circle_filled(pos2(row.left() + 30.0, row.center().y), 6.0, CHIP);
-        }
-        sheet.painter().galley(pos2(row.left() + 58.0, row.center().y - g.size().y / 2.0), g, INK);
-        if on {
-            let s = galley(&sheet, "Selected", medium(13.0), INK_MUTED);
-            sheet.painter().galley(pos2(row.right() - 16.0 - s.size().x, row.center().y - s.size().y / 2.0), s, INK_MUTED);
-        }
-        if resp.clicked() {
-            st.picking_kind = kind;
-        }
-        sheet.add_space(row.height() + 10.0);
-    }
-    sheet.add_space(8.0);
-    let (rule, _) = sheet.allocate_exact_size(vec2(sheet.available_width(), 1.0), Sense::hover());
-    sheet.painter().rect_filled(rule, 0.0, Color32::from_rgb(0x55, 0x55, 0x55));
-    sheet.add_space(18.0);
-
-    line(&mut sheet, "What year?", bold(36.0), INK);
-    let years: Vec<i32> = (first.y.min(today.y)..=today.y).collect();
-    wheel(&mut sheet, layer.with("year"), |y| y.to_string(), years, &mut st.picking_year);
-
-    if st.picking_kind == Kind::Month {
+    // The body scrolls on its own — Done stays a fixed footer under it, so the
+    // wheels stay reachable on a short window and never run past the panel.
+    egui::ScrollArea::vertical()
+        .id_salt(layer.with("body"))
+        .auto_shrink([false, false])
+        .show(&mut sheet, |sheet| {
+        sheet.add_space(22.0);
+        line(sheet, "Show by", bold(36.0), INK);
         sheet.add_space(10.0);
-        line(&mut sheet, "What month?", bold(36.0), INK);
-        let (from, to) = if st.picking_year == first.y && st.picking_year == today.y {
-            (first.m, today.m)
-        } else if st.picking_year == first.y {
-            (first.m, 12)
-        } else if st.picking_year == today.y {
-            (1, today.m)
-        } else {
-            (1, 12)
-        };
-        let months: Vec<u32> = (from..=to).collect();
-        if !months.contains(&st.picking_month) {
-            st.picking_month = *months.last().unwrap_or(&1);
+        for (kind, label) in [(Kind::Month, "Month"), (Kind::Year, "Year")] {
+            let on = st.picking_kind == kind;
+            let g = galley(sheet, label, bold(18.0), INK);
+            let row = Rect::from_min_size(sheet.cursor().left_top(), vec2(sheet.available_width(), g.size().y + 24.0));
+            let resp = sheet
+                .interact(row, layer.with(("kind", kind)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            sheet.painter().rect_filled(row, 14.0, if on { PICK_ON } else { CHIP });
+            if on {
+                sheet.painter().rect_stroke(row, 14.0, Stroke::new(1.0, alpha(INK, 0.45)), egui::StrokeKind::Inside);
+            }
+            sheet.painter().circle_filled(pos2(row.left() + 30.0, row.center().y), 14.0, FACT_SQUARE);
+            if on {
+                sheet.painter().circle_filled(pos2(row.left() + 30.0, row.center().y), 6.0, CHIP);
+            }
+            sheet.painter().galley(pos2(row.left() + 58.0, row.center().y - g.size().y / 2.0), g, INK);
+            if on {
+                let s = galley(sheet, "Selected", medium(13.0), INK_MUTED);
+                sheet.painter().galley(pos2(row.right() - 16.0 - s.size().x, row.center().y - s.size().y / 2.0), s, INK_MUTED);
+            }
+            if resp.clicked() {
+                st.picking_kind = kind;
+            }
+            sheet.add_space(row.height() + 10.0);
         }
-        let year = st.picking_year;
-        let this = (today.y, today.m);
-        wheel(&mut sheet, layer.with("month"), move |m| format!("{}{}", listening_stats::month_full(*m), if (year, *m) == this { " (this month)" } else { "" }), months, &mut st.picking_month);
-    }
+        sheet.add_space(8.0);
+        let (rule, _) = sheet.allocate_exact_size(vec2(sheet.available_width(), 1.0), Sense::hover());
+        sheet.painter().rect_filled(rule, 0.0, Color32::from_rgb(0x55, 0x55, 0x55));
+        sheet.add_space(18.0);
+
+        line(sheet, "What year?", bold(36.0), INK);
+        let years: Vec<i32> = (first.y.min(today.y)..=today.y).collect();
+        wheel(sheet, layer.with("year"), |y| y.to_string(), years, &mut st.picking_year);
+
+        if st.picking_kind == Kind::Month {
+            sheet.add_space(10.0);
+            line(sheet, "What month?", bold(36.0), INK);
+            let (from, to) = if st.picking_year == first.y && st.picking_year == today.y {
+                (first.m, today.m)
+            } else if st.picking_year == first.y {
+                (first.m, 12)
+            } else if st.picking_year == today.y {
+                (1, today.m)
+            } else {
+                (1, 12)
+            };
+            let months: Vec<u32> = (from..=to).collect();
+            if !months.contains(&st.picking_month) {
+                st.picking_month = *months.last().unwrap_or(&1);
+            }
+            let year = st.picking_year;
+            let this = (today.y, today.m);
+            wheel(sheet, layer.with("month"), move |m| format!("{}{}", listening_stats::month_full(*m), if (year, *m) == this { " (this month)" } else { "" }), months, &mut st.picking_month);
+        }
+    });
 
     // Done, pinned under the sheet's contents.
     let done = Rect::from_min_size(pos2(panel.left() + 22.0, panel.bottom() - 22.0 - 54.0), vec2(panel.width() - 44.0, 54.0));
@@ -1553,7 +1610,14 @@ fn wheel<T: Copy + PartialEq + 'static + std::hash::Hash>(
     let w = ui.available_width();
     let rect = Rect::from_min_size(pos2(ui.cursor().left(), top), vec2(w, row_h * 5.0));
     let centre = items.iter().position(|i| i == picked).unwrap_or(0);
-    let offset = (centre as f32 - 2.0).max(0.0).min((items.len().max(5) - 5) as f32);
+    // Fewer than five items and the picked one still sits in the outline, the
+    // rows it doesn't have standing empty at either end — Done commits what the
+    // outline holds, so the two have to agree.
+    let offset = if items.len() >= 5 {
+        (centre as f32 - 2.0).max(0.0).min((items.len() - 5) as f32)
+    } else {
+        centre as f32 - 2.0
+    };
     for (i, item) in items.iter().enumerate() {
         let dy = i as f32 - offset - 2.0;
         let y = rect.center().y + dy * row_h - row_h / 2.0;

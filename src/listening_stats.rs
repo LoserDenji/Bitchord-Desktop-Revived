@@ -152,7 +152,8 @@ pub struct ListeningStats {
     /// Listening seconds per day of the month, or per month of the year.
     pub bucket_ms: Vec<u64>,
     pub habits: Option<ListeningHabits>,
-    /// Songs never played before this period, best first, with how many there were.
+    /// Songs whose first play in the history kept here falls in this period, best
+    /// first, with how many there were.
     pub new_songs: Vec<StatSong>,
     pub new_song_count: usize,
     pub new_ms: u64,
@@ -250,9 +251,11 @@ fn wall_clock(at: u64) -> WallClock {
 
 /// Everything the events of `range` say, with the extras behind the cards.
 ///
-/// The events are the ones the listening history kept (each a whole play);
-/// `all_events` is every event on file, for what was played before the period
-/// (a song counts as new when this period holds its very first play).
+/// The events are the ones the listening history kept (each a whole play) —
+/// seeded stand-ins aside, which are Home's taste, not listening that happened;
+/// the history kept is capped, so "played before" reaches only as far back as
+/// the store does (a song counts as new when no earlier play of it survived
+/// in it).
 pub fn aggregate(listening: &crate::listening::Listening, range: StatsRange, today: Civil) -> ListeningStats {
     let (from, until) = range.day_span();
     // One zone answer per event is plenty: the history holds whole plays, each
@@ -263,7 +266,7 @@ pub fn aggregate(listening: &crate::listening::Listening, range: StatsRange, tod
         .iter()
         .filter(|e| {
             let day = local_at(e);
-            day >= from && day < until
+            !e.seed && day >= from && day < until
         })
         .collect();
 
@@ -416,8 +419,9 @@ pub fn aggregate(listening: &crate::listening::Listening, range: StatsRange, tod
 
     stats.habits = Some(habits_of(range, &sorted, &day_ms, today));
 
-    // A song counts as new when this period holds its very first play; the songs
-    // are already best first.
+    // A song counts as new when no earlier play of it survives in the history
+    // kept here — the store's cap can have dropped one, so this is the history's
+    // word, not the listener's whole life. The songs are already best first.
     let new_songs: Vec<StatSong> = songs.iter().filter(|s| !played_before.contains(s.track.id.as_str())).cloned().collect();
     stats.new_song_count = new_songs.len();
     stats.new_ms = new_songs.iter().map(|s| s.played * 1000).sum();
@@ -453,6 +457,9 @@ pub fn aggregate(listening: &crate::listening::Listening, range: StatsRange, tod
     let mut prev_total = 0u64;
     let mut prev_any = false;
     for e in &listening.events {
+        if e.seed {
+            continue;
+        }
         let day = local_day(e.at);
         if day >= p_from && day < until.min(p_until) {
             prev_total += (e.played as u64) * 1000;
@@ -491,8 +498,9 @@ fn habits_of(range: StatsRange, sorted: &[&crate::listening::Event], day_ms: &Ha
         previous = Some(day);
     }
 
-    // A play's stored time is when it started, so the gap allows for the longer
-    // of the two songs on either side of it.
+    // A play's stored time is when it started, so the gap runs from the previous
+    // play's end — its start plus what actually played of it. The next play's
+    // own length is no part of how long the quiet after the last one was.
     let mut session_ms = 0u64;
     let mut session_start = sorted.first().map(|e| e.at).unwrap_or(0);
     let mut longest_ms = 0u64;
@@ -500,8 +508,8 @@ fn habits_of(range: StatsRange, sorted: &[&crate::listening::Event], day_ms: &Ha
     for (i, e) in sorted.iter().enumerate() {
         if i > 0 {
             let prev = sorted[i - 1];
-            let gap = ((e.at - prev.at) * 1000) as u64;
-            if gap > (prev.played as u64).max(e.played as u64) * 1000 + SESSION_GAP_MS {
+            let gap = e.at.saturating_sub(prev.at + prev.played as u64) * 1000;
+            if gap > SESSION_GAP_MS {
                 session_ms = 0;
                 session_start = e.at;
             }
@@ -659,6 +667,8 @@ pub struct GenreShare {
 /// The genre shares of `artists`' listening time, by the artist names iTunes
 /// knows a genre for; `None` when none could be named (offline, or nobody
 /// answered). `look_up` is the iTunes ask, shared with Home's genre rows.
+/// Every genre there is, so the donut's shares cover the whole ring; any cap
+/// on the ranking shown belongs to the list that shows it.
 pub fn genre_shares(artists: &[StatArtist], known: &HashMap<String, String>) -> Option<Vec<GenreShare>> {
     let mut totals: Vec<(String, u64)> = Vec::new();
     for artist in artists {
@@ -674,7 +684,7 @@ pub fn genre_shares(artists: &[StatArtist], known: &HashMap<String, String>) -> 
         return None;
     }
     totals.sort_by(|a, b| b.1.cmp(&a.1));
-    Some(totals.into_iter().take(10).map(|(name, t)| GenreShare { name, fraction: t as f32 / sum as f32, play_time_ms: t }).collect())
+    Some(totals.into_iter().map(|(name, t)| GenreShare { name, fraction: t as f32 / sum as f32, play_time_ms: t }).collect())
 }
 
 #[cfg(test)]
@@ -696,7 +706,7 @@ mod tests {
     }
 
     fn event(id: &str, artist: &str, at: u64, played: u32) -> crate::listening::Event {
-        crate::listening::Event { track: song(id, artist, Some(200)), at, played }
+        crate::listening::Event { track: song(id, artist, Some(200)), at, played, seed: false }
     }
 
     /// The UTC instant whose wall clock, in whatever zone this box runs, reads
@@ -803,6 +813,47 @@ mod tests {
         l.events.push_back(event("b", "X", secs((2026, 11, 3, 9), 20), 300)); // 20 min later: new sitting
         let s = aggregate(&l, StatsRange::month_of(2026, 11), Civil { y: 2026, m: 11, d: 30 });
         assert_eq!(s.habits.unwrap().longest_session_ms, 300_000);
+    }
+
+    #[test]
+    fn the_next_plays_length_doesnt_extend_the_last_sitting() {
+        let mut l = Listening::default();
+        // the first play ran five minutes; nineteen minutes later a long one starts.
+        // The quiet after the first is fourteen minutes — a new sitting whatever
+        // the second song weighs.
+        l.events.push_back(event("a", "X", secs((2026, 11, 3, 9), 0), 300));
+        l.events.push_back(event("b", "X", secs((2026, 11, 3, 9), 19), 600));
+        let s = aggregate(&l, StatsRange::month_of(2026, 11), Civil { y: 2026, m: 11, d: 30 });
+        assert_eq!(s.habits.unwrap().longest_session_ms, 600_000);
+    }
+
+    #[test]
+    fn seeded_standins_are_not_listening_that_happened() {
+        let mut l = Listening::default();
+        let mut stand = event("seeded", "X", secs((2026, 11, 3, 9), 0), 180);
+        stand.seed = true;
+        l.events.push_back(stand);
+        l.events.push_back(event("a", "X", secs((2026, 11, 3, 10), 0), 100));
+        let s = aggregate(&l, StatsRange::month_of(2026, 11), Civil { y: 2026, m: 11, d: 30 });
+        assert_eq!(s.plays, 1);
+        assert_eq!(s.total_ms, 100_000);
+        assert_eq!(s.song_count, 1);
+        assert_eq!(s.habits.unwrap().active_days, 1);
+    }
+
+    #[test]
+    fn genre_shares_cover_every_genre_there_is() {
+        let mut l = Listening::default();
+        for i in 0..12 {
+            l.events.push_back(event(&format!("s{i}"), &format!("A{i}"), secs((2026, 11, 3, 10), 0), 100));
+        }
+        let s = aggregate(&l, StatsRange::month_of(2026, 11), Civil { y: 2026, m: 11, d: 30 });
+        let known: HashMap<String, String> =
+            (0..12).map(|i| (format!("a{i}"), format!("G{i}"))).collect();
+        let shares = genre_shares(&s.top_artists, &known).unwrap();
+        assert_eq!(shares.len(), 12);
+        let whole: f32 = shares.iter().map(|s| s.fraction).sum();
+        assert!((whole - 1.0).abs() < 0.01, "the donut gets the whole ring");
     }
 
     #[test]
