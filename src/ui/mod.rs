@@ -21,7 +21,7 @@ mod jam;
 mod karaoke;
 mod keybinds;
 mod lists;
-mod lyric_prefs;
+pub(crate) mod lyric_prefs;
 mod mini;
 mod notes;
 mod nowplaying;
@@ -158,7 +158,7 @@ pub(super) const SINGLES_SHELF: &str = "Singles";
 /// one, else the key.
 fn shelf_title(key: &str) -> String {
     match key {
-        SONGS_SHELF => "Songs".to_owned(),
+        SONGS_SHELF => tr!("nav-songs").to_owned(),
         SINGLES_SHELF => "Singles & EPs".to_owned(),
         other => other.to_owned(),
     }
@@ -1092,8 +1092,16 @@ pub struct App {
     media_cover: Arc<std::sync::Mutex<Option<(String, String)>>>,
 
     // window
+    /// The language picked in Settings (`None`: the system's), saved; this run shows
+    /// [`crate::i18n::current`] until the next start.
+    language: Option<String>,
     /// Clicking × hides the window to the tray instead of quitting.
     close_to_tray: bool,
+    /// A left click on the tray icon plays or pauses instead of bringing the window back
+    /// (Windows and macOS: on Linux a click always opens the icon's menu).
+    tray_click_plays: bool,
+    /// When a tray click that plays or pauses came, while it may still turn out a double-click.
+    tray_click: Option<std::time::Instant>,
     /// Linux, Wayland session: an X11 window from the next start, so the mini player can
     /// stay above other windows.
     mini_x11: bool,
@@ -1464,6 +1472,9 @@ impl App {
             updater: None,
             storage: Default::default(),
             close_to_tray: !no_tray && get("close_to_tray").is_none_or(|v| v == "1"),
+            tray_click_plays: get("tray_click_plays").is_some_and(|v| v == "1"),
+            tray_click: None,
+            language: get("language").filter(|l| !l.is_empty()),
             mini_x11: get("mini_x11").is_some_and(|v| v == "1"),
             launch_at_login: crate::autostart::enabled(),
             wgpu_renderer,
@@ -3111,6 +3122,8 @@ impl eframe::App for App {
             self.good_window = Some(w);
         }
         storage.set_string("close_to_tray", b(self.close_to_tray));
+        storage.set_string("tray_click_plays", b(self.tray_click_plays));
+        storage.set_string("language", self.language.clone().unwrap_or_default());
         storage.set_string("mini_x11", b(self.mini_x11));
         storage.set_string("song_notifications", b(self.song_notifications));
         storage.set_string("sidebar_collapsed", b(self.sidebar_collapsed));
@@ -3453,9 +3466,9 @@ pub fn system_device_label() -> &'static str {
     if cfg!(target_os = "macos") {
         "macOS default"
     } else if cfg!(windows) {
-        "Windows default"
+        tr!("settings-windows-default")
     } else {
-        "System default"
+        tr!("settings-system-default")
     }
 }
 

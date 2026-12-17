@@ -32,10 +32,10 @@ pub enum Setting {
 impl Setting {
     pub fn label(&self) -> &'static str {
         match self {
-            Setting::System if cfg!(windows) => "Use Windows settings",
-            Setting::System => "Use system settings",
-            Setting::Off => "No proxy",
-            Setting::Custom(_) => "Custom",
+            Setting::System if cfg!(windows) => tr!("settings-proxy-use-system"),
+            Setting::System => tr!("settings-proxy-use-system-system"),
+            Setting::Off => tr!("settings-proxy-off"),
+            Setting::Custom(_) => tr!("settings-custom"),
         }
     }
 
@@ -106,8 +106,8 @@ pub fn parse(s: &str) -> anyhow::Result<url::Url> {
     let full = if s.contains("://") { s.to_owned() } else { format!("http://{s}") };
     let u = url::Url::parse(&full).map_err(|_| anyhow::anyhow!("that isn't a proxy address, like http://127.0.0.1:8080"))?;
     anyhow::ensure!(matches!(u.scheme(), "http" | "https" | "socks5" | "socks5h"), "use an http:// or socks5:// address");
-    anyhow::ensure!(u.host_str().is_some_and(|h| !h.is_empty()), "the address needs a host");
-    anyhow::ensure!(u.port_or_known_default().is_some(), "the address needs a port, like :8080");
+    anyhow::ensure!(u.host_str().is_some_and(|h| !h.is_empty()), tr!("settings-proxy-no-host"));
+    anyhow::ensure!(u.port_or_known_default().is_some(), tr!("settings-proxy-no-port"));
     Ok(u)
 }
 
@@ -394,10 +394,7 @@ async fn socks5(s: &mut TcpStream, p: &url::Url, host: &str, port: u16) -> anyho
         }
         _ => anyhow::bail!("the SOCKS proxy wants a sign-in BitChord doesn't support"),
     }
-    let mut req = vec![5, 1, 0, 3, host.len() as u8];
-    req.extend(host.as_bytes());
-    req.extend(port.to_be_bytes());
-    s.write_all(&req).await?;
+    s.write_all(&socks5_connect(host, port)).await?;
     let mut head = [0u8; 4];
     s.read_exact(&mut head).await?;
     anyhow::ensure!(head[1] == 0, "the SOCKS proxy couldn't connect (code {})", head[1]);
@@ -411,6 +408,28 @@ async fn socks5(s: &mut TcpStream, p: &url::Url, host: &str, port: u16) -> anyho
     let mut rest = vec![0u8; skip + 2];
     s.read_exact(&mut rest).await?;
     Ok(())
+}
+
+/// The SOCKS5 CONNECT request for `host:port`: an IP address as one (IPv4 or IPv6, with or
+/// without its brackets), anything else as a name for the proxy to resolve.
+fn socks5_connect(host: &str, port: u16) -> Vec<u8> {
+    let mut req = vec![5, 1, 0];
+    match host.trim_start_matches('[').trim_end_matches(']').parse() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            req.push(1);
+            req.extend(ip.octets());
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            req.push(4);
+            req.extend(ip.octets());
+        }
+        Err(_) => {
+            req.extend([3, host.len() as u8]);
+            req.extend(host.as_bytes());
+        }
+    }
+    req.extend(port.to_be_bytes());
+    req
 }
 
 fn percent(s: &str) -> String {
@@ -504,11 +523,11 @@ fn plain(e: reqwest::Error, proxy: Option<&url::Url>) -> String {
     if chain.contains("10061") || chain.contains("refused") {
         format!("nothing is answering at {at}. Is the proxy running?")
     } else if e.is_timeout() || chain.contains("timed out") {
-        "the proxy didn't answer in time.".to_owned()
+        tr!("settings-proxy-timed-out").to_owned()
     } else if chain.contains("407") || chain.contains("authentication") || chain.contains("auth") {
-        "the proxy didn't accept the username or password.".to_owned()
+        tr!("settings-proxy-sign-in-refused").to_owned()
     } else if chain.contains("dns") || chain.contains("resolve") || chain.contains("11001") {
-        "couldn't find that proxy's address.".to_owned()
+        tr!("settings-proxy-not-found").to_owned()
     } else {
         e.to_string()
     }
@@ -527,5 +546,17 @@ mod tests {
         assert!(parse("not a url at all").is_err());
         let u = parse("http://me:secret@host:3128").unwrap();
         assert_eq!(redact(&u), "http://me:•••@host:3128");
+    }
+
+    #[test]
+    fn socks5_sends_ip_addresses_as_addresses() {
+        assert_eq!(socks5_connect("10.0.0.2", 443), [5, 1, 0, 1, 10, 0, 0, 2, 1, 187]);
+        let v6 = [5, 1, 0, 4, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 187];
+        assert_eq!(socks5_connect("2001:db8::1", 443), v6);
+        assert_eq!(socks5_connect("[2001:db8::1]", 443), v6);
+        let mut name = vec![5, 1, 0, 3, 11];
+        name.extend(b"example.com");
+        name.extend([1, 187]);
+        assert_eq!(socks5_connect("example.com", 443), name);
     }
 }
