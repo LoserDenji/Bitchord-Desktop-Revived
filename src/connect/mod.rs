@@ -272,10 +272,22 @@ pub struct ConnectSnapshot {
 
 #[derive(Clone, Debug)]
 pub enum ConnectEvent {
-    Message { from: String, message: SessionMessage },
+    Message {
+        from: String,
+        session_id: u64,
+        message: SessionMessage,
+        received_at: Instant,
+    },
     Connected { id: String },
     Disconnected { id: String },
     Paired { name: String },
+}
+
+struct TransferWatch {
+    peer: String,
+    expected_id: Option<String>,
+    deadline: Instant,
+    confirmed_at: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -300,6 +312,10 @@ struct SharedState {
     config: StoredConfig,
     live: HashMap<String, LiveEntry>,
     pairing: Option<ConnectPairing>,
+    pairing_attempt: u64,
+    /// Incremented whenever Connect is disabled so in-flight handshakes do not install stale links.
+    enabled_gen: u64,
+    transfer_watch: Option<TransferWatch>,
     last_error: Option<String>,
 }
 
@@ -392,7 +408,6 @@ enum ManagerCmd {
     Scan,
     PairDevice { id: String },
     CancelPairing,
-    Forget { id: String },
     Send { id: String, message: SessionMessage },
     Broadcast { message: SessionMessage, except: Option<String> },
     SetEnabled { enabled: bool },
@@ -419,6 +434,9 @@ impl ConnectManager {
             config,
             live: HashMap::new(),
             pairing: None,
+            pairing_attempt: 0,
+            enabled_gen: 0,
+            transfer_watch: None,
             last_error: load_err,
         }));
         Self {
@@ -507,8 +525,78 @@ impl ConnectManager {
         self.dispatch(ManagerCmd::CancelPairing);
     }
 
-    pub fn forget(&self, id: &str) {
-        self.dispatch(ManagerCmd::Forget { id: id.to_owned() });
+    pub fn watch_transfer(&self, peer: &str, expected_id: Option<&str>, deadline: Instant) {
+        let mut guard = self.state.lock().unwrap();
+        guard.transfer_watch = Some(TransferWatch {
+            peer: peer.to_owned(),
+            expected_id: expected_id.map(str::to_owned),
+            deadline,
+            confirmed_at: None,
+        });
+    }
+
+    pub fn clear_transfer_watch(&self) {
+        self.state.lock().unwrap().transfer_watch = None;
+    }
+
+    pub fn transfer_confirmed(&self, peer: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .transfer_watch
+            .as_ref()
+            .is_some_and(|w| w.peer == peer && w.confirmed_at.is_some())
+    }
+
+    pub fn is_session_current(&self, id: &str, session_id: u64) -> bool {
+        let guard = self.state.lock().unwrap();
+        guard.config.enabled
+            && guard.config.phones.iter().any(|p| p.id == id)
+            && guard
+                .live
+                .get(id)
+                .is_some_and(|e| e.link.as_ref().is_some_and(|l| l.session_id == session_id))
+    }
+
+    pub fn forget(&self, id: &str) -> Result<bool, String> {
+        let (removed, old_link) = {
+            let mut guard = self.state.lock().unwrap();
+            let mut candidate = guard.config.clone();
+            let before = candidate.phones.len();
+            candidate.phones.retain(|p| p.id != id);
+            let changed = candidate.phones.len() != before;
+            if changed {
+                if let Err(e) = candidate.save(&guard.data_dir) {
+                    guard.last_error = Some(e.clone());
+                    return Err(e);
+                }
+                guard.config = candidate;
+                guard.last_error = None;
+            }
+            if guard.transfer_watch.as_ref().is_some_and(|w| w.peer == id) {
+                guard.transfer_watch = None;
+            }
+            let link = guard.live.get_mut(id).and_then(|entry| {
+                entry.state = None;
+                entry.state_at = None;
+                entry.queue = None;
+                entry.addons = None;
+                entry.expect_state = false;
+                entry.link.take()
+            });
+            (changed, link)
+        };
+        let had_link = old_link.is_some();
+        if let Some(link) = old_link {
+            link.close();
+        }
+        if removed || had_link {
+            let _ = self.event_tx.send(ConnectEvent::Disconnected {
+                id: id.to_owned(),
+            });
+        }
+        (self.wake)();
+        Ok(removed)
     }
 
     pub fn send(&self, id: &str, message: SessionMessage) {
@@ -535,10 +623,15 @@ impl ConnectManager {
     pub fn set_enabled(&self, enabled: bool) -> Result<(), String> {
         {
             let mut guard = self.state.lock().unwrap();
-            guard.config.enabled = enabled;
-            if let Err(e) = guard.config.save(&guard.data_dir) {
+            let mut candidate = guard.config.clone();
+            candidate.enabled = enabled;
+            if let Err(e) = candidate.save(&guard.data_dir) {
                 guard.last_error = Some(e.clone());
                 return Err(e);
+            }
+            guard.config = candidate;
+            if !enabled {
+                guard.enabled_gen = guard.enabled_gen.wrapping_add(1);
             }
             guard.last_error = None;
         }
@@ -558,11 +651,13 @@ impl ConnectManager {
             if guard.config.form == normalized {
                 return Ok(());
             }
-            guard.config.form = normalized.to_owned();
-            if let Err(e) = guard.config.save(&guard.data_dir) {
+            let mut candidate = guard.config.clone();
+            candidate.form = normalized.to_owned();
+            if let Err(e) = candidate.save(&guard.data_dir) {
                 guard.last_error = Some(e.clone());
                 return Err(e);
             }
+            guard.config = candidate;
             guard.last_error = None;
         }
         (self.wake)();
@@ -571,18 +666,20 @@ impl ConnectManager {
 
     pub fn set_device_name(&self, name: &str) -> Result<String, String> {
         let trimmed = name.trim();
-        let next = if trimmed.is_empty() {
+        let next: String = if trimmed.is_empty() {
             default_device_name()
         } else {
             trimmed.chars().take(64).collect()
         };
         {
             let mut guard = self.state.lock().unwrap();
-            guard.config.device_name = next.clone();
-            if let Err(e) = guard.config.save(&guard.data_dir) {
+            let mut candidate = guard.config.clone();
+            candidate.device_name = next.clone();
+            if let Err(e) = candidate.save(&guard.data_dir) {
                 guard.last_error = Some(e.clone());
                 return Err(e);
             }
+            guard.config = candidate;
             guard.last_error = None;
         }
         self.dispatch(ManagerCmd::SetName { name: next.clone() });
@@ -712,33 +809,10 @@ async fn run_manager(
                         if let Some(tx) = pairing_cancel.take() {
                             let _ = tx.send(());
                         }
-                        state.lock().unwrap().pairing = None;
-                        (wake)();
-                    }
-                    ManagerCmd::Forget { id } => {
-                        let removed = {
+                        {
                             let mut guard = state.lock().unwrap();
-                            if let Some(entry) = guard.live.get_mut(&id) {
-                                if let Some(link) = entry.link.take() {
-                                    link.close();
-                                }
-                                entry.state = None;
-                                entry.queue = None;
-                                entry.addons = None;
-                                entry.expect_state = false;
-                            }
-                            let before = guard.config.phones.len();
-                            guard.config.phones.retain(|p| p.id != id);
-                            let changed = guard.config.phones.len() != before;
-                            if changed {
-                                if let Err(e) = guard.config.save(&guard.data_dir) {
-                                    guard.last_error = Some(e);
-                                }
-                            }
-                            changed
-                        };
-                        if removed {
-                            let _ = event_tx.send(ConnectEvent::Disconnected { id });
+                            guard.pairing_attempt = guard.pairing_attempt.wrapping_add(1);
+                            guard.pairing = None;
                         }
                         (wake)();
                     }
@@ -847,7 +921,7 @@ async fn run_manager(
                     LinkIncoming::Closed => {
                         let was_active = {
                             let mut guard = state.lock().unwrap();
-                            if let Some(entry) = guard.live.get_mut(&peer_id)
+                            let active = if let Some(entry) = guard.live.get_mut(&peer_id)
                                 && entry.link.as_ref().is_some_and(|l| l.session_id == session_id)
                             {
                                 entry.link = None;
@@ -858,7 +932,16 @@ async fn run_manager(
                                 true
                             } else {
                                 false
+                            };
+                            if active
+                                && guard
+                                    .transfer_watch
+                                    .as_ref()
+                                    .is_some_and(|w| w.peer == peer_id)
+                            {
+                                guard.transfer_watch = None;
                             }
+                            active
                         };
                         if was_active {
                             let _ = event_tx.send(ConnectEvent::Disconnected { id: peer_id });
@@ -882,6 +965,9 @@ fn halt_all(state: &Arc<Mutex<SharedState>>, pairing_cancel: &mut Option<oneshot
         let _ = tx.send(());
     }
     let mut guard = state.lock().unwrap();
+    guard.enabled_gen = guard.enabled_gen.wrapping_add(1);
+    guard.pairing_attempt = guard.pairing_attempt.wrapping_add(1);
+    guard.transfer_watch = None;
     for entry in guard.live.values_mut() {
         if let Some(link) = entry.link.take() {
             link.close();
@@ -899,42 +985,65 @@ fn handle_incoming_message(
     event_tx: &Sender<ConnectEvent>,
     wake: &Arc<dyn Fn() + Send + Sync>,
 ) {
+    let received_at = Instant::now();
     let mut valid = false;
     let mut forward = true;
     {
         let mut guard = state.lock().unwrap();
-        if let Some(entry) = guard.live.get_mut(peer_id)
-            && entry.link.as_ref().is_some_and(|l| l.session_id == session_id)
-        {
+        let live_match = guard
+            .live
+            .get(peer_id)
+            .is_some_and(|e| e.link.as_ref().is_some_and(|l| l.session_id == session_id));
+        if live_match {
             valid = true;
             match msg {
                 SessionMessage::State(s) => {
-                    // Only forward State to the UI event queue when meaningful state fields
-                    // changed; SharedState always holds the latest position/state for mirroring,
-                    // so periodic playhead ticks never pile up while the window is minimized.
-                    let prev = entry.state.as_ref();
-                    let changed = prev.is_none_or(|p| {
-                        p.active != s.active
-                            || p.playing != s.playing
-                            || p.track.as_ref().map(|t| t.id.as_str())
-                                != s.track.as_ref().map(|t| t.id.as_str())
-                    });
-                    entry.state = Some(s.clone());
-                    entry.state_at = Some(Instant::now());
-                    // Always forward the first active State after a Load so handoff confirmation
-                    // completes even when active/playing/track.id match the previous State.
-                    let expected = s.active && std::mem::take(&mut entry.expect_state);
-                    forward = changed || expected;
+                    if let Some(entry) = guard.live.get_mut(peer_id) {
+                        // Only forward State to the UI event queue when meaningful state fields
+                        // changed; SharedState always holds the latest position/state for mirroring,
+                        // so periodic playhead ticks never pile up while the window is minimized.
+                        let prev = entry.state.as_ref();
+                        let changed = prev.is_none_or(|p| {
+                            p.active != s.active
+                                || p.playing != s.playing
+                                || p.track.as_ref().map(|t| t.id.as_str())
+                                    != s.track.as_ref().map(|t| t.id.as_str())
+                        });
+                        entry.state = Some(s.clone());
+                        entry.state_at = Some(received_at);
+                        // Always forward the first active State after a Load so handoff confirmation
+                        // completes even when active/playing/track.id match the previous State.
+                        let expected = s.active && std::mem::take(&mut entry.expect_state);
+                        forward = changed || expected;
+                    }
+                    if s.active
+                        && let Some(watch) = &mut guard.transfer_watch
+                        && watch.confirmed_at.is_none()
+                        && watch.peer == peer_id
+                        && received_at <= watch.deadline
+                        && watch
+                            .expected_id
+                            .as_ref()
+                            .is_none_or(|exp| s.track.as_ref().is_some_and(|t| t.id == *exp))
+                    {
+                        watch.confirmed_at = Some(received_at);
+                    }
                 }
                 SessionMessage::Queue(q) => {
-                    entry.queue = Some(q.clone());
+                    if let Some(entry) = guard.live.get_mut(peer_id) {
+                        entry.queue = Some(q.clone());
+                    }
                 }
                 SessionMessage::Addons { addons } => {
-                    entry.addons = Some(addons.clone());
+                    if let Some(entry) = guard.live.get_mut(peer_id) {
+                        entry.addons = Some(addons.clone());
+                    }
                     forward = false;
                 }
                 SessionMessage::Device { name } => {
-                    if let Some(h) = &mut entry.hello {
+                    if let Some(entry) = guard.live.get_mut(peer_id)
+                        && let Some(h) = &mut entry.hello
+                    {
                         h.name = name.clone();
                     }
                     if let Some(phone) = guard.config.phones.iter_mut().find(|p| p.id == peer_id) {
@@ -954,29 +1063,49 @@ fn handle_incoming_message(
         if forward {
             let _ = event_tx.send(ConnectEvent::Message {
                 from: peer_id.to_owned(),
+                session_id,
                 message: msg.clone(),
+                received_at,
             });
         }
         (wake)();
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attach_session(
     state: &Arc<Mutex<SharedState>>,
     found: Found,
     handle: LinkHandle,
     new_key: Option<[u8; 32]>,
+    expected_enabled_gen: u64,
+    expected_pairing_attempt: Option<u64>,
     event_tx: &Sender<ConnectEvent>,
     wake: &Arc<dyn Fn() + Send + Sync>,
-) {
+) -> Result<(), String> {
     let peer = handle.peer.clone();
     let id = peer.id.clone();
     let name = peer.name.clone();
-    {
+    let replaced_old = {
         let mut guard = state.lock().unwrap();
+        if !guard.config.enabled || guard.enabled_gen != expected_enabled_gen {
+            handle.close();
+            return Err("Connect was disabled before the session completed.".to_owned());
+        }
+        if let Some(attempt) = expected_pairing_attempt
+            && guard.pairing_attempt != attempt
+        {
+            handle.close();
+            return Err("Pairing was cancelled before the session completed.".to_owned());
+        }
+        if new_key.is_none() && !guard.config.phones.iter().any(|p| p.id == id) {
+            handle.close();
+            return Err("Phone was forgotten before resume completed.".to_owned());
+        }
         if let Some(key) = new_key {
             let key_b64 = B64.encode(key);
-            if let Some(existing) = guard.config.phones.iter_mut().find(|p| p.id == id) {
+            let mut candidate = guard.config.clone();
+            if let Some(existing) = candidate.phones.iter_mut().find(|p| p.id == id) {
                 existing.name = peer.name.clone();
                 existing.platform = peer.platform.clone();
                 existing.form = peer.form.clone();
@@ -985,7 +1114,7 @@ fn attach_session(
                 existing.port = Some(found.port);
                 existing.paired_at = unix_ms();
             } else {
-                guard.config.phones.push(PairedPhone {
+                candidate.phones.push(PairedPhone {
                     id: id.clone(),
                     name: peer.name.clone(),
                     platform: peer.platform.clone(),
@@ -996,37 +1125,49 @@ fn attach_session(
                     port: Some(found.port),
                 });
             }
-            if let Err(e) = guard.config.save(&guard.data_dir) {
-                guard.last_error = Some(e);
+            if let Err(e) = candidate.save(&guard.data_dir) {
+                guard.last_error = Some(e.clone());
+                handle.close();
+                return Err(e);
             }
-        } else if let Some(phone) = guard.config.phones.iter_mut().find(|p| p.id == id) {
+            guard.config = candidate;
+            guard.last_error = None;
+        } else if let Some(phone) = guard.config.phones.iter().find(|p| p.id == id) {
             let changed = phone.host.as_deref() != Some(found.host.as_str())
                 || phone.port != Some(found.port)
                 || phone.name != peer.name;
             if changed {
-                phone.host = Some(found.host.clone());
-                phone.port = Some(found.port);
-                phone.name = peer.name.clone();
-                let _ = guard.config.save(&guard.data_dir);
+                let mut candidate = guard.config.clone();
+                if let Some(p) = candidate.phones.iter_mut().find(|p| p.id == id) {
+                    p.host = Some(found.host.clone());
+                    p.port = Some(found.port);
+                    p.name = peer.name.clone();
+                }
+                if candidate.save(&guard.data_dir).is_ok() {
+                    guard.config = candidate;
+                }
             }
         }
 
         let entry = guard.live.entry(id.clone()).or_default();
-        if let Some(old) = entry.link.replace(handle.clone()) {
-            old.close();
-        }
+        let old = entry.link.replace(handle.clone());
         entry.found = Some(found);
         entry.hello = Some(PeerMeta {
             name: peer.name.clone(),
         });
-    }
+        old
+    };
 
+    if let Some(old) = replaced_old {
+        old.close();
+    }
     handle.send(SessionMessage::AddonsRequest {});
     if new_key.is_some() {
         let _ = event_tx.send(ConnectEvent::Paired { name });
     }
     let _ = event_tx.send(ConnectEvent::Connected { id });
     (wake)();
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1156,7 +1297,7 @@ async fn probe_candidate(
         return;
     };
     let peer = greeting.hello.clone();
-    let paired_key: Option<[u8; 32]> = {
+    let (paired_key, enabled_gen): (Option<[u8; 32]>, u64) = {
         let mut guard = state.lock().unwrap();
         if !guard.config.enabled {
             return;
@@ -1177,38 +1318,27 @@ async fn probe_candidate(
             name: peer.name.clone(),
         });
 
-        let phone_key = guard
-            .config
-            .phones
-            .iter()
-            .find(|p| p.id == peer.id)
-            .and_then(|p| B64.decode(p.key.as_bytes()).ok())
-            .and_then(|raw| <[u8; 32]>::try_from(raw).ok());
-
-        if phone_key.is_some() && peer.known == Some(false) {
-            // The phone forgot this computer: drop stale pairing so user can re-pair cleanly.
-            guard.config.phones.retain(|p| p.id != peer.id);
-            let _ = guard.config.save(&guard.data_dir);
-            None
+        // Never delete a saved pairing key on an unauthenticated `known == Some(false)` or
+        // resume failure: keep the stored key until the user explicitly chooses Forget or re-pairs.
+        let phone_key = if peer.known == Some(true) {
+            guard
+                .config
+                .phones
+                .iter()
+                .find(|p| p.id == peer.id)
+                .and_then(|p| B64.decode(p.key.as_bytes()).ok())
+                .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
         } else {
-            phone_key
-        }
+            None
+        };
+        (phone_key, guard.enabled_gen)
     };
     (wake)();
 
     if let Some(key) = paired_key {
         let session_id = next_session.fetch_add(1, Ordering::AcqRel);
-        match resume(greeting, &key, own, session_id, in_tx.clone()).await {
-            Ok(handle) => {
-                attach_session(state, found, handle, None, event_tx, wake);
-            }
-            Err(HandshakeError::Unpaired) => {
-                let mut guard = state.lock().unwrap();
-                guard.config.phones.retain(|p| p.id != peer.id);
-                let _ = guard.config.save(&guard.data_dir);
-                (wake)();
-            }
-            Err(_) => {}
+        if let Ok(handle) = resume(greeting, &key, own, session_id, in_tx.clone()).await {
+            let _ = attach_session(state, found, handle, None, enabled_gen, None, event_tx, wake);
         }
     }
 }
@@ -1231,8 +1361,10 @@ fn start_pairing(
     let (cancel_tx, cancel_rx) = oneshot::channel();
     *pairing_cancel = Some(cancel_tx);
 
-    let own = {
+    let (own, attempt, enabled_gen) = {
         let mut guard = state.lock().unwrap();
+        guard.pairing_attempt = guard.pairing_attempt.wrapping_add(1);
+        let attempt = guard.pairing_attempt;
         guard.pairing = Some(ConnectPairing {
             device_id: known_id.unwrap_or_default(),
             name: display_name,
@@ -1240,7 +1372,7 @@ fn start_pairing(
             status: PairingStatus::Connecting,
             message: None,
         });
-        guard.own()
+        (guard.own(), attempt, guard.enabled_gen)
     };
     (wake)();
 
@@ -1255,7 +1387,9 @@ fn start_pairing(
             Ok(g) => g,
             Err(e) => {
                 let mut guard = state.lock().unwrap();
-                if let Some(p) = &mut guard.pairing {
+                if guard.pairing_attempt == attempt
+                    && let Some(p) = &mut guard.pairing
+                {
                     p.status = PairingStatus::Failed;
                     p.message = Some(e.to_string());
                 }
@@ -1268,6 +1402,12 @@ fn start_pairing(
         // If already paired and phone still remembers us, just resume!
         let existing_key: Option<[u8; 32]> = {
             let mut guard = state.lock().unwrap();
+            if guard.pairing_attempt != attempt
+                || !guard.config.enabled
+                || guard.enabled_gen != enabled_gen
+            {
+                return;
+            }
             if let Some(p) = &mut guard.pairing {
                 p.device_id = peer.id.clone();
                 p.name = peer.name.clone();
@@ -1289,18 +1429,39 @@ fn start_pairing(
         if let Some(key) = existing_key {
             match resume(greeting, &key, &own, session_id, in_tx.clone()).await {
                 Ok(handle) => {
-                    attach_session(&state, found, handle, None, &event_tx, &wake);
+                    let attached = attach_session(
+                        &state,
+                        found,
+                        handle,
+                        None,
+                        enabled_gen,
+                        Some(attempt),
+                        &event_tx,
+                        &wake,
+                    );
                     let mut guard = state.lock().unwrap();
-                    if let Some(p) = &mut guard.pairing {
-                        p.status = PairingStatus::Paired;
-                        p.message = Some(format!("Connected to {}", peer.name));
+                    if guard.pairing_attempt == attempt
+                        && let Some(p) = &mut guard.pairing
+                    {
+                        match attached {
+                            Ok(()) => {
+                                p.status = PairingStatus::Paired;
+                                p.message = Some(format!("Connected to {}", peer.name));
+                            }
+                            Err(err) => {
+                                p.status = PairingStatus::Failed;
+                                p.message = Some(err);
+                            }
+                        }
                     }
                     (wake)();
                     return;
                 }
                 Err(e) => {
                     let mut guard = state.lock().unwrap();
-                    if let Some(p) = &mut guard.pairing {
+                    if guard.pairing_attempt == attempt
+                        && let Some(p) = &mut guard.pairing
+                    {
                         p.status = PairingStatus::Failed;
                         p.message = Some(e.to_string());
                     }
@@ -1318,7 +1479,9 @@ fn start_pairing(
             session_id,
             move |code| {
                 let mut guard = state_code.lock().unwrap();
-                if let Some(p) = &mut guard.pairing {
+                if guard.pairing_attempt == attempt
+                    && let Some(p) = &mut guard.pairing
+                {
                     p.code = Some(code);
                     p.status = PairingStatus::Waiting;
                     p.message = Some("Confirm this code on your phone.".to_owned());
@@ -1332,21 +1495,45 @@ fn start_pairing(
 
         match result {
             Ok((handle, key)) => {
-                attach_session(&state, found, handle, Some(key), &event_tx, &wake);
+                let attached = attach_session(
+                    &state,
+                    found,
+                    handle,
+                    Some(key),
+                    enabled_gen,
+                    Some(attempt),
+                    &event_tx,
+                    &wake,
+                );
                 let mut guard = state.lock().unwrap();
-                if let Some(p) = &mut guard.pairing {
-                    p.status = PairingStatus::Paired;
-                    p.message = Some(format!("Paired with {}", peer.name));
+                if guard.pairing_attempt == attempt
+                    && let Some(p) = &mut guard.pairing
+                {
+                    match attached {
+                        Ok(()) => {
+                            p.status = PairingStatus::Paired;
+                            p.message = Some(format!("Paired with {}", peer.name));
+                        }
+                        Err(err) => {
+                            p.status = PairingStatus::Failed;
+                            p.message = Some(err);
+                        }
+                    }
                 }
                 (wake)();
             }
             Err(HandshakeError::Cancelled) => {
-                state.lock().unwrap().pairing = None;
+                let mut guard = state.lock().unwrap();
+                if guard.pairing_attempt == attempt {
+                    guard.pairing = None;
+                }
                 (wake)();
             }
             Err(HandshakeError::Declined) => {
                 let mut guard = state.lock().unwrap();
-                if let Some(p) = &mut guard.pairing {
+                if guard.pairing_attempt == attempt
+                    && let Some(p) = &mut guard.pairing
+                {
                     p.status = PairingStatus::Declined;
                     p.message = Some("Pairing was declined on the phone.".to_owned());
                 }
@@ -1354,7 +1541,9 @@ fn start_pairing(
             }
             Err(e) => {
                 let mut guard = state.lock().unwrap();
-                if let Some(p) = &mut guard.pairing {
+                if guard.pairing_attempt == attempt
+                    && let Some(p) = &mut guard.pairing
+                {
                     p.status = PairingStatus::Failed;
                     p.message = Some(e.to_string());
                 }

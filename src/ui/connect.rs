@@ -47,6 +47,7 @@ enum PendingHandoff {
         was_playing_desktop: bool,
         prev_phone: Option<String>,
         expected_id: Option<String>,
+        started_at: Instant,
     },
     /// Picking a new track/list on a phone that already owns playback (`remote_peer`).
     Pick {
@@ -54,6 +55,9 @@ enum PendingHandoff {
         expected_id: Option<String>,
     },
 }
+
+/// How long an unconfirmed transfer waits for the destination phone before rolling back.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long an optimistic Play/Pause toggle stands in before the phone's next `State`.
 const PLAY_INTENT_GRACE: Duration = Duration::from_millis(1500);
@@ -183,11 +187,39 @@ impl ConnectUi {
         }
     }
 
+    fn set_pending_handoff(&mut self, next: Option<PendingHandoff>) {
+        match &next {
+            Some(PendingHandoff::Transfer {
+                peer,
+                expected_id,
+                started_at,
+                ..
+            }) => {
+                self.manager.watch_transfer(
+                    peer,
+                    expected_id.as_deref(),
+                    *started_at + TRANSFER_TIMEOUT,
+                );
+            }
+            _ => {
+                self.manager.clear_transfer_watch();
+            }
+        }
+        self.pending_handoff = next;
+    }
+
+    fn take_pending_handoff(&mut self) -> Option<PendingHandoff> {
+        self.manager.clear_transfer_watch();
+        self.pending_handoff.take()
+    }
+
     /// Releases any active BitChord Connect remote phone without importing playback locally.
     pub fn release_remote_phone(&mut self) {
         self.release_on_mochy_accept = None;
         self.pending_play_intent = None;
-        if let Some(PendingHandoff::Transfer { prev_phone: Some(prev), .. }) = self.pending_handoff.take() {
+        if let Some(PendingHandoff::Transfer { prev_phone: Some(prev), .. }) =
+            self.take_pending_handoff()
+        {
             self.manager.send(&prev, SessionMessage::Release { stop: true });
         }
         if let Some(id) = self.remote_peer.take() {
@@ -267,7 +299,7 @@ fn tick_connect(app: &mut App, ctx: &egui::Context) {
 
     if !app.connect.manager.has_connected() {
         let should_resume = matches!(
-            app.connect.pending_handoff.take(),
+            app.connect.take_pending_handoff(),
             Some(PendingHandoff::Transfer { was_playing_desktop: true, .. })
         );
         app.connect.last_state = None;
@@ -293,10 +325,45 @@ fn tick_connect(app: &mut App, ctx: &egui::Context) {
         recover_handoff_failure(app, &peer, true);
     }
 
+    // Enforce the transfer confirmation deadline independently of `has_pending_events()` so an
+    // unrelated event backlog cannot extend the deadline. On-time confirmations recorded by the
+    // manager before the deadline still count when the destination is still connected.
+    if let Some(PendingHandoff::Transfer {
+        peer,
+        started_at,
+        ..
+    }) = app.connect.pending_handoff.clone()
+    {
+        if app.connect.manager.transfer_confirmed(&peer)
+            && app.connect.manager.is_connected(&peer)
+        {
+            if let Some(PendingHandoff::Transfer { prev_phone: Some(prev), .. }) =
+                app.connect.take_pending_handoff()
+            {
+                app.connect
+                    .manager
+                    .send(&prev, SessionMessage::Release { stop: true });
+            }
+        } else if started_at.elapsed() >= TRANSFER_TIMEOUT {
+            let name = peer_name(app, &peer);
+            log::warn!("connect: transfer to {peer} timed out after {TRANSFER_TIMEOUT:?}");
+            app.connect
+                .manager
+                .send(&peer, SessionMessage::Release { stop: true });
+            recover_handoff_failure(app, &peer, false);
+            app.connect.force_resync = true;
+            app.toast(format!("Didn't hear back from {name}."));
+        }
+    }
+
     publish_connect_playback(app);
     sync_connect_favorites_and_autoplay(app);
 
-    if app.playing() || app.buffering || app.connect.remote_peer.is_some() {
+    if app.playing()
+        || app.buffering
+        || app.connect.remote_peer.is_some()
+        || app.connect.pending_handoff.is_some()
+    {
         ctx.request_repaint_after(Duration::from_millis(250));
     }
 }
@@ -673,92 +740,113 @@ fn handle_connect_event(app: &mut App, event: ConnectEvent) {
             }
             recover_handoff_failure(app, &id, true);
         }
-        ConnectEvent::Message { from, message } => match message {
-            SessionMessage::State(st) => {
-                if let Some((peer, wanted, _)) = &app.connect.pending_play_intent
-                    && peer == &from
-                    && (st.playing && !st.buffering) == *wanted
-                {
-                    app.connect.pending_play_intent = None;
-                }
-                if st.active {
-                    let accepted = match &app.connect.pending_handoff {
-                        Some(PendingHandoff::Transfer { peer, expected_id, .. })
-                        | Some(PendingHandoff::Pick { peer, expected_id }) => {
-                            peer == &from
-                                && expected_id
-                                    .as_ref()
-                                    .is_none_or(|exp| st.track.as_ref().is_some_and(|t| t.id == *exp))
-                        }
-                        None => false,
-                    };
-                    if accepted {
-                        if let Some(PendingHandoff::Transfer { prev_phone: Some(prev), .. }) =
-                            app.connect.pending_handoff.take()
-                        {
-                            app.connect
-                                .manager
-                                .send(&prev, SessionMessage::Release { stop: true });
-                        } else {
-                            app.connect.pending_handoff = None;
-                        }
-                    }
-                }
+        ConnectEvent::Message {
+            from,
+            session_id,
+            message,
+            received_at,
+        } => {
+            // Re-verify session authority at UI application time so events already queued
+            // before Forget, disconnect, disable, or re-pair cannot mutate playback or likes.
+            if !app.connect.manager.is_session_current(&from, session_id) {
+                return;
             }
-            SessionMessage::Load(load) => apply_load(app, &from, load),
-            SessionMessage::Control(ctrl) => apply_control(app, &from, ctrl),
-            SessionMessage::Queue(q) => apply_phone_queue(app, &from, q),
-            SessionMessage::Release { stop } => {
-                if app.connect.serving_for.as_deref() == Some(from.as_str()) {
-                    app.connect.serving_for = None;
-                    if stop {
-                        pause_local_playback(app);
-                    }
-                    app.connect.force_resync = true;
-                }
-            }
-            SessionMessage::Favorite { id, liked } => {
-                if is_portable(&id) && app.logged_in {
-                    // Only update baseline when Liked Music is loaded so a pending like before
-                    // initial load is never diffed as an unlike on the same tick.
-                    if app.lists.get(super::lists::LIKED_MUSIC).is_some()
-                        && let Some(ids) = app.connect.connect_liked_ids.as_mut()
+            match message {
+                SessionMessage::State(st) => {
+                    if let Some((peer, wanted, _)) = &app.connect.pending_play_intent
+                        && peer == &from
+                        && (st.playing && !st.buffering) == *wanted
                     {
-                        if liked {
-                            ids.insert(id.clone());
-                        } else {
-                            ids.remove(&id);
+                        app.connect.pending_play_intent = None;
+                    }
+                    if st.active {
+                        let accepted = match &app.connect.pending_handoff {
+                            Some(PendingHandoff::Transfer {
+                                peer,
+                                expected_id,
+                                started_at,
+                                ..
+                            }) => {
+                                peer == &from
+                                    && received_at <= *started_at + TRANSFER_TIMEOUT
+                                    && expected_id
+                                        .as_ref()
+                                        .is_none_or(|exp| st.track.as_ref().is_some_and(|t| t.id == *exp))
+                            }
+                            Some(PendingHandoff::Pick { peer, expected_id }) => {
+                                peer == &from
+                                    && expected_id
+                                        .as_ref()
+                                        .is_none_or(|exp| st.track.as_ref().is_some_and(|t| t.id == *exp))
+                            }
+                            None => false,
+                        };
+                        if accepted {
+                            if let Some(PendingHandoff::Transfer { prev_phone: Some(prev), .. }) =
+                                app.connect.take_pending_handoff()
+                            {
+                                app.connect
+                                    .manager
+                                    .send(&prev, SessionMessage::Release { stop: true });
+                            }
                         }
                     }
-                    let track = app
-                        .queue
-                        .tracks
-                        .iter()
-                        .find(|t| t.id == id)
-                        .cloned()
-                        .unwrap_or_else(|| Track {
-                            id,
-                            ..Track::default()
-                        });
-                    app.apply(super::Action::LikeMany(vec![track], liked));
                 }
-            }
-            SessionMessage::AddonsRequest {} => {
-                let addons = local_connect_addons(app);
-                app.connect
-                    .manager
-                    .send(&from, SessionMessage::Addons { addons });
-            }
-            SessionMessage::Error { code, .. } => {
-                if code == "unplayable" && app.connect.remote_peer.as_deref() == Some(from.as_str()) {
-                    recover_handoff_failure(app, &from, false);
-                    app.connect.force_resync = true;
-                    let name = peer_name(app, &from);
-                    app.toast(format!("That track can't play on {name}."));
+                SessionMessage::Load(load) => apply_load(app, &from, load),
+                SessionMessage::Control(ctrl) => apply_control(app, &from, ctrl),
+                SessionMessage::Queue(q) => apply_phone_queue(app, &from, q),
+                SessionMessage::Release { stop } => {
+                    if app.connect.serving_for.as_deref() == Some(from.as_str()) {
+                        app.connect.serving_for = None;
+                        if stop {
+                            pause_local_playback(app);
+                        }
+                        app.connect.force_resync = true;
+                    }
                 }
+                SessionMessage::Favorite { id, liked } => {
+                    if is_portable(&id) && app.logged_in {
+                        // Only update baseline when Liked Music is loaded so a pending like before
+                        // initial load is never diffed as an unlike on the same tick.
+                        if app.lists.get(super::lists::LIKED_MUSIC).is_some()
+                            && let Some(ids) = app.connect.connect_liked_ids.as_mut()
+                        {
+                            if liked {
+                                ids.insert(id.clone());
+                            } else {
+                                ids.remove(&id);
+                            }
+                        }
+                        let track = app
+                            .queue
+                            .tracks
+                            .iter()
+                            .find(|t| t.id == id)
+                            .cloned()
+                            .unwrap_or_else(|| Track {
+                                id,
+                                ..Track::default()
+                            });
+                        app.apply(super::Action::LikeMany(vec![track], liked));
+                    }
+                }
+                SessionMessage::AddonsRequest {} => {
+                    let addons = local_connect_addons(app);
+                    app.connect
+                        .manager
+                        .send(&from, SessionMessage::Addons { addons });
+                }
+                SessionMessage::Error { code, .. } => {
+                    if code == "unplayable" && app.connect.remote_peer.as_deref() == Some(from.as_str()) {
+                        recover_handoff_failure(app, &from, false);
+                        app.connect.force_resync = true;
+                        let name = peer_name(app, &from);
+                        app.toast(format!("That track can't play on {name}."));
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        },
+        }
     }
 }
 
@@ -766,7 +854,7 @@ fn recover_handoff_failure(app: &mut App, peer_id: &str, disconnected: bool) {
     match app.connect.pending_handoff.clone() {
         Some(PendingHandoff::Pick { peer, .. }) if peer == peer_id && !disconnected => {
             // A replacement pick on an already-active phone failed: keep steering that phone.
-            app.connect.pending_handoff = None;
+            app.connect.set_pending_handoff(None);
             return;
         }
         Some(PendingHandoff::Transfer {
@@ -775,7 +863,15 @@ fn recover_handoff_failure(app: &mut App, peer_id: &str, disconnected: bool) {
             prev_phone,
             ..
         }) if peer == peer_id => {
-            app.connect.pending_handoff = None;
+            app.connect.set_pending_handoff(None);
+            if app
+                .connect
+                .pending_play_intent
+                .as_ref()
+                .is_some_and(|(p, _, _)| p == peer_id)
+            {
+                app.connect.pending_play_intent = None;
+            }
             if let Some(prev) = prev_phone.filter(|p| app.connect.manager.is_connected(p)) {
                 app.connect.remote_peer = Some(prev);
                 return;
@@ -906,7 +1002,7 @@ fn adopt_prepared_load(
     serving_for: Option<String>,
 ) {
     app.connect.remote_peer = None;
-    app.connect.pending_handoff = None;
+    app.connect.set_pending_handoff(None);
     app.connect.serving_for = serving_for;
     // Drop any active remote mirror BEFORE adopting into `app.queue`, or `steer_follow`
     // would overwrite the adopted queue with the previously saved desktop queue.
@@ -1455,11 +1551,9 @@ pub(super) fn send_remote_tracks(app: &mut App, phone_id: &str, tracks: &[Track]
         repeat,
         shuffle,
     };
-    app.connect.manager.send(phone_id, SessionMessage::Load(load));
-    app.connect.note_remote_play_intent(phone_id, true);
     // Preserve any in-flight Transfer's `prev_phone` / `was_playing_desktop` so replacing the
     // track on the destination before confirmation still releases or rolls back the source cleanly.
-    app.connect.pending_handoff = match app.connect.pending_handoff.take() {
+    let next_handoff = match app.connect.take_pending_handoff() {
         Some(PendingHandoff::Transfer {
             peer,
             was_playing_desktop,
@@ -1470,12 +1564,16 @@ pub(super) fn send_remote_tracks(app: &mut App, phone_id: &str, tracks: &[Track]
             was_playing_desktop,
             prev_phone,
             expected_id,
+            started_at: Instant::now(),
         }),
         _ => Some(PendingHandoff::Pick {
             peer: phone_id.to_owned(),
             expected_id,
         }),
     };
+    app.connect.set_pending_handoff(next_handoff);
+    app.connect.manager.send(phone_id, SessionMessage::Load(load));
+    app.connect.note_remote_play_intent(phone_id, true);
 }
 
 /// Hands current playback (from desktop OR from another active remote phone) to `phone_id`.
@@ -1493,9 +1591,140 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
         app.end_steer_now();
     }
 
-    // If another phone currently owns playback, build the transfer from THAT phone's live state
-    // and defer releasing the source phone until the destination confirms the transfer.
-    if let Some(prev_id) = prev_remote {
+    let pending_transfer_from_prev = match &app.connect.pending_handoff {
+        Some(PendingHandoff::Transfer {
+            peer,
+            was_playing_desktop,
+            prev_phone,
+            ..
+        }) if prev_remote.as_deref() == Some(peer.as_str()) => {
+            Some((peer.clone(), *was_playing_desktop, prev_phone.clone()))
+        }
+        _ => None,
+    };
+
+    // Case 1: Switching away from an unconfirmed Transfer (e.g. A -> B -> C or Desktop -> B -> C).
+    // Build the new transfer from the actual live source (A or saved desktop queue) rather than
+    // B's stale state, and only release B after the new transfer is validated.
+    if let Some((unconfirmed_peer, orig_was_playing_desktop, orig_prev_phone)) =
+        pending_transfer_from_prev
+    {
+        if let Some(orig_phone) = orig_prev_phone {
+            if orig_phone == phone_id {
+                app.connect
+                    .manager
+                    .send(&unconfirmed_peer, SessionMessage::Release { stop: true });
+                app.connect.set_pending_handoff(None);
+                if app
+                    .connect
+                    .pending_play_intent
+                    .as_ref()
+                    .is_some_and(|(p, _, _)| p == &unconfirmed_peer)
+                {
+                    app.connect.pending_play_intent = None;
+                }
+                app.connect.remote_peer = Some(orig_phone);
+                app.connect.force_resync = true;
+                app.toast(format!("Kept playback on {name}."));
+                return;
+            }
+            let snap = app.connect.manager.snapshot();
+            if let Some(orig_dev) = snap.devices.into_iter().find(|d| d.id == orig_phone)
+                && orig_dev.state.as_ref().is_some_and(|s| s.active)
+                && let Some((raw_tracks, raw_idx)) = phone_playback_candidate(&orig_dev)
+            {
+                let (tracks, mapped) = filter_portable(raw_tracks, raw_idx);
+                let Some(at) = mapped else {
+                    app.toast(format!("That track can't play on {name}."));
+                    return;
+                };
+                let expected_id = tracks.get(at).map(|t| t.id.clone());
+                let playing = orig_dev.state.as_ref().map_or(true, |s| s.playing);
+                let load = ConnectLoad {
+                    tracks,
+                    index: at as i32,
+                    position_ms: orig_dev.position_ms_now().max(0),
+                    playing,
+                    repeat: orig_dev
+                        .state
+                        .as_ref()
+                        .map(|s| s.repeat.clone())
+                        .unwrap_or_else(|| REPEAT_OFF.to_owned()),
+                    shuffle: orig_dev.state.as_ref().is_some_and(|s| s.shuffle),
+                };
+                app.connect.set_pending_handoff(Some(PendingHandoff::Transfer {
+                    peer: phone_id.to_owned(),
+                    was_playing_desktop: false,
+                    prev_phone: Some(orig_phone),
+                    expected_id,
+                    started_at: Instant::now(),
+                }));
+                app.connect
+                    .manager
+                    .send(&unconfirmed_peer, SessionMessage::Release { stop: true });
+                app.connect
+                    .manager
+                    .send(phone_id, SessionMessage::Load(load));
+                app.connect.serving_for = None;
+                app.connect.remote_peer = Some(phone_id.to_owned());
+                app.connect.note_remote_play_intent(phone_id, playing);
+                app.connect.force_resync = true;
+                app.toast(format!("Sent playback to {name}."));
+                return;
+            }
+        }
+
+        // Validate the saved desktop queue BEFORE cancelling the unconfirmed destination B.
+        let desktop_q = app.steer_saved_queue().unwrap_or(&app.queue);
+        if let Some(cur_idx) = desktop_q.index.filter(|&i| i < desktop_q.tracks.len()) {
+            let Some((tracks, at)) = load_portable_slice(&desktop_q.tracks, cur_idx) else {
+                app.toast(format!("This track can't play on {name}."));
+                return;
+            };
+            let expected_id = tracks.get(at).map(|t| t.id.clone());
+            let pos_ms = app
+                .resume_at
+                .unwrap_or_else(|| app.audio.status.position_smooth())
+                .as_millis() as i64;
+            let load = ConnectLoad {
+                tracks,
+                index: at as i32,
+                position_ms: pos_ms.max(0),
+                playing: true,
+                repeat: repeat_to_wire(desktop_q.repeat).to_owned(),
+                shuffle: desktop_q.shuffled(),
+            };
+            app.connect.set_pending_handoff(Some(PendingHandoff::Transfer {
+                peer: phone_id.to_owned(),
+                was_playing_desktop: orig_was_playing_desktop,
+                prev_phone: None,
+                expected_id,
+                started_at: Instant::now(),
+            }));
+            app.connect
+                .manager
+                .send(&unconfirmed_peer, SessionMessage::Release { stop: true });
+            app.connect
+                .manager
+                .send(phone_id, SessionMessage::Load(load));
+            app.connect.serving_for = None;
+            app.connect.remote_peer = Some(phone_id.to_owned());
+            app.connect.note_remote_play_intent(phone_id, true);
+            app.connect.force_resync = true;
+            app.toast(format!("Sent playback to {name}."));
+            return;
+        }
+        app.connect
+            .manager
+            .send(&unconfirmed_peer, SessionMessage::Release { stop: true });
+        app.connect.serving_for = None;
+        app.connect.remote_peer = Some(phone_id.to_owned());
+        app.connect.set_pending_handoff(None);
+        app.toast(format!("Controlling {name}."));
+        return;
+    } else if let Some(prev_id) = prev_remote {
+        // Case 2: Another confirmed phone currently owns playback; build the transfer from THAT
+        // phone's live state and defer releasing it until the destination confirms the transfer.
         let snap = app.connect.manager.snapshot();
         if let Some(prev_dev) = snap.devices.into_iter().find(|d| d.id == prev_id)
             && prev_dev.state.as_ref().is_some_and(|s| s.active)
@@ -1520,18 +1749,19 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
                     .unwrap_or_else(|| REPEAT_OFF.to_owned()),
                 shuffle: prev_dev.state.as_ref().is_some_and(|s| s.shuffle),
             };
+            app.connect.set_pending_handoff(Some(PendingHandoff::Transfer {
+                peer: phone_id.to_owned(),
+                was_playing_desktop: false,
+                prev_phone: Some(prev_id),
+                expected_id,
+                started_at: Instant::now(),
+            }));
             app.connect
                 .manager
                 .send(phone_id, SessionMessage::Load(load));
             app.connect.serving_for = None;
             app.connect.remote_peer = Some(phone_id.to_owned());
             app.connect.note_remote_play_intent(phone_id, playing);
-            app.connect.pending_handoff = Some(PendingHandoff::Transfer {
-                peer: phone_id.to_owned(),
-                was_playing_desktop: false,
-                prev_phone: Some(prev_id),
-                expected_id,
-            });
             app.connect.force_resync = true;
             app.toast(format!("Sent playback to {name}."));
             return;
@@ -1539,16 +1769,19 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
         app.connect
             .manager
             .send(&prev_id, SessionMessage::Release { stop: true });
+        app.connect.remote_peer = None;
+        app.end_steer_now();
     }
 
-    let Some(cur_idx) = app.queue.index.filter(|&i| i < app.queue.tracks.len()) else {
+    let desktop_q = app.steer_saved_queue().unwrap_or(&app.queue);
+    let Some(cur_idx) = desktop_q.index.filter(|&i| i < desktop_q.tracks.len()) else {
         app.connect.serving_for = None;
         app.connect.remote_peer = Some(phone_id.to_owned());
-        app.connect.pending_handoff = None;
+        app.connect.set_pending_handoff(None);
         app.toast(format!("Controlling {name}."));
         return;
     };
-    let Some((tracks, at)) = load_portable_slice(&app.queue.tracks, cur_idx) else {
+    let Some((tracks, at)) = load_portable_slice(&desktop_q.tracks, cur_idx) else {
         app.toast(format!("This track can't play on {name}."));
         return;
     };
@@ -1564,9 +1797,16 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
         position_ms: pos_ms.max(0),
         // Clicking "Play on <Phone>" explicitly requests playback on the phone even if paused here.
         playing: true,
-        repeat: repeat_to_wire(app.queue.repeat).to_owned(),
-        shuffle: app.queue.shuffled(),
+        repeat: repeat_to_wire(desktop_q.repeat).to_owned(),
+        shuffle: desktop_q.shuffled(),
     };
+    app.connect.set_pending_handoff(Some(PendingHandoff::Transfer {
+        peer: phone_id.to_owned(),
+        was_playing_desktop: was_playing,
+        prev_phone: None,
+        expected_id,
+        started_at: Instant::now(),
+    }));
     app.connect
         .manager
         .send(phone_id, SessionMessage::Load(load));
@@ -1574,12 +1814,6 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
     app.connect.serving_for = None;
     app.connect.remote_peer = Some(phone_id.to_owned());
     app.connect.note_remote_play_intent(phone_id, true);
-    app.connect.pending_handoff = Some(PendingHandoff::Transfer {
-        peer: phone_id.to_owned(),
-        was_playing_desktop: was_playing,
-        prev_phone: None,
-        expected_id,
-    });
     app.connect.force_resync = true;
     app.toast(format!("Sent playback to {name}."));
 }
@@ -1599,17 +1833,13 @@ pub(super) fn take_back_from_phone(app: &mut App, phone_id: &str) -> bool {
         && peer == phone_id
     {
         if let Some(prev) = prev_phone {
-            app.connect
-                .manager
-                .send(phone_id, SessionMessage::Release { stop: true });
-            app.connect.pending_handoff = None;
-            return take_back_from_phone(app, &prev);
+            return take_back_from_phone_with_cancel(app, &prev, Some(phone_id));
         }
         app.connect
             .manager
             .send(phone_id, SessionMessage::Release { stop: true });
         app.connect.remote_peer = None;
-        app.connect.pending_handoff = None;
+        app.connect.set_pending_handoff(None);
         app.connect.pending_play_intent = None;
         app.connect.force_resync = true;
         app.end_steer_now();
@@ -1619,10 +1849,23 @@ pub(super) fn take_back_from_phone(app: &mut App, phone_id: &str) -> bool {
         return true;
     }
 
+    take_back_from_phone_with_cancel(app, phone_id, None)
+}
+
+fn take_back_from_phone_with_cancel(
+    app: &mut App,
+    source_id: &str,
+    cancel_peer: Option<&str>,
+) -> bool {
     let snap = app.connect.manager.snapshot();
-    let Some(dev) = snap.devices.into_iter().find(|d| d.id == phone_id) else {
+    let Some(dev) = snap.devices.into_iter().find(|d| d.id == source_id) else {
+        if let Some(cancel) = cancel_peer {
+            app.connect
+                .manager
+                .send(cancel, SessionMessage::Release { stop: true });
+        }
         app.connect.remote_peer = None;
-        app.connect.pending_handoff = None;
+        app.connect.set_pending_handoff(None);
         app.connect.pending_play_intent = None;
         app.end_steer_now();
         return true;
@@ -1630,8 +1873,13 @@ pub(super) fn take_back_from_phone(app: &mut App, phone_id: &str) -> bool {
 
     let Some((raw_tracks, raw_idx)) = phone_playback_candidate(&dev) else {
         // Leaving an idle phone session does not need a track import: release cleanly.
+        if let Some(cancel) = cancel_peer {
+            app.connect
+                .manager
+                .send(cancel, SessionMessage::Release { stop: true });
+        }
         app.connect.remote_peer = None;
-        app.connect.pending_handoff = None;
+        app.connect.set_pending_handoff(None);
         app.connect.pending_play_intent = None;
         app.connect.force_resync = true;
         app.end_steer_now();
@@ -1657,11 +1905,16 @@ pub(super) fn take_back_from_phone(app: &mut App, phone_id: &str) -> bool {
         .unwrap_or_else(|| REPEAT_OFF.to_owned());
     let shuffle = dev.state.as_ref().is_some_and(|s| s.shuffle);
 
-    // Validated: now release the phone and adopt the exact prepared queue locally.
+    // Validated: now cancel any unconfirmed destination, release the source phone, and adopt locally.
     app.connect.pending_play_intent = None;
+    if let Some(cancel) = cancel_peer {
+        app.connect
+            .manager
+            .send(cancel, SessionMessage::Release { stop: true });
+    }
     app.connect
         .manager
-        .send(phone_id, SessionMessage::Release { stop: true });
+        .send(source_id, SessionMessage::Release { stop: true });
     adopt_prepared_load(app, songs, safe_index, pos_ms, play, &repeat, shuffle, None);
     app.toast(format!("Playing here, from {}.", dev.name));
     true
@@ -2042,8 +2295,11 @@ pub fn phone_settings(app: &mut App, ui: &mut Ui) {
                     },
                 );
                 if do_forget {
-                    app.connect.manager.forget(&phone.id);
-                    app.toast(format!("Forgot {}.", phone.name));
+                    match app.connect.manager.forget(&phone.id) {
+                        Ok(true) => app.toast(format!("Forgot {}.", phone.name)),
+                        Ok(false) => {}
+                        Err(err) => app.toast(format!("Could not forget {}: {err}", phone.name)),
+                    }
                 } else if do_handoff {
                     if is_remote {
                         take_back_from_phone(app, &phone.id);
