@@ -26,6 +26,12 @@ pub struct Event {
     pub at: u64,
     /// Seconds of it that played (pauses don't count).
     pub played: u32,
+    /// Unix seconds when its audio last sounded, pauses included — the quiet
+    /// between plays runs from here, where `at + played` only estimates it
+    /// (a paused play ends as much later as it stood still). Not kept by the
+    /// stores from before it, which the estimate stands in for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_at: Option<u64>,
     /// A stand-in seeded from the account's history (`seed_from`), not a play
     /// that happened here. Recommendations read it like any other; the stats
     /// page doesn't count it as listening that happened.
@@ -147,7 +153,10 @@ impl Listening {
                 self.skips_since_refresh += 1;
             }
             Some(false) => {
-                self.events.push_back(Event { track, at: started_at, played: listened.max(0.0) as u32, seed: false });
+                // the event settles the moment the song stops being current,
+                // so now is when its audio last sounded — pauses and all,
+                // which `at + played` alone wouldn't say.
+                self.events.push_back(Event { track, at: started_at, played: listened.max(0.0) as u32, last_at: Some(crate::unix_secs()), seed: false });
                 while self.events.len() > MAX_EVENTS {
                     self.events.pop_front();
                 }
@@ -328,8 +337,9 @@ impl Listening {
         }
         let at = crate::unix_secs() - 1;
         for (i, t) in history.into_iter().enumerate() {
-            // One event each: the list only names songs, not how often they played.
-            self.events.push_back(Event { at: at - i as u64 * 60, played: t.duration.unwrap_or(180), seed: true, track: t });
+            // One event each: the list only names songs, not how often they
+            // played. A stand-in never sounded, so it has no last-audio moment.
+            self.events.push_back(Event { at: at - i as u64 * 60, played: t.duration.unwrap_or(180), seed: true, last_at: None, track: t });
         }
         while self.events.len() > MAX_EVENTS {
             self.events.pop_front();
@@ -561,7 +571,7 @@ mod tests {
         let at = crate::unix_secs() - 1;
         let mut legacy = Listening::default();
         for i in 0..3 {
-            legacy.events.push_back(Event { track: song(&format!("h{i}"), "X", None), at: at - i as u64 * 60, played: 180, seed: false });
+            legacy.events.push_back(Event { track: song(&format!("h{i}"), "X", None), at: at - i as u64 * 60, played: 180, seed: false, last_at: None });
         }
         legacy.seeded = true;
         legacy.note_left(song("real", "X", Some(200)), at + 400, 90.0);
@@ -582,8 +592,8 @@ mod tests {
         let at = crate::unix_secs() - 1;
         let mut l = Listening::default();
         l.seeded = true;
-        l.events.push_back(Event { track: song("a", "X", Some(200)), at, played: 90, seed: false });
-        l.events.push_back(Event { track: song("b", "X", Some(200)), at: at - 60, played: 90, seed: false });
+        l.events.push_back(Event { track: song("a", "X", Some(200)), at, played: 90, seed: false, last_at: None });
+        l.events.push_back(Event { track: song("b", "X", Some(200)), at: at - 60, played: 90, seed: false, last_at: None });
         let back: Listening = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
         let back = mark_legacy_seeds(back);
         assert!(!back.events[0].seed && !back.events[1].seed);

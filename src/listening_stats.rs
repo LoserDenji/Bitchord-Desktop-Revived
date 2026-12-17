@@ -499,8 +499,10 @@ fn habits_of(range: StatsRange, sorted: &[&crate::listening::Event], day_ms: &Ha
     }
 
     // A play's stored time is when it started, so the gap runs from the previous
-    // play's end — its start plus what actually played of it. The next play's
-    // own length is no part of how long the quiet after the last one was.
+    // play's end — the moment its audio last sounded, which a pause pushed as
+    // much past `at + played` as it stood still; the stores from before that
+    // moment was kept fall back on the estimate. The next play's own length is
+    // no part of how long the quiet after the last one was.
     let mut session_ms = 0u64;
     let mut session_start = sorted.first().map(|e| e.at).unwrap_or(0);
     let mut longest_ms = 0u64;
@@ -508,7 +510,7 @@ fn habits_of(range: StatsRange, sorted: &[&crate::listening::Event], day_ms: &Ha
     for (i, e) in sorted.iter().enumerate() {
         if i > 0 {
             let prev = sorted[i - 1];
-            let gap = e.at.saturating_sub(prev.at + prev.played as u64) * 1000;
+            let gap = e.at.saturating_sub(prev.last_at.unwrap_or(prev.at + prev.played as u64)) * 1000;
             if gap > SESSION_GAP_MS {
                 session_ms = 0;
                 session_start = e.at;
@@ -706,7 +708,7 @@ mod tests {
     }
 
     fn event(id: &str, artist: &str, at: u64, played: u32) -> crate::listening::Event {
-        crate::listening::Event { track: song(id, artist, Some(200)), at, played, seed: false }
+        crate::listening::Event { track: song(id, artist, Some(200)), at, played, seed: false, last_at: None }
     }
 
     /// The UTC instant whose wall clock, in whatever zone this box runs, reads
@@ -823,6 +825,24 @@ mod tests {
         // the second song weighs.
         l.events.push_back(event("a", "X", secs((2026, 11, 3, 9), 0), 300));
         l.events.push_back(event("b", "X", secs((2026, 11, 3, 9), 19), 600));
+        let s = aggregate(&l, StatsRange::month_of(2026, 11), Civil { y: 2026, m: 11, d: 30 });
+        assert_eq!(s.habits.unwrap().longest_session_ms, 600_000);
+    }
+
+    #[test]
+    fn a_pause_between_plays_isnt_quiet_after_the_last_one() {
+        let mut l = Listening::default();
+        // the first play started at nine and five minutes of it sounded, then
+        // it stood still twenty; the second began two minutes after it went
+        // quiet — one sitting, where the start-plus-played estimate would
+        // read twenty-two minutes of quiet and split it.
+        let start = secs((2026, 11, 3, 9), 0);
+        let mut first = event("a", "X", start, 300);
+        first.last_at = Some(start + 25 * 60);
+        let mut second = event("b", "X", start + 27 * 60, 300);
+        second.last_at = Some(start + 32 * 60);
+        l.events.push_back(first);
+        l.events.push_back(second);
         let s = aggregate(&l, StatsRange::month_of(2026, 11), Civil { y: 2026, m: 11, d: 30 });
         assert_eq!(s.habits.unwrap().longest_session_ms, 600_000);
     }
