@@ -38,7 +38,9 @@ const BROWSER_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 /// JioSaavn's CDN hands the file to any browser; the searches want browser headers too.
 pub const JIOSAAVN_UA: &str = BROWSER_UA;
-pub const MONOCHROME_UA: &str = BROWSER_UA;
+/// Monochrome asked to be told who's asking, under our own name and version, rather
+/// than a borrowed browser's — the same change Mochy made to its module.
+pub const MONOCHROME_UA: &str = concat!("bitchord/", env!("CARGO_PKG_VERSION"));
 
 /// One playable answer from a provider.
 pub struct Found {
