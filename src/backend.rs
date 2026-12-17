@@ -1487,7 +1487,7 @@ impl Backend {
                         if i > 0 {
                             tokio::time::sleep(std::time::Duration::from_millis(220)).await;
                         }
-                        if let Some(genre) = itunes_genre(&http, name).await {
+                        if let Some(genre) = itunes_genre(&http, name, false).await {
                             found.push((name.trim().to_lowercase(), genre));
                         }
                     }
@@ -1959,7 +1959,7 @@ impl Backend {
         let http = self.http();
         let found = futures_util::future::join_all(artists.iter().map(|(name, secs)| {
             let http = &http;
-            async move { (itunes_genre(http, name).await, *secs) }
+            async move { (itunes_genre(http, name, true).await, *secs) }
         }))
         .await;
         let mut weights: std::collections::HashMap<usize, u64> = Default::default();
@@ -4164,10 +4164,14 @@ fn popular_new_albums(albums: &[Card], ranked_artists: &[String], preferred_arti
         .collect()
 }
 
-/// iTunes' main genre for an artist, the way Mochy's `ListeningGenres` finds it:
-/// the same name first, otherwise the top hit. YouTube never says what genre
-/// anything is; Apple does.
-async fn itunes_genre(http: &reqwest::Client, name: &str) -> Option<String> {
+/// iTunes' main genre for an artist, the way Mochy's `ListeningGenres` finds it —
+/// YouTube never says what genre anything is; Apple does. `fallback` keeps
+/// Home's genre rows' habit of taking the first result when none names the
+/// artist (a suggestion row would rather show something near than nothing);
+/// the stats page takes only a result that is the artist it asked about, for
+/// the first result of an unmatched name is usually somebody else — and a
+/// stranger's genre, cached under the listener's artist, would never leave.
+async fn itunes_genre(http: &reqwest::Client, name: &str, fallback: bool) -> Option<String> {
     let query = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("term", name.trim())
         .append_pair("media", "music")
@@ -4190,8 +4194,8 @@ async fn itunes_genre(http: &reqwest::Client, name: &str) -> Option<String> {
     }
     let found = results
         .iter()
-        .find(|r| r["artistName"].as_str().is_some_and(|a| a.trim().eq_ignore_ascii_case(name.trim())))
-        .unwrap_or(&results[0]);
+        .find(|r| r["artistName"].as_str().is_some_and(|a| a.trim().eq_ignore_ascii_case(name.trim())));
+    let found = if fallback { found.unwrap_or(&results[0]) } else { found? };
     found["primaryGenreName"].as_str().map(str::trim).filter(|g| !g.is_empty()).map(str::to_owned)
 }
 
