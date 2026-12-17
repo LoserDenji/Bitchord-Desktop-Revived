@@ -518,16 +518,18 @@ fn card(
         let mut p = pane;
         body(&mut p);
     }
-    // The detail, clipped to what the fold has opened of it. `max_rect` bounds
-    // only the child's layout — its painter clips to the parent's — so the
-    // painter has to be clipped to the fold's opening too, and the draw
-    // skipped while there's nothing revealed.
+    // The detail, clipped to what the fold has opened of it. The child lays
+    // out in the detail's own rectangle, so its rows sit where the card put
+    // them however much of it is on screen — the first row scrolls out while
+    // the lower ones keep moving — and the intersection with the screen only
+    // sets the painter's clip and decides whether anything shows: `max_rect`
+    // bounds the layout, the painter's clip what's drawn.
     if detail.is_some() && fold > 0.001 {
         let dtop = body_top + body_h + 18.0;
-        let clip = Rect::from_min_max(pos2(left, dtop), pos2(rect.right() - 4.0, rect.bottom() - 14.0 * (1.0 - fold)));
-        let clip = ui.clip_rect().intersect(clip);
+        let full = Rect::from_min_max(pos2(left, dtop), pos2(rect.right() - 4.0, rect.bottom() - 14.0 * (1.0 - fold)));
+        let clip = ui.clip_rect().intersect(full);
         if clip.is_positive() {
-            let pane = ui.new_child(egui::UiBuilder::new().max_rect(clip));
+            let pane = ui.new_child(egui::UiBuilder::new().max_rect(full));
             let mut p = pane;
             p.set_clip_rect(p.painter().clip_rect().intersect(clip));
             if let Some(detail) = detail {
