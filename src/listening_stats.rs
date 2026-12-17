@@ -74,12 +74,6 @@ impl StatsRange {
         }
     }
 
-    /// Whether `day` (an epoch day) falls inside the period.
-    fn contains_day(&self, day: i64) -> bool {
-        let (from, until) = self.day_span();
-        day >= from && day < until
-    }
-
     /// The period's days as epoch days, end-exclusive.
     fn day_span(&self) -> (i64, i64) {
         let start = self.start().epoch_day();
@@ -191,25 +185,66 @@ struct WallClock {
     day_of_month: usize,
     month: usize,
     year: i32,
+    minute: u32,
 }
 
-/// The event's own civil time, by the system's zone (DST shifts included).
-fn wall_clock(at: u64) -> WallClock {
+/// The zone's offset at `at`, east of UTC in seconds, the DST answer included —
+/// Unix's own `localtime_r`.
+#[cfg(unix)]
+fn zone_offset_secs(at: u64) -> i64 {
     // SAFETY: localtime_r fills the out-parameter from a valid time_t.
     unsafe {
         let t = at as libc::time_t;
         let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() {
-            return WallClock { day: (at / 86_400) as i64, weekday: 1, hour: 0, day_of_month: 1, month: 1, year: 1970 };
+        if libc::localtime_r(&t, &mut tm).is_null() { 0 } else { tm.tm_gmtoff }
+    }
+}
+
+/// Windows has no `localtime_r`; its own conversion (`SystemTimeToTzSpecificLocalTime`,
+/// which Windows' own `localtime` builds on) answers for the zone in force,
+/// so the offset comes back as the local minus UTC instants.
+#[cfg(windows)]
+fn zone_offset_secs(at: u64) -> i64 {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime};
+    // SAFETY: plain Win32 structs on the stack; the calls only read and fill them.
+    unsafe {
+        // Unix seconds to FILETIME: the Windows epoch is 1601-01-01, 100 ns ticks.
+        let ticks = (at as i64 + 11_644_473_600) * 10_000_000;
+        let utc_ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let mut utc = SYSTEMTIME::default();
+        if FileTimeToSystemTime(&utc_ft, &mut utc).is_err() {
+            return 0;
         }
-        WallClock {
-            day: (at / 86_400) as i64 + tm.tm_gmtoff / 86_400,
-            weekday: if tm.tm_wday == 0 { 7 } else { tm.tm_wday as usize },
-            hour: tm.tm_hour as usize,
-            day_of_month: tm.tm_mday as usize,
-            month: (tm.tm_mon + 1) as usize,
-            year: tm.tm_year + 1900,
+        let mut local = SYSTEMTIME::default();
+        if SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err() {
+            return 0;
         }
+        let mut local_ft = FILETIME::default();
+        if SystemTimeToFileTime(&local, &mut local_ft).is_err() {
+            return 0;
+        }
+        let file = |ft: &FILETIME| (ft.dwHighDateTime as u64) << 32 | ft.dwLowDateTime as u64;
+        (file(&local_ft) as i64 - file(&utc_ft) as i64) / 10_000_000
+    }
+}
+
+/// The event's own civil time, by the system's zone (DST shifts included):
+/// calendar arithmetic over the zone's own offset, the same on every platform.
+fn wall_clock(at: u64) -> WallClock {
+    let local = at as i64 + zone_offset_secs(at);
+    let day = local.div_euclid(86_400);
+    let secs_of_day = local.rem_euclid(86_400);
+    let c = civil_from_epoch_day(day);
+    WallClock {
+        day,
+        // 1970-01-01 was a Thursday: Monday-first weekday 4.
+        weekday: (day + 3).rem_euclid(7) as usize + 1,
+        hour: (secs_of_day / 3600) as usize,
+        day_of_month: c.d as usize,
+        month: c.m as usize,
+        year: c.y,
+        minute: ((secs_of_day % 3600) / 60) as u32,
     }
 }
 
@@ -220,11 +255,14 @@ fn wall_clock(at: u64) -> WallClock {
 /// (a song counts as new when this period holds its very first play).
 pub fn aggregate(listening: &crate::listening::Listening, range: StatsRange, today: Civil) -> ListeningStats {
     let (from, until) = range.day_span();
+    // One zone answer per event is plenty: the history holds whole plays, each
+    // minutes apart from the next, so their offsets agree.
+    let local_at = |e: &crate::listening::Event| local_day(e.at);
     let events: Vec<&crate::listening::Event> = listening
         .events
         .iter()
         .filter(|e| {
-            let day = (e.at / 86_400) as i64;
+            let day = local_at(e);
             day >= from && day < until
         })
         .collect();
@@ -232,7 +270,7 @@ pub fn aggregate(listening: &crate::listening::Listening, range: StatsRange, tod
     // What was played before the period: ids only, one pass over everything.
     let mut played_before: std::collections::HashSet<&str> = Default::default();
     for e in &listening.events {
-        let day = (e.at / 86_400) as i64;
+        let day = local_at(e);
         if day < from {
             played_before.insert(e.track.id.as_str());
         }
@@ -241,23 +279,27 @@ pub fn aggregate(listening: &crate::listening::Listening, range: StatsRange, tod
     struct Acc {
         ms: u64,
         plays: usize,
+        /// Where its track lives in `events`, so the row names the song the
+        /// numbers belong to (a repeat before a new song's first play would
+        /// otherwise shift every later slot).
+        first: usize,
     }
-    let mut per_song: Vec<(usize, Acc)> = Default::default();
+    let mut per_song: Vec<Acc> = Default::default();
     let mut by_id: HashMap<&str, usize> = Default::default();
     let mut weekday = [0u64; 7];
     let mut hour = [0u64; 24];
     let mut buckets = vec![0u64; range.bucket_count()];
     let mut total = 0u64;
     let mut albums: std::collections::HashSet<&str> = Default::default();
-    for e in &events {
+    for (i, e) in events.iter().enumerate() {
         let ms = (e.played as u64) * 1000;
         total += ms;
-        let i = *by_id.entry(e.track.id.as_str()).or_insert(per_song.len());
-        if i == per_song.len() {
-            per_song.push((i, Acc { ms, plays: 1 }));
+        let slot = *by_id.entry(e.track.id.as_str()).or_insert(per_song.len());
+        if slot == per_song.len() {
+            per_song.push(Acc { ms, plays: 1, first: i });
         } else {
-            per_song[i].1.ms += ms;
-            per_song[i].1.plays += 1;
+            per_song[slot].ms += ms;
+            per_song[slot].plays += 1;
         }
         if let Some(a) = e.track.album.as_ref().filter(|a| a.id.is_some()) {
             albums.insert(a.id.as_deref().unwrap_or_default());
@@ -278,9 +320,9 @@ pub fn aggregate(listening: &crate::listening::Listening, range: StatsRange, tod
     let order = |a: &Acc, b: &Acc| b.plays.cmp(&a.plays).then(b.ms.cmp(&a.ms));
     let mut songs: Vec<StatSong> = per_song
         .into_iter()
-        .map(|(i, acc)| StatSong { track: events[i].track.clone(), played: acc.ms / 1000, plays: acc.plays })
+        .map(|acc| StatSong { track: events[acc.first].track.clone(), played: acc.ms / 1000, plays: acc.plays })
         .collect();
-    songs.sort_by(|a, b| order(&Acc { ms: a.played * 1000, plays: a.plays }, &Acc { ms: b.played * 1000, plays: b.plays }));
+    songs.sort_by(|a, b| order(&Acc { ms: a.played * 1000, plays: a.plays, first: 0 }, &Acc { ms: b.played * 1000, plays: b.plays, first: 0 }));
 
     // One artist can come back under a few ids like a channel, a topic channel or
     // a local tag, so they're merged by name or the same person could take two
@@ -381,18 +423,21 @@ pub fn aggregate(listening: &crate::listening::Listening, range: StatsRange, tod
     stats.new_ms = new_songs.iter().map(|s| s.played * 1000).sum();
     stats.new_songs = new_songs.into_iter().take(10).collect();
 
-    // The one day one song got played the most, when it's at least three times.
-    let mut repeat: Option<RepeatDay> = None;
-    for (day, counts) in &day_song_plays {
-        for (id, count) in counts {
-            if *count < 3 || *count <= repeat.as_ref().map(|r| r.plays).unwrap_or(0) {
-                continue;
-            }
-            let Some(song) = songs.iter().find(|s| s.track.id == *id) else { continue };
-            repeat = Some(RepeatDay { song: song.clone(), when: short_day(*day), plays: *count });
-        }
-    }
-    stats.repeat = repeat;
+    // The one day one song got played the most, when it's at least three
+    // times. Ties go to the later day, then to the better-ranked song, so
+    // what wins never depends on how the maps happened to hash.
+    let rank_of = |id: &str| songs.iter().position(|s| s.track.id == id).unwrap_or(usize::MAX);
+    let mut flat: Vec<(usize, i64, &str, usize)> = day_song_plays
+        .iter()
+        .flat_map(|(day, counts)| counts.iter().map(move |(id, n)| (*day, id.as_str(), *n)))
+        .filter(|(_, _, n)| *n >= 3)
+        .map(|(day, id, n)| (rank_of(id), day, id, n))
+        .collect();
+    flat.sort_by(|a, b| b.3.cmp(&a.3).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0)));
+    stats.repeat = flat.first().map(|&(_, day, id, n)| {
+        let song = songs.iter().find(|s| s.track.id == id).expect("ranked songs come from the same events");
+        RepeatDay { song: song.clone(), when: short_day(day), plays: n }
+    });
 
     // How the period compares with the one before: held against its own stretch
     // while it's still running (see `previous_total_ms`).
@@ -408,13 +453,12 @@ pub fn aggregate(listening: &crate::listening::Listening, range: StatsRange, tod
     let mut prev_total = 0u64;
     let mut prev_any = false;
     for e in &listening.events {
-        let day = (e.at / 86_400) as i64;
+        let day = local_day(e.at);
         if day >= p_from && day < until.min(p_until) {
             prev_total += (e.played as u64) * 1000;
             prev_any = true;
         }
     }
-    let _ = p_until;
     if prev_any {
         stats.previous_total_ms = Some(prev_total);
         stats.previous_is_partial = running;
@@ -430,16 +474,21 @@ fn habits_of(range: StatsRange, sorted: &[&crate::listening::Event], day_ms: &Ha
     let last_day = (until - 1).min(today.epoch_day().max(from));
     let elapsed = (last_day - from + 1).max(1) as usize;
 
+    // The streak walk needs the days in order: a HashMap's keys come back in
+    // whatever order they hashed to, and a shuffled run would count every day
+    // as its own streak.
     let mut streak = 0;
     let mut best = 0;
     let mut previous: Option<i64> = None;
-    for day in day_ms.keys().copied().collect::<Vec<_>>().iter() {
+    let mut days: Vec<i64> = day_ms.keys().copied().collect();
+    days.sort_unstable();
+    for day in days {
         streak = match previous {
-            Some(p) if *day == p + 1 => streak + 1,
+            Some(p) if day == p + 1 => streak + 1,
             _ => 1,
         };
         best = best.max(streak);
-        previous = Some(*day);
+        previous = Some(day);
     }
 
     // A play's stored time is when it started, so the gap allows for the longer
@@ -484,8 +533,8 @@ pub fn short_day(epoch_day: i64) -> String {
 
 /// "nov 19, 3:24 PM" style, for the longest sitting's first play.
 fn short_at(at: u64) -> String {
-    let c = civil_from_epoch_day((at / 86_400) as i64);
-    format!("{} {}, {}", month_short(c.m), c.d, time_label(at))
+    let w = wall_clock(at);
+    format!("{} {}, {}", month_short(w.month as u32), w.day_of_month, time_label(at))
 }
 
 /// "3:24 PM" style, the localized short time of a moment in the listener's zone.
@@ -497,13 +546,13 @@ pub fn time_label(at: u64) -> String {
         12 => (12, "PM"),
         _ => (w.hour - 12, "PM"),
     };
-    // Minutes need the zone's answer too; the wall clock only kept the hour.
-    let m = unsafe {
-        let t = at as libc::time_t;
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() { 0 } else { tm.tm_min as u64 }
-    };
-    format!("{h}:{m:02} {half}")
+    format!("{h}:{:02} {half}", w.minute)
+}
+
+/// The day `at` falls in by the listener's wall clock — the same day the
+/// buckets and month spans count, where `at / 86_400` alone would be UTC's.
+pub fn local_day(at: u64) -> i64 {
+    (at as i64 + zone_offset_secs(at)).div_euclid(86_400)
 }
 
 /// An hour of the day as the chart labels it ("12 AM", "6 AM", "12 PM", "6 PM").
@@ -655,19 +704,15 @@ mod tests {
     /// the zone (a naive timestamp would land a day off at some offsets).
     fn secs(civil_at: (i32, u32, u32, u32), mins: u32) -> u64 {
         let naive = Civil { y: civil_at.0, m: civil_at.1, d: civil_at.2 }.epoch_day() as u64 * 86_400 + civil_at.3 as u64 * 3600 + mins as u64 * 60;
-        // SAFETY: localtime_r fills the out-parameter from a valid time_t.
-        unsafe {
-            let t = naive as libc::time_t;
-            let mut tm: libc::tm = std::mem::zeroed();
-            if libc::localtime_r(&t, &mut tm).is_null() { naive } else { (naive as i64 - tm.tm_gmtoff) as u64 }
-        }
+        (naive as i64 - zone_offset_secs(naive)) as u64
     }
 
     #[test]
     fn a_month_buckets_by_day_and_names_its_top_song() {
         let mut l = Listening::default();
+        // three listens through the third of the month, one more late on the fourth
         for i in 0..3 {
-            l.events.push_back(event("a", "X", secs((2026, 11, 3 + i, 10), 0), 180));
+            l.events.push_back(event("a", "X", secs((2026, 11, 3, 9 + i), 0), 180));
         }
         l.events.push_back(event("b", "Y", secs((2026, 11, 4, 22), 30), 100));
         let s = aggregate(&l, StatsRange::month_of(2026, 11), Civil { y: 2026, m: 11, d: 30 });
@@ -677,8 +722,7 @@ mod tests {
         assert_eq!(s.top_songs[0].plays, 3);
         assert_eq!(s.bucket_ms.len(), 30);
         assert_eq!(s.bucket_ms[2], 540_000);
-        assert_eq!(s.bucket_ms[3], 540_000 + 100_000);
-        // the top song's day-of-month buckets (Nov 3, 4, 5 = idx 2, 3, 4)
+        assert_eq!(s.bucket_ms[3], 100_000);
         assert_eq!(s.weekday_ms.iter().sum::<u64>(), s.total_ms);
         assert_eq!(s.hour_ms.iter().sum::<u64>(), s.total_ms);
         // habits: four listens over two days
@@ -742,9 +786,11 @@ mod tests {
     #[test]
     fn a_past_month_compares_against_the_whole_one_before() {
         let mut l = Listening::default();
+        // the whole September, and one October play so the month isn't empty.
         for d in 1..=30 {
             l.events.push_back(event("old", "X", secs((2026, 9, d, 10), 0), 600));
         }
+        l.events.push_back(event("a", "X", secs((2026, 10, 2, 10), 0), 600));
         let s = aggregate(&l, StatsRange::month_of(2026, 10), Civil { y: 2026, m: 11, d: 5 });
         assert_eq!(s.previous_total_ms, Some(30 * 600_000));
         assert!(!s.previous_is_partial);

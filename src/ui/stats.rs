@@ -214,10 +214,10 @@ pub struct Stats {
     pub picking_month: u32,
 }
 
-/// Today, as the page reads it.
+/// Today, as the page reads it: the local calendar day, whose month the page
+/// opens on (UTC's would name yesterday's month near midnight).
 fn today() -> Civil {
-    let now = crate::unix_secs() as i64;
-    listening_stats::civil_from_epoch_day(now.div_euclid(86_400))
+    listening_stats::civil_from_epoch_day(listening_stats::local_day(crate::unix_secs()))
 }
 
 /// The periods the ruler offers: every month of the chosen year, or a run of
@@ -238,7 +238,7 @@ fn available(app: &App) -> std::collections::HashSet<StatsRange> {
     let mut months: std::collections::HashSet<(i32, u32)> = Default::default();
     let mut years: std::collections::HashSet<i32> = Default::default();
     for e in &app.listening.events {
-        let c = listening_stats::civil_from_epoch_day((e.at / 86_400) as i64);
+        let c = listening_stats::civil_from_epoch_day(listening_stats::local_day(e.at));
         months.insert((c.y, c.m));
         years.insert(c.y);
     }
@@ -260,7 +260,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
             app.listening
                 .events
                 .front()
-                .map(|e| listening_stats::civil_from_epoch_day((e.at / 86_400) as i64))
+                .map(|e| listening_stats::civil_from_epoch_day(listening_stats::local_day(e.at)))
                 .unwrap_or(now),
         );
     }
@@ -781,7 +781,7 @@ fn arc_stroke(ui: &Ui, center: Pos2, radius: f32, width: f32, start_deg: f32, sw
 
 /// Mochy's `RankList`: ranked rows — number, picture (round for artists,
 /// square for songs), name, detail, and a share bar against the #1.
-fn rank_list(ui: &mut Ui, rows: &[RankRow], circle: bool, id: egui::Id) {
+fn rank_list(ui: &mut Ui, rows: &[RankRow], circle: bool) {
     let best = rows.iter().map(|r| r.value).max().unwrap_or(1).max(1);
     for (i, row) in rows.iter().enumerate() {
         let top = ui.cursor().top();
@@ -1156,7 +1156,7 @@ fn genre_card(app: &mut App, ui: &mut Ui, s: &ListeningStats) {
                         swatch: Some(GENRE_COLORS.get(i).copied().unwrap_or(GENRE_OTHER)),
                     })
                     .collect();
-                rank_list(ui, &rows, true, egui::Id::new("stats-genre-rank"));
+                rank_list(ui, &rows, true);
             }) as Box<dyn Fn(&mut Ui)>
         }),
         |ui: &mut Ui| {
@@ -1266,7 +1266,7 @@ fn song_card(app: &mut App, ui: &mut Ui, s: &ListeningStats, top: &StatSong) {
         Some("song"),
         &mut app.stats.expanded,
         Some(Box::new(move |ui: &mut Ui| {
-            rank_list(ui, &rows, false, egui::Id::new("stats-song-rank"));
+            rank_list(ui, &rows, false);
         })),
         |ui: &mut Ui| {
             line(ui, "And without noticing, this song is your #1", bold(15.0), INK);
