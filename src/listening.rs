@@ -45,7 +45,7 @@ pub struct Skip {
 /// The store, and the answers Home asks of it. One plain JSON file per account in
 /// the data dir's `listening/`, and one for signed-out listening, written off the
 /// UI thread the way `HomeCache` is.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Listening {
     /// Every play, oldest first; the cap keeps the file small (Mochy's table grows,
     /// but forgotten favorites only reach a few months back anyway).
@@ -79,6 +79,33 @@ pub struct Listening {
     /// aggregate from a fresh one. Not stored: it starts over each launch.
     #[serde(skip)]
     pub revision: u64,
+    /// The store's format, as the build that wrote it knew it: 1's events say
+    /// what they are — a stand-in carries the `seed` marker — so nothing is
+    /// inferred back from how they happen to be laid out; a version before
+    /// that (a missing field) left its stand-ins unmarked, found again by
+    /// their layout only (`mark_legacy_seeds`).
+    #[serde(default)]
+    format: u32,
+}
+
+/// A store this build starts is already the format it writes: nothing about
+/// its events will ever need inferring. (Serde fills the field with 0 for a
+/// file that predates it, which is the point.)
+impl Default for Listening {
+    fn default() -> Self {
+        Self {
+            events: Default::default(),
+            skips: Default::default(),
+            banned: Default::default(),
+            liked: Default::default(),
+            seeded: false,
+            recent_reco: Default::default(),
+            plays_since_refresh: 0,
+            skips_since_refresh: 0,
+            revision: 0,
+            format: STORE_FORMAT,
+        }
+    }
 }
 
 /// A skip older than this is forgotten.
@@ -102,6 +129,10 @@ fn noted(listened: f32, duration: Option<u32>) -> Option<bool> {
     }
     Some(listened < 30.0 && listened < d as f32 / 2.0)
 }
+
+/// The store format this build writes: its events are marked for what they
+/// are, so a store that says it is this one is never inferred over.
+const STORE_FORMAT: u32 = 1;
 
 impl Listening {
     /// A song stopped being current after `listened` seconds of actual playing.
@@ -390,18 +421,25 @@ fn take_over(dir: &Path, account: Option<&str>) {
 /// way they can be told apart: `seed_from` lays its events out backwards, a minute
 /// apart, and real plays only ever follow one another later in time — so a step
 /// back by exactly a minute can only be two of them. Mark those, or every store
-/// from before the marker counts its seeds as listening that happened. Already
-/// marked seeds meet the same steps, so this is safe to run on every load.
+/// from before the marker counts its seeds as listening that happened — but only
+/// there: a store that names this build's format already identified its events,
+/// and a clock that stepped back a minute between two of its recorded plays would
+/// otherwise turn them into stand-ins. Either way the load says the file is now
+/// known, so the next save carries the marks and the format, and this never runs
+/// on it again.
 fn mark_legacy_seeds(mut l: Listening) -> Listening {
-    if !l.seeded {
+    if l.format >= STORE_FORMAT {
         return l;
     }
-    for i in 1..l.events.len() {
-        if l.events[i].at + 60 == l.events[i - 1].at {
-            l.events[i - 1].seed = true;
-            l.events[i].seed = true;
+    if l.seeded {
+        for i in 1..l.events.len() {
+            if l.events[i].at + 60 == l.events[i - 1].at {
+                l.events[i - 1].seed = true;
+                l.events[i].seed = true;
+            }
         }
     }
+    l.format = STORE_FORMAT;
     l
 }
 
@@ -518,7 +556,8 @@ mod tests {
     #[test]
     fn a_store_from_before_the_marker_has_its_seeds_found_again() {
         // An older version's seed_from left unmarked events laid out backwards a
-        // minute apart; what played here since follows later in time.
+        // minute apart; what played here since follows later in time. Its file
+        // carries no format, which is what lets the layout be trusted.
         let at = crate::unix_secs() - 1;
         let mut legacy = Listening::default();
         for i in 0..3 {
@@ -526,10 +565,28 @@ mod tests {
         }
         legacy.seeded = true;
         legacy.note_left(song("real", "X", Some(200)), at + 400, 90.0);
-        let back: Listening = serde_json::from_slice(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        json.as_object_mut().unwrap().remove("format");
+        let back: Listening = serde_json::from_slice(&serde_json::to_vec(&json).unwrap()).unwrap();
         let back = mark_legacy_seeds(back);
         assert!(back.events[0].seed && back.events[1].seed && back.events[2].seed);
         assert!(!back.events[3].seed, "what played here isn't a seed");
+    }
+
+    #[test]
+    fn a_store_that_names_its_format_keeps_its_plays_by_layout() {
+        // The layout inference is for stores from before the marker only: a
+        // clock that stepped back a minute between two recorded plays leaves
+        // them plays, because the file already says its events are what they
+        // say they are.
+        let at = crate::unix_secs() - 1;
+        let mut l = Listening::default();
+        l.seeded = true;
+        l.events.push_back(Event { track: song("a", "X", Some(200)), at, played: 90, seed: false });
+        l.events.push_back(Event { track: song("b", "X", Some(200)), at: at - 60, played: 90, seed: false });
+        let back: Listening = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
+        let back = mark_legacy_seeds(back);
+        assert!(!back.events[0].seed && !back.events[1].seed);
     }
 
     #[test]
