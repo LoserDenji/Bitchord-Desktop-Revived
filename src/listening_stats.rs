@@ -271,10 +271,12 @@ pub fn aggregate(listening: &crate::listening::Listening, range: StatsRange, tod
         .collect();
 
     // What was played before the period: ids only, one pass over everything.
+    // A seeded stand-in isn't a play that happened, so one of it before the
+    // period doesn't hold its song out of the period's new finds.
     let mut played_before: std::collections::HashSet<&str> = Default::default();
     for e in &listening.events {
         let day = local_at(e);
-        if day < from {
+        if !e.seed && day < from {
             played_before.insert(e.track.id.as_str());
         }
     }
@@ -763,6 +765,20 @@ mod tests {
         assert_eq!(s.new_song_count, 1);
         assert_eq!(s.new_songs[0].track.id, "new");
         assert_eq!(s.new_ms, 200_000);
+    }
+
+    #[test]
+    fn a_seeded_stand_in_before_the_period_isnt_an_earlier_play() {
+        let mut l = Listening::default();
+        // the stand-in says the song is taste, not that it was ever played
+        // here — its first measured play is still a first play.
+        let mut stand = event("seeded", "X", secs((2026, 10, 3, 9), 0), 180);
+        stand.seed = true;
+        l.events.push_back(stand);
+        l.events.push_back(event("seeded", "X", secs((2026, 11, 3, 10), 0), 200));
+        let s = aggregate(&l, StatsRange::month_of(2026, 11), Civil { y: 2026, m: 11, d: 30 });
+        assert_eq!(s.new_song_count, 1);
+        assert_eq!(s.new_songs[0].track.id, "seeded");
     }
 
     #[test]
