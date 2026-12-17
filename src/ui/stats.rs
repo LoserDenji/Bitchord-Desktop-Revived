@@ -199,12 +199,18 @@ pub struct Stats {
     /// The genre answers iTunes gave, by artist key — kept for the next visit,
     /// the way Mochy's `ArtistGenres` keeps its cache on disk.
     pub genres: HashMap<String, String>,
-    /// `(period, artist count)`: the ask out for this period, so it's made once.
-    pub genres_asked: Option<(StatsRange, usize)>,
-    /// The ask for this period came back (nothing more is coming this visit).
+    /// `(period, artist names)`: the ask out for this period, so it's made
+    /// once — the names, not just how many, so a top-twelve that swapped one
+    /// artist for another asks again even when the count didn't move.
+    pub genres_asked: Option<(StatsRange, Vec<String>)>,
+    /// The ask out for this period came back (nothing more is coming this
+    /// visit); false again the moment another ask goes out, so an in-flight
+    /// answer never reads as a completed failure.
     pub genres_done: bool,
     /// The token of the genre ask out now, named so a late answer for a
-    /// superseded one doesn't end the waiting for it.
+    /// superseded one doesn't end the waiting for the ask out now. Retired
+    /// (bumped) whenever a visit or a pick starts over, so the old one's late
+    /// answer feeds the cache without completing the new one's wait.
     pub genres_token: u64,
     /// The ruler's drag: dragging, its fractional position along the items,
     /// where the drag started, and the settle glide after letting go.
@@ -266,8 +272,11 @@ pub fn page(app: &mut App, ui: &mut Ui) {
     // history (a seed isn't a play, so the first day isn't the seeding's).
     let key = (range, app.listening.revision, now);
     if app.stats.stats_key.as_ref().map(|k| k.0) != Some(range) {
+        // A new period starts its own ask: the last period's is retired with
+        // the reset, so its late answer feeds the cache and nothing else.
         app.stats.genres_asked = None;
         app.stats.genres_done = false;
+        app.stats.genres_token = app.stats.genres_token.wrapping_add(1);
     }
     if app.stats.stats_key != Some(key) {
         app.stats.first_day = Some(
@@ -394,9 +403,14 @@ fn privacy_note(ui: &mut Ui) {
 fn ask_genres(app: &mut App) {
     let Some(stats) = app.stats.stats.clone() else { return };
     // The period's own artists, at most twelve a visit (iTunes allows about
-    // twenty searches a minute; the rest wait for the next).
-    let asking: Vec<String> = stats.top_artists.iter().map(|a| a.name.clone()).take(12).collect();
-    let token = (stats.range, asking.len());
+    // twenty searches a minute; the rest wait for the next). Named by their
+    // cache keys, so the ask and the cache agree on who's who.
+    let asking: Vec<String> = stats.top_artists.iter().map(|a| a.name.trim().to_lowercase()).take(12).collect();
+    // The set, not the count: a top-twelve that replaced one artist asks
+    // again even with twelve before and twelve after.
+    let mut key = asking.clone();
+    key.sort();
+    let token = (stats.range, key);
     if asking.is_empty() || app.stats.genres_asked.as_ref() == Some(&token) {
         return;
     }
@@ -406,9 +420,12 @@ fn ask_genres(app: &mut App) {
     }
     let asked: Vec<String> = asking
         .into_iter()
-        .filter(|n| !app.stats.genres.contains_key(&n.trim().to_lowercase()))
+        .filter(|n| !app.stats.genres.contains_key(n.as_str()))
         .collect();
     if !asked.is_empty() {
+        // The ask is out: the wait is on again, so the last ask's answer (or
+        // its failure) doesn't read as this one's while it's still in flight.
+        app.stats.genres_done = false;
         // The token names this ask, so an earlier one's late answer feeds the
         // cache without ending this one's waiting.
         app.stats.genres_token = app.stats.genres_token.wrapping_add(1);

@@ -1916,9 +1916,12 @@ impl App {
         self.page_art_asked.clear();
         // The stats page's genre ask starts over each visit — a lookup that missed
         // last time gets another chance — while the answers stay cached; within
-        // the visit the ask is still made once, not a request a frame.
+        // the visit the ask is still made once, not a request a frame. The ask
+        // out for the last visit is retired with it, so its late answer feeds
+        // the cache without completing this visit's wait.
         self.stats.genres_asked = None;
         self.stats.genres_done = false;
+        self.stats.genres_token = self.stats.genres_token.wrapping_add(1);
         self.reset_search();
         // A page still looked up from a link isn't the newest place to go any more.
         self.link_pending.take_if(|l| matches!(l, Link::Resolve(_)));
