@@ -1632,18 +1632,16 @@ fn wheel<T: Copy + PartialEq + 'static + std::hash::Hash>(
     let w = ui.available_width();
     let rect = Rect::from_min_size(pos2(ui.cursor().left(), top), vec2(w, row_h * 5.0));
     let centre = items.iter().position(|i| i == picked).unwrap_or(0);
-    // Fewer than five items and the picked one still sits in the outline, the
-    // rows it doesn't have standing empty at either end — Done commits what the
-    // outline holds, so the two have to agree.
-    let offset = if items.len() >= 5 {
-        (centre as f32 - 2.0).max(0.0).min((items.len() - 5) as f32)
-    } else {
-        centre as f32 - 2.0
-    };
+    // The picked row sits in the middle outline whatever the list's length —
+    // near either end the rows it doesn't have stand empty, the way a short
+    // list's do, rather than the outline sliding off the picked row to keep
+    // five real ones under it. Done commits what the outline holds, so the
+    // two have to agree.
+    let offset = centre as f32 - 2.0;
     for (i, item) in items.iter().enumerate() {
         let dy = i as f32 - offset - 2.0;
         let y = rect.center().y + dy * row_h - row_h / 2.0;
-        if y < rect.top() - row_h || y > rect.bottom() {
+        if dy < -2.0 || dy > 2.0 {
             continue;
         }
         let d = (dy.abs() / 2.5).min(1.0);
