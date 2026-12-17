@@ -385,7 +385,7 @@ impl App {
                 }
                 // An upgrade can come from any music source that's on, not just the
                 // custom addon URLs: Monochrome servers the listener added, Monochrome's
-                // own streamer, or JioSaavn all take over in place the same way. The
+                // own server, or JioSaavn all take over in place the same way. The
                 // Addons row counts only when it's on and has at least one enabled link.
                 let addons_ready = self.addons_on && self.hires_sources.iter().enumerate().any(|(i, s)| {
                     !s.trim().is_empty() && self.hires_enabled.get(i).copied().unwrap_or(true)

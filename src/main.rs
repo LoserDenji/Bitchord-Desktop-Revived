@@ -108,7 +108,7 @@ fn main() -> eframe::Result {
     // Child-process modes for the webview windows (see login.rs / turnstile.rs).
     let mut args = std::env::args_os().skip(1);
     if let (Some(flag), Some(dir)) = (args.next(), args.next()) {
-        if flag == login::FLAG || flag == login::SPOTIFY_FLAG || flag == login::DISCORD_FLAG || flag == turnstile::FLAG {
+        if flag == login::FLAG || flag == login::SPOTIFY_FLAG || flag == login::DISCORD_FLAG || flag == turnstile::FLAG || flag == turnstile::MONO_FLAG {
             // The parent hands its language as the argument after the profile dir, so
             // the child's own words come in the language picked in Settings — set
             // before the proxy's label can read one.
@@ -136,7 +136,12 @@ fn main() -> eframe::Result {
         }
         if flag == turnstile::FLAG {
             logging::init_child(&data_dir(), "turnstile");
-            turnstile::child_main(dir.into());
+            turnstile::child_main(dir.into(), turnstile::Challenge::Lyrics);
+            return Ok(());
+        }
+        if flag == turnstile::MONO_FLAG {
+            logging::init_child(&data_dir(), "monochrome");
+            turnstile::child_main(dir.into(), turnstile::Challenge::Monochrome);
             return Ok(());
         }
     }

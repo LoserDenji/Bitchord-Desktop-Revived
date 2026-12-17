@@ -1,11 +1,12 @@
-//! Cloudflare Turnstile for the Better Lyrics API, completed the same way the browser
-//! extension does: the API's own challenge page runs in a real browser engine
-//! (WebView2) and its widget reports the token. The widget uses
-//! `appearance: interaction-only`, so it normally passes invisibly; if Cloudflare wants
-//! an interaction, the window is shown so the user can complete it. Nothing here
-//! solves or forges the challenge.
+//! Cloudflare Turnstile, completed the same way the browser extension does: a site's
+//! own challenge page runs in a real browser engine (WebView2) and its widget reports
+//! the token. The widget uses `appearance: interaction-only`, so it normally passes
+//! invisibly; if Cloudflare wants an interaction, the window is shown so the user can
+//! complete it. Nothing here solves or forges the challenge.
 //!
-//! Like the sign-in window, this runs in a child process (`bitchord --turnstile <dir>`)
+//! Two sites ask for one: the Better Lyrics api, and Monochrome's quick check, whose
+//! token trades for a playback session. Like the sign-in window, each runs in a child
+//! process (`bitchord --turnstile <dir>`, `bitchord --monochrome-check <dir>`)
 //! because tao and winit can't share a process.
 
 use std::path::PathBuf;
@@ -20,7 +21,42 @@ use wry::{PageLoadEvent, WebContext, WebViewBuilder};
 use crate::login::build_in;
 
 pub const FLAG: &str = "--turnstile";
-const CHALLENGE: &str = "https://lyrics.api.dacubeking.com/challenge";
+/// The Monochrome quick check's window: its own challenge page, under its own flag the
+/// way the sign-in windows name theirs.
+pub const MONO_FLAG: &str = "--monochrome-check";
+const LYRICS_CHALLENGE: &str = "https://lyrics.api.dacubeking.com/challenge";
+const MONO_CHALLENGE: &str = "https://monochrome.st/challenge";
+
+/// Whose Turnstile challenge a window runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Challenge {
+    Lyrics,
+    Monochrome,
+}
+
+impl Challenge {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Lyrics => FLAG,
+            Self::Monochrome => MONO_FLAG,
+        }
+    }
+
+    fn url(self) -> &'static str {
+        match self {
+            Self::Lyrics => LYRICS_CHALLENGE,
+            Self::Monochrome => MONO_CHALLENGE,
+        }
+    }
+
+    /// The child's own words, in whoever calls it out on failing.
+    fn what(self) -> &'static str {
+        match self {
+            Self::Lyrics => "lyrics verification",
+            Self::Monochrome => "monochrome check",
+        }
+    }
+}
 /// The widget says when it needs an interaction; this is only a fallback in case that
 /// never arrives. Counted from the page having loaded, since a cold WebView2 start can
 /// take longer than an invisible pass does.
@@ -54,14 +90,14 @@ document.addEventListener('DOMContentLoaded', function () {
 });
 "#;
 
-/// Run the challenge in a child process; returns the Turnstile token.
-pub fn obtain(profile_dir: PathBuf) -> anyhow::Result<String> {
+/// Run `challenge`'s page in a child process; returns the Turnstile token.
+pub fn obtain(profile_dir: PathBuf, challenge: Challenge) -> anyhow::Result<String> {
     let exe = std::env::current_exe()?;
     let mut cmd = std::process::Command::new(exe);
     crate::proxy::pass_to(&mut cmd);
     crate::login::webkit_env(&mut cmd);
     let out = cmd
-        .arg(FLAG)
+        .arg(challenge.flag())
         .arg(&profile_dir)
         // The language picked in Settings, so the child's own words come in it.
         .arg(crate::i18n::current())
@@ -73,21 +109,21 @@ pub fn obtain(profile_dir: PathBuf) -> anyhow::Result<String> {
     if let Some(t) = line.strip_prefix("token ") {
         Ok(t.to_owned())
     } else if let Some(e) = line.strip_prefix("failed ") {
-        anyhow::bail!("lyrics verification failed: {e}")
+        anyhow::bail!("{} failed: {e}", challenge.what())
     } else {
-        anyhow::bail!("lyrics verification window exited ({})", out.status)
+        anyhow::bail!("{} window exited ({})", challenge.what(), out.status)
     }
 }
 
 /// Entry point of the child process.
-pub fn child_main(profile_dir: PathBuf) {
-    match run(profile_dir) {
+pub fn child_main(profile_dir: PathBuf, challenge: Challenge) {
+    match run(profile_dir, challenge) {
         Ok(token) => println!("token {token}"),
         Err(e) => println!("failed {e:#}"),
     }
 }
 
-fn run(profile_dir: PathBuf) -> anyhow::Result<String> {
+fn run(profile_dir: PathBuf, challenge: Challenge) -> anyhow::Result<String> {
     let mut event_loop = EventLoopBuilder::<String>::with_user_event().build();
     // macOS: no Dock icon for a window that's usually never shown, and no taking over
     // from the app the user is in when this starts (tao activates ignoring it otherwise,
@@ -99,7 +135,10 @@ fn run(profile_dir: PathBuf) -> anyhow::Result<String> {
         event_loop.set_activate_ignoring_other_apps(false);
     }
     let window = WindowBuilder::new()
-        .with_title(tr!("login-lyrics"))
+        .with_title(match challenge {
+            Challenge::Lyrics => tr!("login-lyrics"),
+            Challenge::Monochrome => tr!("login-monochrome"),
+        })
         .with_inner_size(WINDOW_SIZE)
         .with_visible(false)
         // Nothing here takes the keyboard: not the window, not the page in it.
@@ -156,7 +195,7 @@ fn run(profile_dir: PathBuf) -> anyhow::Result<String> {
                     let _ = loaded_proxy.send_event(r#"{"type":"loaded"}"#.to_owned());
                 }
             })
-            .with_url(CHALLENGE),
+            .with_url(challenge.url()),
         &window,
     )?;
 

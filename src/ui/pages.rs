@@ -3512,7 +3512,7 @@ fn settings_sources(app: &mut App, ui: &mut Ui) {
                         *slot.lock().unwrap() = Some(None);
                         let (slot, http) = (slot, app.backend.http());
                         app.backend.spawn(async move {
-                            let (good, msg) = crate::providers::probe_monochrome(&http, crate::providers::MONO_STREAMER).await;
+                            let (good, msg) = crate::providers::probe_monochrome(&http, crate::providers::MONO_CONDUCTOR).await;
                             *slot.lock().unwrap() = Some(Some((good, msg)));
                         });
                     }
@@ -3567,7 +3567,7 @@ fn source_blurb(kind: crate::backend::MusicSource) -> &'static str {
     match kind {
         crate::backend::MusicSource::Addons => "The Bitchord addon servers below: links that serve hi-res copies of songs, the same ones the BitChord Android app takes.",
         crate::backend::MusicSource::MonoServers => "Monochrome-format servers you've added below. A link's kind is found when its first search runs.",
-        crate::backend::MusicSource::Monochrome => "Monochrome's own track streamer: lossless FLAC, no account needed, no setup.",
+        crate::backend::MusicSource::Monochrome => "Monochrome's own Conductor api: lossless FLAC, no account needed, no setup.",
         crate::backend::MusicSource::JioSaavn => "JioSaavn's catalog in AAC up to 320 kbps, no account needed. Strongest on Indian music; it misses many big international labels.",
         crate::backend::MusicSource::Youtube => "YouTube Music itself, where every song ends up when the sources above it have no copy. Switching it off leaves only the sources above.",
     }
@@ -3702,13 +3702,13 @@ fn settings_sources_lists(app: &mut App, ui: &mut Ui) {
     settings_section(ui, "Bitchord addons", None, Some("Addon servers that serve hi-res copies of songs. A switched-off addon keeps its place in the list, but no song is looked up on it."), |ui| {
         bitchord_addons_editor(app, ui);
     });
-    settings_section(ui, "Monochrome servers", None, Some("Monochrome-format servers you've added, tried before Monochrome's own streamer — they were added for a reason. A site's link is read for the server it plays from. New servers come from \"Add a custom provider\" above, which asks both formats at once."), |ui| {
+    settings_section(ui, "Monochrome servers", None, Some("Monochrome-format servers you've added, tried before Monochrome's own server — they were added for a reason. A site's link is read for the server it plays from. New servers come from \"Add a custom provider\" above, which asks both formats at once."), |ui| {
         mono_servers_editor(app, ui);
     });
 }
 
-/// The Monochrome server list: one line per server with its Test. The built-in track
-/// streamer has its own row in the priority list and isn't listed here. Test asks the
+/// The Monochrome server list: one line per server with its Test. The built-in
+/// server has its own row in the priority list and isn't listed here. Test asks the
 /// link whether a server answers there — or, for a Monochrome site's link, reads the
 /// site for the server it plays from ([`crate::providers::probe_monochrome`]). New
 /// servers come from "Add a custom provider" above, which asks both formats at once.

@@ -541,7 +541,7 @@ impl Client {
             anyhow::bail!("lyrics verification failed recently; retrying later");
         }
         let profile = self.webview_profile.clone();
-        let turnstile = match tokio::task::spawn_blocking(move || crate::turnstile::obtain(profile)).await? {
+        let turnstile = match tokio::task::spawn_blocking(move || crate::turnstile::obtain(profile, crate::turnstile::Challenge::Lyrics)).await? {
             Ok(t) => t,
             Err(e) => {
                 *self.challenge_failed.lock().unwrap() = Some(std::time::Instant::now());

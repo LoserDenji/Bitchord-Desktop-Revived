@@ -4,6 +4,7 @@ ui-unpin-window = Stop keeping on top
 nav-listen-again = Listen again
 login-youtube = Sign in to YouTube Music
 login-lyrics = Verifying lyrics access
+login-monochrome = Verifying with Monochrome
 backend-unexpected-reply = YouTube didn't respond properly
 backend-signed-out = YouTube Music signed this session out; sign in again
 backend-rating = Song rating

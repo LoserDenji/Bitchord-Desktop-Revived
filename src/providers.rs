@@ -2,12 +2,14 @@
 //! modules/monochrome): catalogs that can stand in for YouTube's stream.
 //!
 //! Like the hi-res addons, a provider that has the song plays its own copy — Monochrome
-//! as lossless FLAC from its track streamer (or a relay a fork runs), JioSaavn as AAC up
+//! as lossless FLAC from its Conductor v2 api (or the track streamer or relay a fork
+//! runs), JioSaavn as AAC up
 //! to 320 kbps straight off its public API, no account for either. When neither has the
 //! song, playback falls through to YouTube exactly as before. Matching is Mochy's own
 //! TrackMatcher: the same recording, or nothing.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,8 +30,11 @@ const SEARCH_LIMIT: usize = 8;
 /// A stream whose size stays unknown gets this placeholder; the download finds the real
 /// end (the same trick the hi-res sources use).
 const SIZE_PLACEHOLDER: u64 = 512 * 1024 * 1024;
-/// Monochrome's own track streamer, which needs no setup: the settings' Test probes it
-/// the same way a pasted link is probed.
+/// Monochrome's own Conductor v2 api, which needs no setup: the settings' Test probes
+/// it the same way a pasted link is probed.
+pub const MONO_CONDUCTOR: &str = "https://conductor.monochrome.st";
+/// The older track streamer, which custom servers people added still speak and a
+/// stale saved line of the built-in one is filtered against.
 pub const MONO_STREAMER: &str = "https://tracks.monochrome.st";
 /// The relay only answers clients that say which version of its api they speak.
 const RELAY_CLIENT: &str = "relay/2";
@@ -415,6 +420,35 @@ async fn get_text(http: &reqwest::Client, url: &str, headers: &[(&str, &str)]) -
     Ok(response.text().await?)
 }
 
+/// An api answer with its status and headers kept: a 401 wants a session and a 429 a
+/// rest, both of which are information before anything is an error.
+async fn ask(http: &reqwest::Client, url: &str, headers: &[(&str, &str)]) -> anyhow::Result<(u16, reqwest::header::HeaderMap, String)> {
+    let response = http.get(url).timeout(REQUEST_TIMEOUT).headers(headers_of(headers)).send().await?;
+    let code = response.status().as_u16();
+    let head = response.headers().clone();
+    Ok((code, head, response.text().await?))
+}
+
+/// The tiny ranged ask with its status and headers — the same read of the file's first
+/// bytes as [`head_bytes`], but a 429 is a rest to honor rather than just a failure.
+async fn head_probe(http: &reqwest::Client, url: &str, headers: &[(&str, &str)]) -> Option<(u16, reqwest::header::HeaderMap, Option<u64>, Vec<u8>)> {
+    let response = http.get(url).timeout(REQUEST_TIMEOUT).header("Range", "bytes=0-41").header("Accept-Encoding", "identity").headers(headers_of(headers)).send().await.ok()?;
+    let code = response.status().as_u16();
+    let head = response.headers().clone();
+    let total = total_of(&head);
+    let body = response.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
+    Some((code, head, total, body))
+}
+
+/// The size a ranged answer tells, from its Content-Range or its Content-Length.
+fn total_of(head: &reqwest::header::HeaderMap) -> Option<u64> {
+    head.get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|r| r.rsplit('/').next().and_then(|s| s.trim().parse::<u64>().ok()))
+        .or_else(|| head.get(reqwest::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()))
+        .filter(|n| *n > 0)
+}
+
 fn headers_of(list: &[(&str, &str)]) -> reqwest::header::HeaderMap {
     let mut map = reqwest::header::HeaderMap::new();
     for (k, v) in list {
@@ -722,30 +756,83 @@ async fn sized(http: &reqwest::Client, url: &str, ua: &str, known: Option<u64>) 
 
 // ── Monochrome ───────────────────────────────────────────────────────────────────
 
-/// Lossless FLAC for every song Monochrome has, no account needed — from its own track
-/// streamer, and from any server a listener adds (a Monochrome site's, or a relay some
-/// forks run). (Ported from Mochy's `MonochromeModule`.)
+/// Lossless FLAC for every song Monochrome has, no account needed — from its own
+/// Conductor v2 api, and from any server a listener adds (a Monochrome site's, or a
+/// relay some forks run). (Ported from Mochy's `MonochromeModule`.)
+
+/// Monochrome's quick check trades a Turnstile token for a session at its conductor
+/// api; the value calls to its own hosts carry as `s`.
+const MONO_SESSION_URL: &str = "https://conductor.monochrome.st/session";
+/// The hosts Monochrome's own site adds the session to — the conductor api first, the
+/// older ones still, so a custom server on an old host is asked the same way.
+const MONO_SESSION_HOSTS: [&str; 6] = [
+    "conductor.monochrome.st",
+    "apiv2.monochrome.st",
+    "apiv2n2.monochrome.st",
+    "search-api.monochrome.st",
+    "tracks.monochrome.st",
+    "senl.monochrome.st",
+];
+/// How many `/v2/play` attempts a failed node gets, each naming the one before it.
+const MAX_PLAY_ATTEMPTS: usize = 3;
+/// The wait a 429 defaults to when it says none, and the most it can ask for.
+const DEFAULT_RETRY_AFTER_S: u64 = 5;
+const MAX_RETRY_AFTER_S: u64 = 300;
+/// A session is renewed this long before it runs out, the way Monochrome's own site
+/// does, so a song never starts on one about to end.
+const RENEW_AHEAD_S: i64 = 30 * 60;
+/// No session back means none is needed for this long (one without an end gets the
+/// same while).
+const NO_SESSION_S: i64 = 40 * 60;
+/// How long a check that didn't pass rests before the next, by how many in a row
+/// didn't, so an unsupervised run doesn't open the check window for every song.
+const CHECK_RESTS: [Duration; 4] =
+    [Duration::ZERO, Duration::from_secs(60), Duration::from_secs(5 * 60), Duration::from_secs(15 * 60)];
+/// A site has a handful of scripts of its own, and only a handful of its links look
+/// like servers.
+const MAX_SCRIPTS: usize = 8;
+const MAX_SERVER_CANDIDATES: usize = 8;
+
 pub struct Monochrome {
     inner: Mutex<MonoInner>,
+    /// The quick check's answer, one check at a time: callers that arrive while a check
+    /// runs wait on this and find it done, never a window per song.
+    session: tokio::sync::Mutex<Option<Session>>,
+    /// The dir the check window keeps its cookies in.
+    check_profile: PathBuf,
 }
 
 struct MonoInner {
     outage: Outage,
-    /// The servers people added, tried before the built-in one since they were added for
-    /// a reason. A link's kind is remembered once it has answered as one.
+    /// The servers people added, tried before the built-in one since they were added
+    /// for a reason. A link's kind is remembered once it has answered.
     added: Vec<Server>,
+    /// A 429's cooldown, per server, until when it is left alone.
+    rate_limited: HashMap<String, Instant>,
+    /// How many checks in a row didn't pass, and when the last didn't, for the rest.
+    failed_checks: usize,
+    last_failed: Option<Instant>,
 }
 
-/// The two kinds of server Monochrome sites play from: its own track streamer, and the
-/// audio relay some forks run.
+/// What Monochrome's api handed out after its quick check: the value calls carry as
+/// `s` (blank when it says none is needed) and when it runs out, in unix seconds.
+#[derive(Clone)]
+struct Session {
+    value: String,
+    expires_at: i64,
+}
+
+/// The kinds of server Monochrome sites play from: its own Conductor v2 api, the older
+/// track streamer, and the audio relay some forks run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    Conductor,
     Streamer,
     Relay,
 }
 
 /// Which of Monochrome's servers a lookup asks: the ones the listener added, or its own
-/// track streamer. Settings › Music sources lists them as separate sources.
+/// Conductor api. Settings › Music sources lists them as separate sources.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Which {
     Added,
@@ -753,8 +840,17 @@ pub enum Which {
 }
 
 impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Conductor => "Conductor",
+            Kind::Streamer => "Streamer",
+            Kind::Relay => "Relay",
+        }
+    }
+
     fn from_name(name: &str) -> Option<Self> {
         match name {
+            "Conductor" => Some(Self::Conductor),
             "Streamer" => Some(Self::Streamer),
             "Relay" => Some(Self::Relay),
             _ => None,
@@ -770,12 +866,22 @@ pub struct Server {
 }
 
 impl Monochrome {
-    pub fn new() -> Self {
-        Self { inner: Mutex::new(MonoInner { outage: Outage::default(), added: Vec::new() }) }
+    pub fn new(check_profile: PathBuf) -> Self {
+        Self {
+            inner: Mutex::new(MonoInner {
+                outage: Outage::default(),
+                added: Vec::new(),
+                rate_limited: HashMap::new(),
+                failed_checks: 0,
+                last_failed: None,
+            }),
+            session: tokio::sync::Mutex::new(None),
+            check_profile,
+        }
     }
 
-    /// The servers people added, saved as `url|kind|name` lines (the built-in streamer
-    /// is always there and never saved). Kinds start out unknown and are asked for when
+    /// The servers people added, saved as `url|kind|name` lines (the built-in server is
+    /// always there and never saved). Kinds start out unknown and are asked for when
     /// a search needs one.
     pub fn set_servers(&self, saved: &str) {
         let mut added = Vec::new();
@@ -786,7 +892,7 @@ impl Monochrome {
                 continue;
             }
             let Some((url, kind, name)) = parse_server_line(line) else { continue };
-            if url == MONO_STREAMER {
+            if url == MONO_STREAMER || url == MONO_CONDUCTOR {
                 continue;
             }
             added.push(Server { url, kind, name });
@@ -794,8 +900,8 @@ impl Monochrome {
         self.inner.lock().unwrap().added = added;
     }
 
-    /// The servers `which` names. The added ones run as their known kind, and as a relay
-    /// too when it isn't sure yet, since a pasted link may be either.
+    /// The servers `which` names. The added ones run as their known kind, and as all
+    /// three shapes when it isn't sure yet, since a pasted link may be any.
     fn servers_for(&self, which: Which) -> Vec<Server> {
         let inner = self.inner.lock().unwrap();
         match which {
@@ -803,14 +909,17 @@ impl Monochrome {
                 .added
                 .iter()
                 .flat_map(|server| {
-                    let mut all = vec![server.clone()];
-                    if server.kind == Kind::Streamer {
-                        all.push(Server { url: server.url.clone(), kind: Kind::Relay, name: server.name.clone() });
-                    }
-                    all
+                    // A plain link's kind isn't known yet, so it gets the conductor,
+                    // streamer and relay shapes in the order Mochy's identify asks them.
+                    let kinds: &[Kind] = if server.kind == Kind::Streamer {
+                        &[Kind::Conductor, Kind::Streamer, Kind::Relay]
+                    } else {
+                        std::slice::from_ref(&server.kind)
+                    };
+                    kinds.iter().map(|kind| Server { url: server.url.clone(), kind: *kind, name: server.name.clone() }).collect::<Vec<_>>()
                 })
                 .collect(),
-            Which::Builtin => vec![Server { url: MONO_STREAMER.to_owned(), kind: Kind::Streamer, name: host_of(MONO_STREAMER) }],
+            Which::Builtin => vec![Server { url: MONO_CONDUCTOR.to_owned(), kind: Kind::Conductor, name: host_of(MONO_CONDUCTOR) }],
         }
     }
 
@@ -827,10 +936,14 @@ impl Monochrome {
     }
 
     async fn resolve_on(&self, http: &reqwest::Client, server: &Server, query: &Query<'_>) -> Option<Found> {
-        if self.inner.lock().unwrap().outage.reason(&server.url).is_some() {
+        // A server that just 429'd waits the rest of its Retry-After out.
+        if self.rate_limit_left(&server.url) > 0 {
             return None;
         }
-        let key = format!("{}|{}", server.url, query.cache_key());
+        if self.inner.lock().unwrap().outage.reason(&server_key(server)).is_some() {
+            return None;
+        }
+        let key = format!("{}|{}", server_key(server), query.cache_key());
         // The lookup memory is process-wide (see `MEMORY`); its lock mustn't cross an ask.
         let cached = {
             let memory = MEMORY.lock().unwrap();
@@ -843,19 +956,41 @@ impl Monochrome {
             Some(c) => c,
             None => {
                 let search = format!("{} {}", query.first_artist(), core(query.title)).trim().to_owned();
-                let url = search_url(server, &search);
-                let text = match get_text(http, &url, &search_headers(server.kind)).await {
-                    Ok(text) => {
-                        self.inner.lock().unwrap().outage.clear(&server.url);
-                        text
+                let mut answer = ask(http, &search_url(server, &search), &search_headers(server.kind)).await;
+                // A gated conductor turns a session-less ask away, so one more with the
+                // session we hold, and a fresh one after that.
+                if answer.as_ref().is_ok_and(|(code, _, _)| *code == 401 && server.kind == Kind::Conductor && needs_session(server)) {
+                    if let Some(held) = self.session_for(http).await {
+                        answer = ask(http, &with_session(search_url(server, &search), Some(held.as_str())), &search_headers(server.kind)).await;
+                        if answer.as_ref().is_ok_and(|(code, _, _)| *code == 401) {
+                            self.forget_session().await;
+                            if let Some(fresh) = self.session_for(http).await {
+                                answer = ask(http, &with_session(search_url(server, &search), Some(fresh.as_str())), &search_headers(server.kind)).await;
+                            }
+                        }
                     }
+                }
+                let (code, head, text) = match answer {
+                    Ok(answer) => answer,
                     Err(e) => {
                         let reason = format!("{} didn't answer ({e:#})", server.name);
-                        self.inner.lock().unwrap().outage.mark(&server.url, reason.clone());
+                        self.inner.lock().unwrap().outage.mark(&server_key(server), reason.clone());
                         log::info!("monochrome {}: {reason}", server.url);
                         return None;
                     }
                 };
+                if code == 429 {
+                    let wait = self.record_rate_limit(&server.url, &head, &text);
+                    log::info!("monochrome {}: busy, retry in {wait}s", server.url);
+                    return None;
+                }
+                if !(200..300).contains(&code) {
+                    let reason = format!("{} answered {code}", server.name);
+                    self.inner.lock().unwrap().outage.mark(&server_key(server), reason.clone());
+                    log::info!("monochrome {}: {reason}", server.url);
+                    return None;
+                }
+                self.inner.lock().unwrap().outage.clear(&server_key(server));
                 let tracks = tracks_in(server.kind, &text);
                 let Some(best) = ranked(query, tracks).into_iter().next() else {
                     MEMORY.lock().unwrap().mark_miss(&key);
@@ -872,66 +1007,249 @@ impl Monochrome {
     }
 
     async fn open_on(&self, http: &reqwest::Client, server: &Server, catalog: &Catalog) -> Option<Found> {
-        // The head of the file: it should open as FLAC, and its STREAMINFO says how fine
-        // it is. The relay finds the file on the first ask and hands back a link of its
-        // own, which plays without the relay's header.
+        match server.kind {
+            Kind::Conductor => self.open_conductor(http, server, catalog).await,
+            Kind::Streamer | Kind::Relay => self.open_link(http, server, catalog).await,
+        }
+    }
+
+    /// The head of the file: it should open as FLAC, and its STREAMINFO says how fine it
+    /// is. The relay finds the file on the first ask and hands back a link of its own,
+    /// which plays without the relay's header.
+    async fn open_link(&self, http: &reqwest::Client, server: &Server, catalog: &Catalog) -> Option<Found> {
         let ask = stream_ask(server, &catalog.id);
-        let head_headers: Vec<(&str, &str)> = match server.kind {
-            Kind::Streamer => vec![("User-Agent", MONOCHROME_UA)],
-            Kind::Relay => vec![("User-Agent", MONOCHROME_UA), ("X-Relay-Client", RELAY_CLIENT)],
+        let head_headers: Vec<(&str, &str)> = if server.kind == Kind::Relay {
+            vec![("User-Agent", MONOCHROME_UA), ("X-Relay-Client", RELAY_CLIENT)]
+        } else {
+            vec![("User-Agent", MONOCHROME_UA)]
         };
-        let (total, head, response_headers) = match head_bytes(http, &ask, &head_headers).await {
-            Ok(answer) => answer,
-            Err(e) => {
-                self.inner.lock().unwrap().outage.mark(&server.url, format!("{} gave no stream", server.name));
-                log::info!("monochrome {}: {e:#}", server.url);
-                return None;
-            }
+        let Some((code, head, total, body)) = head_probe(http, &ask, &head_headers).await else {
+            let reason = format!("{} gave no stream", server.name);
+            self.inner.lock().unwrap().outage.mark(&server_key(server), reason);
+            log::info!("monochrome {}: no stream", server.url);
+            return None;
         };
-        let url = match server.kind {
-            Kind::Streamer => ask.clone(),
-            Kind::Relay => match response_headers.get("X-Relay-Stream").and_then(|v| v.to_str().ok()).map(str::to_owned) {
+        if code == 429 {
+            let wait = self.record_rate_limit(&server.url, &head, &String::from_utf8_lossy(&body));
+            log::info!("monochrome {}: busy, retry in {wait}s", server.url);
+            return None;
+        }
+        if !(200..300).contains(&code) {
+            let reason = format!("{} gave no stream", server.name);
+            self.inner.lock().unwrap().outage.mark(&server_key(server), reason);
+            log::info!("monochrome {}: answered {code}", server.url);
+            return None;
+        }
+        let url = if server.kind == Kind::Streamer {
+            ask.clone()
+        } else {
+            match head.get("X-Relay-Stream").and_then(|v| v.to_str().ok()).map(str::to_owned) {
                 Some(link) if link.starts_with(&format!("{}/", origin_of(&server.url))) => link,
                 _ => {
                     log::info!("monochrome {}: the relay gave no stream link", server.url);
                     return None;
                 }
-            },
+            }
         };
-        let Some((bits, rate)) = flac_info(&head) else {
+        let Some((bits, rate)) = flac_info(&body) else {
             log::info!("monochrome {}: the stream isn't FLAC", server.url);
             return None;
         };
-        let hi_res = bits > 16 || rate > 48_000;
-        let duration_ms = catalog.duration_ms.unwrap_or(0);
-        let info = Info {
-            source: "Monochrome".to_owned(),
-            host: host_of(&url),
-            codec: "FLAC".to_owned(),
-            quality: if hi_res { "Hi-Res FLAC".to_owned() } else { "FLAC".to_owned() },
-            bitrate_kbps: None,
-            sample_rate: Some(rate),
-            bit_depth: Some(bits),
-            channels: None,
-            atmos: false,
-            size: total.unwrap_or(0),
-            duration_ms,
-        };
-        Some(Found {
-            url,
-            size: total.unwrap_or(0),
-            duration_ms,
-            format: Format::File { hint: "flac", mime: Some("audio/flac".to_owned()) },
-            info,
-            user_agent: MONOCHROME_UA,
-            selection: Selection::Mono { server: server.clone(), catalog: catalog.clone() },
-        })
-        .map(|mut found| {
-            if found.size == 0 {
-                found.size = SIZE_PLACEHOLDER;
+        Some(flac_found(server, catalog, url, total, bits, rate))
+    }
+
+    /// Conductor v2: `/v2/play` hands out a short-lived audio link, whose first bytes
+    /// are probed as FLAC, the outcome reported, and a failed node failed over with
+    /// `failed={rid}` — Mochy's dance, ported.
+    async fn open_conductor(&self, http: &reqwest::Client, server: &Server, catalog: &Catalog) -> Option<Found> {
+        let gated = needs_session(server);
+        let mut held = if gated { self.session_for(http).await } else { None };
+        if gated && held.is_none() {
+            log::info!("monochrome {}: the quick check hasn't passed yet", server.url);
+            return None;
+        }
+        let mut renewed = false;
+        let mut failed_rid: Option<String> = None;
+        let mut saw_non_flac = false;
+        let mut attempts = 0;
+        while attempts < MAX_PLAY_ATTEMPTS {
+            let mut play = stream_ask(server, &catalog.id);
+            if let Some(rid) = failed_rid.as_deref() {
+                play.push_str(&format!("&failed={}", enc(rid)));
             }
-            found
-        })
+            let (code, head, text) = match ask(http, &with_session(play, held.as_deref()), &search_headers(server.kind)).await {
+                Ok(answer) => answer,
+                Err(_) => {
+                    log::info!("monochrome {}: the play ask didn't answer", server.url);
+                    return None;
+                }
+            };
+            // A 401 is a stale session, renewed once.
+            if code == 401 && gated && !renewed {
+                renewed = true;
+                self.forget_session().await;
+                held = self.session_for(http).await;
+                if held.is_none() {
+                    log::info!("monochrome {}: the quick check hasn't passed yet", server.url);
+                    return None;
+                }
+                continue;
+            }
+            if code == 429 {
+                let wait = self.record_rate_limit(&server.url, &head, &text);
+                log::info!("monochrome {}: busy, retry in {wait}s", server.url);
+                return None;
+            }
+            if code == 404 {
+                log::info!("monochrome {}: no lossless stream on {}", server.url, server.name);
+                return None;
+            }
+            if !(200..300).contains(&code) {
+                log::info!("monochrome {}: the play ask answered {code}", server.url);
+                return None;
+            }
+            let Ok(root) = serde_json::from_str::<Value>(&text) else { return None };
+            let Some(raw) = root.get("url").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else { return None };
+            let Some(audio_url) = resolve_url(&server.url, raw) else { return None };
+            let rid = root.get("rid").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned);
+
+            let started = Instant::now();
+            let answer = head_probe(http, &audio_url, &[("User-Agent", MONOCHROME_UA)]).await;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let (code, head, total, body) = match answer {
+                Some(parts) => parts,
+                None => {
+                    report_play(http, server, rid.as_deref(), false, elapsed_ms, false);
+                    log::info!("monochrome {}: the audio link gave no answer", server.url);
+                    return None;
+                }
+            };
+            if code == 429 {
+                let wait = self.record_rate_limit(&server.url, &head, &String::from_utf8_lossy(&body));
+                report_play(http, server, rid.as_deref(), false, elapsed_ms, false);
+                log::info!("monochrome {}: busy, retry in {wait}s", server.url);
+                return None;
+            }
+            if (200..300).contains(&code) {
+                if let Some((bits, rate)) = flac_info(&body) {
+                    report_play(http, server, rid.as_deref(), true, elapsed_ms, true);
+                    return Some(flac_found(server, catalog, audio_url, total, bits, rate));
+                }
+                saw_non_flac = true;
+            }
+            report_play(http, server, rid.as_deref(), false, elapsed_ms, false);
+            let Some(rid) = rid else { break };
+            failed_rid = Some(rid);
+            attempts += 1;
+        }
+        if saw_non_flac {
+            log::info!("monochrome {}: the stream isn't FLAC", server.url);
+        }
+        None
+    }
+
+    /// A session with time left plays straight away and one near its end is renewed
+    /// alongside; with none the song waits for the check once. One check at a time:
+    /// callers that arrive while one runs wait on it and find it done.
+    async fn session_for(&self, http: &reqwest::Client) -> Option<String> {
+        let mut slot = self.session.lock().await;
+        if let Some(held) = slot.as_ref().filter(|s| s.expires_at - RENEW_AHEAD_S > now_secs()) {
+            return Some(held.value.clone());
+        }
+        // A check that didn't pass rests longer each time; a live-but-stale session is
+        // served while it lasts rather than waited on.
+        let resting = {
+            let inner = self.inner.lock().unwrap();
+            inner.last_failed.is_some_and(|at| at.elapsed() < CHECK_RESTS[inner.failed_checks.min(CHECK_RESTS.len() - 1)])
+        };
+        if resting {
+            return slot.as_ref().filter(|s| s.expires_at > now_secs()).map(|s| s.value.clone());
+        }
+        match self.new_session(http).await {
+            Some(fresh) => {
+                *slot = Some(fresh.clone());
+                self.inner.lock().unwrap().failed_checks = 0;
+                Some(fresh.value)
+            }
+            None => {
+                let mut inner = self.inner.lock().unwrap();
+                inner.failed_checks += 1;
+                inner.last_failed = Some(Instant::now());
+                None
+            }
+        }
+    }
+
+    /// Cloudflare's check runs on Monochrome's own page in the check window, and its
+    /// token is traded for a session at its conductor api. No session back means none
+    /// is needed for a while, and one without an end gets the same while.
+    async fn new_session(&self, http: &reqwest::Client) -> Option<Session> {
+        let profile = self.check_profile.clone();
+        let token = match tokio::task::spawn_blocking(move || crate::turnstile::obtain(profile, crate::turnstile::Challenge::Monochrome)).await {
+            Ok(Ok(token)) => token,
+            Ok(Err(e)) => {
+                log::info!("monochrome: the quick check didn't pass ({e:#})");
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let Ok(response) = http
+            .post(MONO_SESSION_URL)
+            .timeout(REQUEST_TIMEOUT)
+            .header("Accept", "application/json")
+            .header("User-Agent", MONOCHROME_UA)
+            .json(&serde_json::json!({ "token": token }))
+            .send()
+            .await
+        else {
+            log::info!("monochrome: the quick check's trade didn't answer");
+            return None;
+        };
+        let head = response.headers().clone();
+        let code = response.status().as_u16();
+        let Ok(text) = response.text().await else { return None };
+        if code == 429 {
+            let wait = self.record_rate_limit(MONO_CONDUCTOR, &head, &text);
+            log::info!("monochrome: the quick check was asked to slow down, retry in {wait}s");
+            return None;
+        }
+        if !(200..300).contains(&code) {
+            log::info!("monochrome: the quick check's trade answered {code}");
+            return None;
+        }
+        let Ok(root) = serde_json::from_str::<Value>(&text) else { return None };
+        let value = root.get("session").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let now = now_secs();
+        let expires_at = if value.is_empty() { None } else { root.get("expires").and_then(Value::as_i64).filter(|e| *e > now) }.unwrap_or(now + NO_SESSION_S);
+        Some(Session { value, expires_at })
+    }
+
+    async fn forget_session(&self) {
+        *self.session.lock().await = None;
+    }
+
+    /// A 429's cooldown, the wait it asked for long: the server is left alone until
+    /// then, across the shapes one link gets tried as.
+    fn record_rate_limit(&self, url: &str, head: &reqwest::header::HeaderMap, text: &str) -> u64 {
+        let wait = asked_wait(head, text);
+        let until = Instant::now() + Duration::from_secs(wait);
+        let mut inner = self.inner.lock().unwrap();
+        if inner.rate_limited.get(url).is_none_or(|at| *at < until) {
+            inner.rate_limited.insert(url.to_owned(), until);
+        }
+        wait
+    }
+
+    /// How much longer a server's 429 cooldown runs, rounded up to whole seconds.
+    fn rate_limit_left(&self, url: &str) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(until) = inner.rate_limited.get(url).copied() else { return 0 };
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            inner.rate_limited.remove(url);
+            return 0;
+        }
+        ((left.as_millis() + 999) / 1000) as u64
     }
 }
 
@@ -947,6 +1265,7 @@ fn parse_server_line(line: &str) -> Option<(String, Kind, String)> {
 fn search_url(server: &Server, query: &str) -> String {
     let base = server.url.trim_end_matches('/');
     match server.kind {
+        Kind::Conductor => format!("{base}/catalog/search/tracks?q={}&limit={SEARCH_LIMIT}", enc(query)),
         Kind::Streamer => format!("{base}/search/tracks?q={}&limit={SEARCH_LIMIT}", enc(query)),
         Kind::Relay => format!("{base}/search?q={}&n={SEARCH_LIMIT}", enc(query)),
     }
@@ -955,6 +1274,7 @@ fn search_url(server: &Server, query: &str) -> String {
 fn stream_ask(server: &Server, id: &str) -> String {
     let base = server.url.trim_end_matches('/');
     match server.kind {
+        Kind::Conductor => format!("{base}/v2/play/{}?q=lossless", enc(id)),
         Kind::Streamer => format!("{base}/track/{}", enc(id)),
         Kind::Relay => format!("{base}/s/{}?q=flac", enc(id)),
     }
@@ -962,21 +1282,104 @@ fn stream_ask(server: &Server, id: &str) -> String {
 
 fn search_headers(kind: Kind) -> Vec<(&'static str, &'static str)> {
     match kind {
-        Kind::Streamer => vec![("Accept", "application/json"), ("User-Agent", MONOCHROME_UA)],
+        Kind::Conductor | Kind::Streamer => vec![("Accept", "application/json"), ("User-Agent", MONOCHROME_UA)],
         Kind::Relay => vec![("Accept", "application/json"), ("User-Agent", MONOCHROME_UA), ("X-Relay-Client", RELAY_CLIENT)],
     }
+}
+
+/// A server's slot in the outage and lookup memories: url and kind, so the shapes an
+/// unknown link gets tried as never poison each other.
+fn server_key(server: &Server) -> String {
+    format!("{}|{}", server.url, server.kind.name())
+}
+
+/// Only Monochrome's own hosts ask for a session, the ones people add from other sites
+/// don't.
+fn needs_session(server: &Server) -> bool {
+    MONO_SESSION_HOSTS.contains(&host_of(&server.url).as_str())
+}
+
+/// The value a gated server's calls carry as `s`, blank meaning none.
+fn with_session(url: String, value: Option<&str>) -> String {
+    match value.filter(|v| !v.is_empty()) {
+        Some(value) => format!("{url}{}s={}", if url.contains('?') { '&' } else { '?' }, enc(value)),
+        None => url,
+    }
+}
+
+/// A playback link as the conductor meant it: relative ones resolve against the server
+/// itself, absolute ones stand.
+fn resolve_url(base: &str, target: &str) -> Option<String> {
+    url::Url::parse(base).ok()?.join(target).ok().map(|u| u.to_string())
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// The wait a 429 asked for: its Retry-After header, its json's retryAfter, or five
+/// seconds — never more than five minutes, never less than one.
+fn asked_wait(head: &reqwest::header::HeaderMap, text: &str) -> u64 {
+    let header = head.get("Retry-After").and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
+    let body = serde_json::from_str::<Value>(text).ok().and_then(|v| v.get("retryAfter").and_then(Value::as_u64));
+    header.or(body).unwrap_or(DEFAULT_RETRY_AFTER_S).clamp(1, MAX_RETRY_AFTER_S)
+}
+
+/// The playback report the conductor asks for — how its node link fared and how fast
+/// it came — posted off the critical path so it never holds up an audio start.
+fn report_play(http: &reqwest::Client, server: &Server, rid: Option<&str>, ok: bool, ms: u64, lossless: bool) {
+    let Some(rid) = rid else { return };
+    let url = format!("{}/v2/report/{}", server.url.trim_end_matches('/'), enc(rid));
+    let payload = serde_json::json!({ "ok": ok, "ms": ms, "lossless": lossless }).to_string();
+    let http = http.clone();
+    tokio::spawn(async move {
+        let _ = http.post(&url).header("User-Agent", MONOCHROME_UA).header("Content-Type", "text/plain").timeout(REQUEST_TIMEOUT).body(payload).send().await;
+    });
+}
+
+/// The found stream from a FLAC head's own words: its STREAMINFO says how fine it is.
+fn flac_found(server: &Server, catalog: &Catalog, url: String, total: Option<u64>, bits: u32, rate: u32) -> Found {
+    let hi_res = bits > 16 || rate > 48_000;
+    let duration_ms = catalog.duration_ms.unwrap_or(0);
+    let info = Info {
+        source: "Monochrome".to_owned(),
+        host: host_of(&url),
+        codec: "FLAC".to_owned(),
+        quality: if hi_res { "Hi-Res FLAC".to_owned() } else { "FLAC".to_owned() },
+        bitrate_kbps: None,
+        sample_rate: Some(rate),
+        bit_depth: Some(bits),
+        channels: None,
+        atmos: false,
+        size: total.unwrap_or(0),
+        duration_ms,
+    };
+    let mut found = Found {
+        url,
+        size: total.unwrap_or(0),
+        duration_ms,
+        format: Format::File { hint: "flac", mime: Some("audio/flac".to_owned()) },
+        info,
+        user_agent: MONOCHROME_UA,
+        selection: Selection::Mono { server: server.clone(), catalog: catalog.clone() },
+    };
+    if found.size == 0 {
+        found.size = SIZE_PLACEHOLDER;
+    }
+    found
 }
 
 /// A search's rows, in whichever shape the server answers in.
 fn tracks_in(kind: Kind, text: &str) -> Vec<Catalog> {
     let Ok(root) = serde_json::from_str::<Value>(text) else { return Vec::new() };
     match kind {
-        Kind::Streamer => streamer_tracks(&root),
+        Kind::Conductor | Kind::Streamer => streamer_tracks(&root),
         Kind::Relay => relay_tracks(&root),
     }
 }
 
-/// The streamer's rows: milliseconds of duration, artists as a list.
+/// The streamer's and conductor's rows: milliseconds of duration, artists as a list of
+/// names or as objects with their own display names.
 fn streamer_tracks(root: &Value) -> Vec<Catalog> {
     let Some(tracks) = array_at(root, "tracks") else { return Vec::new() };
     tracks
@@ -987,10 +1390,19 @@ fn streamer_tracks(root: &Value) -> Vec<Catalog> {
             }
             let id = string_at(t, &["trackId"]).or_else(|| string_at(t, &["id"]))?;
             let title = string_at(t, &["title"])?;
-            let artists = t.get("artistNames").and_then(Value::as_array).map(|list| {
-                list.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
-            });
-            // The streamer gives milliseconds; older answers gave seconds.
+            // The conductor names its artists either way: a list of names, or objects
+            // with their own display names.
+            let artists = t
+                .get("artistNames")
+                .and_then(Value::as_array)
+                .map(|list| list.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", "))
+                .filter(|joined| !joined.is_empty())
+                .or_else(|| {
+                    t.get("artists").and_then(Value::as_array).map(|list| {
+                        list.iter().filter_map(|a| string_at(a, &["displayName"]).or_else(|| string_at(a, &["name"]))).collect::<Vec<_>>().join(", ")
+                    })
+                });
+            // The streamer and conductor give milliseconds; older answers gave seconds.
             let duration_ms = t.get("duration").and_then(Value::as_u64).map(|d| if d > 10_000 { d } else { d * 1000 });
             Some(Catalog {
                 id,
@@ -1075,16 +1487,16 @@ fn link_parts(link: &str) -> Option<(String, String)> {
     Some((base, origin))
 }
 
-/// Which kind of server answers a search at `base`, if either does: a real search
-/// answer of that kind, not a web page or some other api that happens to say 200.
+/// Which kind of server answers a search at `base`, if any does: a real search answer
+/// of that kind, not a web page or some other api that happens to say 200.
 async fn identify(http: &reqwest::Client, base: &str) -> Option<Kind> {
-    for kind in [Kind::Streamer, Kind::Relay] {
+    for kind in [Kind::Conductor, Kind::Streamer, Kind::Relay] {
         let base_server = Server { url: base.to_owned(), kind, name: host_of(base) };
         let url = search_url(&base_server, "test");
         if let Ok(text) = get_text(http, &url, &search_headers(kind)).await {
             let Ok(json) = serde_json::from_str::<Value>(&text) else { continue };
             let answers = match kind {
-                Kind::Streamer => array_at(&json, "tracks").is_some(),
+                Kind::Conductor | Kind::Streamer => array_at(&json, "tracks").is_some(),
                 Kind::Relay => array_at(&json, "data").is_some(),
             };
             if answers {
@@ -1096,13 +1508,14 @@ async fn identify(http: &reqwest::Client, base: &str) -> Option<Kind> {
 }
 
 /// The settings' Test for a pasted Monochrome link: a server's own link answers a
-/// search; a site's doesn't, so its scripts get read for the server it plays from.
+/// search; a site's doesn't, so its page and scripts get read for the server it plays
+/// from.
 pub async fn probe_monochrome(http: &reqwest::Client, link: &str) -> (bool, String) {
     let Some((base, origin)) = link_parts(link) else {
         return (false, "That isn't an http(s) link, so it can't be a server.".to_owned());
     };
     if let Some(kind) = identify(http, &base).await {
-        return (true, format!("{} · {} · search works", host_of(&base), if kind == Kind::Streamer { "track streamer" } else { "relay" }));
+        return (true, format!("{} · {} · search works", host_of(&base), kind_word(kind)));
     }
     // Not a server itself: a Monochrome site names its server in its own scripts.
     let page = match get_text(http, &origin, &[("User-Agent", MONOCHROME_UA)]).await {
@@ -1110,38 +1523,55 @@ pub async fn probe_monochrome(http: &reqwest::Client, link: &str) -> (bool, Stri
         Err(e) => return (false, format!("Neither a server nor a site ({e:#})")),
     };
     match server_in_site(http, &origin, &page).await {
-        Some(server) => (true, format!("Site plays from {} ({})", server.name, if server.kind == Kind::Streamer { "track streamer" } else { "relay" })),
+        Some(server) => (true, format!("Site plays from {} ({})", server.name, kind_word(server.kind))),
         None => (false, "No Monochrome server found at that link.".to_owned()),
     }
 }
 
-/// A Monochrome site names its server in its own scripts, so each server-looking link
-/// in them gets tried.
+/// The settings' word for each kind of server.
+fn kind_word(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Conductor => "conductor",
+        Kind::Streamer => "track streamer",
+        Kind::Relay => "relay",
+    }
+}
+
+/// A Monochrome site names its server in its page links or its scripts, so each
+/// server-looking link in them gets tried.
 async fn server_in_site(http: &reqwest::Client, origin: &str, html: &str) -> Option<Server> {
     static SCRIPT_SRC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)<script[^>]+src=["']([^"']+)["']"#).unwrap());
+    static MODULE_PRELOAD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)<link[^>]+rel=["']modulepreload["'][^>]+href=["']([^"']+)["']|<link[^>]+href=["']([^"']+)["'][^>]+rel=["']modulepreload["']"#).unwrap()
+    });
     static SERVER_LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)+").unwrap());
     let site = url::Url::parse(origin).ok()?;
-    let scripts: Vec<String> = SCRIPT_SRC
+    // The page's own links, a preconnect or modulepreload naming the server outright,
+    // and the ones its scripts name, all resolved against the site.
+    let refs = SCRIPT_SRC
         .captures_iter(html)
-        .filter_map(|c| site.join(c[1].trim()).ok().map(|u| u.to_string()))
+        .map(|c| c[1].to_owned())
+        .chain(MODULE_PRELOAD.captures_iter(html).map(|c| c.get(1).or_else(|| c.get(2)).unwrap().as_str().to_owned()));
+    let scripts: Vec<String> = refs
+        .filter_map(|r| site.join(r.trim()).ok().map(|u| u.to_string()))
         .filter(|u| u.starts_with(&format!("{origin}/")))
-        .take(4)
+        .take(MAX_SCRIPTS)
         .collect();
-    let mut candidates: Vec<String> = Vec::new();
+    let mut candidates: Vec<String> = SERVER_LINK.find_iter(html).map(|m| m.as_str().to_owned()).collect();
     for script in scripts {
         let Ok(text) = get_text(http, &script, &[("User-Agent", MONOCHROME_UA)]).await else { continue };
         for m in SERVER_LINK.find_iter(&text) {
-            let link = m.as_str();
-            let looks = host_of(link).starts_with("tracks.") || link.contains("relay");
-            if looks && !candidates.iter().any(|c| c == link) {
-                candidates.push(link.to_owned());
+            let link = m.as_str().to_owned();
+            if !candidates.iter().any(|c| *c == link) {
+                candidates.push(link);
             }
         }
-        if candidates.len() >= 8 {
-            break;
-        }
     }
-    for candidate in candidates.iter().take(8) {
+    let looks_like_server = |link: &str| {
+        let host = host_of(link);
+        host.starts_with("conductor.") || host.starts_with("tracks.") || link.contains("relay")
+    };
+    for candidate in candidates.iter().filter(|l| looks_like_server(l)).take(MAX_SERVER_CANDIDATES) {
         if let Some(kind) = identify(http, candidate).await {
             return Some(Server { url: candidate.clone(), kind, name: host_of(candidate) });
         }
@@ -1227,6 +1657,18 @@ mod tests {
         let tracks = tracks_in(Kind::Relay, relay);
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].artist, "benny blanco, Halsey & Khalid");
+
+        // The conductor's rows name their artists as objects when the plain list is
+        // blank or absent.
+        let conductor = r#"{"tracks":[{"trackId":"x:1","title":"One More Time","artists":[{"displayName":"Daft Punk"},{"name":"Thomas Bangalter"}],"duration":320220,"albumTitle":"Discovery"},{"id":"x:2","title":"Two","artistNames":["  "],"artists":[{"displayName":"Busy P"}]},{"trackId":"x:3","title":"Gone","playable":false}]}"#;
+        let tracks = tracks_in(Kind::Conductor, conductor);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].id, "x:1");
+        assert_eq!(tracks[0].artist, "Daft Punk, Thomas Bangalter");
+        assert_eq!(tracks[0].album.as_deref(), Some("Discovery"));
+        assert_eq!(tracks[0].duration_ms, Some(320_220));
+        assert_eq!(tracks[1].id, "x:2");
+        assert_eq!(tracks[1].artist, "Busy P");
     }
 
     #[test]
@@ -1264,20 +1706,55 @@ mod tests {
     }
 
     #[test]
+    fn the_wait_a_429_asked_for_is_clamped() {
+        let mut head = reqwest::header::HeaderMap::new();
+        head.insert(reqwest::header::RETRY_AFTER, "600".parse().unwrap());
+        assert_eq!(asked_wait(&head, ""), 300);
+        head.insert(reqwest::header::RETRY_AFTER, "0".parse().unwrap());
+        assert_eq!(asked_wait(&head, ""), 1);
+        assert_eq!(asked_wait(&reqwest::header::HeaderMap::new(), r#"{"retryAfter":30}"#), 30);
+        assert_eq!(asked_wait(&reqwest::header::HeaderMap::new(), "no wait said"), 5);
+    }
+
+    #[test]
+    fn session_marks_and_relative_playback_links() {
+        let play = "https://conductor.example/v2/play/x%3A1?q=lossless".to_owned();
+        assert_eq!(with_session(play.clone(), None), play);
+        assert_eq!(with_session(play.clone(), Some("")), play);
+        assert_eq!(with_session(play.clone(), Some("abc")), "https://conductor.example/v2/play/x%3A1?q=lossless&s=abc");
+        assert_eq!(with_session("https://conductor.example/session".to_owned(), Some("abc")), "https://conductor.example/session?s=abc");
+
+        // A playback link resolves against the server; an absolute one stands.
+        assert_eq!(resolve_url("https://conductor.example", "/a/TOKEN").as_deref(), Some("https://conductor.example/a/TOKEN"));
+        assert_eq!(resolve_url("https://conductor.example", "https://node.example/a/TOKEN").as_deref(), Some("https://node.example/a/TOKEN"));
+        assert!(resolve_url("https://conductor.example", "http://").is_none());
+    }
+
+    #[test]
+    fn only_monochromes_own_hosts_want_a_session() {
+        let server = |url: &str| Server { url: url.to_owned(), kind: Kind::Conductor, name: String::new() };
+        assert!(needs_session(&server(MONO_CONDUCTOR)));
+        assert!(needs_session(&server(MONO_STREAMER)));
+        assert!(!needs_session(&server("https://conductor.fork.example.dev")));
+    }
+
+    #[test]
     fn saved_servers_round_trip() {
-        let mono = Monochrome::new();
-        mono.set_servers("https://relay.example|Relay|\nhttps://tracks.other.example|Streamer|other\nhttps://tracks.monochrome.st|Streamer|builtin");
+        let mono = Monochrome::new(std::path::PathBuf::new());
+        mono.set_servers("https://relay.example|Relay|\nhttps://tracks.other.example|Streamer|other\nhttps://conductor.fork.example|Conductor|fork\nhttps://tracks.monochrome.st|Streamer|builtin\nhttps://conductor.monochrome.st|Conductor|builtin");
         let added = mono.servers_for(Which::Added);
-        // The saved servers come back with their kinds and names, the built-in one is
-        // never saved (it has its own source), and an unknown-kind streamer gets a relay
-        // try.
+        // The saved servers come back with their kinds and names, the built-in ones are
+        // never saved (each has its own source), and an unknown-kind link gets all
+        // three shapes.
         assert_eq!(added.iter().filter(|s| s.url == "https://relay.example").count(), 1);
-        assert_eq!(added.iter().filter(|s| s.url == "https://tracks.other.example").count(), 2);
+        assert_eq!(added.iter().filter(|s| s.url == "https://tracks.other.example").count(), 3);
+        assert_eq!(added.iter().filter(|s| s.url == "https://conductor.fork.example").count(), 1);
         assert_eq!(added.iter().filter(|s| s.url == MONO_STREAMER).count(), 0);
+        assert_eq!(added.iter().filter(|s| s.url == MONO_CONDUCTOR).count(), 0);
         assert_eq!(added.iter().find(|s| s.url == "https://tracks.other.example").map(|s| s.name.as_str()), Some("other"));
         let builtin = mono.servers_for(Which::Builtin);
         assert_eq!(builtin.len(), 1);
-        assert_eq!(builtin[0].url, MONO_STREAMER);
-        assert_eq!(builtin[0].kind, Kind::Streamer);
+        assert_eq!(builtin[0].url, MONO_CONDUCTOR);
+        assert_eq!(builtin[0].kind, Kind::Conductor);
     }
 }

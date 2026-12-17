@@ -1065,12 +1065,13 @@ impl Backend {
         let translate = Arc::new(crate::translate::Client::new(http, &data_dir));
         let jsc = Arc::new(jsc::Solver::new(&data_dir));
         let api = Arc::new(ytmapi::Api::new(&data_dir));
+        let mono_check_dir = data_dir.join("webview-monochrome");
         if crate::proxy::needs_relay()
             && let Err(e) = rt.block_on(crate::proxy::start_relay())
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), monochrome: Arc::new(providers::Monochrome::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), monochrome: Arc::new(providers::Monochrome::new(mono_check_dir)), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -3803,7 +3804,7 @@ impl Backend {
     }
 
     /// Point Monochrome at the servers saved as `url|kind|name` lines (empty: just the
-    /// built-in streamer); its switch lives in the sources list.
+    /// built-in server); its switch lives in the sources list.
     pub fn set_monochrome_servers(&self, servers: &str) {
         self.monochrome.set_servers(servers);
     }
@@ -3986,7 +3987,7 @@ pub enum MusicSource {
     Addons,
     /// Monochrome-format servers the listener added (see `providers::Monochrome`).
     MonoServers,
-    /// Monochrome's own track streamer, which needs no setup.
+    /// Monochrome's own Conductor api, which needs no setup.
     Monochrome,
     /// JioSaavn's catalog, AAC up to 320 kbps.
     JioSaavn,

@@ -410,7 +410,7 @@ type SourceTest = Option<Option<(bool, String)>>;
 pub(super) struct ProviderVerdicts {
     /// The Bitchord addon format (manifest + search + stream).
     pub bitchord: Option<(bool, String)>,
-    /// The Monochrome protocol (search + track streamer or relay).
+    /// The Monochrome protocol (search + conductor, track streamer or relay).
     pub mono: Option<(bool, String)>,
 }
 
@@ -821,7 +821,7 @@ pub struct App {
     /// Ask the addons for Dolby Atmos renditions.
     prefer_atmos: bool,
     /// Settings › Music sources: whether the whole Bitchord addons row is on, and the
-    /// providers ported from Mochy-Music. Monochrome's built-in streamer and the servers
+    /// providers ported from Mochy-Music. Monochrome's built-in server and the servers
     /// the listener added are separate rows in the sources' priority list.
     addons_on: bool,
     mono_servers_on: bool,
@@ -844,13 +844,13 @@ pub struct App {
     provider_tests: HashMap<String, Arc<std::sync::Mutex<Option<Option<ProviderVerdicts>>>>>,
     /// What the last add found, so it stays on the page after the row closes.
     provider_last: Option<ProviderVerdicts>,
-    /// Monochrome's added servers, one link per line (the built-in streamer isn't here).
+    /// Monochrome's added servers, one link per line (the built-in server isn't here).
     mono_servers: Vec<String>,
     /// Each Monochrome server's Test (by the link as typed), the way the hi-res sources'
     /// run: a slot the check's thread fills while the page draws. JioSaavn has one too.
     mono_tests: HashMap<String, Arc<std::sync::Mutex<SourceTest>>>,
     saavn_test: Arc<std::sync::Mutex<SourceTest>>,
-    /// The built-in Monochrome streamer's Test, the same run JioSaavn's takes.
+    /// The built-in Monochrome server's Test, the same run JioSaavn's takes.
     monochrome_test: Arc<std::sync::Mutex<SourceTest>>,
     /// What the playing stream is (codec, rate, depth, size), when a hi-res source
     /// supplied it, with the generation it belongs to.
