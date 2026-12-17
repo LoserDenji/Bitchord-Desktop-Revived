@@ -54,9 +54,11 @@ pub(super) struct Glide {
     last_scroll: f64,
     /// Whether a touchpad swipe scales up and coasts on after the fingers lift.
     kinetic: bool,
-    /// The last part line's frame time: a touchpad's (or a high-res wheel's), so whole
-    /// lines glide too until a pause, whatever the setting.
-    last_part: f64,
+    /// The last line event's frame time, and whether the scroll going on contains
+    /// part lines (a touchpad's, or a high-res wheel's): whole lines glide with it
+    /// whatever the setting, until line events pause longer than `PAUSE` apart.
+    last_line: f64,
+    part_scroll: bool,
     /// Whether a mouse wheel's notches glide (Settings › Appearance › Smooth scrolling).
     pub(super) smooth: bool,
 }
@@ -73,7 +75,8 @@ impl Default for Glide {
             wheel_spin: false,
             last_scroll: f64::NEG_INFINITY,
             kinetic: !cfg!(target_os = "macos"),
-            last_part: f64::NEG_INFINITY,
+            last_line: f64::NEG_INFINITY,
+            part_scroll: false,
             smooth: true,
         }
     }
@@ -94,15 +97,20 @@ impl Glide {
             matches!(e, Event::MouseWheel { unit: MouseWheelUnit::Line | MouseWheelUnit::Page, modifiers, .. }
                 if !(modifiers.command || modifiers.ctrl))
         });
-        // A part line anywhere in the frame makes its whole lines a touchpad's too, and the
-        // ones after it until a pause.
+        // A part line anywhere in the frame makes its whole lines a touchpad's too, and
+        // the ones after it while the scroll goes on. The classification is of the
+        // scroll: it resets only once line events pause longer than PAUSE between
+        // them, not PAUSE after the part line itself, which steady whole lines outlast.
+        if time - self.last_line > PAUSE {
+            self.part_scroll = false;
+        }
         if !cfg!(target_os = "macos")
             && events.iter().any(|e| {
                 matches!(e, Event::MouseWheel { unit: MouseWheelUnit::Line, delta, modifiers, .. }
                     if !(modifiers.command || modifiers.ctrl) && (delta.x.fract() != 0.0 || delta.y.fract() != 0.0))
             })
         {
-            self.last_part = time;
+            self.part_scroll = true;
         }
         // With smoothing off, the wheel's scroll this frame, all of it, by the modifiers
         // held for it.
@@ -205,7 +213,10 @@ impl Glide {
             // small wheel moves), as a high-res wheel does: they glide on whatever the
             // setting, and so does a whole line while they do. Only a mouse wheel's whole
             // notches scroll at once. macOS sends a mouse's lines in parts too.
-            let part_line = unit == MouseWheelUnit::Line && time - self.last_part <= PAUSE;
+            let part_line = unit == MouseWheelUnit::Line && self.part_scroll;
+            if unit == MouseWheelUnit::Line {
+                self.last_line = time;
+            }
             if self.pending.y * px.y < 0.0 || self.pending.x * px.x < 0.0 {
                 self.pending = Vec2::ZERO;
             }
@@ -592,6 +603,27 @@ mod tests {
         let (with, without) = (run(true), run(false));
         let added: Vec<f32> = with.iter().zip(&without).map(|(a, b)| a - b).collect();
         assert!((added[0] + NOTCH_PX).abs() < 0.01 && added[1..].iter().all(|d| d.abs() < 0.01), "{added:?}");
+    }
+
+    #[test]
+    fn whole_lines_glide_while_a_part_line_scroll_goes_on() {
+        // macOS sends a mouse's lines in parts, so there the classification never engages.
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let notch = |y| wheel(MouseWheelUnit::Line, TouchPhase::Move, y);
+        let mut on = glide();
+        let mut off = Glide { smooth: false, ..glide() };
+        // Line events 0.1 s apart: never a pause, so the whole lines glide with the
+        // part line's scroll even though the last one is 0.2 s after the part line.
+        for (time, y) in [(1.0, -0.5), (1.1, -1.0), (1.2, -1.0)] {
+            let (a, b) = (frame(&mut off, vec![notch(y)], time), frame(&mut on, vec![notch(y)], time));
+            assert!((a - b).abs() < 0.01, "{time}: off {a} vs on {b}");
+        }
+        // After a pause between line events the classification resets: the next
+        // whole notch scrolls its whole way at once.
+        let jumped = frame(&mut off, vec![notch(-1.0)], 2.0);
+        assert!((jumped + NOTCH_PX).abs() < 0.01, "{jumped}");
     }
 
     #[test]

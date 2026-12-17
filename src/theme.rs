@@ -150,9 +150,9 @@ impl Appearance {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::System => "System",
-            Self::Light => "Light",
-            Self::Dark => "Dark",
+            Self::System => tr!("ui-system"),
+            Self::Light => tr!("ui-mode-light"),
+            Self::Dark => tr!("ui-mode-dark"),
         }
     }
 
@@ -482,7 +482,12 @@ pub fn anim(ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, tar
 }
 
 pub fn anim_bool(ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, on: bool, secs: f32) -> f32 {
-    ease_out(ctx.animate_bool_with_time(egui::Id::unique(id), on, secs * speed()))
+    ease_out(anim_bool_linear(ctx, id, on, secs))
+}
+
+/// [`anim_bool`] uneased: a fade that leaves at once rather than lingering on the way out.
+pub fn anim_bool_linear(ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, on: bool, secs: f32) -> f32 {
+    ctx.animate_bool_with_time(egui::Id::unique(id), on, secs * speed())
 }
 
 /// [`anim_bool`] for a transition whose length the theme sets itself, so `ui_fade_secs`
@@ -941,13 +946,15 @@ fn cjk_order(locale: &str) -> Option<[(&'static str, u32); 4]> {
     }
 }
 
-/// Windows fallback order: CJK fonts share many Han characters with distinct regional
-/// glyphs and weights (e.g. Yu Gothic Medium vs. Microsoft YaHei Regular), so the OS
-/// locale's script must come first — without an order a Chinese UI mixed Japanese Yu
-/// Gothic and Microsoft YaHei glyphs and weights.
+/// Windows fallback order: CJK fonts share many Han characters with distinct regional glyphs
+/// and weights (Yu Gothic Medium vs. Microsoft YaHei Regular), so the active UI language's
+/// script must come first — even when it differs from the OS locale (Chinese UI on a
+/// Japanese Windows) — falling back to the OS locale only when the UI language is non-CJK.
 #[cfg(windows)]
 fn windows_candidates() -> Vec<(&'static str, u32)> {
-    let cjk = sys_locale::get_locales().find_map(|l| cjk_order(&l)).unwrap_or([WIN_JA, WIN_ZH_CN, WIN_ZH_TW, WIN_KO]);
+    let cjk = cjk_order(&crate::i18n::current())
+        .or_else(|| sys_locale::get_locales().find_map(|l| cjk_order(&l)))
+        .unwrap_or([WIN_JA, WIN_ZH_CN, WIN_ZH_TW, WIN_KO]);
     let mut out = vec![
         ("C:\\Windows\\Fonts\\segoeui.ttf", 0),  // Latin ext., Greek, Cyrillic, Arabic, Hebrew
         ("C:\\Windows\\Fonts\\seguisym.ttf", 0), // symbols, arrows, dingbats

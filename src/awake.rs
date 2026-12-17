@@ -5,7 +5,9 @@
 //! A worker thread holds the request: on Linux it's a D-Bus call that can take a while,
 //! and on Windows the request belongs to the thread that made it.
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 
@@ -28,11 +30,32 @@ impl Keep {
             (true, true) => Self::Display,
         }
     }
+
+    fn code(self) -> u32 {
+        match self {
+            Keep::Nothing => 0,
+            Keep::System => 1,
+            Keep::Display => 2,
+        }
+    }
+
+    fn from_code(code: u32) -> Self {
+        match code {
+            1 => Keep::System,
+            2 => Keep::Display,
+            _ => Keep::Nothing,
+        }
+    }
 }
 
 /// How long a step down waits before it's taken: between songs, or for a skip, the
 /// player stops only for a moment.
 const GRACE: Duration = Duration::from_secs(3);
+/// How often a level the worker couldn't acquire is asked for again, and how many
+/// sends one wanted level gets before the asking stops (a new want retries afresh):
+/// a portal that isn't up at login comes up, but a refusal isn't hammered forever.
+const RETRY_WAIT: Duration = Duration::from_secs(10);
+const MAX_SENDS: u32 = 5;
 
 /// What playing reads as in the OS's list of what keeps it awake.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -43,36 +66,58 @@ fn reason() -> &'static str {
 pub struct Awake {
     tx: Sender<Keep>,
     sent: Keep,
+    /// The level the worker last acquired successfully.
+    acquired: Arc<AtomicU32>,
+    attempts: u32,
+    retry_at: Option<Instant>,
 }
 
 impl Awake {
     pub fn spawn() -> Option<Self> {
         let (tx, rx) = crossbeam_channel::unbounded();
+        let acquired = Arc::new(AtomicU32::new(Keep::Nothing.code()));
+        let reported = acquired.clone();
         std::thread::Builder::new()
             .name("awake".into())
             .spawn(move || {
                 // A unit struct only on some systems.
                 #[allow(clippy::default_constructed_unit_structs)]
                 let mut hold = os::Hold::default();
-                run(&rx, GRACE, |keep| hold.set(keep));
+                run(&rx, GRACE, &reported, |keep| hold.set(keep));
             })
             .map_err(|e| log::warn!("keep awake: couldn't start the worker: {e}"))
             .ok()?;
-        Some(Self { tx, sent: Keep::Nothing })
+        Some(Self { tx, sent: Keep::Nothing, acquired, attempts: 0, retry_at: None })
     }
 
-    /// Called every frame; only changes go to the worker.
+    /// Called every frame. Only changes go to the worker — plus, boundedly and
+    /// throttled, a level it couldn't acquire, so a failed request is retried
+    /// instead of being recorded as held and never asked for again.
     pub fn set(&mut self, keep: Keep) {
+        let acquired = Keep::from_code(self.acquired.load(Ordering::Relaxed));
+        if keep == self.sent && keep == acquired {
+            self.attempts = 0;
+            self.retry_at = None;
+            return;
+        }
         if keep != self.sent {
             self.sent = keep;
-            let _ = self.tx.send(keep);
+            self.attempts = 0;
+            self.retry_at = None;
         }
+        if self.attempts >= MAX_SENDS || self.retry_at.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        self.attempts += 1;
+        self.retry_at = Some(Instant::now() + RETRY_WAIT);
+        let _ = self.tx.send(keep);
     }
 }
 
 /// Takes each wanted level as it comes, a step down only once it has lasted `grace`.
-/// Ends when the app does, which lets go of whatever is held.
-fn run(rx: &Receiver<Keep>, grace: Duration, mut apply: impl FnMut(Keep)) {
+/// A level is held (and reported) only once acquiring it worked. Ends when the app
+/// does, which lets go of whatever is held.
+fn run(rx: &Receiver<Keep>, grace: Duration, acquired: &AtomicU32, mut apply: impl FnMut(Keep) -> bool) {
     let mut held = Keep::Nothing;
     while let Ok(mut want) = rx.recv() {
         while want < held {
@@ -84,8 +129,10 @@ fn run(rx: &Receiver<Keep>, grace: Duration, mut apply: impl FnMut(Keep)) {
         }
         if want != held {
             log::debug!("keep awake: {want:?}");
-            apply(want);
-            held = want;
+            if apply(want) {
+                held = want;
+                acquired.store(want.code(), Ordering::Relaxed);
+            }
         }
     }
 }
@@ -100,15 +147,17 @@ mod os {
     pub struct Hold;
 
     impl Hold {
-        pub fn set(&mut self, keep: Keep) {
+        pub fn set(&mut self, keep: Keep) -> bool {
             let flags = match keep {
                 Keep::Nothing => ES_CONTINUOUS,
                 Keep::System => ES_CONTINUOUS | ES_SYSTEM_REQUIRED,
                 Keep::Display => ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED,
             };
-            if unsafe { SetThreadExecutionState(flags) }.0 == 0 {
+            let ok = unsafe { SetThreadExecutionState(flags) }.0 != 0;
+            if !ok {
                 log::warn!("keep awake: SetThreadExecutionState failed");
             }
+            ok
         }
     }
 }
@@ -140,15 +189,17 @@ mod os {
     pub struct Hold(Option<u32>);
 
     impl Hold {
-        pub fn set(&mut self, keep: Keep) {
+        pub fn set(&mut self, keep: Keep) -> bool {
             let new = match keep {
                 Keep::Nothing => None,
                 Keep::System => assert(c"PreventUserIdleSystemSleep"),
                 Keep::Display => assert(c"PreventUserIdleDisplaySleep"),
             };
+            let acquired = keep == Keep::Nothing || new.is_some();
             if let Some(id) = std::mem::replace(&mut self.0, new) {
                 unsafe { IOPMAssertionRelease(id) };
             }
+            acquired
         }
     }
 
@@ -208,7 +259,8 @@ mod os {
 
     impl Hold {
         /// The new request goes in before the old one goes, so nothing lapses between.
-        pub fn set(&mut self, keep: Keep) {
+        /// Whether anything is held at the wanted level afterwards.
+        pub fn set(&mut self, keep: Keep) -> bool {
             if self.bus.is_none() {
                 self.bus = Connection::new_session().map_err(|e| log::warn!("keep awake: no session bus: {e}")).ok();
             }
@@ -217,7 +269,8 @@ mod os {
             if keep != Keep::Nothing {
                 self.take(keep);
             }
-            let Some(bus) = &self.bus else { return };
+            let acquired = keep == Keep::Nothing || self.portal.is_some() || self.screensaver.is_some() || self.logind.is_some();
+            let Some(bus) = &self.bus else { return acquired };
             if let Some(handle) = portal {
                 let _: Result<(), _> = bus.with_proxy(PORTAL, handle, TIMEOUT).method_call("org.freedesktop.portal.Request", "Close", ());
             }
@@ -225,6 +278,7 @@ mod os {
                 let _: Result<(), _> = bus.with_proxy(SCREENSAVER, "/org/freedesktop/ScreenSaver", TIMEOUT).method_call(SCREENSAVER, "UnInhibit", (cookie,));
             }
             drop(logind);
+            acquired
         }
 
         fn take(&mut self, keep: Keep) {
@@ -321,7 +375,9 @@ mod os {
     pub struct Hold;
 
     impl Hold {
-        pub fn set(&mut self, _: Keep) {}
+        pub fn set(&mut self, _: Keep) -> bool {
+            true
+        }
     }
 }
 
@@ -336,6 +392,11 @@ mod tests {
     const LONG: u64 = 600;
 
     fn applied(sends: &[(Keep, u64)]) -> Vec<Keep> {
+        applied_failing(sends, 0)
+    }
+
+    /// `applied`, but the first `failures` acquisitions fail.
+    fn applied_failing(sends: &[(Keep, u64)], failures: u32) -> Vec<Keep> {
         let (tx, rx) = crossbeam_channel::unbounded();
         let sends = sends.to_vec();
         let sender = std::thread::spawn(move || {
@@ -347,7 +408,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(LONG));
         });
         let mut got = vec![];
-        run(&rx, Duration::from_millis(GRACE_MS), |k| got.push(k));
+        let mut tried = 0u32;
+        let acquired = AtomicU32::new(Keep::Nothing.code());
+        run(&rx, Duration::from_millis(GRACE_MS), &acquired, |k| {
+            got.push(k);
+            tried += 1;
+            tried > failures
+        });
         sender.join().unwrap();
         got
     }
@@ -362,6 +429,39 @@ mod tests {
         assert_eq!(Keep::of(true, true, true), Keep::Display);
         assert_eq!(Keep::of(false, false, true), Keep::Nothing);
         assert_eq!(Keep::of(false, true, true), Keep::Nothing);
+    }
+
+    #[test]
+    fn a_failed_acquisition_is_not_recorded_as_held_and_is_retried() {
+        use Keep::*;
+        // The first ask fails: held stays Nothing, so asking again applies again
+        // (and a Nothing after it applies nothing at all).
+        assert_eq!(applied_failing(&[(System, 0), (System, SHORT)], 1), [System, System]);
+        assert_eq!(applied_failing(&[(System, 0), (Nothing, SHORT)], 1), [System]);
+    }
+
+    #[test]
+    fn an_unacquired_level_is_resent_boundedly_not_every_frame() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut a = Awake { tx, sent: Keep::Nothing, acquired: Arc::new(AtomicU32::new(Keep::Nothing.code())), attempts: 0, retry_at: None };
+        a.set(Keep::System);
+        a.set(Keep::System);
+        assert_eq!(rx.try_recv(), Ok(Keep::System));
+        assert!(rx.try_recv().is_err());
+        // The wait lapsing each time still stops at the bound.
+        for _ in 0..10 {
+            a.retry_at = None;
+            a.set(Keep::System);
+        }
+        let mut sent = 1;
+        while rx.try_recv().is_ok() {
+            sent += 1;
+        }
+        assert_eq!(sent, MAX_SENDS as usize);
+        // Acquired: quiet again.
+        a.acquired.store(Keep::System.code(), Ordering::Relaxed);
+        a.set(Keep::System);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

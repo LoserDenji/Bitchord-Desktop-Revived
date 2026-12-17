@@ -138,7 +138,7 @@ pub fn set_folder(folder: PathBuf) {
 pub fn pick_folder(ctx: &egui::Context) {
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        if let Some(dir) = rfd::FileDialog::new().set_title("Download folder").set_directory(folder()).pick_folder() {
+        if let Some(dir) = rfd::FileDialog::new().set_title(tr!("settings-download-folder")).set_directory(folder()).pick_folder() {
             set_folder(dir);
             ctx.request_repaint();
         }
@@ -159,7 +159,12 @@ pub fn open_dir(dir: &Path) {
     {
         use std::os::windows::process::CommandExt;
         let dir: PathBuf = dir.components().collect();
-        let _ = std::process::Command::new("explorer").raw_arg(format!("\"{}\"", dir.display())).spawn();
+        // Built as an OsString, not formatted: display() would lossy-convert a native
+        // path (an unpaired surrogate from YTM_DATA_DIR) into a different folder.
+        let mut arg = std::ffi::OsString::from("\"");
+        arg.push(dir.as_os_str());
+        arg.push("\"");
+        let _ = std::process::Command::new("explorer").raw_arg(arg).spawn();
     }
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(dir).spawn();
