@@ -1373,7 +1373,10 @@ fn new_finds_card(app: &mut App, ui: &mut Ui, s: &ListeningStats) {
             line(ui, "You found new music along the way", bold(15.0), INK);
             line(ui, &plural(s.new_song_count, "new song", "new songs"), bold(32.0), INK);
             ui.add_space(2.0);
-            line(ui, &format!("{share}% of your listening was music you hadn't played here before"), medium(12.0), INK_SECONDARY);
+            // The claim is what the kept history says, not the listener's whole
+            // life: the store's cap can have dropped a song's earlier plays, so
+            // the card says no earlier play survives, not never played.
+            line(ui, &format!("{share}% of your listening was music with no earlier play of it kept here"), medium(12.0), INK_SECONDARY);
             if let Some(best) = s.new_songs.first() {
                 ui.add_space(14.0);
                 let at = ui.cursor().left_top();
