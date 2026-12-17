@@ -344,9 +344,12 @@ pub fn page(app: &mut App, ui: &mut Ui) {
                 Kind::Month => format!("{} {}", listening_stats::month_full(range.month), range.year),
                 Kind::Year => range.year.to_string(),
             };
-            text(ui, ui.cursor().left_top(), Align2::LEFT_TOP, &format!("Nothing played in {what} yet."), bold(17.0), INK);
+            // Both lines advance the cursor (the card's probe measures what
+            // was laid out, not what was painted), so the card grows to hold
+            // them and the second sits under the first instead of on it.
+            line(ui, &format!("Nothing played in {what} yet."), bold(17.0), INK);
             ui.add_space(4.0);
-            text(ui, ui.cursor().left_top(), Align2::LEFT_TOP, "Play a few songs and this fills itself in.", medium(13.0), INK_MUTED);
+            line(ui, "Play a few songs and this fills itself in.", medium(13.0), INK_MUTED);
         });
         ui.add_space(10.0);
         privacy_note(ui);
