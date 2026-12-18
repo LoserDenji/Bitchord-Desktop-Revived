@@ -286,8 +286,11 @@ pub enum ConnectEvent {
 struct TransferWatch {
     peer: String,
     expected_id: Option<String>,
+    expected_position_ms: i64,
+    started_at: Instant,
     deadline: Instant,
-    confirmed_at: Option<Instant>,
+    /// Time and session that confirmed this transfer; a replacement session cannot inherit it.
+    confirmed: Option<(Instant, u64)>,
 }
 
 #[derive(Clone)]
@@ -336,8 +339,11 @@ impl SharedState {
         if paired.is_none() && entry.is_none() {
             return None;
         }
-        let name = paired
-            .map(|p| p.name.clone())
+        let live_name = entry
+            .filter(|e| e.link.is_some())
+            .and_then(|e| e.hello.as_ref().map(|h| h.name.clone()));
+        let name = live_name
+            .or_else(|| paired.map(|p| p.name.clone()))
             .or_else(|| entry.and_then(|e| e.hello.as_ref().map(|h| h.name.clone())))
             .or_else(|| entry.and_then(|e| e.found.as_ref().and_then(|f| f.name.clone())))
             .unwrap_or_else(|| "Phone".to_owned());
@@ -375,8 +381,11 @@ impl SharedState {
             .map(|id| {
                 let paired = self.config.phones.iter().find(|p| p.id == id);
                 let entry = self.live.get(&id);
-                let name = paired
-                    .map(|p| p.name.clone())
+                let live_name = entry
+                    .filter(|e| e.link.is_some())
+                    .and_then(|e| e.hello.as_ref().map(|h| h.name.clone()));
+                let name = live_name
+                    .or_else(|| paired.map(|p| p.name.clone()))
                     .or_else(|| entry.and_then(|e| e.hello.as_ref().map(|h| h.name.clone())))
                     .or_else(|| entry.and_then(|e| e.found.as_ref().and_then(|f| f.name.clone())))
                     .unwrap_or_else(|| "Phone".to_owned());
@@ -525,13 +534,22 @@ impl ConnectManager {
         self.dispatch(ManagerCmd::CancelPairing);
     }
 
-    pub fn watch_transfer(&self, peer: &str, expected_id: Option<&str>, deadline: Instant) {
+    pub fn watch_transfer(
+        &self,
+        peer: &str,
+        expected_id: Option<&str>,
+        expected_position_ms: i64,
+        started_at: Instant,
+        deadline: Instant,
+    ) {
         let mut guard = self.state.lock().unwrap();
         guard.transfer_watch = Some(TransferWatch {
             peer: peer.to_owned(),
             expected_id: expected_id.map(str::to_owned),
+            expected_position_ms,
+            started_at,
             deadline,
-            confirmed_at: None,
+            confirmed: None,
         });
     }
 
@@ -539,13 +557,30 @@ impl ConnectManager {
         self.state.lock().unwrap().transfer_watch = None;
     }
 
+    /// Whether `peer`'s current live session confirmed the pending transfer.
     pub fn transfer_confirmed(&self, peer: &str) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .transfer_watch
-            .as_ref()
-            .is_some_and(|w| w.peer == peer && w.confirmed_at.is_some())
+        let guard = self.state.lock().unwrap();
+        transfer_confirmed_locked(&guard, peer)
+    }
+
+    /// Sends the source release only when the destination's live session is still the
+    /// session that confirmed the transfer; returns false if that evidence is stale.
+    pub fn release_after_transfer(&self, prev: &str, peer: &str) -> bool {
+        let prev_link = {
+            let guard = self.state.lock().unwrap();
+            if !transfer_confirmed_locked(&guard, peer) {
+                return false;
+            }
+            let prev_link = guard.live.get(prev).and_then(|e| e.link.clone());
+            if guard.live.get(prev).is_some_and(|e| e.link.is_none()) {
+                return false;
+            }
+            prev_link
+        };
+        match prev_link {
+            Some(link) => link.send(SessionMessage::Release { stop: true }),
+            None => false,
+        }
     }
 
     pub fn is_session_current(&self, id: &str, session_id: u64) -> bool {
@@ -977,6 +1012,23 @@ fn halt_all(state: &Arc<Mutex<SharedState>>, pairing_cancel: &mut Option<oneshot
     guard.pairing = None;
 }
 
+fn transfer_confirmed_locked(state: &SharedState, peer: &str) -> bool {
+    let Some(watch) = state.transfer_watch.as_ref() else {
+        return false;
+    };
+    if watch.peer != peer {
+        return false;
+    }
+    let Some((_, session_id)) = watch.confirmed else {
+        return false;
+    };
+    state
+        .live
+        .get(peer)
+        .and_then(|e| e.link.as_ref())
+        .is_some_and(|l| l.session_id == session_id)
+}
+
 fn handle_incoming_message(
     state: &Arc<Mutex<SharedState>>,
     peer_id: &str,
@@ -1017,16 +1069,19 @@ fn handle_incoming_message(
                         forward = changed || expected;
                     }
                     if s.active
+                        && !s.buffering
                         && let Some(watch) = &mut guard.transfer_watch
-                        && watch.confirmed_at.is_none()
+                        && watch.confirmed.is_none()
                         && watch.peer == peer_id
+                        && received_at >= watch.started_at
                         && received_at <= watch.deadline
                         && watch
                             .expected_id
                             .as_ref()
                             .is_none_or(|exp| s.track.as_ref().is_some_and(|t| t.id == *exp))
+                        && (s.position_ms - watch.expected_position_ms).abs() <= 15_000
                     {
-                        watch.confirmed_at = Some(received_at);
+                        watch.confirmed = Some((received_at, session_id));
                     }
                 }
                 SessionMessage::Queue(q) => {
@@ -1143,8 +1198,14 @@ fn attach_session(
                     p.port = Some(found.port);
                     p.name = peer.name.clone();
                 }
-                if candidate.save(&guard.data_dir).is_ok() {
-                    guard.config = candidate;
+                match candidate.save(&guard.data_dir) {
+                    Ok(()) => {
+                        guard.config = candidate;
+                        guard.last_error = None;
+                    }
+                    Err(e) => {
+                        guard.last_error = Some(e);
+                    }
                 }
             }
         }
@@ -1155,6 +1216,8 @@ fn attach_session(
         entry.hello = Some(PeerMeta {
             name: peer.name.clone(),
         });
+        // Registered before activation, so an immediate Closed event is handled.
+        handle.activate();
         old
     };
 

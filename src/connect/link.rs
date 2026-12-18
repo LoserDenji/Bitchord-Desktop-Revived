@@ -82,21 +82,36 @@ pub enum LinkIncoming {
 pub struct LinkHandle {
     pub session_id: u64,
     pub peer: Hello,
-    tx: mpsc::Sender<SessionMessage>,
+    tx: mpsc::UnboundedSender<SessionMessage>,
     close_tx: std::sync::Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>,
+    /// Lets the manager install the handle before the session task can emit events.
+    activate_tx: std::sync::Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>,
 }
 
 impl LinkHandle {
+    /// Queues a frame for the session's writer; FIFO and never drops while the task lives.
     pub fn send(&self, msg: SessionMessage) -> bool {
-        if self.tx.try_send(msg).is_ok() {
+        if self.tx.send(msg).is_ok() {
             true
         } else {
-            log::warn!("connect: outbound queue full for {} ({})", self.peer.name, self.peer.id);
+            log::warn!("connect: session already closed for {} ({})", self.peer.name, self.peer.id);
             false
         }
     }
 
+    /// Releases the session task after the manager has registered this handle.
+    pub fn activate(&self) {
+        if let Ok(mut guard) = self.activate_tx.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.send(());
+        }
+    }
+
     pub fn close(&self) {
+        if let Ok(mut guard) = self.activate_tx.lock() {
+            guard.take();
+        }
         if let Ok(mut guard) = self.close_tx.lock()
             && let Some(tx) = guard.take()
         {
@@ -438,13 +453,20 @@ fn spawn_session(
     session_id: u64,
     incoming_tx: mpsc::UnboundedSender<(String, u64, LinkIncoming)>,
 ) -> LinkHandle {
-    let (out_tx, mut out_rx) = mpsc::channel::<SessionMessage>(256);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<SessionMessage>();
     let (close_tx, mut close_rx) = oneshot::channel::<()>();
+    let (activate_tx, activate_rx) = oneshot::channel::<()>();
     let peer_id = peer.id.clone();
     let peer_name = peer.name.clone();
 
     let (mut ws_sink, mut ws_stream) = ws.split();
     tokio::spawn(async move {
+        // Events are held until the manager has put this handle in its live map, so an
+        // immediate EOF can't be discarded as an unknown session.
+        if activate_rx.await.is_err() {
+            let _ = ws_sink.close().await;
+            return;
+        }
         let close_reason;
         loop {
             tokio::select! {
@@ -493,9 +515,16 @@ fn spawn_session(
                             break;
                         }
                     };
-                    if let Err(e) = ws_sink.send(Message::Binary(sealed.into())).await {
-                        close_reason = format!("ws send error: {e}");
-                        break;
+                    match tokio::time::timeout(Duration::from_secs(10), ws_sink.send(Message::Binary(sealed.into()))).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            close_reason = format!("ws send error: {e}");
+                            break;
+                        }
+                        Err(_) => {
+                            close_reason = "ws send timed out".to_owned();
+                            break;
+                        }
                     }
                 }
                 maybe_in = ws_stream.next() => {
@@ -550,9 +579,16 @@ fn spawn_session(
                         }
                         Some(Ok(Message::Ping(payload))) => {
                             // Ensure a Pong is sent & flushed promptly for Ktor's 10s/25s ping timeout.
-                            if let Err(e) = ws_sink.send(Message::Pong(payload)).await {
-                                close_reason = format!("pong send error: {e}");
-                                break;
+                            match tokio::time::timeout(Duration::from_secs(10), ws_sink.send(Message::Pong(payload))).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    close_reason = format!("pong send error: {e}");
+                                    break;
+                                }
+                                Err(_) => {
+                                    close_reason = "pong send timed out".to_owned();
+                                    break;
+                                }
                             }
                         }
                         Some(Ok(Message::Close(frame))) => {
@@ -589,6 +625,7 @@ fn spawn_session(
         peer,
         tx: out_tx,
         close_tx: std::sync::Arc::new(std::sync::Mutex::new(Some(close_tx))),
+        activate_tx: std::sync::Arc::new(std::sync::Mutex::new(Some(activate_tx))),
     }
 }
 
@@ -799,6 +836,7 @@ mod tests {
         )
         .await
         .unwrap();
+        handle.activate();
 
         // Receive 1st Load, 2nd Load, and Control(jump) from Android.
         let mut received_loads = Vec::new();
@@ -849,6 +887,7 @@ mod tests {
 
         let g2 = greet("127.0.0.1", port, &own, Duration::from_secs(3)).await.unwrap();
         let handle2 = resume(g2, &key, &own, 2, in_tx).await.unwrap();
+        handle2.activate();
         handle2.close();
 
         let expected_code = server.await.unwrap();

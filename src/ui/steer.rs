@@ -38,6 +38,17 @@ pub(crate) struct Steer {
     /// the phone last was. The phone is part of it, so steering moving to
     /// another one ends the hold — that phone's own say is the level there.
     volume_pending: Option<(String, f32, i64)>,
+    /// A Connect playlist still loading: collect pages and send one Load once complete
+    /// (the v1.11 wire protocol has no append frame for the desktop to send).
+    connect_fill: Option<ConnectPendingFill>,
+}
+
+/// A Connect list whose later pages are still arriving before its one Load is sent.
+struct ConnectPendingFill {
+    peer: String,
+    fill: QueueFill,
+    tracks: Vec<Track>,
+    index: usize,
 }
 
 /// A list on its way to the phone, with the pages that arrived while it
@@ -144,6 +155,12 @@ impl App {
     }
 
     fn raw_remote_view(&self) -> Option<RemoteView> {
+        // While a Mochy-to-Connect transfer is unconfirmed, Mochy remains the source view.
+        if self.connect.transfer_from_mochy()
+            && let Some(view) = self.connect.link.remote_view()
+        {
+            return Some(view);
+        }
         self.connect_remote_view()
             .or_else(|| self.connect.link.remote_view())
     }
@@ -208,7 +225,13 @@ impl App {
         // here the same either way.
         let mut mirror = Queue::new(self.queue.repeat);
         mirror.hide_explicit = self.queue.hide_explicit;
-        self.steer = Some(Steer { queue: std::mem::replace(&mut self.queue, mirror), remote_fill: None, remote_fill_pending: None, volume_pending: None });
+        self.steer = Some(Steer {
+            queue: std::mem::replace(&mut self.queue, mirror),
+            remote_fill: None,
+            remote_fill_pending: None,
+            volume_pending: None,
+            connect_fill: None,
+        });
         if !self.is_connect_remote() {
             self.connect.link.remote_watch(true);
         }
@@ -275,6 +298,30 @@ impl App {
     /// from, or over to a phone still taking a playlist from this screen. Never
     /// into the mirror on screen, which would only throw it away next frame.
     pub(super) fn steer_fill_page(&mut self, id: &str, load: u64, page: &[Track], more: bool) -> SteerPage {
+        if self.steer.is_none() {
+            return SteerPage::None;
+        }
+        // A Connect playlist still loading accumulates pages and sends one complete Load.
+        let matching = self.steer.as_ref().is_some_and(|s| {
+            s.connect_fill
+                .as_ref()
+                .is_some_and(|p| p.fill.id == id && p.fill.load == load)
+        });
+        if matching {
+            let done = {
+                let steer = self.steer.as_mut().unwrap();
+                let pending = steer.connect_fill.as_mut().unwrap();
+                pending.tracks.extend(page.iter().cloned());
+                if more {
+                    return SteerPage::Held;
+                }
+                steer.connect_fill.take()
+            };
+            if let Some(done) = done {
+                super::connect::send_remote_tracks(self, &done.peer, &done.tracks, done.index);
+            }
+            return SteerPage::Held;
+        }
         let Some(steer) = self.steer.as_mut() else { return SteerPage::None };
         let mut to = SteerPage::None;
         if steer.queue.fill.as_ref().is_some_and(|f| f.id == id && f.load == load) {
@@ -319,9 +366,22 @@ impl App {
     pub(super) fn play_remote(&mut self, tracks: Vec<Track>, index: usize, fill: Option<QueueFill>) {
         self.drop_pending_play();
         if let Some(peer_id) = self.connect.remote_peer_id().map(str::to_owned) {
-            // Note: BitChord Connect v1.11 wire protocol has no remote append command, so
-            // `Load` carries the available portable playlist slice directly.
-            let _ = fill;
+            if let Some(steer) = self.steer.as_mut() {
+                steer.connect_fill = None;
+            }
+            if let Some(fill) = fill {
+                if let Some(steer) = self.steer.as_mut() {
+                    steer.connect_fill = Some(ConnectPendingFill {
+                        peer: peer_id,
+                        fill,
+                        tracks,
+                        index,
+                    });
+                } else {
+                    super::connect::send_remote_tracks(self, &peer_id, &tracks, index);
+                }
+                return;
+            }
             super::connect::send_remote_tracks(self, &peer_id, &tracks, index);
             return;
         }
