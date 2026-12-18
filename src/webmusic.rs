@@ -479,7 +479,7 @@ fn feed_of(resp: &Value) -> anyhow::Result<Option<Feed>> {
 /// AAC only, which downloads save as a tagged .m4a.
 fn pick_format(formats: &[Value], opus: bool) -> Option<&Value> {
     let itags: &[u64] = if opus { &[774, 141, 251, 140, 139] } else { &[141, 140, 139] };
-    itags.iter().find_map(|itag| formats.iter().find(|f| f["itag"] == *itag))
+    itags.iter().find_map(|itag| crate::innertube::audio_format(formats, *itag))
 }
 
 /// Opus in WebM, the format the Opus decoder reads.
