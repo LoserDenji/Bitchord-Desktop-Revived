@@ -527,6 +527,8 @@ pub struct App {
     /// device has played since. When the cross-device queue was last asked for (`now`).
     listened_at: u64,
     queue_checked: Option<f64>,
+    /// Whether an idle, signed-in app may take up the queue another device left.
+    pick_up_queue: bool,
     /// When Liked Music was last asked for on the window regaining focus (see
     /// `sync_server_queue`): likes changed elsewhere show, at most every ten minutes.
     liked_checked: Option<f64>,
@@ -1422,6 +1424,7 @@ impl App {
             skip_streak: 0,
             recoveries: 0,
             autoplay: get("autoplay").is_none_or(|v| v == "1"),
+            pick_up_queue: get("pick_up_queue").is_none_or(|v| v == "1"),
             listening: crate::listening::Listening::load(&data_dir, listening_scope.as_deref()),
             listening_scope,
             watched: None,
@@ -3057,6 +3060,7 @@ impl eframe::App for App {
         storage.set_string("repeat", repeat.into());
         let b = |v: bool| if v { "1" } else { "0" }.to_owned();
         storage.set_string("autoplay", b(self.autoplay));
+        storage.set_string("pick_up_queue", b(self.pick_up_queue));
         storage.set_string("recent_searches", serde_json::to_string(&self.recent_searches).unwrap_or_default());
         storage.set_string("jam_name", self.jam.name.clone());
         storage.set_string("jam_server", self.jam_server.clone());

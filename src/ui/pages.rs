@@ -2800,6 +2800,10 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             toggle(ui, &mut app.autoplay, tr!("settings-autoplay"));
         });
         divider(ui);
+        setting_row(ui, tr!("settings-pick-up-queue"), Some(tr!("settings-pick-up-queue-desc")), |ui| {
+            toggle(ui, &mut app.pick_up_queue, tr!("settings-pick-up-queue"));
+        });
+        divider(ui);
         let bp = app.bit_perfect_active();
         let desc = if bp { BIT_PERFECT_BYPASS.to_owned() } else { normalization_desc(app) };
         ui.add_enabled_ui(!bp, |ui| {
