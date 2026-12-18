@@ -558,6 +558,9 @@ pub enum Resp {
     /// A past search left the account's history; the list already shows it gone.
     SearchForgotten,
     Error(String),
+    /// A request failed because YouTube Music can't be reached at all (no connection):
+    /// one plain message for all of them, not each one's error (#353).
+    Offline,
 }
 
 impl Resp {
@@ -1720,7 +1723,8 @@ impl Backend {
                     Ok(()) => return Ok(None),
                     Err(e) => {
                         log::warn!("play {video_id}: {e:#}");
-                        Resp::PlayError { generation, msg: format!("{e:#}"), offer_backup_at: None }
+                        let msg = if unreachable(&e) { tr!("backend-unreachable").to_owned() } else { format!("{e:#}") };
+                        Resp::PlayError { generation, msg, offer_backup_at: None }
                     }
                 },
                 Req::Prefetch { video_id, song_of, track } => {
@@ -1840,7 +1844,10 @@ impl Backend {
         .await;
         res.unwrap_or_else(|e| {
             log::warn!("{what} failed: {e:#}");
-            (!quiet).then(|| Resp::Error(format!("{what} failed: {e}")))
+            match unreachable(&e) {
+                true => (!quiet).then_some(Resp::Offline),
+                false => (!quiet).then(|| Resp::Error(format!("{what} failed: {e}"))),
+            }
         })
     }
 
@@ -4206,6 +4213,61 @@ fn interleave<I: Iterator<Item = Card>>(lists: Vec<I>, limit: usize) -> Vec<Card
 /// "Episodes for later" is listed even when empty; hide it then.
 fn saved_playlist_visible(card: &Card) -> bool {
     card.target != Target::Playlist("SE".into()) || card.subtitle.split_whitespace().any(|w| w.parse::<u64>().is_ok_and(|n| n > 0))
+}
+
+/// Whether `e` is that nothing could be reached: no connection, or a name that doesn't
+/// resolve. Not a server that answered with an error, nor one that's slow, nor a proxy
+/// that answered and wouldn't pass the request on (it wants a sign-in, say), nor a TLS
+/// failure (the connection was made and couldn't be secured — a bad or expired
+/// certificate — and its own error says more than "offline" would): reqwest counts those
+/// as connecting too.
+fn unreachable(e: &anyhow::Error) -> bool {
+    let tls_failed = e.chain().any(|c| {
+        let s = c.to_string().to_ascii_lowercase();
+        s.contains("tls") || s.contains("certificate") || s.contains("handshake")
+    });
+    let proxy_said_no = e.chain().any(|c| matches!(c.to_string().as_str(), "tunnel error: proxy authorization required" | "tunnel error: unsuccessful"));
+    !tls_failed && !proxy_said_no && e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_connect))
+}
+
+#[cfg(test)]
+mod unreachable_tests {
+    use anyhow::Context;
+
+    #[tokio::test]
+    async fn no_connection_is_unreachable_and_a_servers_error_isnt() {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        // Nothing listens there: refused, as with no network.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let refused = http.get(format!("http://{closed}/")).send().await.unwrap_err();
+        assert!(super::unreachable(&anyhow::Error::new(refused).context("Home")));
+        // A server that answered, with an error.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 1024]).await;
+            let _ = socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n").await;
+        });
+        let status = http.get(format!("http://{addr}/")).send().await.unwrap().error_for_status().unwrap_err();
+        assert!(!super::unreachable(&anyhow::Error::new(status)));
+        assert!(!super::unreachable(&Err::<(), _>(anyhow::anyhow!("no songs")).context("Search").unwrap_err()));
+        // A proxy that answered, and wants a sign-in or couldn't get through itself.
+        for answer in ["407 Proxy Authentication Required", "502 Bad Gateway"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0; 1024]).await;
+                let _ = socket.write_all(format!("HTTP/1.1 {answer}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await;
+            });
+            let http = reqwest::Client::builder().proxy(reqwest::Proxy::all(format!("http://{addr}")).unwrap()).build().unwrap();
+            let refused = http.get("https://music.youtube.com/").send().await.unwrap_err();
+            assert!(!super::unreachable(&anyhow::Error::new(refused)), "{answer}");
+        }
+    }
 }
 
 // Larger art URL for the background / now-playing view. Only what can be fetched:
