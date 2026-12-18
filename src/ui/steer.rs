@@ -385,7 +385,11 @@ impl App {
             super::connect::send_remote_tracks(self, &peer_id, &tracks, index);
             return;
         }
-        let offer = self.connect.link.remote_play_async(tracks, index, 0.0, "play");
+        // A link's start goes in the offer itself: the mirror shows the phone's song
+        // only once it answers, so the seek after the offer would come before there
+        // was anything there to seek.
+        let at = tracks.get(index).and_then(|t| self.link_start(&t.id, t.duration)).map_or(0.0, |d| d.as_secs_f64());
+        let offer = self.connect.link.remote_play_async(tracks, index, at, "play");
         if let Some(steer) = self.steer.as_mut() {
             // The list being replaced retires here: while the new pick's play
             // is still out, its pages must not follow the old list onto a
