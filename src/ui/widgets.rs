@@ -455,7 +455,7 @@ pub fn pill(ui: &mut Ui, label: &str, glyph: Option<char>, primary: bool) -> Res
     // Laid out once; the colour is given when it's painted.
     let text = ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(14.0), Color32::PLACEHOLDER);
     let icon_w = if glyph.is_some() { 24.0 } else { 0.0 };
-    let (rect, resp) = ui.allocate_exact_size(vec2(text.size().x + icon_w + 36.0, 38.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(pill_width(ui, label, glyph), 38.0), Sense::click());
     let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
     let (fill, fg) = if primary {
@@ -472,6 +472,12 @@ pub fn pill(ui: &mut Ui, label: &str, glyph: Option<char>, primary: bool) -> Res
     }
     ui.painter().galley(pos2(x, r.center().y - text.size().y / 2.0), text, fg);
     resp
+}
+
+/// How wide `pill` draws this label, for centering a row of them.
+pub fn pill_width(ui: &Ui, label: &str, glyph: Option<char>) -> f32 {
+    let text = ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(14.0), Color32::PLACEHOLDER);
+    text.size().x + if glyph.is_some() { 24.0 } else { 0.0 } + 36.0
 }
 
 /// A pill pinned to a rect of its own — `pill` lays itself out in a panel's flow, but
