@@ -484,6 +484,19 @@ impl App {
                 self.rebuild_home_rows();
             }
             Resp::RecoRows(rows) => self.reco.land(rows),
+            Resp::GenreLookup { token, found } => {
+                // The stats page's genre answers, by artist key; kept for the next
+                // visit the way Mochy's `ArtistGenres` keeps its cache on disk.
+                for (key, genre) in found {
+                    self.stats.genres.insert(key, genre);
+                }
+                // A late answer for a superseded ask (the pick moved, another
+                // visit started) only feeds the cache: the ask out now is the
+                // one whose answer ends the waiting.
+                if token == self.stats.genres_token {
+                    self.stats.genres_done = true;
+                }
+            }
             Resp::NewFromArtists(cards) => {
                 // An empty answer is a thin one, not nothing to show: keep what's there.
                 if !cards.is_empty() {
@@ -1232,6 +1245,16 @@ impl App {
             self.store_listening();
             self.listening = crate::listening::Listening::load(self.backend.data_dir(), scope.as_deref());
             self.listening_scope = scope;
+            // The stats page's numbers and bounds grew from the last scope's
+            // listening: the same range recomputes from this account's. The genre
+            // answers stay — artist names mean the same thing whoever asked —
+            // but the ask out, if any, was the last account's.
+            self.stats.stats = None;
+            self.stats.stats_key = None;
+            self.stats.first_day = None;
+            self.stats.genres_asked = None;
+            self.stats.genres_done = false;
+            self.stats.genres_token = self.stats.genres_token.wrapping_add(1);
             self.reco = Default::default();
             self.reco_asked = None;
             self.discover.clear();

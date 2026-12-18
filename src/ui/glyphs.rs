@@ -42,6 +42,9 @@ pub const EXPLORE: &[u8] = include_bytes!("../../assets/icon/glyphs/explore.png"
 pub const LIBRARY: &[u8] = include_bytes!("../../assets/icon/glyphs/library.png");
 pub const SEARCH: &[u8] = include_bytes!("../../assets/icon/glyphs/search.png");
 pub const DOWNLOAD: &[u8] = include_bytes!("../../assets/icon/glyphs/download.png");
+/// Mochy's navbar icon for its stats route (its `trending_up`), the same 256 px
+/// canvas the rest of this set rasterizes to.
+pub const TRENDING_UP: &[u8] = include_bytes!("../../assets/icon/glyphs/trending_up.png");
 pub const SETTINGS: &[u8] = include_bytes!("../../assets/icon/glyphs/settings.png");
 pub const PERSON_CIRCLE: &[u8] = include_bytes!("../../assets/icon/glyphs/person_circle.png");
 pub const SPARKLES: &[u8] = include_bytes!("../../assets/icon/glyphs/sparkles.png");

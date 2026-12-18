@@ -38,6 +38,7 @@ mod row_drag;
 mod seek_wheel;
 mod shell;
 mod sorts;
+mod stats;
 mod steer;
 mod storage;
 mod titlebar;
@@ -97,6 +98,8 @@ pub enum Page {
     /// id and `title` names the shelf (Albums / Singles / Songs).
     ArtistShelf { artist: String, title: String },
     Settings,
+    /// Listening stats: the port of Mochy's stats page.
+    Stats,
     /// Transfer from Spotify.
     Transfer,
     /// Listen together.
@@ -697,6 +700,9 @@ pub struct App {
     /// the signed-in session it was loaded for, swapped with it at each sign-in and
     /// sign-out (see `responses.rs`), so the writes land in that scope's own file.
     listening_scope: Option<String>,
+    /// The Listening stats page's own state: the period picked, its stats, which
+    /// cards stand open, and the genre answers iTunes gave (`ui/stats.rs`).
+    stats: stats::Stats,
     /// The song being watched for its event, and how much of it has actually played
     /// (pauses and buffering don't count), for [`App::watch_listening`].
     watched: Option<Watched>,
@@ -1424,6 +1430,7 @@ impl App {
             autoplay: get("autoplay").is_none_or(|v| v == "1"),
             listening: crate::listening::Listening::load(&data_dir, listening_scope.as_deref()),
             listening_scope,
+            stats: Default::default(),
             watched: None,
             watched_frame: 0.0,
             normalize: get("normalize").map_or_else(Default::default, |v| crate::audio::Normalize::from_key(&v)),
@@ -1708,6 +1715,7 @@ impl App {
             Ok("liked") => app.go(Page::Library(LibTab::Songs)),
             Ok("history") => app.go(Page::Library(LibTab::History)),
             Ok("settings") => app.go(Page::Settings),
+            Ok("stats") => app.go(Page::Stats),
             Ok("transfer") => app.go(Page::Transfer),
             Ok("jam") => app.go(Page::Jam),
             Ok("connect") => app.go(Page::Connect),
@@ -1906,6 +1914,14 @@ impl App {
         // A new visit may ask again for colours a fetch missed last time; within the
         // visit the set still dedupes, so a failure isn't a request a frame.
         self.page_art_asked.clear();
+        // The stats page's genre ask starts over each visit — a lookup that missed
+        // last time gets another chance — while the answers stay cached; within
+        // the visit the ask is still made once, not a request a frame. The ask
+        // out for the last visit is retired with it, so its late answer feeds
+        // the cache without completing this visit's wait.
+        self.stats.genres_asked = None;
+        self.stats.genres_done = false;
+        self.stats.genres_token = self.stats.genres_token.wrapping_add(1);
         self.reset_search();
         // A page still looked up from a link isn't the newest place to go any more.
         self.link_pending.take_if(|l| matches!(l, Link::Resolve(_)));

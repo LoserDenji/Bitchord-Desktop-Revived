@@ -41,6 +41,11 @@ pub enum Req {
     GenreRows { artists: Vec<(String, u64)>, taste: crate::recommend::TasteLite },
     /// This year's and last's releases from the artists you play most, their ids.
     NewFromArtists(Vec<String>),
+    /// The Listening stats page's genre ask: iTunes' main genre for each artist
+    /// name, asked the same way Home's genre rows ask and cached beside them.
+    /// `token` names the ask, so a late answer for a superseded one doesn't end
+    /// the waiting for the ask out now.
+    GenreLookup { token: u64, artists: Vec<String> },
     /// The hero's discoveries: one unheard song (if there is one) off each seed
     /// song's radio, with what grew it.
     DailyDiscover { seeds: Vec<Track>, taste: crate::recommend::TasteLite },
@@ -187,6 +192,7 @@ impl Req {
             Req::MoreLike { .. } => "Growing your artist rows",
             Req::GenreRows { .. } => "Growing your genre rows",
             Req::NewFromArtists(_) => "Loading new releases",
+            Req::GenreLookup { .. } => "Sorting your genres",
             Req::DailyDiscover { .. } => "Growing the hero's picks",
             Req::AllTimeHits => "Loading all-time hits",
             Req::CommunityPlaylists(_) => "Finding community playlists",
@@ -242,7 +248,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Canvas { .. } | Req::SpotifyCanvas { .. } | Req::ArtistSignature { .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::SeedTaste | Req::BecauseYouLike { .. } | Req::MoreLike { .. } | Req::GenreRows { .. } | Req::NewFromArtists(_) | Req::DailyDiscover { .. } | Req::AllTimeHits | Req::CommunityPlaylists(_) | Req::ArtistVideos(_) | Req::MusicVideo(_) | Req::AutoRadio { .. } | Req::Lyrics(_) | Req::Segments { .. } | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. })
+        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Canvas { .. } | Req::SpotifyCanvas { .. } | Req::ArtistSignature { .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::SeedTaste | Req::BecauseYouLike { .. } | Req::MoreLike { .. } | Req::GenreRows { .. } | Req::NewFromArtists(_) | Req::GenreLookup { .. } | Req::DailyDiscover { .. } | Req::AllTimeHits | Req::CommunityPlaylists(_) | Req::ArtistVideos(_) | Req::MusicVideo(_) | Req::AutoRadio { .. } | Req::Lyrics(_) | Req::Segments { .. } | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. })
     }
 }
 
@@ -473,6 +479,9 @@ pub enum Resp {
     History(Vec<Track>),
     /// The account's history and newest likes, to seed the local taste from.
     SeedTaste { history: Vec<Track>, liked: Vec<Track> },
+    /// iTunes' genres for the artists the stats page asked about, by artist key;
+    /// `token` is the ask's, so only the one being waited for ends its waiting.
+    GenreLookup { token: u64, found: Vec<(String, String)> },
     /// Rows for Home, grown from the listening (see `crate::recommend`); a failed
     /// fetch answers with nothing, and the rows already on screen stay.
     RecoRows(Vec<crate::recommend::Row>),
@@ -1466,6 +1475,24 @@ impl Backend {
                     Some(cards) => Resp::NewFromArtists(cards),
                     None => return Ok(None),
                 },
+                Req::GenreLookup { token, artists } => {
+                    // The stats page's own ask, its own pacing: iTunes allows about
+                    // twenty searches a minute, so the rest wait for the next visit.
+                    let http = self.http();
+                    let mut found: Vec<(String, String)> = Vec::new();
+                    for (i, name) in artists.iter().enumerate() {
+                        if i >= 12 {
+                            break;
+                        }
+                        if i > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+                        }
+                        if let Some(genre) = itunes_genre(&http, name, false).await {
+                            found.push((name.trim().to_lowercase(), genre));
+                        }
+                    }
+                    Resp::GenreLookup { token, found }
+                }
                 Req::DailyDiscover { seeds, taste } => {
                     // anything already heard isn't much of a discovery: the first unheard
                     // shuffled song off each seed's radio, else any of them
@@ -1932,7 +1959,7 @@ impl Backend {
         let http = self.http();
         let found = futures_util::future::join_all(artists.iter().map(|(name, secs)| {
             let http = &http;
-            async move { (itunes_genre(http, name).await, *secs) }
+            async move { (itunes_genre(http, name, true).await, *secs) }
         }))
         .await;
         let mut weights: std::collections::HashMap<usize, u64> = Default::default();
@@ -4137,10 +4164,14 @@ fn popular_new_albums(albums: &[Card], ranked_artists: &[String], preferred_arti
         .collect()
 }
 
-/// iTunes' main genre for an artist, the way Mochy's `ListeningGenres` finds it:
-/// the same name first, otherwise the top hit. YouTube never says what genre
-/// anything is; Apple does.
-async fn itunes_genre(http: &reqwest::Client, name: &str) -> Option<String> {
+/// iTunes' main genre for an artist, the way Mochy's `ListeningGenres` finds it —
+/// YouTube never says what genre anything is; Apple does. `fallback` keeps
+/// Home's genre rows' habit of taking the first result when none names the
+/// artist (a suggestion row would rather show something near than nothing);
+/// the stats page takes only a result that is the artist it asked about, for
+/// the first result of an unmatched name is usually somebody else — and a
+/// stranger's genre, cached under the listener's artist, would never leave.
+async fn itunes_genre(http: &reqwest::Client, name: &str, fallback: bool) -> Option<String> {
     let query = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("term", name.trim())
         .append_pair("media", "music")
@@ -4163,8 +4194,8 @@ async fn itunes_genre(http: &reqwest::Client, name: &str) -> Option<String> {
     }
     let found = results
         .iter()
-        .find(|r| r["artistName"].as_str().is_some_and(|a| a.trim().eq_ignore_ascii_case(name.trim())))
-        .unwrap_or(&results[0]);
+        .find(|r| r["artistName"].as_str().is_some_and(|a| a.trim().eq_ignore_ascii_case(name.trim())));
+    let found = if fallback { found.unwrap_or(&results[0]) } else { found? };
     found["primaryGenreName"].as_str().map(str::trim).filter(|g| !g.is_empty()).map(str::to_owned)
 }
 
