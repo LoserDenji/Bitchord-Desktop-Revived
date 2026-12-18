@@ -34,6 +34,7 @@ settings-sign-in-finish = Finish signing in in the window that opened.
 settings-another-channel = Another channel
 settings-channel-not-during-transfer = Not while a transfer runs
 settings-switching = Switching…
+settings-no-match = No settings match “{ $query }”.
 settings-autoplay = Autoplay
 settings-autoplay-desc = Keep playing similar songs when the queue ends.
 settings-pick-up-queue = Pick up the queue from other devices

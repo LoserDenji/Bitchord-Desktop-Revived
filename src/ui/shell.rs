@@ -328,7 +328,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
         let mut resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
         if collapsed {
-            resp = resp.on_hover_text(label);
+            resp = widgets::side_tip(resp, label);
         }
         let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
         let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.2);
@@ -477,7 +477,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 let is_dragged = dragging.as_deref() == Some(id.as_str());
                 let mut resp = named(resp, &c.title).on_hover_cursor(if is_dragged { egui::CursorIcon::Grabbing } else { egui::CursorIcon::PointingHand });
                 if collapsed {
-                    resp = resp.on_hover_text(&c.title);
+                    resp = widgets::side_tip(resp, &c.title);
                 }
                 if resp.drag_started() {
                     ui.data_mut(|d| d.insert_temp(drag_key, id.clone()));
@@ -581,7 +581,8 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             let title = if available { tr!("window-update-available") } else { tr!("settings-restart-to-update") };
             let mut resp = named(resp, title).on_hover_cursor(egui::CursorIcon::PointingHand);
             if collapsed {
-                resp = resp.on_hover_text(if available { format!("BitChord {v} is out") } else { format!("Restart to update to BitChord {v}") });
+                let tip = if available { format!("BitChord {v} is out") } else { format!("Restart to update to BitChord {v}") };
+                resp = widgets::side_tip(resp, &tip);
             }
             let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
             ui.painter().rect_filled(rect, 12.0, theme::with_alpha(look.accent, 0.22 + 0.12 * h));

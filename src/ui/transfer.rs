@@ -1462,7 +1462,7 @@ pub fn sidebar_card(app: &mut App, ui: &mut Ui, collapsed: bool, fade: f32, icon
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::click());
     let mut resp = named(resp, tr!("transfer-short-title")).on_hover_cursor(egui::CursorIcon::PointingHand);
     if collapsed {
-        resp = resp.on_hover_text(format!("Spotify transfer: {status}"));
+        resp = widgets::side_tip(resp, &format!("Spotify transfer: {status}"));
     } else if status == "Review" {
         resp = resp.on_hover_text(tr!("transfer-sidebar-review-tip"));
     }
