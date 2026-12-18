@@ -2574,12 +2574,9 @@ impl eframe::App for App {
         if crate::deeplink::take_show() {
             self.bring_back(ctx, wayland);
         }
-        for invite in crate::deeplink::take() {
+        for link in crate::deeplink::take() {
             self.bring_back(ctx, wayland);
-            match invite {
-                crate::deeplink::Invite::Jam(code) => jam::open_link(self, code, None),
-                crate::deeplink::Invite::Party(code, server) => jam::open_link(self, code, server),
-            }
+            self.actions.push(Action::OpenLink(link, false));
         }
         for a in std::mem::take(&mut self.actions) {
             self.apply(a);

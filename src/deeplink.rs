@@ -2,7 +2,8 @@
 //! plus `ytm-rs://jam/CODE` — read when a link arrives (an install from before 2.0.3
 //! could be handed one), but never registered: that scheme is ytm-rs's, and this app
 //! gives back any claim on it (see `register_protocol`). The same channel carries the
-//! single-instance hand-off.
+//! single-instance hand-off, and a YouTube Music or YouTube link the app is started
+//! with opens the way a pasted one does, handed over the same way while a copy runs.
 //!
 //! Clicking a link (or the app's own shortcut, while a copy is already running) starts a
 //! new process. [`claim`] runs before anything slow: the first instance takes the
@@ -17,8 +18,12 @@
 use std::sync::{Arc, Mutex};
 
 use crate::jam::normalize_code as normalize;
+use crate::link::Link;
 
-static PENDING: Mutex<Vec<Invite>> = Mutex::new(Vec::new());
+static PENDING: Mutex<Vec<Link>> = Mutex::new(Vec::new());
+/// The longest message a later launch hands over: a link with its playlist and the
+/// parameters a share button adds fits easily.
+const MAX_MSG: usize = 2048;
 /// A plain later launch asked for the window (see `forward_show`).
 static SHOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Wakes the UI for what a later launch handed over; set once the context exists.
@@ -75,6 +80,14 @@ impl Invite {
             return crate::jam::normalize_code(code).map(|code| Self::Party(code, server.map(str::to_owned)));
         }
         crate::jam::normalize_code(msg).map(Self::Jam)
+    }
+
+    /// The link the app opens for this invite, as a pasted one of the same room would.
+    fn into_link(self) -> Link {
+        match self {
+            Self::Jam(code) => Link::Jam(code, None),
+            Self::Party(code, server) => Link::Jam(code, server),
+        }
     }
 }
 
@@ -162,18 +175,28 @@ fn query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-/// The first room link among the process arguments.
-pub fn from_args() -> Option<Invite> {
-    std::env::args_os().skip(1).find_map(|a| parse(&a.to_string_lossy()))
+/// The first link among the process arguments, and the message that hands it to a
+/// running instance.
+pub fn from_args() -> Option<(Link, String)> {
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    args.iter().flat_map(|a| a.split_whitespace()).find_map(|word| {
+        // An invite goes as its message, which older versions understand.
+        if let Some(invite) = parse(word) {
+            let msg = invite.message();
+            return Some((invite.into_link(), msg));
+        }
+        let link = crate::link::parse(word)?;
+        Some((link, word.to_owned()))
+    })
 }
 
-/// Queue an invite for the UI (e.g. from the launch arguments).
-pub fn push(invite: Invite) {
-    PENDING.lock().unwrap().push(invite);
+/// Queue a link for the UI (e.g. from the launch arguments).
+pub fn push(link: Link) {
+    PENDING.lock().unwrap().push(link);
 }
 
-/// Invites received since the last call, oldest first.
-pub fn take() -> Vec<Invite> {
+/// Links received since the last call, oldest first.
+pub fn take() -> Vec<Link> {
     std::mem::take(&mut *PENDING.lock().unwrap())
 }
 
@@ -375,7 +398,7 @@ mod unix {
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
             // One line per launch, capped like the Windows pipe.
             let mut msg = String::new();
-            if let Err(e) = BufReader::new(stream.take(257)).read_line(&mut msg) {
+            if let Err(e) = BufReader::new(stream.take(super::MAX_MSG as u64 + 1)).read_line(&mut msg) {
                 log::warn!("single-instance socket: {e}");
                 continue;
             }
@@ -385,22 +408,35 @@ mod unix {
 }
 
 /// What a hand-off channel delivered, once it's trimmed of its line ending: the window,
-/// or a room to join.
+/// or a link to open.
 fn received(msg: String) {
+    // An over-long message was cut somewhere in a link, and a cut URL can parse into a
+    // wrong one: dropped whole, not parsed.
+    if msg.trim().len() > MAX_MSG {
+        log::warn!("link pipe: dropped an over-long message");
+        return;
+    }
     if msg == SHOW_MSG {
         log::info!("another launch asked for the window");
         SHOW.store(true, std::sync::atomic::Ordering::Relaxed);
         wake();
         return;
     }
-    match Invite::from_message(&msg) {
-        Some(invite) => {
-            log::info!("room invite received from another launch: {invite:?}");
-            push(invite);
+    match message_link(&msg) {
+        Some(link) => {
+            log::info!("link received from another launch: {link:?}");
+            push(link);
             wake();
         }
-        None => log::warn!("room link pipe: ignored an invalid message"),
+        None => log::warn!("link pipe: ignored an invalid message"),
     }
+}
+
+/// What a message from a later launch links to: an invite as it has always been sent
+/// (a code or a `party:` line), or a link as given.
+fn message_link(msg: &str) -> Option<Link> {
+    let msg = msg.trim();
+    Invite::from_message(msg).map(Invite::into_link).or_else(|| crate::link::parse(msg))
 }
 
 /// Claim the hand-off channel, before anything slow: the first launch takes it and
@@ -578,7 +614,7 @@ mod win {
                     break; // ERROR_BROKEN_PIPE: the client wrote and closed.
                 }
                 msg.extend_from_slice(&buf[..n as usize]);
-                if msg.len() > 256 {
+                if msg.len() > super::MAX_MSG {
                     break;
                 }
             }
@@ -725,10 +761,26 @@ mod tests {
 
     #[test]
     fn queue() {
-        push(Invite::Jam("ABC234".into()));
-        push(Invite::Party("XYZ789".into(), None));
-        assert_eq!(take(), [Invite::Jam("ABC234".into()), Invite::Party("XYZ789".into(), None)]);
+        push(Link::Jam("ABC234".into(), None));
+        push(Link::Jam("XYZ789".into(), Some("https://p.example.com".into())));
+        assert_eq!(take(), [Link::Jam("ABC234".into(), None), Link::Jam("XYZ789".into(), Some("https://p.example.com".into()))]);
         assert!(take().is_empty());
+    }
+
+    #[test]
+    fn messages_from_later_launches() {
+        // A room's bare code or `party:` line, as every version sends it.
+        assert_eq!(message_link("abc234\n"), Some(Link::Jam("ABC234".into(), None)));
+        assert_eq!(message_link("party:XYZ789|https://p.example.com"), Some(Link::Jam("XYZ789".into(), Some("https://p.example.com".into()))));
+        // A song as it was linked, with its playlist.
+        assert_eq!(
+            message_link("https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=PL0123456789&si=xyz\n"),
+            Some(Link::Song { id: "dQw4w9WgXcQ".into(), list: Some("PL0123456789".into()) })
+        );
+        assert_eq!(message_link("https://www.youtube.com/playlist?list=PL0123456789"), Some(crate::link::playlist("PL0123456789")));
+        for other in ["", SHOW_MSG, "--autostart", "https://example.com/watch?v=dQw4w9WgXcQ"] {
+            assert_eq!(message_link(other), None, "{other}");
+        }
     }
 
     #[test]

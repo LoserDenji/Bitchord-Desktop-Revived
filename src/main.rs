@@ -142,16 +142,21 @@ fn main() -> eframe::Result {
     }
     let x11 = settle_window_system();
     // The single-instance hand-off, before anything slow: the first launch takes the
-    // per-user channel and serves it; a later one (the shortcut clicked again, a jam
-    // link) finds it taken, hands its message over and exits — or, when the holder
+    // per-user channel and serves it; a later one (the shortcut clicked again, a link)
+    // finds it taken, hands its message over and exits — or, when the holder
     // turns out to be gone, takes the channel over and carries on. Before `init_logging`,
     // which would truncate the running instance's log file.
     let claim = deeplink::claim();
     let mut show_requested = false;
     let mut handed = false;
     if claim.busy() {
-        if let Some(invite) = deeplink::from_args() {
-            handed = deeplink::forward(&invite.message());
+        if let Some((link, msg)) = deeplink::from_args() {
+            handed = deeplink::forward(&msg);
+            // An older copy holding the channel won't know a plain link: the link is lost
+            // to it, so at least the window comes up, as a plain launch's would.
+            if handed && !matches!(link, crate::link::Link::Jam(..)) {
+                deeplink::forward_show();
+            }
         } else {
             handed = deeplink::forward_show();
         }
@@ -164,8 +169,8 @@ fn main() -> eframe::Result {
     if handed {
         return Ok(());
     }
-    if let Some(code) = deeplink::from_args() {
-        deeplink::push(code);
+    if let Some((link, _msg)) = deeplink::from_args() {
+        deeplink::push(link);
     }
     logging::init(&data_dir());
     if x11 {
