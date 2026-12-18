@@ -3104,14 +3104,15 @@ impl Backend {
         {
             // Snapshotted first: the read guard must not live across the awaits below.
             let sources = self.sources.read().unwrap().clone();
+            let has_addons = !self.hires.read().unwrap().is_empty();
+            let has_mono_servers = self.monochrome.has_added_servers();
             let has_fallback = youtube || sources.iter().any(|&(kind, on)| on && !matches!(kind, MusicSource::Addons | MusicSource::Youtube));
             let lookup = if prefetch { hires::Lookup::Prefetch } else if has_fallback || !failed.is_empty() { hires::Lookup::Playback } else { hires::Lookup::Startup };
             for (i, &(kind, on)) in sources.iter().enumerate() {
                 if !on || kind == MusicSource::Youtube || failed.contains(&kind) {
                     continue;
                 }
-                let has_fallback_after = youtube
-                    || sources[i + 1..].iter().any(|&(k, later_on)| later_on && k != MusicSource::Youtube && !failed.contains(&k));
+                let has_fallback_after = has_runnable_fallback_after(youtube, &sources[i + 1..], failed, has_addons, has_mono_servers);
                 let provider_wait = if has_fallback_after { DIRECT_PROVIDER_WAIT } else { UPGRADE_WAIT };
                 let started = std::time::Instant::now();
                 let found = match kind {
@@ -4051,6 +4052,30 @@ fn allow_direct_sources(disable_direct: bool, youtube_on: bool) -> bool {
     !disable_direct || !youtube_on
 }
 
+fn can_run_source(kind: MusicSource, has_addons: bool, has_mono_servers: bool) -> bool {
+    match kind {
+        MusicSource::Addons => has_addons,
+        MusicSource::MonoServers => has_mono_servers,
+        MusicSource::Monochrome | MusicSource::JioSaavn => true,
+        MusicSource::Youtube => false,
+    }
+}
+
+/// Only count later enabled sources that actually have configured targets to run, so
+/// unconfigured Addons or MonoServers rows don't truncate the active provider's wait budget.
+fn has_runnable_fallback_after(
+    youtube: bool,
+    rest: &[(MusicSource, bool)],
+    failed: &[MusicSource],
+    has_addons: bool,
+    has_mono_servers: bool,
+) -> bool {
+    youtube
+        || rest.iter().any(|&(k, later_on)| {
+            later_on && !failed.contains(&k) && can_run_source(k, has_addons, has_mono_servers)
+        })
+}
+
 impl Backend {
     fn allow_direct(&self) -> bool {
         allow_direct_sources(
@@ -4525,5 +4550,15 @@ mod source_upgrade_tests {
         assert!(!allow_direct_sources(true, true));
         assert!(allow_direct_sources(true, false));
         assert!(allow_direct_sources(false, false));
+    }
+
+    #[test]
+    fn fallback_after_ignores_unconfigured_addons_and_mono_servers() {
+        let rest = [(MusicSource::MonoServers, true), (MusicSource::Addons, true), (MusicSource::Youtube, false)];
+        assert!(!has_runnable_fallback_after(false, &rest, &[], false, false));
+        assert!(has_runnable_fallback_after(false, &rest, &[], true, false));
+        assert!(has_runnable_fallback_after(false, &rest, &[], false, true));
+        assert!(has_runnable_fallback_after(true, &rest, &[], false, false));
+        assert!(!has_runnable_fallback_after(false, &rest, &[MusicSource::Addons], true, false));
     }
 }

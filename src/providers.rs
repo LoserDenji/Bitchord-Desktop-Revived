@@ -824,6 +824,11 @@ impl Monochrome {
         self.inner.lock().unwrap().added = added;
     }
 
+    /// Added custom Monochrome servers configured by the listener.
+    pub fn has_added_servers(&self) -> bool {
+        !self.inner.lock().unwrap().added.is_empty()
+    }
+
     /// The servers `which` names. The added ones run as their known kind, and as a relay
     /// too when it isn't sure yet, since a pasted link may be either.
     fn servers_for(&self, which: Which) -> Vec<Server> {
@@ -889,7 +894,12 @@ impl Monochrome {
                 return None;
             }
         };
-        let tracks = tracks_in(server.kind, &text);
+        let Some(tracks) = tracks_in(server.kind, &text) else {
+            // Malformed/non-catalog answers (e.g. HTML error page or wrong server kind) must not
+            // poison `MEMORY` misses or block cached entries from retrying once healthy.
+            log::info!("monochrome {}: unreadable search answer", server.url);
+            return None;
+        };
         let candidates = ranked(query, tracks);
         if candidates.is_empty() {
             MEMORY.lock().unwrap().mark_miss(&key);
@@ -1039,9 +1049,10 @@ fn search_headers(kind: Kind) -> Vec<(&'static str, &'static str)> {
     }
 }
 
-/// A search's rows, in whichever shape the server answers in.
-fn tracks_in(kind: Kind, text: &str) -> Vec<Catalog> {
-    let Ok(root) = serde_json::from_str::<Value>(text) else { return Vec::new() };
+/// A search's rows, in whichever shape the server answers in. Returns `None` when the
+/// response is not valid catalog JSON (as distinct from a valid empty result list).
+fn tracks_in(kind: Kind, text: &str) -> Option<Vec<Catalog>> {
+    let root = serde_json::from_str::<Value>(text).ok()?;
     match kind {
         Kind::Streamer => streamer_tracks(&root),
         Kind::Relay => relay_tracks(&root),
@@ -1049,9 +1060,9 @@ fn tracks_in(kind: Kind, text: &str) -> Vec<Catalog> {
 }
 
 /// The streamer's rows: milliseconds of duration, artists as a list.
-fn streamer_tracks(root: &Value) -> Vec<Catalog> {
-    let Some(tracks) = array_at(root, "tracks") else { return Vec::new() };
-    tracks
+fn streamer_tracks(root: &Value) -> Option<Vec<Catalog>> {
+    let tracks = array_at(root, "tracks")?;
+    Some(tracks
         .iter()
         .filter_map(|t| {
             if t.get("playable").and_then(Value::as_bool) == Some(false) {
@@ -1072,13 +1083,13 @@ fn streamer_tracks(root: &Value) -> Vec<Catalog> {
                 duration_ms,
             })
         })
-        .collect()
+        .collect())
 }
 
 /// The relay's search: every artist on one line joined by a bare `&`, and seconds.
-fn relay_tracks(root: &Value) -> Vec<Catalog> {
-    let Some(rows) = array_at(root, "data") else { return Vec::new() };
-    rows.iter()
+fn relay_tracks(root: &Value) -> Option<Vec<Catalog>> {
+    let rows = array_at(root, "data")?;
+    Some(rows.iter()
         .filter_map(|t| {
             let id = string_at(t, &["id"])?;
             let title = string_at(t, &["title"])?;
@@ -1092,7 +1103,7 @@ fn relay_tracks(root: &Value) -> Vec<Catalog> {
                 duration_ms,
             })
         })
-        .collect()
+        .collect())
 }
 
 /// A bare `&` between artists, so a name like Simon & Garfunkel keeps its spaced one.
@@ -1289,16 +1300,20 @@ mod tests {
     #[test]
     fn monochrome_rows_are_read_both_ways() {
         let streamer = r#"{"tracks":[{"trackId":"t1","title":"Eastside","artistNames":["benny blanco","Halsey"],"duration":161,"albumTitle":"Eastside","playable":true},{"trackId":"t2","title":"Gone","playable":false}]}"#;
-        let tracks = tracks_in(Kind::Streamer, streamer);
+        let tracks = tracks_in(Kind::Streamer, streamer).unwrap();
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].id, "t1");
         assert_eq!(tracks[0].artist, "benny blanco, Halsey");
         assert_eq!(tracks[0].duration_ms, Some(161_000));
 
         let relay = r#"{"data":[{"id":"r1","title":"Eastside","artist":"benny blanco&Halsey & Khalid","duration":161}]}"#;
-        let tracks = tracks_in(Kind::Relay, relay);
+        let tracks = tracks_in(Kind::Relay, relay).unwrap();
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].artist, "benny blanco, Halsey & Khalid");
+
+        assert!(tracks_in(Kind::Streamer, r#"{"tracks":[]}"#).is_some_and(|v| v.is_empty()));
+        assert!(tracks_in(Kind::Streamer, r#"{"error":"bad"}"#).is_none());
+        assert!(tracks_in(Kind::Relay, "not json").is_none());
     }
 
     #[test]
@@ -1457,6 +1472,66 @@ mod tests {
         assert!(found.info.lossless());
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert!(mono.inner.lock().unwrap().outage.reason(&base).is_none());
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn monochrome_malformed_refresh_keeps_cached_match_retryable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let track_hits = Arc::new(AtomicUsize::new(0));
+        let track_hits_srv = track_hits.clone();
+        let server_task = tokio::spawn(async move {
+            let mut flac_head = Vec::from(&b"fLaC\0\0\0\x22"[..]);
+            flac_head.resize(42, 0);
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let head = flac_head.clone();
+                let track_hits = track_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("");
+                    if path.starts_with("/search/tracks") {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 11\r\n\r\n<html>err</";
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if path == "/track/cached1" {
+                        let hit = track_hits.fetch_add(1, Ordering::SeqCst);
+                        if hit == 0 {
+                            let _ = socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+                        } else {
+                            let mut resp = b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-41/1000\r\nContent-Length: 42\r\n\r\n".to_vec();
+                            resp.extend_from_slice(&head);
+                            let _ = socket.write_all(&resp).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let q = Query { title: "Malformed Refresh Song", artists: vec!["Artist".into()], duration_ms: Some(200_000) };
+        let key = format!("{base}|{}", q.cache_key());
+        MEMORY.lock().unwrap().remember(&key, Catalog {
+            id: "cached1".into(),
+            title: "Malformed Refresh Song".into(),
+            artist: "Artist".into(),
+            album: None,
+            duration_ms: Some(200_000),
+        });
+
+        let mono = Monochrome::new();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let srv = Server { url: base.clone(), kind: Kind::Streamer, name: "mock".into() };
+        assert!(mono.resolve_on(&http, &srv, &q).await.is_none());
+        assert!(!MEMORY.lock().unwrap().missed(&key), "malformed HTML search response must not cache a miss");
+        assert!(mono.resolve_on(&http, &srv, &q).await.is_some(), "cached match must remain retryable once recovered");
 
         server_task.abort();
     }
