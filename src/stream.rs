@@ -76,6 +76,7 @@ pub enum Media {
 pub struct DownloadFailure {
     pub reason: String,
     pub offer_backup: bool,
+    pub fallback_standard: bool,
 }
 
 /// Resolves fresh URLs for the same video and format.
@@ -187,6 +188,8 @@ pub struct Shared {
     pub format: Format,
     /// What the player can say about this stream, when its source reported it (addons).
     pub info: Option<crate::hires::Info>,
+    /// The exact addon rendition behind this buffer, for local playback retries.
+    pub(crate) addon_candidate: std::sync::OnceLock<crate::hires::CandidateKey>,
     /// A podcast feed's file (`Media::Feed`): MP3 mostly, which seeks by estimate,
     /// since an exact seek in MP3 reads every frame before the spot.
     pub feed: bool,
@@ -259,6 +262,7 @@ impl Shared {
             tempo: Arc::new(std::sync::OnceLock::new()),
             format,
             info,
+            addon_candidate: Default::default(),
             feed,
             segments,
             done: tokio::sync::watch::Sender::new(false),
@@ -365,6 +369,7 @@ impl Shared {
         Some(DownloadFailure {
             reason: inner.error.as_ref()?.clone(),
             offer_backup: inner.after_bot_check && inner.refused,
+            fallback_standard: false,
         })
     }
 
@@ -1146,7 +1151,12 @@ pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecod
         Format::File { ref hint, ref mime } => {
             let hint = *hint;
             let mime = mime.clone();
+            let verify_flac = hint == "flac" && shared.info.as_ref().is_some_and(|i| i.codec.eq_ignore_ascii_case("flac"));
+            let expected_ms = shared.duration_ms;
             let mut reader = StreamReader::new(shared);
+            if verify_flac {
+                validate_flac_header(&mut reader, expected_ms)?;
+            }
             // An m4a is AAC in an MP4, like YouTube's own: trim its edit list's priming
             // and padding too. Anything else (FLAC, MP3, a feed) plays as it lies.
             let m4a = hint == "m4a";
@@ -1164,6 +1174,34 @@ pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecod
             Ok(if m4a { TrackDecoder::Aac(Mp4Trim::new(dec, elst)) } else { TrackDecoder::Rodio(dec) })
         }
     }
+}
+
+fn validate_flac_header(reader: &mut (impl Read + Seek), expected_ms: u64) -> anyhow::Result<()> {
+    let mut prefix = [0u8; 10];
+    reader.read_exact(&mut prefix)?;
+    let offset = if &prefix[..3] == b"ID3" {
+        anyhow::ensure!(prefix[6..10].iter().all(|b| *b < 128), "invalid ID3 tag size");
+        let size = prefix[6..10].iter().fold(0u64, |size, b| (size << 7) | u64::from(*b));
+        10 + size + if prefix[3] == 4 && prefix[5] & 0x10 != 0 { 10 } else { 0 }
+    } else {
+        0
+    };
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut header = [0u8; 42];
+    reader.read_exact(&mut header)?;
+    anyhow::ensure!(&header[..4] == b"fLaC", "declared FLAC does not have a native FLAC header");
+    anyhow::ensure!(header[4] & 0x7f == 0 && header[5..8] == [0, 0, 34], "invalid FLAC STREAMINFO");
+    let packed = u64::from_be_bytes(header[18..26].try_into()?);
+    let rate = packed >> 44;
+    let samples = packed & ((1u64 << 36) - 1);
+    anyhow::ensure!(rate > 0, "invalid FLAC sample rate");
+    if samples > 0 && expected_ms > 0 {
+        let actual_ms = samples * 1000 / rate;
+        let tolerance = 15_000u64.max(expected_ms / 10);
+        anyhow::ensure!(actual_ms.saturating_add(tolerance) >= expected_ms, "FLAC is shorter than the track: {actual_ms} ms vs {expected_ms} ms");
+    }
+    reader.seek(SeekFrom::Start(0))?;
+    Ok(())
 }
 
 /// Gapless trim points from an MP4 `moov` atom's `elst` edit list.
@@ -1307,7 +1345,7 @@ fn mp4_moov(mut head: &[u8]) -> Option<&[u8]> {
 
 /// The selected sound track's sample-entry fourcc ("alac", "mp4a", ...): the file's own
 /// boxes, so eligibility never has to infer the codec from addon metadata.
-fn mp4_audio_codec(head: &[u8]) -> Option<&[u8]> {
+pub(crate) fn mp4_audio_codec(head: &[u8]) -> Option<&[u8]> {
     let moov = mp4_moov(head)?;
     let mut tracks = crate::video::boxes(moov).filter(|(k, trak)| {
         *k == b"trak" && crate::video::find(trak, &["mdia", "hdlr"]).and_then(|h| h.get(8..12)) == Some(b"soun")
@@ -1317,7 +1355,10 @@ fn mp4_audio_codec(head: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let stsd = crate::video::find(trak, &["mdia", "minf", "stbl", "stsd"])?;
-    // version/flags and the entry count precede the first entry, whose fourcc follows its size.
+    // A container with several sample descriptions is ambiguous; require one.
+    if crate::video::be32(stsd, 4)? != 1 || crate::video::be32(stsd, 8)? < 8 {
+        return None;
+    }
     stsd.get(12..16)
 }
 
@@ -1757,6 +1798,29 @@ mod tests {
     use rodio::Source;
 
     #[test]
+    fn mp4_audio_sample_entry_distinguishes_alac_from_aac() {
+        fn atom(kind: &[u8; 4], contents: &[u8]) -> Vec<u8> {
+            let mut out = ((contents.len() + 8) as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(contents);
+            out
+        }
+        fn file(codec: &[u8; 4]) -> Vec<u8> {
+            let mut hdlr = vec![0; 12];
+            hdlr[8..12].copy_from_slice(b"soun");
+            let mut stsd = vec![0; 8];
+            stsd[7] = 1;
+            stsd.extend(atom(codec, &[]));
+            let minf = atom(b"minf", &atom(b"stbl", &atom(b"stsd", &stsd)));
+            let mut mdia = atom(b"hdlr", &hdlr);
+            mdia.extend(minf);
+            atom(b"moov", &atom(b"trak", &atom(b"mdia", &mdia)))
+        }
+        assert_eq!(super::mp4_audio_codec(&file(b"alac")), Some(b"alac".as_slice()));
+        assert_eq!(super::mp4_audio_codec(&file(b"mp4a")), Some(b"mp4a".as_slice()));
+    }
+
+    #[test]
     fn float_pcm_keeps_hi_res_samples_without_sixteen_bit_quantization() {
         let expected = [0.000_000_2f32, -0.375_000_03, 0.875_000_06, -1.0];
         let bytes = expected.iter().flat_map(|sample| sample.to_le_bytes()).collect();
@@ -1778,6 +1842,25 @@ mod tests {
             &super::Format::PcmF32 { rate: 96_000, channels: 2 }, Some(&info), 768_000, 1_000, 96_000, 2,
         );
         assert_eq!(stats.bitrate_kbps, Some(8));
+    }
+
+    #[test]
+    fn declared_flac_header_rejects_non_flac_and_short_preview() {
+        let mut header = vec![0u8; 42];
+        header[..4].copy_from_slice(b"fLaC");
+        header[7] = 34;
+        let packed = (44_100u64 << 44) | (44_100 * 180);
+        header[18..26].copy_from_slice(&packed.to_be_bytes());
+        let mut full = std::io::Cursor::new(header.clone());
+        assert!(super::validate_flac_header(&mut full, 180_000).is_ok());
+        assert_eq!(full.position(), 0);
+        let mut tagged = vec![b'I', b'D', b'3', 4, 0, 0, 0, 0, 0, 0];
+        tagged.extend_from_slice(&header);
+        assert!(super::validate_flac_header(&mut std::io::Cursor::new(tagged), 180_000).is_ok());
+        let packed = (44_100u64 << 44) | (44_100 * 12);
+        header[18..26].copy_from_slice(&packed.to_be_bytes());
+        assert!(super::validate_flac_header(&mut std::io::Cursor::new(header), 180_000).is_err());
+        assert!(super::validate_flac_header(&mut std::io::Cursor::new(vec![0u8; 42]), 180_000).is_err());
     }
 
     #[test]

@@ -561,6 +561,10 @@ impl App {
         }
         if self.recoveries < MAX_RECOVERIES {
             self.recoveries += 1;
+            if failure.fallback_standard && self.youtube_on {
+                let playing = self.playing_track().map(|t| t.id.as_str());
+                self.backend.recover_standard(playing, self.current_id());
+            }
             log::warn!("playback interrupted at {at:?} ({reason}); reopening (try {})", self.recoveries);
             self.play_current_at(at, false);
             return;

@@ -2571,6 +2571,14 @@ fn device_id_matches(a: Option<&str>, b: Option<&str>) -> bool {
     }
 }
 
+fn premature_lossless_end(pos: Duration, expected_ms: u64) -> bool {
+    let tolerance_ms = 15_000u64.max(expected_ms / 10);
+    // song_ms is the last sample timestamp rounded down to milliseconds.
+    // A complete stream's endpoint may be one millisecond later.
+    let endpoint_ms = pos.as_millis().saturating_add(1);
+    expected_ms > 0 && endpoint_ms.saturating_add(u128::from(tolerance_ms)) < u128::from(expected_ms)
+}
+
 /// Quieter than this (about -60 dBFS) is silence, for `silent_tail`.
 const SILENT_LEVEL: f32 = 0.001;
 /// How long silence lasts before the rest of the song is skipped.
@@ -4248,6 +4256,7 @@ fn run(
             // Not once the next song chained behind it has started (the level and position
             // are still catching up to it), nor while a seek is on its way.
             let next_started = queued.as_ref().is_some_and(|q| q.phase.load(Ordering::Acquire) == STARTED);
+            let mut intentional_end = false;
             if !status.skip_silence.load(Ordering::Relaxed) {
                 quiet_from = None;
             } else if !status.hushed.load(Ordering::Relaxed)
@@ -4264,6 +4273,7 @@ fn run(
                     }
                 } else {
                     log::info!("audio: silent from {:?} on, ending the song there", quiet_from);
+                    intentional_end = true;
                     clear(&mut player, &output);
                 }
             }
@@ -4274,6 +4284,23 @@ fn run(
                 // A failed download ends the decoder early: that's not the song ending.
                 let event = match shared.as_ref().and_then(|s| s.failure()) {
                     Some(failure) => AudioEvent::Interrupted { generation: current, at: song_pos(&song_ms), failure },
+                    None if !intentional_end && !next_started && !ending_sent
+                        && !seek_busy.load(Ordering::Acquire)
+                        && fade_out.load(Ordering::Relaxed) == 0
+                        && shared.as_ref().is_some_and(|s| {
+                            s.info.as_ref().is_some_and(|i| i.lossless() && !i.atmos)
+                                && premature_lossless_end(pos, s.duration_ms)
+                        }) => {
+                            AudioEvent::Interrupted {
+                                generation: current,
+                                at: pos,
+                                failure: stream::DownloadFailure {
+                                    reason: "lossless audio ended before the expected duration".into(),
+                                    offer_backup: false,
+                                    fallback_standard: true,
+                                },
+                            }
+                        }
                     None => AudioEvent::Finished { generation: current },
                 };
                 let natural_end = matches!(event, AudioEvent::Finished { .. });
@@ -5268,6 +5295,16 @@ mod tests {
         // A running timer decides, paused or not.
         let t = SleepTimer::new(now + SLEEP_FADE, now);
         assert!(sleep_gain(Some(t), false, true, now + SLEEP_FADE / 2) < 0.2);
+    }
+
+    #[test]
+    fn premature_lossless_end_ignores_normal_end_and_unknown_duration() {
+        assert!(premature_lossless_end(Duration::from_secs(12), 180_000));
+        assert!(!premature_lossless_end(Duration::from_secs(175), 180_000));
+        assert!(!premature_lossless_end(Duration::from_secs(12), 0));
+        assert!(!premature_lossless_end(Duration::from_secs(180), 180_000));
+        assert!(!premature_lossless_end(Duration::from_millis(161_999), 180_000));
+        assert!(premature_lossless_end(Duration::from_millis(161_998), 180_000));
     }
 
     #[test]
