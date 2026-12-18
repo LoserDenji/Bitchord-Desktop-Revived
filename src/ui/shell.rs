@@ -1544,12 +1544,16 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         // What's heard, like Now playing's menu: a song version standing in for the video.
         let heard = if held { track.clone() } else { app.playing_track().cloned().or_else(|| track.clone()) };
         let liked = heard.as_ref().is_some_and(|t| app.song_is_liked(&t.id));
-        let r = rbtn(ui, 0, "like", if liked { "Remove from favourites" } else { "Add to favourites" });
+        let like_name = if liked { "Remove from favourites" } else { "Add to favourites" };
+        let like = Rect::from_center_size(pos2(rslot(0), cy), Vec2::splat(28.0));
+        let r = named(ui.interact(like, ui.scope_id().with(("bar-r", "like")), Sense::click()), like_name).on_hover_cursor(egui::CursorIcon::PointingHand);
         let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.15);
         let pop = heard.as_ref().map_or(0.0, |t| theme::anim_bool(&ctx, ("liked", &t.id), liked, 0.3));
         let dim = if heard.is_some() { 1.0 } else { 0.4 };
         // Held, the star drains and the like goes only once the hold is done (see `ratings`).
         let gesture = super::ratings::like_gesture(ui, &r, heard.as_ref().map(|t| (t.id.clone(), app.generation)), liked, None);
+        // Named on hover like the bar's other buttons, but not over "hold to remove".
+        let r = if gesture.hint { r } else { r.on_hover_text(like_name) };
         // The filled star grows in under the ring rather than replacing it, as the
         // reference's own two-weight mark does.
         let tint = theme::lerp_color(ink(h), accent, pop).gamma_multiply(dim);
