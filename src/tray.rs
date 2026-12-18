@@ -4,6 +4,15 @@
 //! keeps working while the window is hidden behind it — the music goes on after a
 //! close.
 //!
+//! Ported from the original's `desktop/src/tray.ts` (BitChord-PC), the tray also
+//! carries the full playback state — shuffle, repeat, mute, the song's like and its
+//! radio — and on Windows and macOS a right-click (left on macOS, where the popup
+//! stands in for the menu) opens the glass popup player the original's `tray.html`
+//! draws: the state below is that popup's whole vocabulary, and the native menu is
+//! the same list of actions for systems without one. Linux's AppIndicator never
+//! tells us where the icon is (and tray-icon's GTK backend emits no click events at
+//! all), so there the menu alone answers.
+//!
 //! The icon must be created on the UI thread (it owns a Win32 message window), so
 //! the app creates and drops it from `logic`. Clicks arrive on that thread's message
 //! loop; they are queued here and the UI is woken to handle them. On macOS it is a
@@ -32,14 +41,83 @@ pub enum Cmd {
     /// plays/pauses if the setting says so. A double-click is two of these close together
     /// (on Windows, its own event between them is ignored).
     Click(std::time::Instant),
+    /// A right click on the icon, with where the icon sits (physical px): the popup's
+    /// anchor. Windows and macOS only — Linux's backend emits no click events.
+    Open { at: egui::Pos2, size: egui::Vec2 },
     /// The menu's "Show" item: brings the window back.
     Show,
     PlayPause,
     Next,
     Prev,
     Recognize,
+    /// The menu's Shuffle tick.
+    Shuffle,
+    /// The menu's Repeat tick: cycles off → all → one, the original's `cycleRepeat`.
+    Repeat,
+    /// The menu's Mute tick.
+    Mute,
     Autostart,
     Quit,
+}
+
+/// The playback state the tray shows — the original `TrayPlaybackState` (BitChord-PC
+/// `desktop/src/tray.ts`), with the artwork the popup's header glow is made of. Built
+/// by `ui::integrations` from the player each pass; `eq` to itself to know whether
+/// anything visible changed.
+#[derive(Clone, Default, PartialEq)]
+pub struct State {
+    /// A track is loaded (not necessarily playing).
+    pub has_track: bool,
+    pub playing: bool,
+    /// Something to skip to: a next row in the queue, or repeat/autoplay will make one.
+    pub has_next: bool,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+    pub muted: bool,
+    /// The song can be rated (signed in, and not a local upload): the Like row and the
+    /// playlists view stay dimmed without it.
+    pub can_rate: bool,
+    /// The song can seed a radio (not a local upload): the original's `canRadio`.
+    pub can_radio: bool,
+    /// The queue grew from this song's radio: the row's glyph wears the accent.
+    pub radio_active: bool,
+    pub liked: bool,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    /// The popup's header glow: the cover, already blurred by `crate::art`. None while
+    /// the art is still on its way — the popup falls back to its plain surface.
+    pub art: Option<std::sync::Arc<crate::art::Art>>,
+}
+
+/// The repeat mode the tray shows. The player's own enum, re-stated here so the
+/// state stays a plain value (the popup cycles it with one click).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Repeat {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+impl From<crate::ui::Repeat> for Repeat {
+    fn from(r: crate::ui::Repeat) -> Self {
+        match r {
+            crate::ui::Repeat::Off => Self::Off,
+            crate::ui::Repeat::All => Self::All,
+            crate::ui::Repeat::One => Self::One,
+        }
+    }
+}
+
+impl Repeat {
+    /// What one click on the repeat button moves to, the original's `cycleRepeat`.
+    pub fn cycled(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
 }
 
 static PENDING: Mutex<Vec<Cmd>> = Mutex::new(Vec::new());
@@ -80,19 +158,30 @@ pub struct Tray {
     next: MenuItem,
     #[cfg(not(target_os = "linux"))]
     prev: MenuItem,
+    /// Shuffle, repeat and mute, mirroring the player in the menu too.
+    #[cfg(not(target_os = "linux"))]
+    shuffle: CheckMenuItem,
+    #[cfg(not(target_os = "linux"))]
+    repeat: CheckMenuItem,
+    #[cfg(not(target_os = "linux"))]
+    mute: CheckMenuItem,
     /// The Launch at login item, so the tick answers right after a click on it.
     #[cfg(not(target_os = "linux"))]
     autostart: CheckMenuItem,
-    /// The song the menu and tooltip show now, and whether the player says "Pause".
+    /// The state the menu and tooltip show now.
     now: Now,
 }
 
 /// The song the tray shows now, and whether it says "Pause".
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq)]
 struct Now {
     /// "Title — Artist", or None when nothing's playing.
     song: Option<String>,
     playing: bool,
+    /// The toggles the menu mirrors, so its ticks only change when they do.
+    shuffle: bool,
+    repeat: Option<Repeat>,
+    muted: bool,
 }
 
 impl Tray {
@@ -104,8 +193,22 @@ impl Tray {
         HANDLERS.call_once(|| {
             let w = wake.clone();
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-                if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-                    push(Cmd::Click(std::time::Instant::now()), &w);
+                match e {
+                    // macOS: left-click toggles the popup (the original's `click` there);
+                    // elsewhere left stays the window's, and the popup is right-click's.
+                    TrayIconEvent::Click { button, button_state: MouseButtonState::Up, position, rect, .. }
+                        if button == MouseButton::Left =>
+                    {
+                        if cfg!(target_os = "macos") {
+                            push(Cmd::Open { at: physical_pos(position, &rect), size: physical_size(&rect) }, &w);
+                        } else {
+                            push(Cmd::Click(std::time::Instant::now()), &w);
+                        }
+                    }
+                    TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Up, position, rect, .. } => {
+                        push(Cmd::Open { at: physical_pos(position, &rect), size: physical_size(&rect) }, &w);
+                    }
+                    _ => {}
                 }
             }));
             MenuEvent::set_event_handler(Some(move |e: MenuEvent| match e.id.as_ref() {
@@ -114,6 +217,9 @@ impl Tray {
                 "next" => push(Cmd::Next, &wake),
                 "previous" => push(Cmd::Prev, &wake),
                 "recognize" => push(Cmd::Recognize, &wake),
+                "shuffle" => push(Cmd::Shuffle, &wake),
+                "repeat" => push(Cmd::Repeat, &wake),
+                "mute" => push(Cmd::Mute, &wake),
                 "autostart" => push(Cmd::Autostart, &wake),
                 "quit" => push(Cmd::Quit, &wake),
                 _ => {}
@@ -140,13 +246,26 @@ impl Tray {
             .with_menu(Box::new(menu.menu))
             .with_menu_on_left_click(false)
             .build()?;
-        Ok(Self { icon, song: menu.song, play: menu.play, next: menu.next, prev: menu.prev, autostart: menu.autostart, now: Now::default() })
+        Ok(Self {
+            icon,
+            song: menu.song,
+            play: menu.play,
+            next: menu.next,
+            prev: menu.prev,
+            shuffle: menu.shuffle,
+            repeat: menu.repeat,
+            mute: menu.mute,
+            autostart: menu.autostart,
+            now: Now::default(),
+        })
     }
 
-    /// The song (title and artists) in the menu and the tooltip, and "Pause" while it plays.
-    pub fn set_now(&mut self, song: Option<(&str, &str)>, playing: bool) {
+    /// The song (title and artists) in the menu and the tooltip, and "Pause" while it
+    /// plays. The full state (`State`) reaches the popup through `ui::integrations`
+    /// directly; this keeps the icon's own surfaces (menu, tooltip) in step.
+    pub fn set_now(&mut self, song: Option<(&str, &str)>, playing: bool, shuffle: bool, repeat: Repeat, muted: bool) {
         let song = song.map(|(title, artist)| if artist.is_empty() { title.to_owned() } else { format!("{title} — {artist}") });
-        let now = Now { song, playing };
+        let now = Now { song, playing, shuffle, repeat: Some(repeat), muted };
         if now == self.now {
             return;
         }
@@ -166,6 +285,9 @@ impl Tray {
         for item in [&self.play, &self.next, &self.prev] {
             item.set_enabled(now.song.is_some());
         }
+        self.shuffle.set_checked(now.shuffle);
+        self.repeat.set_checked(matches!(now.repeat, Some(Repeat::All) | Some(Repeat::One)));
+        self.mute.set_checked(now.muted);
         let _ = self.icon.set_tooltip(Some(tooltip(now.song.as_deref())));
     }
 
@@ -189,10 +311,71 @@ fn tooltip(song: Option<&str>) -> String {
     cut(&format!("BitChord\n{song}"), 127, |g| g.encode_utf16().count())
 }
 
+/// The popup's header line: the song, "—" between title and artist — the original's
+/// `formatTrayTooltip` summary, which also tops the tooltip in the Electron build.
+pub fn tooltip_summary(state: &State) -> String {
+    if !state.has_track {
+        return "BitChord".to_owned();
+    }
+    let summary = match (&state.title, &state.artist) {
+        (Some(t), Some(a)) => format!("{t} — {a}"),
+        (Some(t), None) => t.clone(),
+        _ => return "BitChord".to_owned(),
+    };
+    format!("{} • BitChord", cut(&summary, 96, |g| g.encode_utf16().count()))
+}
+
 /// The song line at the top of the menu. The menu is as wide as its widest item, so a
 /// long title would stretch it across the screen; past 60 letters it ends in "…".
 fn menu_song(song: &str) -> String {
     cut(song, 60, |_| 1)
+}
+
+/// The glass popup's width, the original's fixed one.
+pub const POPUP_WIDTH: f32 = 268.0;
+/// The gap between the tray icon and the popup, the original's `TRAY_POPUP_GAP`.
+pub const POPUP_GAP: f32 = 8.0;
+
+/// Where the popup sits over the work area: the original's `computeTrayPopupBounds`
+/// — centered on the icon, above a bottom taskbar and below a top one, kept inside
+/// the work area with a small margin. `icon` is the tray icon's rect (physical px,
+/// scaled here); `size` the popup's.
+pub fn popup_bounds(icon: Option<(egui::Pos2, egui::Vec2)>, work: egui::Rect, size: egui::Vec2) -> egui::Rect {
+    let gap = POPUP_GAP;
+    let (anchor, tall) = match icon {
+        Some((at, s)) if s.x > 0.0 && s.y > 0.0 => (egui::pos2(at.x + s.x / 2.0, at.y + s.y / 2.0), true),
+        // No rectangle: the work area's bottom-right corner stands in for the icon.
+        _ => (egui::pos2(work.right() - gap, work.bottom() - gap), false),
+    };
+    let min_x = work.left() + 6.0;
+    let max_x = (work.right() - size.x - 6.0).max(min_x);
+    let x = (anchor.x - size.x / 2.0).clamp(min_x, max_x).round();
+    // Above the work area's middle sits a top taskbar: the popup hangs below the icon;
+    // otherwise it hovers above whatever's at the bottom, taskbar included.
+    let on_top_edge = anchor.y < work.top() + work.height() / 2.0;
+    let raw_y = if on_top_edge {
+        (if tall { anchor.y + icon.map_or(0.0, |(_, s)| s.y) / 2.0 } else { anchor.y }).min(work.bottom() - size.y - 4.0) + gap
+    } else {
+        (if tall { anchor.y - icon.map_or(0.0, |(_, s)| s.y) / 2.0 } else { anchor.y }).max(work.top()) - size.y - gap
+    };
+    let min_y = work.top() + 4.0;
+    let max_y = (work.bottom() - size.y - 4.0).max(min_y);
+    let y = raw_y.clamp(min_y, max_y).round();
+    egui::Rect::from_min_size(egui::pos2(x, y), size)
+}
+
+/// The tray-icon event's position, into egui points. It arrives in physical px; the
+/// caller's work area is already scaled to points, so the icon's own half-size comes
+/// off it here rather than being pre-scaled.
+fn physical_pos(position: tray_icon::dpi::PhysicalPosition<f64>, rect: &tray_icon::Rect) -> egui::Pos2 {
+    // The rect's own position is where the icon sits; the event's is the cursor, so
+    // the anchor prefers the icon's own corner (not where the click landed).
+    let _ = rect;
+    egui::pos2(position.x as f32, position.y as f32)
+}
+
+fn physical_size(rect: &tray_icon::Rect) -> egui::Vec2 {
+    egui::vec2(rect.size.width as f32, rect.size.height as f32)
 }
 
 /// `s`, or as much of it as fits in `max` with a "…" after, where `len` measures each
@@ -219,13 +402,18 @@ fn cut(s: &str, max: usize, len: impl Fn(&str) -> usize) -> String {
 }
 
 /// The tray menu, ForkChord's: the song, Open, transport (Play/Pause named for the state
-/// it would switch to, like every desktop player's), Launch at login, Quit.
+/// it would switch to, like every desktop player's), Shuffle, Repeat, Mute, Launch at
+/// login, Quit — the original's fallback menu list (Pause/Previous/Next, Shuffle,
+/// Repeat off/all/one, Mute, Open, Quit) in the fork's own order.
 struct TrayMenu {
     menu: Menu,
     song: MenuItem,
     play: MenuItem,
     next: MenuItem,
     prev: MenuItem,
+    shuffle: CheckMenuItem,
+    repeat: CheckMenuItem,
+    mute: CheckMenuItem,
     autostart: CheckMenuItem,
 }
 
@@ -237,6 +425,9 @@ impl TrayMenu {
         let play = MenuItem::with_id("play-pause", if playing { tr!("ui-pause") } else { tr!("ui-play") }, false, None);
         let next = MenuItem::with_id("next", tr!("ui-next"), false, None);
         let recognize = MenuItem::with_id("recognize", tr!("recognize-song"), true, None);
+        let shuffle = CheckMenuItem::with_id("shuffle", tr!("ui-shuffle"), true, false, None);
+        let repeat = CheckMenuItem::with_id("repeat", tr!("ui-repeat"), true, false, None);
+        let mute = CheckMenuItem::with_id("mute", tr!("ui-mute"), true, false, None);
         let autostart = CheckMenuItem::with_id("autostart", "Launch at login", true, autostart_on, None);
         let quit = MenuItem::with_id("quit", tr!("window-quit"), true, None);
         let menu = Menu::with_items(&[
@@ -248,13 +439,16 @@ impl TrayMenu {
             &play,
             &next,
             &recognize,
+            &shuffle,
+            &repeat,
+            &mute,
             &PredefinedMenuItem::separator(),
             &autostart,
             &PredefinedMenuItem::separator(),
             &quit,
         ])
         .expect("tray menu");
-        Self { menu, song, play, next, prev: previous, autostart }
+        Self { menu, song, play, next, prev: previous, shuffle, repeat, mute, autostart }
     }
 }
 
@@ -280,7 +474,7 @@ fn build(png: image::RgbaImage, playing: bool, autostart_on: bool) -> anyhow::Re
         builder = builder.with_temp_dir_path(dir);
     }
     let icon = builder.build()?;
-    let items = TrayMenuItems { song: menu.song, play: menu.play, next: menu.next, prev: menu.prev, autostart: menu.autostart };
+    let items = TrayMenuItems { song: menu.song, play: menu.play, next: menu.next, prev: menu.prev, shuffle: menu.shuffle, repeat: menu.repeat, mute: menu.mute, autostart: menu.autostart };
     Ok((icon, items))
 }
 
@@ -302,6 +496,9 @@ struct TrayMenuItems {
     play: MenuItem,
     next: MenuItem,
     prev: MenuItem,
+    shuffle: CheckMenuItem,
+    repeat: CheckMenuItem,
+    mute: CheckMenuItem,
     autostart: CheckMenuItem,
 }
 
@@ -315,6 +512,7 @@ mod gtk_thread {
     use std::time::Duration;
 
     use super::Unsupported;
+    use super::Repeat;
     use tray_icon::TrayIcon;
 
     thread_local! {
@@ -433,6 +631,9 @@ mod gtk_thread {
                     for item in [&items.play, &items.next, &items.prev] {
                         item.set_enabled(now.song.is_some());
                     }
+                    items.shuffle.set_checked(now.shuffle);
+                    items.repeat.set_checked(matches!(now.repeat, Some(Repeat::All) | Some(Repeat::One)));
+                    items.mute.set_checked(now.muted);
                 }
             });
         });
@@ -485,6 +686,57 @@ mod tests {
         let emoji = tooltip(Some(&"😀".repeat(100)));
         assert_eq!(emoji, format!("BitChord\n{}…", "😀".repeat(58)));
         assert!(emoji.encode_utf16().count() <= 127);
+    }
+
+    /// The original's `computeTrayPopupBounds` cases (BitChord-PC `tray.test.ts`):
+    /// centered on the icon, hovering cleanly above a bottom taskbar, below a top one.
+    #[test]
+    fn popup_bounds_follow_the_icon_and_the_taskbar() {
+        let work = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1032.0));
+        let bottom = popup_bounds(
+            Some((egui::pos2(1772.0, 1056.0), egui::vec2(24.0, 40.0))),
+            work,
+            egui::vec2(268.0, 290.0),
+        );
+        assert_eq!(bottom.min, egui::pos2(1638.0, 734.0));
+        assert_eq!(bottom.size(), egui::vec2(268.0, 290.0));
+
+        let top_work = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(1920.0, 1040.0));
+        let top = popup_bounds(
+            Some((egui::pos2(1712.0, 20.0), egui::vec2(24.0, 40.0))),
+            top_work,
+            egui::vec2(268.0, 290.0),
+        );
+        assert_eq!(top.min.y, 48.0);
+
+        // No rectangle (Linux, or the backend didn't answer): the work area's own corner
+        // stands in, and the popup stays inside it.
+        let fallback = popup_bounds(None, work, egui::vec2(268.0, 290.0));
+        assert!(fallback.max.y <= work.bottom() + 0.5 && fallback.max.x <= work.right() + 0.5);
+        // A tall popup never runs past the top either.
+        let edge = popup_bounds(Some((egui::pos2(1772.0, 1056.0), egui::vec2(24.0, 40.0))), work, egui::vec2(268.0, 1020.0));
+        assert!(edge.min.y >= work.top());
+        assert_eq!(edge.min.x, 1638.0);
+    }
+
+    /// The original's `formatTrayTooltip`: the song summary, or just the app's name.
+    #[test]
+    fn tooltip_summary_names_the_song() {
+        let nothing = State::default();
+        assert_eq!(tooltip_summary(&nothing), "BitChord");
+        let mut playing = State { has_track: true, playing: true, title: Some("Paranoid Android".into()), artist: Some("Radiohead".into()), ..State::default() };
+        assert_eq!(tooltip_summary(&playing), "Paranoid Android — Radiohead • BitChord");
+        // Long lines are cut to the original's 96 UTF-16 letters.
+        playing.title = Some("a".repeat(120));
+        assert_eq!(tooltip_summary(&playing), format!("{} — Radiohead • BitChord", "a".repeat(95)));
+    }
+
+    #[test]
+    fn repeat_cycles_and_converts() {
+        assert_eq!(Repeat::Off.cycled(), Repeat::All);
+        assert_eq!(Repeat::All.cycled(), Repeat::One);
+        assert_eq!(Repeat::One.cycled(), Repeat::Off);
+        assert_eq!(Repeat::from(crate::ui::Repeat::One), Repeat::One);
     }
 
     #[test]

@@ -51,6 +51,7 @@ pub use macos_menu::init as init_macos_menu;
 pub use titlebar::set_view as set_titlebar_view;
 mod transfer;
 mod transition;
+mod tray_popup;
 mod recognize;
 mod undo;
 mod vector;
@@ -1121,6 +1122,11 @@ pub struct App {
     /// Why the tray can't work on this system (`tray::Unsupported`), shown under the
     /// setting.
     tray_error: Option<String>,
+    /// The tray's glass popup player (the original's `tray.html`), its session state.
+    tray_popup: tray_popup::Popup,
+    /// Whether the tray's popup is up — its own flag on `App`, so the integration
+    /// pass can read it without borrowing the popup itself.
+    tray_popup_open: bool,
     /// Frames left to keep re-asserting a show (some shells drop the first one).
     show_asserts: u8,
     /// When this copy started, so a close that arrives moments later can be told
@@ -1477,6 +1483,8 @@ impl App {
             tray_retry_at: None,
             tray_off: no_tray,
             tray_error: None,
+            tray_popup: Default::default(),
+            tray_popup_open: false,
             show_asserts: 0,
             started_at: std::time::Instant::now(),
             exiting: false,

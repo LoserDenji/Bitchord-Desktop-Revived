@@ -525,11 +525,44 @@ impl App {
             }
         }
         // The menu shows the song, with Play/Pause, Next and Previous under it, and
-        // hovering the icon shows the song too; they follow the player.
+        // hovering the icon shows the song too; they follow the player. The popup
+        // player carries the fuller state (shuffle, repeat, mute, the like, the radio)
+        // to its own card.
         let playing = self.playing() || self.buffering;
-        let song = self.current().map(|t| (t.title.clone(), t.artist_line()));
+        let current = self.current();
+        let (title, artist) = current.map_or((None, None), |t| (Some(t.title.clone()), Some(t.artist_line())));
+        let has_next = self.queue.index.is_some_and(|i| i + 1 < self.queue.tracks.len()) || self.queue.repeat != super::Repeat::Off || self.autoplay;
+        let state = crate::tray::State {
+            has_track: current.is_some(),
+            playing,
+            has_next,
+            shuffle: self.queue.shuffled(),
+            repeat: self.queue.repeat.into(),
+            muted: self.audio.volume() <= 0.0,
+            can_rate: self.logged_in && current.is_none_or(|t| !t.video),
+            can_radio: current.is_none_or(|t| !t.video),
+            radio_active: current.is_some_and(|t| self.used_radio_seeds.contains(&t.id)),
+            liked: current.is_some_and(|t| self.song_is_liked(&t.id)),
+            title,
+            artist,
+            art: (self.art_key.as_deref() == self.current_id() && self.track_art.is_some())
+                .then(|| self.track_art.as_ref())
+                .flatten()
+                .map(|a| std::sync::Arc::new(a.clone())),
+        };
         if let Some(t) = &mut self.tray {
-            t.set_now(song.as_ref().map(|(title, artist)| (title.as_str(), artist.as_str())), playing);
+            t.set_now(
+                state.title.as_deref().zip(state.artist.as_deref()),
+                playing,
+                state.shuffle,
+                state.repeat,
+                state.muted,
+            );
+        }
+        // The popup player, drawn wherever the window is — its own viewport shows
+        // above a hidden window too, like the recognize card.
+        if self.tray_popup_open {
+            super::tray_popup::show(self, &ctx, &state);
         }
         if ctx.input(|i| i.viewport().close_requested()) && self.close_to_tray && !self.exiting {
             // A real click on × needs the app to have been up for a moment. The
@@ -615,6 +648,21 @@ impl App {
                     assumed_playing = None;
                 }
                 crate::tray::Cmd::Recognize => super::recognize::toggle(self),
+                crate::tray::Cmd::Shuffle => self.shuffle_toggle(),
+                crate::tray::Cmd::Repeat => self.queue.repeat = match self.queue.repeat {
+                    super::Repeat::Off => super::Repeat::All,
+                    super::Repeat::All => super::Repeat::One,
+                    super::Repeat::One => super::Repeat::Off,
+                },
+                crate::tray::Cmd::Mute => super::shell::toggle_mute(self, &ctx),
+                // The popup player: opened from the icon, fed by this same pass above.
+                crate::tray::Cmd::Open { at, size } => {
+                    let had = self.tray_popup_open;
+                    self.tray_popup_open = !had;
+                    if !had {
+                        self.tray_popup.toggle(Some((at, size)));
+                    }
+                }
                 crate::tray::Cmd::Autostart => {
                     let on = crate::autostart::toggle();
                     if let Some(t) = &self.tray {
