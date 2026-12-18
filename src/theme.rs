@@ -72,6 +72,25 @@ pub fn on_fill(fill: Color32) -> Color32 {
     if contrast(dark, fill) > contrast(Color32::WHITE, fill) { dark } else { Color32::WHITE }
 }
 
+/// `c`, with only as much black mixed in as it takes to reach this contrast on a light
+/// `bg`. The caller passes an opaque colour over a light background (mixing black into a
+/// dark one only loses contrast, falling back to black itself).
+pub fn deepen(c: Color32, bg: Color32, ratio: f32) -> Color32 {
+    if contrast(c, bg) >= ratio {
+        return c;
+    }
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..8 {
+        let mid = (lo + hi) / 2.0;
+        if contrast(lerp_color(c, Color32::BLACK, mid), bg) >= ratio {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    lerp_color(c, Color32::BLACK, hi)
+}
+
 /// Least important text: counts, hints, placeholders.
 pub fn text_faint() -> Color32 {
     if light() { TEXT_FAINT_LIGHT } else { TEXT_FAINT }
@@ -439,6 +458,13 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     Color32::from_rgba_premultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
+}
+
+/// `fg` drawn over an opaque `bg`.
+pub fn over(fg: Color32, bg: Color32) -> Color32 {
+    let k = 1.0 - fg.a() as f32 / 255.0;
+    let c = |f: u8, b: u8| (f as f32 + b as f32 * k).round().min(255.0) as u8;
+    Color32::from_rgb(c(fg.r(), bg.r()), c(fg.g(), bg.g()), c(fg.b(), bg.b()))
 }
 
 // ------------------------------------------------------------------ motion

@@ -1425,11 +1425,21 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     let hit_left = if o.pick && o.number.is_none() { rect.left() + 54.0 } else { rect.left() };
     let hit_rect = Rect::from_min_max(pos2(hit_left, rect.top()), pos2(rect.right() - 42.0, rect.bottom()));
     let resp = named(ui.interact(hit_rect, base.id.with("play"), Sense::click()), &song_name(&t.title, t.explicit)).on_hover_cursor(egui::CursorIcon::PointingHand);
-    // Not while something's being dragged over it: only the drop place should show.
-    let h = theme::anim_bool(ui.ctx(), base.id.with("h"), base.contains_pointer() && ui.ctx().dragged_id().is_none(), 0.15);
+    // Not while something's being dragged over it: only the drop place should show. Not
+    // from the press: the row's drag grip counts as dragged from then, which hid the
+    // hover-only stars and menu before their click landed.
+    let over = base.contains_pointer() && (ui.ctx().dragged_id().is_none() || !ui.input(|i| i.pointer.is_decidedly_dragging()));
+    let h = theme::anim_bool(ui.ctx(), base.id.with("h"), over, 0.15);
+    // What the title sits on, for the playing one's accent to stay readable on its fill. A
+    // light page over art is the art under a white wash, gray 212 at its darkest
+    // (shell's background), well below the theme's own background.
+    let sum = |c: Color32| c.r() as u16 + c.g() as u16 + c.b() as u16;
+    let mut row_bg = [theme::bg(), Color32::from_gray(212)].into_iter().min_by_key(|&c| sum(c)).unwrap_or_default();
     if h > 0.0 || o.current {
         let a = if o.current { 0.07 + 0.05 * h } else { 0.07 * h };
-        ui.painter().rect_filled(rect, 8.0, theme::glass(a));
+        let fill = theme::glass(a);
+        row_bg = theme::over(fill, row_bg);
+        ui.painter().rect_filled(rect, 8.0, fill);
     }
     // While selecting, the cover only shows the song (clicks pick) and picked rows are tinted.
     let h = if o.selected.is_some() { 0.0 } else { h };
@@ -1483,7 +1493,7 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
     let right = rect.right() - 51.0;
     let dur_w = 52.0;
     // A star for the song's rating, when the list shows them.
-    let (rating, show_rating) = super::ratings::row(ui, t, o.liked, base.contains_pointer() && ui.ctx().dragged_id().is_none() && !o.pick && o.selected.is_none());
+    let (rating, show_rating) = super::ratings::row(ui, t, o.liked, over && !o.pick && o.selected.is_none());
     let rating_w = if show_rating { 28.0 } else { 0.0 };
     let avail = right - dur_w - rating_w - x;
     let wide = avail > 520.0;
@@ -1497,7 +1507,13 @@ pub fn track_row(ui: &mut Ui, t: &Track, o: &RowOpts, acts: &mut Vec<Action>) ->
         _ => (avail, None, None),
     };
     let plays = t.plays.map(|n| tr!("status-plays", count = n, shown = crate::i18n::count(n)));
-    let title_col = if o.current { o.accent } else { theme::text() };
+    // On light pages the accent is deepened against the page, not the playing row's darker
+    // fill: a pale one fell to 2:1 there.
+    let title_col = if o.current {
+        if theme::light() { theme::deepen(o.accent, row_bg, 4.5) } else { o.accent }
+    } else {
+        theme::text()
+    };
     let sub = match (album_row, &plays, plays_x) {
         (true, Some(p), None) => Some(p.clone()),
         (true, _, _) => None,
