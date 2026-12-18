@@ -175,6 +175,8 @@ pub enum Req {
     Subscribe { channel_id: String, on: bool },
     SetCookie(String),
     Logout,
+    /// Whether YouTube Music can be reached now, asked while a page says it can't (#366).
+    Reachable,
 }
 
 impl Req {
@@ -237,12 +239,13 @@ impl Req {
             Req::Subscribe { .. } => tr!("ui-subscribe"),
             Req::SetCookie(_) => tr!("nav-sign-in"),
             Req::Logout => tr!("settings-sign-out"),
+            Req::Reachable => tr!("settings-network"),
         }
     }
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Canvas { .. } | Req::SpotifyCanvas { .. } | Req::ArtistSignature { .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::SeedTaste | Req::BecauseYouLike { .. } | Req::MoreLike { .. } | Req::GenreRows { .. } | Req::NewFromArtists(_) | Req::DailyDiscover { .. } | Req::AllTimeHits | Req::CommunityPlaylists(_) | Req::ArtistVideos(_) | Req::MusicVideo(_) | Req::AutoRadio { .. } | Req::Lyrics(_) | Req::Segments { .. } | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. })
+        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Canvas { .. } | Req::SpotifyCanvas { .. } | Req::ArtistSignature { .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::SeedTaste | Req::BecauseYouLike { .. } | Req::MoreLike { .. } | Req::GenreRows { .. } | Req::NewFromArtists(_) | Req::DailyDiscover { .. } | Req::AllTimeHits | Req::CommunityPlaylists(_) | Req::ArtistVideos(_) | Req::MusicVideo(_) | Req::AutoRadio { .. } | Req::Lyrics(_) | Req::Segments { .. } | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Reachable)
     }
 }
 
@@ -561,6 +564,8 @@ pub enum Resp {
     /// A request failed because YouTube Music can't be reached at all (no connection):
     /// one plain message for all of them, not each one's error (#353).
     Offline,
+    /// `Req::Reachable`'s answer.
+    Reachable(bool),
 }
 
 impl Resp {
@@ -1839,6 +1844,7 @@ impl Backend {
                     self.forget_session().await;
                     Resp::LoggedIn(false)
                 }
+                Req::Reachable => Resp::Reachable(ytmapi::reachable(&self.http()).await),
             }))
         }
         .await;

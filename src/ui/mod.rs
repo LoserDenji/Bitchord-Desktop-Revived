@@ -562,6 +562,11 @@ pub struct App {
     /// It failed because YouTube Music can't be reached: the retry says so, and offers
     /// Downloads, which play without it.
     offline: bool,
+    /// When to next ask whether it can be reached again (`Req::Reachable`), while it says
+    /// so: `None` until the page has said so a while.
+    online_check: Option<f64>,
+    /// How long until the check after that, doubling each time up to [`ONLINE_WAIT_MOST`].
+    online_wait: f64,
     search_text: String,
     /// The route query the box was last filled from, so clearing it isn't undone.
     search_synced: String,
@@ -1358,6 +1363,8 @@ impl App {
             loading: false,
             load_failed: false,
             offline: false,
+            online_check: None,
+            online_wait: ONLINE_WAIT_FIRST,
             search_text: String::new(),
             search_synced: String::new(),
             recent_searches: get("recent_searches").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
@@ -1910,6 +1917,9 @@ impl App {
     /// showing the cached copy meanwhile.
     fn page_loaded(&mut self) {
         self.page_changed = -1.0; // stamped with the frame time on the next pass
+        // A page asked for afresh checks whether it's back soon again.
+        self.online_check = None;
+        self.online_wait = ONLINE_WAIT_FIRST;
         // A new visit may ask again for colours a fetch missed last time; within the
         // visit the set still dedupes, so a failure isn't a request a frame.
         self.page_art_asked.clear();
@@ -3544,6 +3554,11 @@ mod toast_tests {
 pub fn fmt_running(pos: f32, total: f32, left: bool) -> String {
     format!("{} / {}", fmt_left(pos, total, left).unwrap_or_else(|| fmt_time(pos as u32)), fmt_time(whole_length(total)))
 }
+
+/// While a page says YouTube Music can't be reached, the first check whether it can be
+/// again, seconds after it said so, and the longest wait between checks (#366).
+const ONLINE_WAIT_FIRST: f64 = 5.0;
+const ONLINE_WAIT_MOST: f64 = 60.0;
 
 /// What to say when YouTube Music can't be reached (`Resp::Offline`). `on_downloads`: the
 /// page is Downloads, which it needn't point to. Through a proxy, that's the likelier
