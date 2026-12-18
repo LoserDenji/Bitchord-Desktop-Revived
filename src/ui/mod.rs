@@ -1127,6 +1127,10 @@ pub struct App {
     /// Whether the tray's popup is up — its own flag on `App`, so the integration
     /// pass can read it without borrowing the popup itself.
     tray_popup_open: bool,
+    /// The playback state the popup shows, built by the logic pass (`tray_window`)
+    /// for the icon's own surfaces; the popup's viewport reads it back on the ui
+    /// pass, where a viewport may be drawn.
+    tray_popup_state: crate::tray::State,
     /// Frames left to keep re-asserting a show (some shells drop the first one).
     show_asserts: u8,
     /// When this copy started, so a close that arrives moments later can be told
@@ -1485,6 +1489,7 @@ impl App {
             tray_error: None,
             tray_popup: Default::default(),
             tray_popup_open: false,
+            tray_popup_state: Default::default(),
             show_asserts: 0,
             started_at: std::time::Instant::now(),
             exiting: false,
@@ -2741,6 +2746,15 @@ impl eframe::App for App {
         // The recognize card's own window shows with the app's in the tray or minimized
         // too, so it goes on before the hidden window's early return.
         recognize::popout(self, &ctx);
+        // The tray's popup player the same way: its viewport is its own window, not
+        // the hidden one. It must be drawn here, on the ui pass — a viewport created
+        // from the logic pass can reach eframe through its unguarded `new_events`
+        // path, where the window never gets made and the callback it expects is
+        // silently never called (the panic this once shipped with, #on Windows
+        // hidden to the tray). `tray_popup_state` was built by `tray_window`.
+        if self.tray_popup_open {
+            tray_popup::show(self, &ctx);
+        }
         if self.window_hidden {
             // Hidden to the tray or minimized: nothing decodes for.
             if self.video.take().is_some() {

@@ -559,11 +559,10 @@ impl App {
                 state.muted,
             );
         }
-        // The popup player, drawn wherever the window is — its own viewport shows
-        // above a hidden window too, like the recognize card.
-        if self.tray_popup_open {
-            super::tray_popup::show(self, &ctx, &state);
-        }
+        // The popup player's own state, stashed for the ui pass (`App::ui` draws its
+        // viewport — a viewport drawn from this logic pass can reach eframe through
+        // its unguarded `new_events` path and panic, as it once did).
+        self.tray_popup_state = state;
         if ctx.input(|i| i.viewport().close_requested()) && self.close_to_tray && !self.exiting {
             // A real click on × needs the app to have been up for a moment. The
             // upgrade/install path has been seen to deliver a close request right at
@@ -655,13 +654,18 @@ impl App {
                     super::Repeat::One => super::Repeat::Off,
                 },
                 crate::tray::Cmd::Mute => super::shell::toggle_mute(self, &ctx),
-                // The popup player: opened from the icon, fed by this same pass above.
+                // The popup player: opened from the icon, drawn on the ui pass that
+                // this wakes. A second click on the icon puts it away.
                 crate::tray::Cmd::Open { at, size } => {
                     let had = self.tray_popup_open;
                     self.tray_popup_open = !had;
                     if !had {
                         self.tray_popup.toggle(Some((at, size)));
                     }
+                    // While the main window is hidden to the tray, its ui pass
+                    // wouldn't run for the popup's sake alone: keep one coming.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+                    ctx.request_repaint();
                 }
                 crate::tray::Cmd::Autostart => {
                     let on = crate::autostart::toggle();

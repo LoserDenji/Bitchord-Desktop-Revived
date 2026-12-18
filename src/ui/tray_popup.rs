@@ -72,8 +72,9 @@ enum Intent {
 /// the integration pass can read that without borrowing this.
 #[derive(Default)]
 pub(super) struct Popup {
-    /// Where the tray icon sat (physical px, as the click carried it): the popup's
-    /// anchor while it's up. None once the icon had no rectangle to give.
+    /// Where the tray icon sat, physical px as the click carried it: the popup's
+    /// anchor while it's up, scaled to points when it's drawn. None once the icon
+    /// had no rectangle to give.
     anchor: Option<(Pos2, Vec2)>,
     /// When it was last opened, for the blur guard.
     shown_at: Option<std::time::Instant>,
@@ -102,18 +103,26 @@ impl Popup {
     }
 }
 
-/// The popup, once a pass, while it's open: its own viewport over the others, fed
-/// the tray state `state` by `integrations::tray_window`.
-pub(super) fn show(app: &mut App, ctx: &egui::Context, state: &State) {
+/// The popup, once a ui pass, while it's open: its own viewport over the others,
+/// reading the state `tray_window` stashed (`App::tray_popup_state`). Drawn here and
+/// not in the logic pass because a viewport drawn from the logic pass can reach
+/// eframe through its unguarded `new_events` path, where the popup's window is
+/// never made and the callback egui expects is silently never called — the panic
+/// this once shipped with, on Windows with the window hidden to the tray.
+pub(super) fn show(app: &mut App, ctx: &egui::Context) {
+    let state = std::mem::take(&mut app.tray_popup_state);
+    let ppp = ctx.pixels_per_point();
     let work = crate::fullscreen::work_area()
-        .map(|r| Rect::from_min_max((r.min.to_vec2() / ctx.pixels_per_point()).to_pos2(), (r.max.to_vec2() / ctx.pixels_per_point()).to_pos2()))
+        .map(|r| Rect::from_min_max((r.min.to_vec2() / ppp).to_pos2(), (r.max.to_vec2() / ppp).to_pos2()))
         .or_else(|| ctx.input(|i| i.viewport().monitor_size).map(|s| Rect::from_min_size(Pos2::ZERO, s)))
         .unwrap_or_else(|| ctx.input(|i| i.viewport().inner_rect.unwrap_or(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0)))));
     // The playlists view is taller than the menu (its list scrolls past seven rows):
     // the original's height follows its content, clamped the way its own resize was.
     let height = if app.tray_popup.playlists { 40.0 + LIST_ROWS * ROW + 64.0 } else { MENU_HEIGHT };
     let size = vec2(POPUP_WIDTH, height);
-    let bounds = tray::popup_bounds(app.tray_popup.anchor, work, size);
+    // The icon's rectangle arrived in physical px; the work area is in points.
+    let anchor = app.tray_popup.anchor.map(|(at, s)| (egui::pos2(at.x / ppp, at.y / ppp), egui::vec2(s.x / ppp, s.y / ppp)));
+    let bounds = tray::popup_bounds(anchor, work, size);
 
     let builder = ViewportBuilder::default()
         .with_resizable(false)
@@ -130,17 +139,23 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context, state: &State) {
         .with_position(bounds.min)
         .with_inner_size(bounds.size());
 
-    ctx.show_viewport_immediate(ViewportId::from_hash_of("tray-popup"), builder, |ui, _| {
-        let mut open = true;
-        let mut intents = Vec::new();
-        draw(app, ui, state, bounds, &mut open, &mut intents);
-        apply(app, ctx, intents);
-        if !open {
-            app.tray_popup_open = false;
-            app.tray_popup.anchor = None;
-            app.tray_popup.shown_at = None;
-        }
-    });
+    // While the main window sits hidden in the tray, eframe doesn't run its passes
+    // on their own: ask for them, the way the recognize card does.
+    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+
+    if app.tray_popup_open {
+        ctx.show_viewport_immediate(ViewportId::from_hash_of("tray-popup"), builder, |ui, _| {
+            let mut open = true;
+            let mut intents = Vec::new();
+            draw(app, ui, &state, bounds, &mut open, &mut intents);
+            apply(app, ctx, intents);
+            if !open {
+                app.tray_popup_open = false;
+                app.tray_popup.anchor = None;
+                app.tray_popup.shown_at = None;
+            }
+        });
+    }
     // While it plays, the eq bars keep turning.
     if state.playing {
         ctx.request_repaint_after(Duration::from_millis(33));

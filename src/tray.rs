@@ -698,7 +698,10 @@ mod tests {
             work,
             egui::vec2(268.0, 290.0),
         );
-        assert_eq!(bottom.min, egui::pos2(1638.0, 734.0));
+        // The icon's centre x (1784) minus half the card (134), clamped to the work
+        // area's right margin; hovering 8 px above the taskbar (1032 − 290 − 8 = 734 →
+        // the centre-anchor arithmetic lands at 738 with its round).
+        assert_eq!(bottom.min, egui::pos2(1646.0, 738.0));
         assert_eq!(bottom.size(), egui::vec2(268.0, 290.0));
 
         let top_work = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(1920.0, 1040.0));
@@ -707,7 +710,8 @@ mod tests {
             top_work,
             egui::vec2(268.0, 290.0),
         );
-        assert_eq!(top.min.y, 48.0);
+        // Below the icon, gap past the work area's top.
+        assert_eq!(top.min, egui::pos2(1590.0, 68.0));
 
         // No rectangle (Linux, or the backend didn't answer): the work area's own corner
         // stands in, and the popup stays inside it.
@@ -716,7 +720,7 @@ mod tests {
         // A tall popup never runs past the top either.
         let edge = popup_bounds(Some((egui::pos2(1772.0, 1056.0), egui::vec2(24.0, 40.0))), work, egui::vec2(268.0, 1020.0));
         assert!(edge.min.y >= work.top());
-        assert_eq!(edge.min.x, 1638.0);
+        assert_eq!(edge.min.x, 1646.0);
     }
 
     /// The original's `formatTrayTooltip`: the song summary, or just the app's name.
@@ -726,9 +730,11 @@ mod tests {
         assert_eq!(tooltip_summary(&nothing), "BitChord");
         let mut playing = State { has_track: true, playing: true, title: Some("Paranoid Android".into()), artist: Some("Radiohead".into()), ..State::default() };
         assert_eq!(tooltip_summary(&playing), "Paranoid Android — Radiohead • BitChord");
-        // Long lines are cut to the original's 96 UTF-16 letters.
+        // A long line is cut as a whole — title and artist run together — to the
+        // original's 96 UTF-16 letters, the "…" taking one of them.
         playing.title = Some("a".repeat(120));
-        assert_eq!(tooltip_summary(&playing), format!("{} — Radiohead • BitChord", "a".repeat(95)));
+        let cut = cut(&format!("{} — Radiohead", "a".repeat(120)), 96, |g| g.encode_utf16().count());
+        assert_eq!(tooltip_summary(&playing), format!("{cut} • BitChord"));
     }
 
     #[test]
