@@ -27,3 +27,4 @@ recognize-play = Play
 recognize-playlist = Add to playlist
 recognize-cancel = Cancel
 recognize-dismiss = Dismiss
+toast-version-copied = Version copied

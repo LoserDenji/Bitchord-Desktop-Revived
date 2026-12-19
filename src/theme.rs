@@ -1502,4 +1502,17 @@ mod tests {
         assert_eq!(scheme(Some(0), false), 0);
         assert_eq!(scheme(None, true), 0);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cjk_fallback_prefers_the_active_scripts_font() {
+        assert_eq!(cjk_order("zh-CN"), Some([WIN_ZH_CN, WIN_ZH_TW, WIN_JA, WIN_KO]));
+        assert_eq!(cjk_order("zh-Hans-CN"), Some([WIN_ZH_CN, WIN_ZH_TW, WIN_JA, WIN_KO]));
+        assert_eq!(cjk_order("zh-TW"), Some([WIN_ZH_TW, WIN_ZH_CN, WIN_JA, WIN_KO]));
+        assert_eq!(cjk_order("zh-HK"), Some([WIN_ZH_TW, WIN_ZH_CN, WIN_JA, WIN_KO]));
+        assert_eq!(cjk_order("zh-Hant"), Some([WIN_ZH_TW, WIN_ZH_CN, WIN_JA, WIN_KO]));
+        assert_eq!(cjk_order("ja-JP"), Some([WIN_JA, WIN_ZH_CN, WIN_ZH_TW, WIN_KO]));
+        assert_eq!(cjk_order("ko-KR"), Some([WIN_KO, WIN_JA, WIN_ZH_CN, WIN_ZH_TW]));
+        assert_eq!(cjk_order("en-US"), None);
+    }
 }

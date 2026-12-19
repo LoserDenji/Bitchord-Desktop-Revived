@@ -2452,6 +2452,10 @@ fn restart_reasons(app: &App) -> Vec<&'static str> {
     if app.wgpu_renderer != (renderer::active() == Renderer::Wgpu) {
         why.push(tr!("settings-renderer-restart-desc"));
     }
+    #[cfg(windows)]
+    if app.disable_rtss != crate::rtss::active() {
+        why.push(tr!("settings-rtss-restart-desc"));
+    }
     // The window type follows from the next start (Close to tray's covers it on).
     if crate::wayland_session() && app.mini_x11 == crate::wayland_window() && !app.close_to_tray {
         why.push(tr!("settings-keep-on-top-wayland-restart-desc"));
@@ -2598,7 +2602,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         SettingsTab::About => {
             settings_updates(app, ui);
             // Last, as most apps keep it.
-            settings_about(ui);
+            settings_about(app, ui);
         }
     }
 }
@@ -2886,6 +2890,10 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             if toggle(ui, &mut app.skip_silence, tr!("settings-skip-silence")).changed() {
                 app.audio.set_skip_silence(app.skip_silence);
             }
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-keep-screen-on"), Some("While a song plays, the app asks the system to keep the display on, as it does for a music video. Either way, music asks the computer not to go to sleep."), |ui| {
+            toggle(ui, &mut app.keep_screen_on, tr!("settings-keep-screen-on"));
         });
         divider(ui);
         setting_row(ui, tr!("settings-skip-non-music-parts"), Some("Jump over talking, skits and sponsor breaks in music videos, as marked by the SponsorBlock community. Album songs don't have any."), |ui| {
@@ -3853,8 +3861,47 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
 /// Settings › General › About: where this app comes from. Most of it — the playback
 /// engine, the UI, the jam sync, the installers — is ytm-rs's code, and the credit
 /// for that belongs with ytm-rs. The README's Acknowledgements has the whole list.
-fn settings_about(ui: &mut Ui) {
+fn settings_about(app: &mut App, ui: &mut Ui) {
     settings_section(ui, tr!("settings-about"), None, None, |ui| {
+        // Text can't be selected in the app: the version for a bug report is copied
+        // with the button, or a double-click on the row.
+        let version = crate::update::current_version();
+        // The row only senses hover, so it's no extra Tab stop: the pill is the one for
+        // the keyboard and screen readers.
+        let (mut copy, mut on_pill) = (false, false);
+        let row = setting_row_response(ui, &format!("BitChord {version}"), Some("The version, for a bug report. A fast, native YouTube Music desktop app — rebuilt in Rust."), 210.0, |ui| {
+            let p = pill(ui, "Copy", Some(theme::icon::COPY), false);
+            (copy, on_pill) = (p.clicked(), p.contains_pointer());
+        });
+        let twice = row.filter(|r| r.contains_pointer() && !on_pill).is_some_and(|r| {
+            r.on_hover_text("Double-click to copy the version");
+            let (click, double, now) = ui.input(|i| {
+                let p = &i.pointer;
+                (p.primary_clicked(), p.button_double_clicked(egui::PointerButton::Primary), i.time)
+            });
+            let delay = ui.ctx().options(|o| o.input_options.max_double_click_delay);
+            // Both clicks have to land on the row: a first click that closed a popup over it doesn't count.
+            let id = egui::Id::unique("about-version-click");
+            let last = ui.data_mut(|d| {
+                let last = d.get_temp::<f64>(id);
+                if click {
+                    d.insert_temp(id, now);
+                }
+                last
+            });
+            click && double && last.is_some_and(|t| now - t <= delay)
+        });
+        if copy || twice {
+            ui.ctx().copy_text(version);
+            app.toast(tr!("toast-version-copied"));
+        }
+        divider(ui);
+        setting_row(ui, tr!("settings-log-files"), Some("This run's bitchord.log and the last run's bitchord.prev.log, to attach to a bug report."), |ui| {
+            if pill(ui, "Open", Some(theme::icon::FOLDER_OPEN), false).clicked() {
+                crate::downloads::open_dir(&crate::data_dir());
+            }
+        });
+        divider(ui);
         about_row(ui, "A fork of ytm-rs", "By grapedjuice — most of the code this app runs, from playback to the installers, comes from ytm-rs.", "github.com/grapedjuice/ytm-rs", "https://github.com/grapedjuice/ytm-rs");
         divider(ui);
         about_row(ui, "It continues BitChord-PC-Continued", "By jackychan4891 — in the style of the BitChord Android app by kushagrasinghx, which made the icon and hosts the Listen Together relay.", "github.com/jackychan4891/BitChord-PC-Continued", "https://github.com/jackychan4891/BitChord-PC-Continued");
@@ -4230,6 +4277,10 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
+        setting_row(ui, tr!("settings-smooth-scrolling"), Some("A mouse wheel's notches glide. Off, each one scrolls at once. Touchpads scroll the same either way."), |ui| {
+            toggle(ui, &mut app.smooth_scroll, tr!("settings-smooth-scrolling"));
+        });
+        divider(ui);
         setting_row(ui, "Cover shadow and glow", Some("The soft shadow and the glow under the cover in Now playing."), |ui| {
             if toggle(ui, &mut app.cover_fx, "Cover shadow and glow").changed() {
                 app.visual = theme::VisualPreset::Custom;
@@ -4538,6 +4589,24 @@ fn settings_advanced(app: &mut App, ui: &mut Ui) {
                 }
             }
         });
+        // RTSS hooks OpenGL and Vulkan windows to draw its overlay; the opt-out export
+        // has to be in place before the first frame, so a change asks for a restart
+        // through the header button's reasons (restart_reasons), not a row of its own.
+        if cfg!(windows) {
+            divider(ui);
+            setting_row(ui, tr!("settings-disable-rtss-overlay"), Some("Ask RivaTuner Statistics Server not to show its FPS and hardware overlay over this window."), |ui| {
+                let was = app.disable_rtss;
+                if toggle(ui, &mut app.disable_rtss, tr!("settings-disable-rtss-overlay")).changed()
+                    && let Err(e) = crate::rtss::save(app.backend.data_dir(), app.disable_rtss)
+                {
+                    // Unsaved, the toggle goes back: the restart offer compares against
+                    // the saved value, and a restart would load this one instead.
+                    app.disable_rtss = was;
+                    log::warn!("rtss: couldn't save the setting: {e}");
+                    app.toast(tr!("settings-rtss-save-failed", error = e.to_string()));
+                }
+            });
+        }
     });
 }
 
@@ -4989,15 +5058,17 @@ pub(super) fn play_on_menu(app: &mut App, btn: &egui::Response, width: f32) {
             super::nowplaying::menu_divider(ui);
             super::nowplaying::menu_caption(ui, tr!("settings-on-your-network"));
             // Speakers need the network looked over, which the firewall may ask about:
-            // only once it's asked for. The menu stays open for them to turn up.
-            if !app.local_network {
-                if hint_row(ui, theme::icon::AIRPLAY, tr!("settings-local-network"), tr!("settings-local-network-hint")).clicked() {
-                    app.local_network = true;
-                    app.set_local_network();
+            // only once it's asked for. The menu stays open for them to turn up. It's the
+            // setting in Settings › Playback, so it stays on: its switch turns it off here too.
+            let hint = (!app.local_network).then(|| tr!("settings-local-network-hint"));
+            if switch_row(ui, theme::icon::AIRPLAY, &mut app.local_network, tr!("settings-local-network"), hint).changed() {
+                app.set_local_network();
+                if app.local_network {
                     let now = ui.input(|i| i.time);
                     ui.data_mut(|d| d.insert_temp(since, now));
                 }
-            } else {
+            }
+            if app.local_network {
                 let found = destination::receivers();
                 let state = app.audio.remote_state();
                 for r in &found {
@@ -5098,18 +5169,38 @@ fn speaker_row(ui: &mut Ui, r: &crate::destination::Receiver, selected: bool, st
     resp
 }
 
-/// An option with an icon, and a line under it saying what it does.
-fn hint_row(ui: &mut Ui, mark: char, label: &str, hint: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
-    let resp = widgets::named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
+/// A menu row with a switch at its end, and `hint` under its label: a click anywhere on it
+/// turns `on` over. One control; the switch is only drawn, as in the lyrics menu's.
+fn switch_row(ui: &mut Ui, mark: char, on: &mut bool, label: &str, hint: Option<&str>) -> egui::Response {
+    // The label and hint wrap: in some languages they don't fit on one line beside the switch.
+    let w = ui.available_width();
+    let label_g = ui.painter().layout(label.to_owned(), theme::regular(14.0), theme::text(), w - 89.0);
+    let hint_g = hint.map(|h| ui.painter().layout(h.to_owned(), theme::regular(12.0), theme::text_faint(), w - 50.0));
+    let height = 16.0 + label_g.size().y + hint_g.as_ref().map_or(0.0, |g| 1.0 + g.size().y);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, height.max(34.0)), Sense::click());
+    let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let value = *on;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), value, label));
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
     if h > 0.0 {
         ui.painter().rect_filled(rect, 8.0, theme::glass(0.08 * h));
     }
+    let t = theme::anim_bool(ui.ctx(), resp.id.with("t"), value, 0.16);
+    let track = Rect::from_center_size(pos2(rect.right() - 27.0, rect.top() + 17.0), vec2(32.0, 18.0));
+    let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
+    ui.painter().rect_filled(track, 9.0, theme::lerp_color(theme::glass(0.16 + 0.06 * h), accent, t));
+    ui.painter().circle_filled(pos2(egui::lerp(track.left() + 9.0..=track.right() - 9.0, t), track.center().y), 7.0, Color32::WHITE);
     let x = rect.left() + 38.0;
     widgets::icon_at(ui, pos2(rect.left() + 20.0, rect.top() + 17.0), mark, 15.0, theme::text_dim());
-    widgets::text_at(ui, pos2(x, rect.top() + 8.0), label, theme::regular(14.0), theme::text(), rect.right() - 12.0 - x);
-    widgets::text_at(ui, pos2(x, rect.top() + 27.0), hint, theme::regular(12.0), theme::text_faint(), rect.right() - 12.0 - x);
+    let label_h = label_g.size().y;
+    ui.painter().galley(pos2(x, rect.top() + 8.0), label_g, theme::text());
+    if let Some(g) = hint_g {
+        ui.painter().galley(pos2(x, rect.top() + 9.0 + label_h), g, theme::text_faint());
+    }
     resp
 }
 
@@ -5285,9 +5376,17 @@ pub(super) fn setting_row_wide(ui: &mut Ui, title: &str, desc: Option<&str>, con
     setting_row_shown(ui, title, desc, control_w, control);
 }
 
+/// A settings row, and its hover response; `None` when a search leaves it out.
+fn setting_row_response(ui: &mut Ui, title: &str, desc: Option<&str>, control_w: f32, control: impl FnOnce(&mut Ui)) -> Option<egui::Response> {
+    if !filter_show(ui, &format!("{title} {}", desc.unwrap_or_default())) {
+        return None;
+    }
+    setting_row_shown(ui, title, desc, control_w, control)
+}
+
 /// The row itself, without the filter check: for a block that's gated as one unit — a row
 /// and the widgets that belong to it show together or not at all.
-fn setting_row_shown(ui: &mut Ui, title: &str, desc: Option<&str>, control_w: f32, control: impl FnOnce(&mut Ui)) {
+fn setting_row_shown(ui: &mut Ui, title: &str, desc: Option<&str>, control_w: f32, control: impl FnOnce(&mut Ui)) -> Option<egui::Response> {
     let w = ui.available_width();
     let text_w = (w - control_w - 20.0).max(200.0);
     let title_g = widgets::galley_based(ui, title, theme::semibold(14.5), theme::text(), text_w, widgets::ui_base());
@@ -5295,7 +5394,7 @@ fn setting_row_shown(ui: &mut Ui, title: &str, desc: Option<&str>, control_w: f3
     let desc_g = desc.map(|d| widgets::galley_wrapped_based(ui, d, theme::regular(12.5), theme::text_dim(), text_w, 3 * (1 + d.matches('\n').count()), widgets::ui_base()));
     let text_h = title_g.size().y + desc_g.as_ref().map_or(0.0, |g| g.size().y + 3.0);
     let h = (text_h + 26.0).max(58.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let (rect, row) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let fade = if ui.is_enabled() { 1.0 } else { 0.45 };
     let top = rect.center().y - text_h / 2.0;
     let title_pos = pos2(rect.left(), top);
@@ -5307,6 +5406,7 @@ fn setting_row_shown(ui: &mut Ui, title: &str, desc: Option<&str>, control_w: f3
     let ctl = Rect::from_min_max(pos2(rect.left() + text_w + 20.0, rect.top()), rect.max);
     let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(ctl).layout(egui::Layout::right_to_left(egui::Align::Center)));
     control(&mut cui);
+    Some(row)
 }
 
 pub(super) fn divider(ui: &mut Ui) {

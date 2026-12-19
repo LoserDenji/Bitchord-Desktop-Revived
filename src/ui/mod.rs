@@ -494,6 +494,8 @@ pub struct App {
     audio: AudioHandle,
     ch: Channels,
     media: Option<Media>,
+    /// Keeps the computer awake while playing.
+    awake: Option<crate::awake::Awake>,
     discord: Option<crate::discord::Discord>,
     discord_enabled: bool,
     /// Last card sent to Discord, to send only real changes.
@@ -725,6 +727,8 @@ pub struct App {
     log_volume: bool,
     /// Songs end where they go silent for good.
     skip_silence: bool,
+    /// Settings › Playback: music keeps the screen on and unlocked too, not only a video.
+    keep_screen_on: bool,
     high_quality: bool,
     backup_stream: bool,
     /// Settings › Playback › Find speakers on your network, which network speakers need.
@@ -1004,6 +1008,8 @@ pub struct App {
     /// Settings › Appearance: no UI transition takes time — panels, hovers and the
     /// now-playing slide land at once, and a record cover doesn't spin.
     reduce_motion: bool,
+    /// Settings › Appearance: a mouse wheel's notches glide (#447); touchpads scroll as before.
+    smooth_scroll: bool,
     /// Settings › Appearance: the shadow and glow under the cover in Now playing.
     cover_fx: bool,
     /// Settings › Appearance: the theme's blur and glow on the lyrics in Now playing.
@@ -1123,6 +1129,8 @@ pub struct App {
     launch_at_login: bool,
     /// Settings › Window: draw with wgpu (Vulkan) from the next start (renderer.rs).
     pub(super) wgpu_renderer: bool,
+    /// Settings › Window: opt out of RivaTuner Statistics Server overlay on Windows (rtss.rs).
+    disable_rtss: bool,
     /// The app icon (`appicon::ALL` id) shown on the window and in the tray.
     app_icon: &'static str,
     /// The tray icon, up from the first frame (ForkChord's tray: Open, transport,
@@ -1239,6 +1247,7 @@ impl App {
         });
         let app_icon = crate::appicon::load(backend.data_dir());
         let wgpu_renderer = crate::renderer::load(backend.data_dir()) == crate::renderer::Renderer::Wgpu;
+        let disable_rtss = crate::rtss::load(backend.data_dir());
         // Updates reinstall the shortcuts with the classic icon: always put ours back,
         // and keep the Start menu link pointing at this exe.
         crate::appicon::sync_shortcuts(app_icon, backend.data_dir());
@@ -1332,6 +1341,7 @@ impl App {
             audio,
             ch,
             media,
+            awake: crate::awake::Awake::spawn(),
             discord: discord_enabled.then(crate::discord::Discord::spawn).flatten(),
             discord_link: None,
             discord_link_token: crate::vault::get("discord token", &data_dir).and_then(|b| String::from_utf8(b).ok()),
@@ -1453,6 +1463,7 @@ impl App {
             normalize: get("normalize").map_or_else(Default::default, |v| crate::audio::Normalize::from_key(&v)),
             log_volume: get("log_volume").is_none_or(|v| v == "1"),
             skip_silence: get("skip_silence").is_some_and(|v| v == "1"),
+            keep_screen_on: get("keep_screen_on").is_some_and(|v| v == "1"),
             high_quality: get("high_quality").is_none_or(|v| v == "1"),
             backup_stream,
             local_network: get("local_network").is_some_and(|v| v == "1"),
@@ -1495,6 +1506,7 @@ impl App {
             mini_x11: get("mini_x11").is_some_and(|v| v == "1"),
             launch_at_login: crate::autostart::enabled(),
             wgpu_renderer,
+            disable_rtss,
             app_icon,
             tray: None,
             tray_registered_at: None,
@@ -1645,6 +1657,7 @@ impl App {
             animated_covers: get("animated_covers").is_none_or(|v| v == "1"),
             visual: theme::VisualPreset::from_key(&get("visual_preset").unwrap_or_default()),
             reduce_motion: get("reduce_motion").is_some_and(|v| v == "1"),
+            smooth_scroll: get("smooth_scroll").is_none_or(|v| v == "1"),
             cover_fx: get("cover_fx").is_none_or(|v| v == "1"),
             lyric_fx: get("lyric_fx").is_none_or(|v| v == "1"),
             lyric_light: get("lyric_light").is_some_and(|v| v == "1"),
@@ -2567,6 +2580,18 @@ impl eframe::App for App {
             }
             m.sync_modes(self.queue.shuffled(), self.queue.repeat);
         }
+        // No sleep while playing, and the screen stays on for a video on show — in
+        // now playing, or filling the picture-in-picture window. A retained player
+        // behind a closed now playing is not on show (its cleanup only runs from the
+        // overlay, which a closed one never reaches), so it mustn't hold the screen
+        // on. The step down's grace covers the overlay's closing slide.
+        let video = (self.np_open || (self.mini.showing() && mini::video_active()))
+            && self.shown_video().is_some_and(|t| {
+                self.video.as_ref().is_some_and(|(id, p)| *id == t.id && p.as_ref().is_some_and(|p| !p.failed()))
+            });
+        if let Some(a) = &mut self.awake {
+            a.set(crate::awake::Keep::of(playing, video, self.keep_screen_on));
+        }
         self.request_lyric_extras();
         // Upload: files from the picker. Files dropped on the window are local music:
         // they play from where they are, which is what dropping them in asks for.
@@ -3050,6 +3075,7 @@ impl eframe::App for App {
             }
         }
         let viewport_h = raw.screen_rect.map_or(800.0, |r| r.height());
+        self.wheel.smooth = self.smooth_scroll;
         // Ahead of smooth scrolling: the wheel over a seek bar seeks rather than scrolls.
         self.seek_by_wheel(ctx, &mut raw.events, raw.time.unwrap_or(0.0));
         if self.wheel.filter(&mut raw.events, raw.time.unwrap_or(0.0), raw.predicted_dt, viewport_h) {
@@ -3099,6 +3125,7 @@ impl eframe::App for App {
         storage.set_string("normalize", self.normalize.key().to_owned());
         storage.set_string("log_volume", b(self.log_volume));
         storage.set_string("skip_silence", b(self.skip_silence));
+        storage.set_string("keep_screen_on", b(self.keep_screen_on));
         storage.set_string("high_quality", b(self.high_quality));
         storage.set_string("backup_stream", b(self.backup_stream));
         storage.set_string("local_network", b(self.local_network));
@@ -3232,6 +3259,7 @@ impl eframe::App for App {
             storage.set_string("visual_preset", self.visual.key().to_owned());
         }
         storage.set_string("reduce_motion", b(self.reduce_motion));
+        storage.set_string("smooth_scroll", b(self.smooth_scroll));
         storage.set_string("cover_fx", b(self.cover_fx));
         storage.set_string("lyric_fx", b(self.lyric_fx));
         storage.set_string("lyric_light", b(self.lyric_light));
