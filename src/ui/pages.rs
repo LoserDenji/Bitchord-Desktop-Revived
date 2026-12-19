@@ -3338,7 +3338,7 @@ fn bitchord_addons_editor(app: &mut App, ui: &mut Ui) {
                     swap = Some((i - 1, i));
                 }
                 hires_test_button(app, ui, &link);
-                let field_w = ui.available_width().max(120.0);
+                let field_w = ui.available_width().max(0.0);
                 ui.allocate_ui_with_layout(vec2(field_w, 42.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_width(field_w);
                     ui.set_max_width(field_w);
