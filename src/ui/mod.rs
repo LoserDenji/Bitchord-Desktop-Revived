@@ -1716,10 +1716,10 @@ impl App {
             cover_fx: get("cover_fx").is_none_or(|v| v == "1"),
             lyric_fx: get("lyric_fx").is_none_or(|v| v == "1"),
             lyric_light: get("lyric_light").is_some_and(|v| v == "1"),
-            // A renderer pick saved before looks existed said only Full or Light, and
-            // Full was the fork's own look then: it keeps that, rather than silently
-            // moving to the ytm-rs one only a fresh install starts at.
-            lyric_look: get("lyric_look").unwrap_or_else(|| if get("lyric_light").is_some() { crate::preset::DEFAULT_ID.to_owned() } else { crate::preset::LYRIC_LOOK_DEFAULT.to_owned() }),
+            // Older versions saved only whether the Light engine was on; without an
+            // explicit look, existing installs start with ytm-rs too.
+            lyric_look: get("lyric_look")
+                .unwrap_or_else(|| crate::preset::LYRIC_LOOK_DEFAULT.to_owned()),
             plain_style: None,
             row_drag: None,
             keybinds: keybinds::State::load(&get),
