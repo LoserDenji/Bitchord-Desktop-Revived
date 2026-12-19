@@ -449,11 +449,12 @@ impl App {
         }
         let pos = self.audio.status.position();
         let dur = Duration::from_millis(self.audio.status.duration_ms.load(Ordering::Relaxed));
+        let seek_rev = self.audio.status.seek_revision.load(Ordering::Acquire);
         let http = self.backend.http();
         let now_inst = std::time::Instant::now();
         if self.lb_scrobble.as_ref().is_none_or(|s| s.generation != self.generation) {
             let started_at = crate::unix_secs() as i64;
-            self.lb_scrobble = Some(LbScrobbleState::new(self.generation, started_at, pos, now_inst));
+            self.lb_scrobble = Some(LbScrobbleState::new(self.generation, started_at, pos, now_inst, seek_rev));
             let play = crate::listenbrainz::Scrobble {
                 artist,
                 track,
@@ -466,7 +467,7 @@ impl App {
         }
         let speed = self.audio.status.speed();
         let Some(st) = &mut self.lb_scrobble else { return };
-        st.advance(pos, now_inst, speed);
+        st.advance(pos, now_inst, speed, seek_rev);
         if st.should_submit(dur) {
             st.submitted = true;
             let play = crate::listenbrainz::Scrobble {
@@ -1073,6 +1074,7 @@ pub(super) struct LbScrobbleState {
     listened: Duration,
     last_pos: Option<Duration>,
     last_tick: Option<std::time::Instant>,
+    seek_revision: u64,
     pub(super) submitted: bool,
 }
 
@@ -1081,13 +1083,20 @@ impl LbScrobbleState {
     /// a jump as a forward seek rather than normal audio-buffer chunking.
     const SEEK_TOLERANCE: Duration = Duration::from_millis(750);
 
-    pub(super) fn new(generation: u64, started_at: i64, pos: Duration, now: std::time::Instant) -> Self {
+    pub(super) fn new(
+        generation: u64,
+        started_at: i64,
+        pos: Duration,
+        now: std::time::Instant,
+        seek_revision: u64,
+    ) -> Self {
         Self {
             generation,
             started_at,
             listened: Duration::ZERO,
             last_pos: Some(pos),
             last_tick: Some(now),
+            seek_revision,
             submitted: false,
         }
     }
@@ -1097,7 +1106,13 @@ impl LbScrobbleState {
         self.last_tick = None;
     }
 
-    pub(super) fn advance(&mut self, pos: Duration, now: std::time::Instant, speed: f32) {
+    pub(super) fn advance(&mut self, pos: Duration, now: std::time::Instant, speed: f32, seek_revision: u64) {
+        if seek_revision != self.seek_revision {
+            self.seek_revision = seek_revision;
+            self.last_pos = Some(pos);
+            self.last_tick = Some(now);
+            return;
+        }
         if let (Some(prev_pos), Some(prev_tick)) = (self.last_pos, self.last_tick)
             && pos >= prev_pos
         {
@@ -1127,16 +1142,23 @@ mod lb_tests {
     fn seek_jump_and_midpoint_resume_do_not_trigger_submit() {
         let dur = Duration::from_secs(240);
         let t0 = std::time::Instant::now();
-        let mut st = LbScrobbleState::new(1, 1_766_100_000, Duration::ZERO, t0);
+        let mut st = LbScrobbleState::new(1, 1_766_100_000, Duration::ZERO, t0, 0);
 
         // Play 5s normally, then seek forward to 130s in one 16ms frame.
-        st.advance(Duration::from_secs(5), t0 + Duration::from_secs(5), 1.0);
-        st.advance(Duration::from_secs(130), t0 + Duration::from_millis(5_016), 1.0);
+        st.advance(Duration::from_secs(5), t0 + Duration::from_secs(5), 1.0, 0);
+        st.advance(Duration::from_secs(130), t0 + Duration::from_millis(5_016), 1.0, 0);
         assert_eq!(st.listened, Duration::from_secs(5));
         assert!(!st.should_submit(dur));
 
+        // Explicit fractional seek (500ms) with bumped seek_revision must not add listening time.
+        let mut near = LbScrobbleState::new(3, 1_766_100_200, Duration::ZERO, t0, 1);
+        near.advance(Duration::from_millis(119_500), t0 + Duration::from_millis(119_500), 1.0, 1);
+        near.advance(Duration::from_millis(120_000), t0 + Duration::from_millis(119_516), 1.0, 2);
+        assert_eq!(near.listened, Duration::from_millis(119_500));
+        assert!(!near.should_submit(dur));
+
         // Resuming a 240s track past its midpoint starts at zero listening time.
-        let resumed = LbScrobbleState::new(2, 1_766_100_100, Duration::from_secs(150), t0);
+        let resumed = LbScrobbleState::new(2, 1_766_100_100, Duration::from_secs(150), t0, 0);
         assert!(!resumed.should_submit(dur));
     }
 
@@ -1144,16 +1166,16 @@ mod lb_tests {
     fn pauses_preserve_started_at_and_exclude_paused_time() {
         let dur = Duration::from_secs(240);
         let t0 = std::time::Instant::now();
-        let mut st = LbScrobbleState::new(1, 1_766_100_000, Duration::ZERO, t0);
+        let mut st = LbScrobbleState::new(1, 1_766_100_000, Duration::ZERO, t0, 0);
 
         // Listen 60s, pause for 60s, then listen another 60s -> threshold reached, started_at unchanged.
-        st.advance(Duration::from_secs(60), t0 + Duration::from_secs(60), 1.0);
+        st.advance(Duration::from_secs(60), t0 + Duration::from_secs(60), 1.0, 0);
         assert!(!st.should_submit(dur));
         st.pause();
-        st.advance(Duration::from_secs(60), t0 + Duration::from_secs(120), 1.0);
+        st.advance(Duration::from_secs(60), t0 + Duration::from_secs(120), 1.0, 0);
         assert_eq!(st.listened, Duration::from_secs(60));
         assert!(!st.should_submit(dur));
-        st.advance(Duration::from_secs(120), t0 + Duration::from_secs(180), 1.0);
+        st.advance(Duration::from_secs(120), t0 + Duration::from_secs(180), 1.0, 0);
         assert_eq!(st.listened, Duration::from_secs(120));
         assert!(st.should_submit(dur));
         assert_eq!(st.started_at, 1_766_100_000);

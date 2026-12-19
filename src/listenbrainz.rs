@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub use crate::lastfm::Scrobble;
@@ -19,6 +20,12 @@ const ROOT: &str = "https://api.listenbrainz.org/1";
 const VAULT: &str = "listenbrainz";
 const QUEUE_FILE: &str = "listenbrainz_queue.json";
 const BATCH: usize = 100;
+
+#[derive(Serialize, Deserialize)]
+struct SavedQueue {
+    user: String,
+    items: Vec<Scrobble>,
+}
 
 struct Session {
     name: String,
@@ -55,9 +62,9 @@ pub fn init(data_dir: &Path) {
         }
         Some(Session { name, token })
     });
-    let queue = std::fs::read(data_dir.join(QUEUE_FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+    let queue = session
+        .as_ref()
+        .map(|s| load_queue_for(data_dir, &s.name))
         .unwrap_or_default();
     let mut st = STATE.lock().unwrap();
     let next_gen = st.session_gen.wrapping_add(1);
@@ -112,6 +119,13 @@ pub async fn sign_in_with_token(http: &reqwest::Client, raw_token: &str) -> anyh
     let data_dir = STATE.lock().unwrap().data_dir.clone();
     crate::vault::set(VAULT, &data_dir, format!("{name}\n{token}").as_bytes())?;
     let mut st = STATE.lock().unwrap();
+    let same_user = st.session.as_ref().is_some_and(|s| s.name == name);
+    if !same_user {
+        st.queue = load_queue_for(&st.data_dir, &name);
+        if st.queue.is_empty() {
+            let _ = std::fs::remove_file(st.data_dir.join(QUEUE_FILE));
+        }
+    }
     st.session = Some(Session {
         name: name.clone(),
         token: token.to_owned(),
@@ -218,16 +232,15 @@ pub async fn now_playing(http: &reqwest::Client, s: &Scrobble) {
 
 /// Submit `s`, along with any earlier listens still queued offline.
 pub async fn scrobble(http: &reqwest::Client, s: Scrobble) {
-    let Some((session_gen, token)) = session_snapshot() else { return };
-    let _sending = SENDING.lock().await;
-    {
+    let (session_gen, token) = {
         let mut st = STATE.lock().unwrap();
-        if st.session_gen != session_gen || st.session.is_none() {
-            return;
-        }
+        let Some(sess) = st.session.as_ref() else { return };
+        let snap = (st.session_gen, sess.token.clone());
         st.queue.push(s);
         save_queue(&st);
-    }
+        snap
+    };
+    let _sending = SENDING.lock().await;
     let mut batch_limit = BATCH;
     loop {
         let batch: Vec<Scrobble> = {
@@ -323,11 +336,27 @@ fn drain_matching_batch_locked(st: &mut State, expected_gen: u64, batch: &[Scrob
     true
 }
 
+fn load_queue_for(data_dir: &Path, user: &str) -> Vec<Scrobble> {
+    std::fs::read(data_dir.join(QUEUE_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<SavedQueue>(&b).ok())
+        .filter(|saved| saved.user == user)
+        .map(|saved| saved.items)
+        .unwrap_or_default()
+}
+
 fn save_queue(st: &State) {
     let path = st.data_dir.join(QUEUE_FILE);
+    let Some(user) = st.session.as_ref().map(|s| s.name.as_str()) else {
+        let _ = std::fs::remove_file(path);
+        return;
+    };
     if st.queue.is_empty() {
         let _ = std::fs::remove_file(path);
-    } else if let Ok(json) = serde_json::to_vec(&st.queue) {
+    } else if let Ok(json) = serde_json::to_vec(&SavedQueue {
+        user: user.to_owned(),
+        items: st.queue.clone(),
+    }) {
         let tmp = path.with_extension("json.tmp");
         if std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -410,19 +439,19 @@ mod tests {
     }
 
     #[test]
-    fn save_queue_replaces_atomically_without_leaving_tmp() {
+    fn save_queue_binds_to_account_and_replaces_atomically() {
         let dir = std::env::temp_dir().join(format!("bitchord-lb-atomic-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let st = State {
-            session: None,
+            session: Some(Session { name: "alice".to_owned(), token: "tok-a".to_owned() }),
             session_gen: 1,
             data_dir: dir.clone(),
             queue: vec![sample()],
         };
         save_queue(&st);
         let path = dir.join(QUEUE_FILE);
-        let loaded: Vec<Scrobble> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(loaded, st.queue);
+        assert_eq!(load_queue_for(&dir, "alice"), st.queue);
+        assert!(load_queue_for(&dir, "bob").is_empty());
         assert!(!path.with_extension("json.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
