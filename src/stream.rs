@@ -21,6 +21,7 @@ const BLOCK: u64 = 256 * 1024;
 /// waits on this one alone, and it still holds seconds of audio while the next arrive.
 const FIRST: u64 = 64 * 1024;
 const WORKERS: usize = 4;
+const DASH_WORKERS: usize = 2;
 /// Tries per block before the download gives up, waiting a little longer each time
 /// (about half a minute in all): long enough to ride out a dropped connection.
 const RETRIES: u32 = 6;
@@ -591,7 +592,14 @@ pub async fn download_behind(http: reqwest::Client, media: Media, ua: String, sh
                 (url.clone(), current.1)
             };
             let client = if version > 0 { crate::proxy::http() } else { http.clone() };
-            let status = range_probe(&client, &url, &ua).await;
+            let probed = range_probe(&client, &url, &ua).await;
+            let status = probed.as_ref().map(|(s, _)| *s);
+            if let Some((_, final_url)) = probed.filter(|(_, final_url)| final_url != &url) {
+                let mut current = slot.url.lock().await;
+                if current.1 == version {
+                    current.0 = Media::File(final_url);
+                }
+            }
             match status {
                 None | Some(reqwest::StatusCode::PARTIAL_CONTENT) => break,
                 Some(status) if addon && rejected_media(status) => {
@@ -622,7 +630,8 @@ pub async fn download_behind(http: reqwest::Client, media: Media, ua: String, sh
         }
     }
     let mut set = tokio::task::JoinSet::new();
-    for _ in 0..WORKERS {
+    let workers = if dash { DASH_WORKERS } else { WORKERS };
+    for _ in 0..workers {
         let (http, ua, shared, slot, ahead) = (http.clone(), ua.clone(), shared.clone(), slot.clone(), ahead.clone());
         set.spawn(async move {
             loop {
@@ -954,9 +963,9 @@ async fn fetch_range(http: &reqwest::Client, url: &str, ua: &str, a: u64, b: u64
 }
 
 /// Probe with a one-byte range. A connection failure leaves the range workers to retry.
-async fn range_probe(http: &reqwest::Client, url: &str, ua: &str) -> Option<reqwest::StatusCode> {
+async fn range_probe(http: &reqwest::Client, url: &str, ua: &str) -> Option<(reqwest::StatusCode, String)> {
     let response = tokio::time::timeout(STALL, http.get(url).header("User-Agent", ua).header("Range", "bytes=0-0").header("Accept-Encoding", "identity").send()).await.ok()?.ok()?;
-    Some(response.status())
+    Some((response.status(), response.url().to_string()))
 }
 
 /// One sequential download for a server that won't serve ranges, filling `shared` block
