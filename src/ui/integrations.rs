@@ -294,7 +294,7 @@ impl App {
             backend.spawn(async move {
                 match outcome {
                     crate::login::Outcome::Token(token) => {
-                        if let Err(e) = crate::vault::set("discord token", &b.data_dir(), token.as_bytes()) {
+                        if let Err(e) = crate::vault::set("discord token", b.data_dir(), token.as_bytes()) {
                             log::warn!("saving the Discord sign-in: {e}");
                         }
                         let service = crate::discord_link::Service::new(&b);
@@ -325,7 +325,7 @@ impl App {
         if let Some(link) = self.discord_link.take() {
             link.shutdown();
         }
-        crate::vault::delete("discord token", &self.backend.data_dir());
+        crate::vault::delete("discord token", self.backend.data_dir());
         self.discord_link_token = None;
         self.discord_link_user = None;
         self.discord_sent = None;
@@ -452,21 +452,19 @@ impl App {
         if artist.trim().is_empty() || track.trim().is_empty() {
             return;
         }
-        let pos = self.audio.status.position();
+        let (pos, seek_rev) = self.audio.status.position_and_seek_revision();
         let dur = Duration::from_millis(self.audio.status.duration_ms.load(Ordering::Relaxed));
-        let seek_rev = self.audio.status.seek_revision.load(Ordering::Acquire);
         let http = self.backend.http();
         let now_inst = std::time::Instant::now();
         if self.lb_scrobble.as_ref().is_none_or(|s| s.generation != self.generation) {
             let is_new_play = self.scrobble_unscrobbled_generation == Some(self.generation);
-            let carry = !is_new_play
-                && self
-                    .lb_scrobble
-                    .as_ref()
-                    .is_some_and(|s| s.track_id == track_id);
+            // Transport-only restarts (quality revert, song/video switch, recovery)
+            // keep the same play: carry the tracking state, updating the track id.
+            let carry = !is_new_play && self.lb_scrobble.is_some();
             if carry {
                 let st = self.lb_scrobble.as_mut().expect("checked above");
                 st.generation = self.generation;
+                st.track_id = track_id.clone();
                 st.last_pos = Some(pos);
                 st.last_tick = Some(now_inst);
                 st.seek_revision = seek_rev;
@@ -1171,10 +1169,11 @@ impl LbScrobbleState {
         {
             let pos_dt = pos - prev_pos;
             let wall_dt = now.saturating_duration_since(prev_tick);
-            let max_normal = wall_dt.mul_f64(f64::from(speed.max(0.25))) + Self::SEEK_TOLERANCE;
+            let speed = speed.max(0.25);
+            let max_normal = wall_dt.mul_f64(f64::from(speed)) + Self::SEEK_TOLERANCE;
             if pos_dt <= max_normal {
-                // Accumulate actual (wall-clock) listening time, not media time.
-                self.listened += wall_dt;
+                // Convert the accepted media-position delta to wall-clock time.
+                self.listened += pos_dt.div_f32(speed);
             }
         }
         self.last_pos = Some(pos);
