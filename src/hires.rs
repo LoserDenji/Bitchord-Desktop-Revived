@@ -193,6 +193,9 @@ pub struct Stream {
     pub data: Option<Vec<u8>>,
     pub segments: Option<(Vec<String>, Vec<f64>)>,
     pub selection: Selection,
+    /// The lower-rung copy this one replaced during the Atmos grace window, kept
+    /// for playback to retry if this copy fails to decode.
+    pub fallback: Option<Box<Stream>>,
 }
 
 #[derive(Clone, Copy)]
@@ -583,7 +586,7 @@ impl Client {
             } else {
                 Format::Pcm { rate: audio.sample_rate, channels: 2 }
             };
-            let stream = Stream { url: stated_url, size, duration_ms: audio.duration_ms, format, info, data: segments.is_none().then_some(audio.pcm), segments, selection };
+            let stream = Stream { url: stated_url, size, duration_ms: audio.duration_ms, format, info, data: segments.is_none().then_some(audio.pcm), segments, selection, fallback: None };
             return Ok(Some(stream));
         }
         let Some(format) = format_of(&codec, container, mime, &stated_url, &label) else {
@@ -627,7 +630,7 @@ impl Client {
         if info.lossless() && size < SUSPICIOUS_SIZE {
             anyhow::bail!("the addon's lossless copy is only {size} bytes, too small to be real");
         }
-        let stream = Stream { url: stated_url, size, duration_ms, format, info, data: None, segments: None, selection };
+        let stream = Stream { url: stated_url, size, duration_ms, format, info, data: None, segments: None, selection, fallback: None };
         Ok(Some(stream))
     }
 
@@ -785,10 +788,15 @@ pub(crate) async fn find(http: &reqwest::Client, sources: &[Arc<Client>], track:
                 lossless = Some(s);
             }
         } else {
-            // No Atmos answer yet: keep the lossless copy in case none turns up.
+            // No Atmos answer yet: keep the finest lossless copy in case none turns up,
+            // and hand the copy it replaces to playback as a decoding fallback.
             held_at.get_or_insert_with(tokio::time::Instant::now);
             if lossless.as_ref().is_none_or(|best| s.info.rung() > best.info.rung()) {
-                lossless = Some(s);
+                let mut next = s;
+                if let Some(previous) = lossless.take() {
+                    next.fallback = Some(Box::new(previous));
+                }
+                lossless = Some(next);
             }
         }
     }
@@ -969,14 +977,20 @@ fn match_tier(options: &[String], default: Option<&str>) -> String {
     if options.is_empty() {
         return TIER.to_owned();
     }
-    const PREFERRED: [&str; 8] = ["hi_res_lossless", "hi-res", "hires", "uhd", "auto_lossless", "lossless", "max", "best"];
+    const PREFERRED: [&str; 6] = ["hi_res_lossless", "hi-res", "hires", "uhd", "auto_lossless", "lossless"];
     for word in PREFERRED {
         if let Some(found) = options.iter().find(|o| o.to_ascii_lowercase().contains(word)) {
             return found.clone();
         }
     }
+    // `max` and `best` can name a lossy rung, so only reach for them once no
+    // option names lossless audio explicitly.
     const WORDS: [&str; 2] = ["flac", "hifi"];
-    options.iter().find(|o| WORDS.iter().any(|w| o.to_ascii_lowercase().contains(w))).cloned().unwrap_or_else(|| options[0].clone())
+    if let Some(found) = options.iter().find(|o| WORDS.iter().any(|w| o.to_ascii_lowercase().contains(w))) {
+        return found.clone();
+    }
+    const AMBIGUOUS: [&str; 2] = ["max", "best"];
+    options.iter().find(|o| AMBIGUOUS.iter().any(|w| o.to_ascii_lowercase().contains(w))).cloned().unwrap_or_else(|| options[0].clone())
 }
 
 /// Whether a quality setting's value names a tier of the lossless family or
@@ -1507,9 +1521,12 @@ async fn get_json(http: &reqwest::Client, url: &str, timeout: Duration, quiet_un
                 let backoff = THROTTLE_BASE * (1 << attempt);
                 let wait = retry_after.unwrap_or(backoff.min(THROTTLE_CAP));
                 let mut quiet = quiet_until.lock().await;
-                if let Some(next) = tokio::time::Instant::now().checked_add(wait) {
-                    *quiet = Some(quiet.map_or(next, |previous| previous.max(next)));
-                }
+                // None blocks the addon until it is recreated: a delay the clock
+                // can't represent must not turn into an immediate retry.
+                *quiet = match (*quiet, tokio::time::Instant::now().checked_add(wait)) {
+                    (Some(previous), Some(next)) => Some(previous.max(next)),
+                    _ => None,
+                };
             }
             // BitChord addon auth answers 401 (503 while its verifier can't load keys)
             // with a JSON body naming itself; say what that means rather than "HTTP 401".
@@ -1808,6 +1825,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_after_beyond_the_clock_range_blocks_the_addon() {
+        let (base, server) = serve_with_headers(|_, _| std::future::ready((429, "Retry-After: 18446744073709551615\r\n", String::new()))).await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let quiet = tokio::sync::Mutex::new(Some(tokio::time::Instant::now()));
+        assert!(get_json(&http, &base, REQUEST_TIMEOUT, &quiet).await.is_err());
+        assert!(quiet.lock().await.is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn atmos_lookup_keeps_lossless_when_the_next_row_stalls() {
         let (asked, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let (base, server) = serve(move |path, _| {
@@ -1873,6 +1900,34 @@ mod tests {
             assert_eq!(answers.try_recv().unwrap().info.rung(), 2);
             assert!(answers.try_recv().is_err());
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn higher_rung_playback_keeps_the_lower_copy_as_fallback() {
+        let (base, server) = serve(|path, _| async move {
+            let body = match path.as_str() {
+                "/manifest.json" => r#"{"id":"test"}"#,
+                "/search" => r#"{"tracks":[{"id":"cd","title":"Test Song","artist":"Test Artist"},{"id":"hires","title":"Test Song","artist":"Test Artist"}]}"#,
+                "/stream/cd" => r#"{"url":"https://example.invalid/cd.flac","size":4096,"bitDepth":16}"#,
+                "/stream/hires" => r#"{"url":"https://example.invalid/hires.flac","size":4096,"bitDepth":24}"#,
+                _ => panic!("unexpected addon request: {path}"),
+            };
+            (200, body.to_owned())
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let track = crate::model::Track {
+            title: "Test Song".into(),
+            artists: vec![crate::model::Link { name: "Test Artist".into(), id: None }],
+            ..Default::default()
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let playback = find(&http, std::slice::from_ref(&client), &track, true, deadline, Lookup::Playback).await.unwrap();
+        assert_eq!(playback.info.rung(), 2);
+        let fallback = playback.fallback.as_ref().unwrap();
+        assert_eq!(fallback.info.rung(), 1);
+        assert_eq!(fallback.url, "https://example.invalid/cd.flac");
         server.abort();
     }
 
@@ -2231,6 +2286,10 @@ mod tests {
     fn tier_prefers_explicit_lossless_over_ambiguous_max_or_best() {
         let options = ["HIGH", "MAX", "BEST", "LOSSLESS"].map(str::to_owned);
         assert_eq!(match_tier(&options, Some("HIGH")), "LOSSLESS");
+        let options = ["MAX", "FLAC"].map(str::to_owned);
+        assert_eq!(match_tier(&options, Some("HIGH")), "FLAC");
+        let options = ["MAX", "HIFI"].map(str::to_owned);
+        assert_eq!(match_tier(&options, Some("HIGH")), "HIFI");
     }
 
     /// Unified's own Atmos codec setting, verbatim from its manifest: the
