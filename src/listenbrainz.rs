@@ -152,9 +152,6 @@ pub async fn sign_in_with_token(http: &reqwest::Client, raw_token: &str) -> anyh
     let same_user = st.session.as_ref().is_some_and(|s| s.name == name);
     if !same_user {
         st.queue = load_queue_for(&st.data_dir, &name);
-        if st.queue.is_empty() {
-            let _ = std::fs::remove_file(st.data_dir.join(QUEUE_FILE));
-        }
     }
     st.session = Some(Session {
         name: name.clone(),
@@ -236,6 +233,12 @@ fn build_scrobble_payload(batch: &[Scrobble]) -> Value {
 
 pub async fn now_playing(http: &reqwest::Client, s: &Scrobble, snapshot: Option<(u64, String)>) {
     let Some((session_gen, token)) = snapshot else { return };
+    {
+        let st = STATE.lock().unwrap();
+        if st.session_gen != session_gen || st.session.is_none() {
+            return;
+        }
+    }
     let body = build_playing_now_payload(s);
     match http
         .post(format!("{ROOT}/submit-listens"))
@@ -270,7 +273,9 @@ pub async fn scrobble(http: &reqwest::Client, s: Scrobble, snapshot: Option<(u64
             return;
         }
         st.queue.push(s);
-        save_queue(&st);
+        if let Err(e) = save_queue(&st) {
+            log::warn!("listenbrainz: failed to save queue: {e:#}");
+        }
     }
     let _sending = SENDING.lock().await;
     let mut batch_limit = BATCH;
@@ -329,8 +334,10 @@ pub async fn scrobble(http: &reqwest::Client, s: Scrobble, snapshot: Option<(u64
                     batch.len()
                 );
                 let st = STATE.lock().unwrap();
-                if st.session_gen == session_gen {
-                    save_queue(&st);
+                if st.session_gen == session_gen
+                    && let Err(e) = save_queue(&st)
+                {
+                    log::warn!("listenbrainz: failed to save queue: {e:#}");
                 }
                 break;
             }
@@ -340,8 +347,10 @@ pub async fn scrobble(http: &reqwest::Client, s: Scrobble, snapshot: Option<(u64
                     batch.len()
                 );
                 let st = STATE.lock().unwrap();
-                if st.session_gen == session_gen {
-                    save_queue(&st);
+                if st.session_gen == session_gen
+                    && let Err(e) = save_queue(&st)
+                {
+                    log::warn!("listenbrainz: failed to save queue: {e:#}");
                 }
                 break;
             }
@@ -364,7 +373,9 @@ fn drain_matching_batch_locked(st: &mut State, expected_gen: u64, batch: &[Scrob
         return false;
     }
     st.queue.drain(..batch.len());
-    save_queue(st);
+    if let Err(e) = save_queue(st) {
+        log::warn!("listenbrainz: failed to save queue: {e:#}");
+    }
     true
 }
 
@@ -388,11 +399,11 @@ fn load_queue_for(data_dir: &Path, user: &str) -> Vec<Scrobble> {
     load_all_queues(data_dir).remove(user).unwrap_or_default()
 }
 
-fn save_queue(st: &State) {
+fn save_queue(st: &State) -> Result<(), std::io::Error> {
     let path = st.data_dir.join(QUEUE_FILE);
     let Some(user) = st.session.as_ref().map(|s| s.name.clone()) else {
         // No active session: leave any persisted queues intact for later recovery.
-        return;
+        return Ok(());
     };
     let mut queues = load_all_queues(&st.data_dir);
     if st.queue.is_empty() {
@@ -401,12 +412,20 @@ fn save_queue(st: &State) {
         queues.insert(user, st.queue.clone());
     }
     if queues.is_empty() {
-        let _ = std::fs::remove_file(path);
-    } else if let Ok(json) = serde_json::to_vec(&SavedQueues { queues }) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
         }
+    } else {
+        let json = serde_json::to_vec(&SavedQueues { queues })
+            .map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        if let Err(e) = std::fs::write(&tmp, &json).and_then(|_| std::fs::rename(&tmp, &path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
@@ -494,7 +513,7 @@ mod tests {
             data_dir: dir.clone(),
             queue: vec![sample()],
         };
-        save_queue(&st);
+        save_queue(&st).unwrap();
         let path = dir.join(QUEUE_FILE);
         assert_eq!(load_queue_for(&dir, "alice"), st.queue);
         assert!(load_queue_for(&dir, "bob").is_empty());
