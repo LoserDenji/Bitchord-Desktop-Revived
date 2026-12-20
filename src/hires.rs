@@ -418,17 +418,13 @@ impl Client {
                     Ok(c) => c,
                     Err(e) => { last_err = Some(e); continue; }
                 };
-                let ranked = rank(candidates, &title, &artist, track.duration, prefer_atmos);
-                let found_strong = ranked.iter().any(|candidate| {
-                    (!prefer_atmos || candidate.atmos) && strong_match(candidate, &title, &artist, track.duration)
-                });
-                for candidate in ranked {
+                // Every query's rows are kept: a strong metadata match can still
+                // answer `/stream` with a 404, and the fallback query's rows are
+                // the only recovery `open_first` has for that miss.
+                for candidate in rank(candidates, &title, &artist, track.duration, prefer_atmos) {
                     if seen.insert(candidate.id.clone()) {
                         out.push(candidate);
                     }
-                }
-                if found_strong {
-                    break;
                 }
             }
         }
@@ -791,7 +787,9 @@ pub(crate) async fn find(http: &reqwest::Client, sources: &[Arc<Client>], track:
         } else {
             // No Atmos answer yet: keep the lossless copy in case none turns up.
             held_at.get_or_insert_with(tokio::time::Instant::now);
-            lossless = lossless.or(Some(s));
+            if lossless.as_ref().is_none_or(|best| s.info.rung() > best.info.rung()) {
+                lossless = Some(s);
+            }
         }
     }
     if let Some(s) = &lossless {
@@ -829,12 +827,8 @@ async fn open_first(http: &reqwest::Client, client: &Arc<Client>, candidates: &[
     let rounds: &[bool] = if atmos { &[true, false] } else { &[false] };
     let rows: Vec<_> = rounds.iter().flat_map(|&round| candidates.iter().filter(move |c| !atmos || c.atmos == round).take(STREAM_TRIES)).collect();
     let upgrade = matches!(lookup, Lookup::Upgrade { .. });
-    let mut best_rung = 0u8;
+    let mut sent_rung: Option<u8> = None;
     for (index, candidate) in rows.iter().enumerate() {
-        let remaining_atmos = atmos && rows[index + 1..].iter().any(|c| c.atmos);
-        if upgrade && !(atmos && candidate.atmos) && !remaining_atmos && best_rung >= 1 && !candidate.quality.trim().is_empty() && candidate_quality_rank(candidate) <= best_rung as i32 {
-            continue;
-        }
         // A quiet period belongs to the addon, not to this row. Spend only the
         // overall lookup budget waiting, including after a preceding row hit 429.
         if !matches!(tokio::time::timeout_at(deadline, wait_for_quiet(&client.quiet_until)).await, Ok(Ok(()))) {
@@ -857,17 +851,18 @@ async fn open_first(http: &reqwest::Client, client: &Arc<Client>, candidates: &[
         let attempt = client.open(http, candidate, atmos && candidate.atmos, lookup);
         match tokio::time::timeout(budget, attempt).await {
             Ok(Ok(Some(s))) if usable(&s) => {
+                // A send only queues the stream; decoding can still fail in
+                // `install_upgrade`, so every upgrade candidate stays available
+                // and the consumer keeps the finest one it can install.
                 let rung = s.info.rung();
-                let done = s.info.atmos || (!remaining_atmos && if upgrade { rung >= 2 } else { !atmos });
-                if rung > best_rung {
-                    best_rung = rung;
-                    if found.send(s).is_err() {
-                        return;
-                    }
+                let done = s.info.atmos || (!atmos && !upgrade);
+                if (done || upgrade || sent_rung.is_none_or(|best| rung > best)) && found.send(s).is_err() {
+                    return;
                 }
                 if done {
                     return;
                 }
+                sent_rung = Some(sent_rung.map_or(rung, |best| best.max(rung)));
             }
             Ok(Err(e)) => log::info!("hi-res {}: candidate {} skipped: {e:#}", client.host(), candidate.id),
             Err(_) => log::info!("hi-res {}: candidate {} timed out", client.host(), candidate.id),
@@ -974,7 +969,7 @@ fn match_tier(options: &[String], default: Option<&str>) -> String {
     if options.is_empty() {
         return TIER.to_owned();
     }
-    const PREFERRED: [&str; 8] = ["hi_res_lossless", "hi-res", "hires", "uhd", "max", "best", "auto_lossless", "lossless"];
+    const PREFERRED: [&str; 8] = ["hi_res_lossless", "hi-res", "hires", "uhd", "auto_lossless", "lossless", "max", "best"];
     for word in PREFERRED {
         if let Some(found) = options.iter().find(|o| o.to_ascii_lowercase().contains(word)) {
             return found.clone();
@@ -1172,7 +1167,7 @@ fn codec_name(codec: &str, format: &Format) -> String {
 
 fn has_lossless_word(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
-    ["lossless", "flac", "hifi", "hi-res", "hires", "master", "24bit", "24-bit"].iter().any(|w| text.contains(w))
+    ["lossless", "flac", "hifi", "hi-res", "hires", "uhd", "master", "24bit", "24-bit"].iter().any(|w| text.contains(w))
 }
 
 /// The number just before `unit` in free text (`24-bit`, `96 kHz`, `1411kbps`).
@@ -1223,18 +1218,6 @@ fn candidate_quality_rank(candidate: &Candidate) -> i32 {
     }
 }
 
-fn strong_match(candidate: &Candidate, title: &str, artist: &str, duration: Option<u32>) -> bool {
-    let Some(points) = score(candidate, title, artist, duration, false) else {
-        return false;
-    };
-    let target_artists = artist_names(artist);
-    let candidate_artists = artist_names(&candidate.artist);
-    match (duration, candidate.duration) {
-        (Some(wanted), Some(got)) => points >= 120 && wanted.abs_diff(got) <= 3,
-        _ => !target_artists.is_empty() && target_artists == candidate_artists,
-    }
-}
-
 fn rank(mut candidates: Vec<Candidate>, title: &str, artist: &str, duration: Option<u32>, prefer_atmos: bool) -> Vec<Candidate> {
     let mut scored: Vec<(Candidate, i32, i32)> = candidates
         .drain(..)
@@ -1256,10 +1239,11 @@ fn score(candidate: &Candidate, title: &str, artist: &str, duration: Option<u32>
     }
     let target_artists = artist_names(artist);
     let candidate_artists = artist_names(&candidate.artist);
-    // A copy that doesn't name the artist is not the same song: never swap the
-    // listener's stream for it.
-    if !target_artists.is_empty()
-        && (candidate_artists.is_empty() || !target_artists.iter().any(|w| candidate_artists.iter().any(|g| same_artist(w, g))))
+    // A copy that doesn't name the lead credit is not the same recording: a
+    // guest's own track can share the title and version with the requested
+    // collab, so any credited name isn't enough.
+    if let Some(lead) = target_artists.first()
+        && (candidate_artists.is_empty() || !candidate_artists.iter().any(|g| same_artist(lead, g)))
     {
         return None;
     }
@@ -1521,7 +1505,7 @@ async fn get_json(http: &reqwest::Client, url: &str, timeout: Duration, quiet_un
                 // bounds playback's wait when a server asks for a longer pause.
                 let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|s| retry_after(s, std::time::SystemTime::now()));
                 let backoff = THROTTLE_BASE * (1 << attempt);
-                let wait = retry_after.unwrap_or(backoff.min(THROTTLE_CAP)).min(Duration::from_secs(300));
+                let wait = retry_after.unwrap_or(backoff.min(THROTTLE_CAP));
                 let mut quiet = quiet_until.lock().await;
                 if let Some(next) = tokio::time::Instant::now().checked_add(wait) {
                     *quiet = Some(quiet.map_or(next, |previous| previous.max(next)));
@@ -1813,6 +1797,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_after_beyond_five_minutes_is_kept_in_full() {
+        let (base, server) = serve_with_headers(|_, _| std::future::ready((429, "Retry-After: 600\r\n", String::new()))).await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let started = tokio::time::Instant::now();
+        let quiet = tokio::sync::Mutex::new(Some(started));
+        assert!(tokio::time::timeout(Duration::from_millis(100), get_json(&http, &base, REQUEST_TIMEOUT, &quiet)).await.is_err());
+        assert!(quiet.lock().await.unwrap() >= started + Duration::from_secs(600));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn atmos_lookup_keeps_lossless_when_the_next_row_stalls() {
         let (asked, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let (base, server) = serve(move |path, _| {
@@ -1878,6 +1873,29 @@ mod tests {
             assert_eq!(answers.try_recv().unwrap().info.rung(), 2);
             assert!(answers.try_recv().is_err());
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn atmos_playback_offers_a_later_higher_rung_to_the_held_copy() {
+        let (base, server) = serve(|path, _| async move {
+            let body = match path.as_str() {
+                "/manifest.json" => r#"{"id":"test"}"#,
+                "/stream/cd" => r#"{"url":"https://example.invalid/cd.flac","size":4096,"bitDepth":16}"#,
+                "/stream/hires" => r#"{"url":"https://example.invalid/hires.flac","size":4096,"bitDepth":24}"#,
+                _ => panic!("unexpected addon request: {path}"),
+            };
+            (200, body.to_owned())
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let rows = ["cd", "hires"].map(|id| candidate(&serde_json::json!({"id":id,"title":"Test Song"})).unwrap());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (send, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        tokio::time::timeout_at(deadline, open_first(&http, &client, &rows, true, Lookup::Playback, deadline, &send)).await.unwrap();
+        assert_eq!(answers.try_recv().unwrap().info.rung(), 1);
+        assert_eq!(answers.try_recv().unwrap().info.rung(), 2);
+        assert!(answers.try_recv().is_err());
         server.abort();
     }
 
@@ -2209,6 +2227,12 @@ mod tests {
         assert_eq!(match_tier(&["HIGH".to_owned()], None), "HIGH");
     }
 
+    #[test]
+    fn tier_prefers_explicit_lossless_over_ambiguous_max_or_best() {
+        let options = ["HIGH", "MAX", "BEST", "LOSSLESS"].map(str::to_owned);
+        assert_eq!(match_tier(&options, Some("HIGH")), "LOSSLESS");
+    }
+
     /// Unified's own Atmos codec setting, verbatim from its manifest: the
     /// decodable choice is held for the Atmos preference's requests, while
     /// `defaults` still carries the addon's configured `off` for the requests
@@ -2264,6 +2288,12 @@ mod tests {
         assert_eq!(number_before("Hi-Res FLAC 24-bit 96 kHz", "bit"), Some(24.0));
         assert_eq!(number_before("320 kbps", "kbps"), Some(320.0));
         assert_eq!(number_before("lossless", "kbps"), None);
+    }
+
+    #[test]
+    fn uhd_label_is_read_as_lossless_audio() {
+        assert!(has_lossless_word("UHD"));
+        assert!(format_of("", "", "", "https://example.invalid/stream", "UHD").is_some());
     }
 
     #[test]
@@ -2390,6 +2420,22 @@ mod tests {
         assert_eq!(pick("Someone Else"), 0);
         assert_eq!(pick("Carly Rae Jepsen"), 1);
         assert_eq!(pick("Carly Jepsen"), 1);
+    }
+
+    #[test]
+    fn a_row_credited_only_to_a_guest_artist_is_not_the_song() {
+        let row = |artist: &str| Candidate {
+            id: "1".into(),
+            title: "Song".into(),
+            artist: artist.into(),
+            duration: Some(200),
+            quality: String::new(),
+            format: String::new(),
+            atmos: false,
+            stream_url: None,
+        };
+        assert!(rank(vec![row("Guest")], "Song", "Primary, Guest", Some(200), false).is_empty());
+        assert_eq!(rank(vec![row("Primary, Guest")], "Song", "Primary, Guest", Some(200), false).len(), 1);
     }
 
     #[test]
@@ -2531,23 +2577,5 @@ mod tests {
         let ranked = rank(vec![make("cd", "LOSSLESS"), make("hr", "HI_RES_LOSSLESS")], "Song", "Artist", Some(200), false);
         assert_eq!(ranked[0].id, "hr");
         assert_eq!(ranked[1].id, "cd");
-    }
-
-    #[test]
-    fn strong_match_skips_redundant_fallback_for_exact_or_close_collab() {
-        let exact = Candidate {
-            id: "1".to_owned(),
-            title: "Song".to_owned(),
-            artist: "Artist".to_owned(),
-            duration: Some(201),
-            quality: "LOSSLESS".to_owned(),
-            format: "flac".to_owned(),
-            atmos: false,
-            stream_url: None,
-        };
-        assert!(strong_match(&exact, "Song", "Artist", Some(200)));
-        assert!(!strong_match(&exact, "Song", "Artist", Some(210)));
-        assert!(strong_match(&exact, "Song", "Artist", None));
-        assert!(!strong_match(&exact, "Song", "Artist, Guest", None));
     }
 }

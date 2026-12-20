@@ -592,14 +592,7 @@ pub async fn download_behind(http: reqwest::Client, media: Media, ua: String, sh
                 (url.clone(), current.1)
             };
             let client = if version > 0 { crate::proxy::http() } else { http.clone() };
-            let probed = range_probe(&client, &url, &ua).await;
-            let status = probed.as_ref().map(|(s, _)| *s);
-            if let Some((_, final_url)) = probed.filter(|(_, final_url)| final_url != &url) {
-                let mut current = slot.url.lock().await;
-                if current.1 == version {
-                    current.0 = Media::File(final_url);
-                }
-            }
+            let status = range_probe(&client, &url, &ua).await;
             match status {
                 None | Some(reqwest::StatusCode::PARTIAL_CONTENT) => break,
                 Some(status) if addon && rejected_media(status) => {
@@ -963,9 +956,9 @@ async fn fetch_range(http: &reqwest::Client, url: &str, ua: &str, a: u64, b: u64
 }
 
 /// Probe with a one-byte range. A connection failure leaves the range workers to retry.
-async fn range_probe(http: &reqwest::Client, url: &str, ua: &str) -> Option<(reqwest::StatusCode, String)> {
+async fn range_probe(http: &reqwest::Client, url: &str, ua: &str) -> Option<reqwest::StatusCode> {
     let response = tokio::time::timeout(STALL, http.get(url).header("User-Agent", ua).header("Range", "bytes=0-0").header("Accept-Encoding", "identity").send()).await.ok()?.ok()?;
-    Some((response.status(), response.url().to_string()))
+    Some(response.status())
 }
 
 /// One sequential download for a server that won't serve ranges, filling `shared` block
