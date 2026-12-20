@@ -8,6 +8,8 @@
 //! the OS credential store. Listens that fail to send wait in `listenbrainz_queue.json`.
 
 use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -47,6 +49,13 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
         queue: Vec::new(),
     })
 });
+static SESSION_PRESENT: AtomicBool = AtomicBool::new(false);
+
+#[derive(Serialize, Deserialize, Default)]
+struct SavedQueues {
+    #[serde(default)]
+    queues: BTreeMap<String, Vec<Scrobble>>,
+}
 /// One send at a time, so a queued listen never goes out twice.
 static SENDING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 
@@ -74,6 +83,7 @@ pub fn init(data_dir: &Path) {
         data_dir: data_dir.to_owned(),
         queue,
     };
+    SESSION_PRESENT.store(st.session.is_some(), Ordering::Release);
 }
 
 /// The signed-in ListenBrainz username.
@@ -81,9 +91,15 @@ pub fn user() -> Option<String> {
     STATE.lock().unwrap().session.as_ref().map(|s| s.name.clone())
 }
 
+/// Whether a ListenBrainz session is currently signed in (lock-free).
+pub fn session_present() -> bool {
+    SESSION_PRESENT.load(Ordering::Acquire)
+}
+
 pub fn sign_out() {
     let mut st = STATE.lock().unwrap();
     clear_session_locked(&mut st);
+    SESSION_PRESENT.store(false, Ordering::Release);
 }
 
 fn sign_out_if_gen(expected_gen: u64) {
@@ -94,11 +110,25 @@ fn sign_out_if_gen(expected_gen: u64) {
 }
 
 fn clear_session_locked(st: &mut State) {
+    let user = st.session.as_ref().map(|s| s.name.clone());
     st.session = None;
     st.session_gen = st.session_gen.wrapping_add(1);
     st.queue.clear();
-    save_queue(st);
+    // Remove this account's queued listens, retaining any other accounts' queues.
+    if let Some(u) = user {
+        let mut queues = load_all_queues(&st.data_dir);
+        queues.remove(&u);
+        let path = st.data_dir.join(QUEUE_FILE);
+        if queues.is_empty() {
+            let _ = std::fs::remove_file(path);
+        } else if let Ok(json) = serde_json::to_vec(&SavedQueues { queues }) {
+            let tmp = path.with_extension("json.tmp");
+            let _ = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &path));
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
     crate::vault::delete(VAULT, &st.data_dir);
+    SESSION_PRESENT.store(false, Ordering::Release);
 }
 
 /// Validate a ListenBrainz User Token via `/1/validate-token` and persist it in the OS vault.
@@ -131,6 +161,7 @@ pub async fn sign_in_with_token(http: &reqwest::Client, raw_token: &str) -> anyh
         token: token.to_owned(),
     });
     st.session_gen = st.session_gen.wrapping_add(1);
+    SESSION_PRESENT.store(true, Ordering::Release);
     log::info!("listenbrainz: signed in as {name}");
     Ok(name)
 }
@@ -203,8 +234,8 @@ fn build_scrobble_payload(batch: &[Scrobble]) -> Value {
     })
 }
 
-pub async fn now_playing(http: &reqwest::Client, s: &Scrobble) {
-    let Some((session_gen, token)) = session_snapshot() else { return };
+pub async fn now_playing(http: &reqwest::Client, s: &Scrobble, snapshot: Option<(u64, String)>) {
+    let Some((session_gen, token)) = snapshot else { return };
     let body = build_playing_now_payload(s);
     match http
         .post(format!("{ROOT}/submit-listens"))
@@ -231,15 +262,16 @@ pub async fn now_playing(http: &reqwest::Client, s: &Scrobble) {
 }
 
 /// Submit `s`, along with any earlier listens still queued offline.
-pub async fn scrobble(http: &reqwest::Client, s: Scrobble) {
-    let (session_gen, token) = {
+pub async fn scrobble(http: &reqwest::Client, s: Scrobble, snapshot: Option<(u64, String)>) {
+    let Some((session_gen, token)) = snapshot else { return };
+    {
         let mut st = STATE.lock().unwrap();
-        let Some(sess) = st.session.as_ref() else { return };
-        let snap = (st.session_gen, sess.token.clone());
+        if st.session_gen != session_gen || st.session.is_none() {
+            return;
+        }
         st.queue.push(s);
         save_queue(&st);
-        snap
-    };
+    }
     let _sending = SENDING.lock().await;
     let mut batch_limit = BATCH;
     loop {
@@ -317,7 +349,7 @@ pub async fn scrobble(http: &reqwest::Client, s: Scrobble) {
     }
 }
 
-fn session_snapshot() -> Option<(u64, String)> {
+pub fn session_snapshot() -> Option<(u64, String)> {
     let st = STATE.lock().unwrap();
     st.session.as_ref().map(|s| (st.session_gen, s.token.clone()))
 }
@@ -336,27 +368,41 @@ fn drain_matching_batch_locked(st: &mut State, expected_gen: u64, batch: &[Scrob
     true
 }
 
-fn load_queue_for(data_dir: &Path, user: &str) -> Vec<Scrobble> {
-    std::fs::read(data_dir.join(QUEUE_FILE))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<SavedQueue>(&b).ok())
-        .filter(|saved| saved.user == user)
-        .map(|saved| saved.items)
+fn load_all_queues(data_dir: &Path) -> BTreeMap<String, Vec<Scrobble>> {
+    let bytes = match std::fs::read(data_dir.join(QUEUE_FILE)) {
+        Ok(b) => b,
+        Err(_) => return BTreeMap::new(),
+    };
+    // Old single-account format first, for backward compatibility.
+    if let Ok(saved) = serde_json::from_slice::<SavedQueue>(&bytes) {
+        let mut m = BTreeMap::new();
+        m.insert(saved.user, saved.items);
+        return m;
+    }
+    serde_json::from_slice::<SavedQueues>(&bytes)
+        .map(|s| s.queues)
         .unwrap_or_default()
+}
+
+fn load_queue_for(data_dir: &Path, user: &str) -> Vec<Scrobble> {
+    load_all_queues(data_dir).remove(user).unwrap_or_default()
 }
 
 fn save_queue(st: &State) {
     let path = st.data_dir.join(QUEUE_FILE);
-    let Some(user) = st.session.as_ref().map(|s| s.name.as_str()) else {
-        let _ = std::fs::remove_file(path);
+    let Some(user) = st.session.as_ref().map(|s| s.name.clone()) else {
+        // No active session: leave any persisted queues intact for later recovery.
         return;
     };
+    let mut queues = load_all_queues(&st.data_dir);
     if st.queue.is_empty() {
+        queues.remove(&user);
+    } else {
+        queues.insert(user, st.queue.clone());
+    }
+    if queues.is_empty() {
         let _ = std::fs::remove_file(path);
-    } else if let Ok(json) = serde_json::to_vec(&SavedQueue {
-        user: user.to_owned(),
-        items: st.queue.clone(),
-    }) {
+    } else if let Ok(json) = serde_json::to_vec(&SavedQueues { queues }) {
         let tmp = path.with_extension("json.tmp");
         if std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
             let _ = std::fs::remove_file(&tmp);

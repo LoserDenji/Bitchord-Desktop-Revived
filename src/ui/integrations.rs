@@ -425,18 +425,19 @@ impl App {
                 }
             }
         }
-        if self.listenbrainz_user.is_some() && crate::listenbrainz::user().is_none() {
+        if self.listenbrainz_user.is_some() && !crate::listenbrainz::session_present() {
             self.listenbrainz_user = None;
             self.lb_scrobble = None;
         }
         if self.listenbrainz_user.is_none() {
             return;
         }
-        let Some((artist, track, album)) = self
+        let Some((track_id, artist, track, album)) = self
             .heard_song()
             .filter(|_| self.playing() && !self.buffering)
             .map(|t| {
                 (
+                    t.id.clone(),
                     t.artists.first().map(|a| a.name.clone()).unwrap_or_default(),
                     t.title.clone(),
                     t.album.as_ref().map(|a| a.name.clone()),
@@ -457,22 +458,46 @@ impl App {
         let http = self.backend.http();
         let now_inst = std::time::Instant::now();
         if self.lb_scrobble.as_ref().is_none_or(|s| s.generation != self.generation) {
-            let started_at = crate::unix_secs() as i64;
-            self.lb_scrobble = Some(LbScrobbleState::new(self.generation, started_at, pos, now_inst, seek_rev));
-            let play = crate::listenbrainz::Scrobble {
-                artist,
-                track,
-                album,
-                duration: (!dur.is_zero()).then_some(dur.as_secs() as u32),
-                timestamp: started_at,
-            };
-            self.backend.spawn(async move { crate::listenbrainz::now_playing(&http, &play).await });
-            return;
+            let is_new_play = self.scrobble_unscrobbled_generation == Some(self.generation);
+            let carry = !is_new_play
+                && self
+                    .lb_scrobble
+                    .as_ref()
+                    .is_some_and(|s| s.track_id == track_id);
+            if carry {
+                let st = self.lb_scrobble.as_mut().expect("checked above");
+                st.generation = self.generation;
+                st.last_pos = Some(pos);
+                st.last_tick = Some(now_inst);
+                st.seek_revision = seek_rev;
+            } else {
+                let started_at = crate::unix_secs() as i64;
+                self.lb_scrobble = Some(LbScrobbleState::new(
+                    self.generation,
+                    started_at,
+                    pos,
+                    now_inst,
+                    seek_rev,
+                    track_id.clone(),
+                ));
+                let play = crate::listenbrainz::Scrobble {
+                    artist: artist.clone(),
+                    track: track.clone(),
+                    album: album.clone(),
+                    duration: (!dur.is_zero()).then_some(dur.as_secs() as u32),
+                    timestamp: started_at,
+                };
+                let snapshot = crate::listenbrainz::session_snapshot();
+                self.backend.spawn(async move {
+                    crate::listenbrainz::now_playing(&http, &play, snapshot).await
+                });
+                return;
+            }
         }
         let speed = self.audio.status.speed();
         let Some(st) = &mut self.lb_scrobble else { return };
         st.advance(pos, now_inst, speed, seek_rev);
-        if st.should_submit(dur) {
+        if st.should_submit(dur, speed) {
             st.submitted = true;
             let play = crate::listenbrainz::Scrobble {
                 artist,
@@ -481,7 +506,8 @@ impl App {
                 duration: (!dur.is_zero()).then_some(dur.as_secs() as u32),
                 timestamp: st.started_at,
             };
-            self.backend.spawn(async move { crate::listenbrainz::scrobble(&http, play).await });
+            let snapshot = crate::listenbrainz::session_snapshot();
+            self.backend.spawn(async move { crate::listenbrainz::scrobble(&http, play, snapshot).await });
         }
     }
 
@@ -1095,6 +1121,7 @@ pub(super) fn is_wayland(frame: &eframe::Frame) -> bool {
 pub(super) struct LbScrobbleState {
     pub(super) generation: u64,
     pub(super) started_at: i64,
+    pub(super) track_id: String,
     listened: Duration,
     last_pos: Option<Duration>,
     last_tick: Option<std::time::Instant>,
@@ -1113,10 +1140,12 @@ impl LbScrobbleState {
         pos: Duration,
         now: std::time::Instant,
         seek_revision: u64,
+        track_id: String,
     ) -> Self {
         Self {
             generation,
             started_at,
+            track_id,
             listened: Duration::ZERO,
             last_pos: Some(pos),
             last_tick: Some(now),
@@ -1144,17 +1173,21 @@ impl LbScrobbleState {
             let wall_dt = now.saturating_duration_since(prev_tick);
             let max_normal = wall_dt.mul_f64(f64::from(speed.max(0.25))) + Self::SEEK_TOLERANCE;
             if pos_dt <= max_normal {
-                self.listened += pos_dt;
+                // Accumulate actual (wall-clock) listening time, not media time.
+                self.listened += wall_dt;
             }
         }
         self.last_pos = Some(pos);
         self.last_tick = Some(now);
     }
 
-    pub(super) fn should_submit(&self, duration: Duration) -> bool {
+    pub(super) fn should_submit(&self, duration: Duration, speed: f32) -> bool {
+        let speed = speed.max(0.25);
+        let media_threshold = (duration / 2).min(Duration::from_secs(240));
+        let wall_threshold = media_threshold.div_f32(speed);
         !self.submitted
             && duration >= Duration::from_secs(30)
-            && self.listened >= (duration / 2).min(Duration::from_secs(240))
+            && self.listened >= wall_threshold
     }
 }
 
@@ -1166,42 +1199,42 @@ mod lb_tests {
     fn seek_jump_and_midpoint_resume_do_not_trigger_submit() {
         let dur = Duration::from_secs(240);
         let t0 = std::time::Instant::now();
-        let mut st = LbScrobbleState::new(1, 1_766_100_000, Duration::ZERO, t0, 0);
+        let mut st = LbScrobbleState::new(1, 1_766_100_000, Duration::ZERO, t0, 0, String::new());
 
         // Play 5s normally, then seek forward to 130s in one 16ms frame.
         st.advance(Duration::from_secs(5), t0 + Duration::from_secs(5), 1.0, 0);
         st.advance(Duration::from_secs(130), t0 + Duration::from_millis(5_016), 1.0, 0);
         assert_eq!(st.listened, Duration::from_secs(5));
-        assert!(!st.should_submit(dur));
+        assert!(!st.should_submit(dur, 1.0));
 
         // Explicit fractional seek (500ms) with bumped seek_revision must not add listening time.
-        let mut near = LbScrobbleState::new(3, 1_766_100_200, Duration::ZERO, t0, 1);
+        let mut near = LbScrobbleState::new(3, 1_766_100_200, Duration::ZERO, t0, 1, String::new());
         near.advance(Duration::from_millis(119_500), t0 + Duration::from_millis(119_500), 1.0, 1);
         near.advance(Duration::from_millis(120_000), t0 + Duration::from_millis(119_516), 1.0, 2);
         assert_eq!(near.listened, Duration::from_millis(119_500));
-        assert!(!near.should_submit(dur));
+        assert!(!near.should_submit(dur, 1.0));
 
         // Resuming a 240s track past its midpoint starts at zero listening time.
-        let resumed = LbScrobbleState::new(2, 1_766_100_100, Duration::from_secs(150), t0, 0);
-        assert!(!resumed.should_submit(dur));
+        let resumed = LbScrobbleState::new(2, 1_766_100_100, Duration::from_secs(150), t0, 0, String::new());
+        assert!(!resumed.should_submit(dur, 1.0));
     }
 
     #[test]
     fn pauses_preserve_started_at_and_exclude_paused_time() {
         let dur = Duration::from_secs(240);
         let t0 = std::time::Instant::now();
-        let mut st = LbScrobbleState::new(1, 1_766_100_000, Duration::ZERO, t0, 0);
+        let mut st = LbScrobbleState::new(1, 1_766_100_000, Duration::ZERO, t0, 0, String::new());
 
         // Listen 60s, pause for 60s, then listen another 60s -> threshold reached, started_at unchanged.
         st.advance(Duration::from_secs(60), t0 + Duration::from_secs(60), 1.0, 0);
-        assert!(!st.should_submit(dur));
+        assert!(!st.should_submit(dur, 1.0));
         st.pause();
         st.advance(Duration::from_secs(60), t0 + Duration::from_secs(120), 1.0, 0);
         assert_eq!(st.listened, Duration::from_secs(60));
-        assert!(!st.should_submit(dur));
+        assert!(!st.should_submit(dur, 1.0));
         st.advance(Duration::from_secs(120), t0 + Duration::from_secs(180), 1.0, 0);
         assert_eq!(st.listened, Duration::from_secs(120));
-        assert!(st.should_submit(dur));
+        assert!(st.should_submit(dur, 1.0));
         assert_eq!(st.started_at, 1_766_100_000);
     }
 }
