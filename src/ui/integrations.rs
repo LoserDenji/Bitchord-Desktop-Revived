@@ -354,7 +354,12 @@ impl App {
                                 Ok(()) => Ok(LinkOutcome::Connected(token, user)),
                                 Err(e) => {
                                     log::warn!("saving the Discord sign-in: {e}");
-                                    Err(LinkOutcome::Failed("Couldn't save the Discord sign-in. Connect the account again.".into()))
+                                    // The keyring may hold the token and only the file cleanup failed.
+                                    if crate::vault::get("discord token", b.data_dir()).as_deref() == Some(token.as_bytes()) {
+                                        Ok(LinkOutcome::Connected(token, user))
+                                    } else {
+                                        Err(LinkOutcome::Failed("Couldn't save the Discord sign-in. Connect the account again.".into()))
+                                    }
                                 }
                             },
                             other => Ok(other),
