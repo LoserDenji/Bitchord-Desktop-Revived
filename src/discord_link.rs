@@ -666,12 +666,17 @@ impl Service {
             .http
             .get(format!("{API}/users/@me"))
             .header("Authorization", token)
+            .timeout(Duration::from_secs(10))
             .send()
             .await?;
         if response.status().as_u16() == 401 {
             anyhow::bail!("Discord refused the token");
         }
-        let me: Value = response.json().await?;
+        let me: Value = match tokio::time::timeout(Duration::from_secs(10), response.json::<Value>()).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => anyhow::bail!("Discord user info timed out"),
+        };
         let id = me
             .get("id")
             .and_then(|v| v.as_str())
