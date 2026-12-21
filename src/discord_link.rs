@@ -265,11 +265,15 @@ impl Gateway {
                 Ok(Ok(pair)) => pair.0,
                 Ok(Err(e)) => {
                     log::debug!("discord gateway: {e}");
+                    // A dial that fails against a saved resume URL must not pin the
+                    // loop to it forever: drop it so the next attempt uses the default gateway.
+                    shared.lock().await.resume_url = None;
                     tokio::time::sleep(Duration::from_millis(backoff)).await;
                     backoff = (backoff * 2).min(MAX_RECONNECT_MS);
                     continue;
                 }
                 Err(_) => {
+                    shared.lock().await.resume_url = None;
                     tokio::time::sleep(Duration::from_millis(backoff)).await;
                     backoff = (backoff * 2).min(MAX_RECONNECT_MS);
                     continue;
@@ -289,6 +293,7 @@ impl Gateway {
             let mut awaiting_ack = false;
             let mut heartbeat_interval: u64 = 0;
             let mut opened = false;
+            let mut hello_received = false;
             let mut ended = Ended::Backoff;
             // Discord asks for the first heartbeat after a random fraction of the interval.
             let mut next_beat = tokio::time::Instant::now() + Duration::from_millis(1_000);
@@ -334,6 +339,16 @@ impl Gateway {
                                 match op {
                                     OP_DISPATCH => {
                                         if live_event(&payload) {
+                                            // Drain presence updates queued while the socket was down so a
+                                            // redacted card (Hide details) replaces a stale detailed one before
+                                            // the cached payload is replayed onto the resumed session.
+                                            while let Ok(cmd) = commands.try_recv() {
+                                                let presence = match cmd {
+                                                    Command::SetPresence(p) => p,
+                                                    Command::ClearActivity => json!({ "activities": [], "afk": true, "since": 0, "status": "online" }),
+                                                };
+                                                shared.lock().await.last_presence = Some(presence);
+                                            }
                                             if payload.get("t").and_then(|t| t.as_str()) == Some("READY") {
                                                 let d = payload.get("d").cloned().unwrap_or(Value::Null);
                                                 let mut guard = shared.lock().await;
@@ -356,6 +371,7 @@ impl Gateway {
                                         }
                                     }
                                     OP_HELLO => {
+                                        hello_received = true;
                                         heartbeat_interval = payload.pointer("/d/heartbeat_interval").and_then(|i| i.as_u64()).unwrap_or(41_250);
                                         let (seq, session) = {
                                             let guard = shared.lock().await;
@@ -393,15 +409,19 @@ impl Gateway {
                         }
                     }
                     _ = tokio::time::sleep_until(next_beat) => {
-                        // The watchdog: a heartbeat unanswered for a whole interval means the socket is gone.
-                        if opened {
-                            if awaiting_ack {
+                        // Heartbeats start as soon as HELLO lands, even before READY/RESUMED,
+                        // so the first beat isn't delayed by a full interval. Only a live
+                        // (opened) session is dropped when its heartbeat goes unanswered.
+                        if hello_received {
+                            if opened && awaiting_ack {
                                 ended = Ended::Backoff;
                                 break;
                             }
-                            awaiting_ack = true;
                             let seq = shared.lock().await.sequence;
                             let _ = tx.send(Message::text(heartbeat_frame(seq).to_string()));
+                            if opened {
+                                awaiting_ack = true;
+                            }
                         }
                         next_beat = tokio::time::Instant::now() + Duration::from_millis(if heartbeat_interval > 0 { heartbeat_interval } else { 41_250 });
                     }
