@@ -55,6 +55,16 @@ pub struct User {
     pub avatar_url: Option<String>,
 }
 
+/// The account lookup's answer: the account that took the token, Discord refusing
+/// the token itself (401 here — the same refusal op 4004 means on the gateway; it
+/// never comes good again, only a fresh sign-in page gets past it), or the lookup
+/// not answering (network and the like — not the token's doing).
+pub enum Lookup {
+    Account(User),
+    Refused,
+    Unanswered,
+}
+
 /// How the gateway is doing, for the Settings row: off | connecting | ready | error.
 pub type Status = (&'static str, Option<String>);
 
@@ -468,6 +478,7 @@ impl Service {
         }
     }
 
+    /// Where the linked account's gateway stands.
     pub fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
     }
@@ -629,18 +640,25 @@ impl Service {
         self.backend.wake();
     }
 
-    /// Where the linked account's gateway stands.
-    pub async fn user_info(&self, token: &str) -> anyhow::Result<User> {
-        let response = self
+    /// Who the token belongs to, as `/users/@me` answers it.
+    pub async fn user_info(&self, token: &str) -> Lookup {
+        let response = match self
             .http
             .get(format!("{API}/users/@me"))
             .header("Authorization", token)
             .send()
-            .await?;
+            .await
+        {
+            Ok(response) => response,
+            Err(_) => return Lookup::Unanswered,
+        };
         if response.status().as_u16() == 401 {
-            anyhow::bail!("Discord refused the token");
+            return Lookup::Refused;
         }
-        let me: Value = response.json().await?;
+        let me: Value = match response.json().await {
+            Ok(me) => me,
+            Err(_) => return Lookup::Unanswered,
+        };
         let id = me
             .get("id")
             .and_then(|v| v.as_str())
@@ -661,7 +679,7 @@ impl Service {
             .get("avatar")
             .and_then(|v| v.as_str())
             .map(|avatar| format!("https://cdn.discordapp.com/avatars/{id}/{avatar}.png"));
-        Ok(User {
+        Lookup::Account(User {
             name,
             username,
             avatar_url,

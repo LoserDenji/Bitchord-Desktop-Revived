@@ -3872,6 +3872,13 @@ impl Backend {
         self.data_dir.join("webview")
     }
 
+    /// Webview profile used by the Discord sign-in window. It must not outlive the
+    /// link it made — `login::forget` takes it on unlink, or the next sign-in
+    /// hands the old account back over: its saved session, alive or stale.
+    pub fn discord_profile(&self) -> PathBuf {
+        self.data_dir.join("webview-discord")
+    }
+
     /// Report an error from outside the request flow (e.g. the sign-in window).
     pub fn report_error(&self, msg: String) {
         let _ = self.tx.send(Resp::Error(msg));

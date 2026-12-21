@@ -19,8 +19,30 @@ const TRAY_REREGISTER: Duration = Duration::from_secs(15);
 /// How many frames a show is re-asserted over, for shells that drop the first one.
 const SHOW_ASSERTS: u8 = 8;
 
-/// The Discord sign-in window's outcome, handed over from its thread.
-static LINK_RESULT: std::sync::Mutex<Option<Result<(String, Option<crate::discord_link::User>), String>>> = std::sync::Mutex::new(None);
+/// The Discord sign-in window's outcome, handed over from its thread: the token
+/// (and the account, when it answered), a window closed with no token, or why
+/// it failed. A closed window is its own outcome — left as "nothing", the
+/// Connect control stayed a spinner forever and no later attempt ran.
+pub(super) enum LinkOutcome {
+    Connected(String, Option<crate::discord_link::User>),
+    Cancelled,
+    Failed(String),
+}
+
+static LINK_RESULT: std::sync::Mutex<Option<LinkOutcome>> = std::sync::Mutex::new(None);
+
+/// What Connect does with the account lookup's answer: link the token — checked
+/// when the account answered, as the gateway reports a link made while the lookup
+/// couldn't run — or refuse it. A refusal is final: the page handed over a token
+/// Discord won't take (its saved copy, gone stale server-side), and only the
+/// fresh sign-in page `link_discord` clears the way for gets past that.
+fn connect_verdict(lookup: crate::discord_link::Lookup, token: String) -> LinkOutcome {
+    match lookup {
+        crate::discord_link::Lookup::Account(user) => LinkOutcome::Connected(token, Some(user)),
+        crate::discord_link::Lookup::Unanswered => LinkOutcome::Connected(token, None),
+        crate::discord_link::Lookup::Refused => LinkOutcome::Failed("Discord refused the token. Connect the account again.".into()),
+    }
+}
 
 fn new_update_notice(
     state: crate::update::State,
@@ -67,6 +89,31 @@ mod update_notice_tests {
         assert!(!notice("2", true));
         assert!(!notice("2", false));
         assert_eq!(last.as_deref(), Some("appimage-missing:3"));
+    }
+}
+
+#[cfg(test)]
+mod connect_verdict_tests {
+    use super::{connect_verdict, LinkOutcome};
+    use crate::discord_link::{Lookup, User};
+
+    #[test]
+    fn only_a_token_discord_takes_is_linked_and_a_refusal_never_is() {
+        let user = User { name: "Denji".into(), username: "denji".into(), avatar_url: None };
+        assert!(matches!(
+            connect_verdict(Lookup::Account(user), "token".into()),
+            LinkOutcome::Connected(t, Some(u)) if t == "token" && u.name == "Denji"
+        ));
+        // The lookup couldn't run: link as before, the gateway says later.
+        assert!(matches!(
+            connect_verdict(Lookup::Unanswered, "token".into()),
+            LinkOutcome::Connected(t, None) if t == "token"
+        ));
+        // The token is refused: a failure in the same words as the gateway's.
+        assert!(matches!(
+            connect_verdict(Lookup::Refused, "token".into()),
+            LinkOutcome::Failed(e) if e == "Discord refused the token. Connect the account again."
+        ));
     }
 }
 
@@ -280,33 +327,44 @@ impl App {
     }
 
     /// Connect Discord: the sign-in window opens discord.com; the token it hides
-    /// behind a fresh iframe is captured and filed in the vault, then the account is
-    /// asked who it is (for the row's name and picture).
+    /// behind a fresh iframe is captured, and only a token Discord takes is filed
+    /// in the vault, with the account it belongs to (for the row's name and picture).
     pub(super) fn link_discord(&mut self) {
         if self.discord_link_busy {
             return;
         }
         self.discord_link_busy = true;
-        let profile = self.backend.data_dir().join("webview-discord");
+        let profile = self.backend.discord_profile();
         let backend = self.backend.clone();
         let done = move |outcome| {
             let b = backend.clone();
             backend.spawn(async move {
-                match outcome {
+                let result = match outcome {
                     crate::login::Outcome::Token(token) => {
-                        if let Err(e) = crate::vault::set("discord token", b.data_dir(), token.as_bytes()) {
-                            log::warn!("saving the Discord sign-in: {e}");
-                        }
+                        // The page's token is only believed once Discord takes it: the
+                        // window grabs whatever the profile has saved, and a saved
+                        // token can have died server-side. Filed unasked, it links an
+                        // account whose gateway never opens — "linked", then refused.
                         let service = crate::discord_link::Service::new(&b);
-                        let user = service.user_info(&token).await.ok();
-                        *LINK_RESULT.lock().unwrap() = Some(Ok((token, user)));
+                        let verdict = connect_verdict(service.user_info(&token).await, token);
+                        if let LinkOutcome::Connected(token, _) = &verdict {
+                            if let Err(e) = crate::vault::set("discord token", b.data_dir(), token.as_bytes()) {
+                                log::warn!("saving the Discord sign-in: {e}");
+                            }
+                        }
+                        // One copy of the sign-in, the app's: the profile's saved token
+                        // is what goes stale while the app lives on its own — and what a
+                        // later Connect would hand back over, auto-closing before the
+                        // page could say. `set_cookie`'s rule, for the token window.
+                        let profile = b.discord_profile();
+                        let _ = tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await;
+                        verdict
                     }
-                    crate::login::Outcome::Cancelled => {}
-                    crate::login::Outcome::Failed(e) => {
-                        *LINK_RESULT.lock().unwrap() = Some(Err(e));
-                    }
-                    crate::login::Outcome::Cookie(_) => {}
-                }
+                    // No token came out of the page; the busy flag still has to end.
+                    crate::login::Outcome::Cancelled | crate::login::Outcome::Cookie(_) => LinkOutcome::Cancelled,
+                    crate::login::Outcome::Failed(e) => LinkOutcome::Failed(e),
+                };
+                *LINK_RESULT.lock().unwrap() = Some(result);
                 b.wake();
             });
         };
@@ -314,13 +372,15 @@ impl App {
     }
 
     /// The sign-in window's outcome, if one has landed since last asked.
-    pub(super) fn take_discord_link_result(&mut self) -> Option<Result<(String, Option<crate::discord_link::User>), String>> {
+    pub(super) fn take_discord_link_result(&mut self) -> Option<LinkOutcome> {
         let r = LINK_RESULT.lock().unwrap().take()?;
         self.discord_link_busy = false;
         Some(r)
     }
 
-    /// Disconnect the linked account: the gateway goes away and the token is deleted.
+    /// Disconnect the linked account: the gateway goes away, the token is deleted,
+    /// and the sign-in page's own copy of the session goes with it — kept, it signs
+    /// the next Connect straight back into the old account, without showing it.
     pub(super) fn unlink_discord(&mut self) {
         if let Some(link) = self.discord_link.take() {
             link.shutdown();
@@ -329,6 +389,11 @@ impl App {
         self.discord_link_token = None;
         self.discord_link_user = None;
         self.discord_sent = None;
+        let profile = self.backend.discord_profile();
+        let backend = self.backend.clone();
+        backend.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await;
+        });
         // Fall back to the plain IPC card while presence stays on.
         if self.discord_enabled && self.discord.is_none() {
             self.discord = crate::discord::Discord::spawn();
