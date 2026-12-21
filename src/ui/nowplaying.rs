@@ -2597,7 +2597,7 @@ fn mixing_label(app: &mut App, ui: &mut Ui, at: Pos2, ink: Color32, frame: MixFr
                 ui.painter().image(tex, glow_rect, uv, theme::with_alpha(accent, 0.48 * glow * frame.mix_fade));
             }
         }
-        ui.painter().galley(at_char, g.clone(), theme::with_alpha(ink, alpha));
+        ui.painter().galley_with_override_text_color(at_char, g.clone(), theme::with_alpha(ink, alpha));
         x += g.size().x;
     }
     x - at.x
@@ -2719,7 +2719,7 @@ pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: boo
                     x += icon_w + 5.0;
                 }
                 if qf > 0.005 {
-                    ui.painter().galley(pos2(x, at.y + (h - g.size().y) / 2.0), g.clone(), theme::with_alpha(ink, qf));
+                    ui.painter().galley_with_override_text_color(pos2(x, at.y + (h - g.size().y) / 2.0), g.clone(), theme::with_alpha(ink, qf));
                 }
                 // While the two songs blend, the name ripples centre-outward over the mark.
                 if frame.mix_fade > 0.001 {
