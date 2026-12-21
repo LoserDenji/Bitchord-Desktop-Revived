@@ -67,7 +67,8 @@ pub(super) fn open_progress(ctx: &egui::Context, on: bool) -> f32 {
     }
     let v = val(a);
     ctx.data_mut(|d| d.insert_temp(id, a));
-    if v > 0.001 && v < 0.999 {
+    let dur = if a.on { OPEN_SECS } else { CLOSE_SECS };
+    if now - a.t0 < dur {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
     v
