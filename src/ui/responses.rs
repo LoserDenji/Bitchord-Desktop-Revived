@@ -945,11 +945,12 @@ impl App {
                     self.toast(tr!("player-quality-missing"));
                 }
             }
-            Resp::UpgradingQuality { generation, active, .. } => {
+            Resp::UpgradingQuality { generation, active, upgraded } => {
                 // The aggregate indicator only: one hold shows it, the last release
                 // hides it. It never completes an ask; the ask's own close does.
                 if generation == self.generation {
                     self.upgrading_quality = active;
+                    self.upgraded_quality = upgraded;
                 }
             }
             Resp::ServerQueue(q) => self.adopt_server_queue(q),

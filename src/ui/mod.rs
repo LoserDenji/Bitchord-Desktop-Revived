@@ -934,6 +934,8 @@ pub struct App {
     stream_stats: Option<(u64, crate::stream::Stats)>,
     /// A background upgrade from YouTube to a hi-res copy is under way.
     upgrading_quality: bool,
+    /// The last upgrade event said a copy actually landed.
+    upgraded_quality: bool,
     /// The pending "Upgrade quality" ask's identity: each ask its own, so only its
     /// own close may report a miss — the aggregate indicator never speaks for it.
     upgrade_asked: Option<u64>,
@@ -1689,6 +1691,7 @@ impl App {
             show_nerd_stats,
             stream_stats: None,
             upgrading_quality: false,
+            upgraded_quality: false,
             upgrade_asked: None,
             upgrade_ask_counter: 0,
             disable_direct_stream,
