@@ -1,6 +1,6 @@
 //! Discord, Last.fm, the system media controls, the app icon, updates and the tray.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -347,18 +347,31 @@ impl App {
                         // account whose gateway never opens — "linked", then refused.
                         let service = crate::discord_link::Service::new(&b);
                         let verdict = connect_verdict(service.user_info(&token).await, token);
-                        if let LinkOutcome::Connected(token, _) = &verdict {
-                            if let Err(e) = crate::vault::set("discord token", b.data_dir(), token.as_bytes()) {
-                                log::warn!("saving the Discord sign-in: {e}");
+                        // A token only lives in memory when the vault won't take it: keep
+                        // the sign-in page's session for a retry instead of discarding it.
+                        let saved = match verdict {
+                            LinkOutcome::Connected(token, user) => match crate::vault::set("discord token", b.data_dir(), token.as_bytes()) {
+                                Ok(()) => Ok(LinkOutcome::Connected(token, user)),
+                                Err(e) => {
+                                    log::warn!("saving the Discord sign-in: {e}");
+                                    Err(LinkOutcome::Failed("Couldn't save the Discord sign-in. Connect the account again.".into()))
+                                }
+                            },
+                            other => Ok(other),
+                        };
+                        match saved {
+                            Ok(verdict) => {
+                                // One copy of the sign-in, the app's: the profile's saved token
+                                // is what goes stale while the app lives on its own — and what a
+                                // later Connect would hand back over, auto-closing before the
+                                // page could say. `set_cookie`'s rule, for the token window.
+                                let profile = b.discord_profile();
+                                let _ = tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await;
+                                verdict
                             }
+                            // The vault write failed: keep the page's session for a retry.
+                            Err(outcome) => outcome,
                         }
-                        // One copy of the sign-in, the app's: the profile's saved token
-                        // is what goes stale while the app lives on its own — and what a
-                        // later Connect would hand back over, auto-closing before the
-                        // page could say. `set_cookie`'s rule, for the token window.
-                        let profile = b.discord_profile();
-                        let _ = tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await;
-                        verdict
                     }
                     // No token came out of the page; the busy flag still has to end.
                     crate::login::Outcome::Cancelled | crate::login::Outcome::Cookie(_) => LinkOutcome::Cancelled,
@@ -373,6 +386,10 @@ impl App {
 
     /// The sign-in window's outcome, if one has landed since last asked.
     pub(super) fn take_discord_link_result(&mut self) -> Option<LinkOutcome> {
+        if self.discord_cleanup.as_ref().is_some_and(|done| done.load(Ordering::Acquire)) {
+            self.discord_cleanup = None;
+            self.discord_link_busy = false;
+        }
         let r = LINK_RESULT.lock().unwrap().take()?;
         self.discord_link_busy = false;
         Some(r)
@@ -389,10 +406,16 @@ impl App {
         self.discord_link_token = None;
         self.discord_link_user = None;
         self.discord_sent = None;
+        // The next Connect must not open the folder this cleanup is deleting.
+        self.discord_link_busy = true;
+        let done = Arc::new(AtomicBool::new(false));
+        self.discord_cleanup = Some(done.clone());
         let profile = self.backend.discord_profile();
         let backend = self.backend.clone();
         backend.spawn(async move {
             let _ = tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await;
+            done.store(true, Ordering::Release);
+            backend.wake();
         });
         // Fall back to the plain IPC card while presence stays on.
         if self.discord_enabled && self.discord.is_none() {
