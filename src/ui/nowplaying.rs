@@ -2355,7 +2355,8 @@ fn wave_anim(app: &App, ui: &Ui) -> Option<WaveAnim> {
             s.settle = (s.track.is_some() && s.track == track).then_some(now);
             s.upgrading = false;
         }
-        s.settle = s.settle.filter(|t| now - t < 0.8);
+        let same = s.track.is_some() && s.track == track;
+        s.settle = s.settle.filter(|t| same && now - t < 0.8);
         anim = s.settle.map(WaveAnim::Settle);
     }
     ui.ctx().data_mut(|d| d.insert_temp(id, s));
