@@ -1433,17 +1433,6 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     if badge_w > 0.0 {
         audio_badge(app, ui, pos2(x0 + (w - badge_w) / 2.0, hit.bottom() + 1.0), false);
     }
-    // While the two songs blend and no badge stands for it, its rippling name
-    // sits between the two times.
-    if badge_w == 0.0 {
-        let now = ui.input(|i| i.time);
-        let frame = mix_frame(ui.ctx(), app.mixing(), now);
-        if frame.mix_fade > 0.001 {
-            let gm = widgets::galley(ui, tr!("player-quality-mixing"), theme::semibold(10.5), Color32::WHITE, 80.0);
-            let accent = theme::lerp_color(app.accent_color(), Color32::WHITE, 0.10);
-            mixing_label(app, ui, pos2(x0 + (w - gm.size().x) / 2.0, hit.bottom() + 3.0), accent, frame, false);
-        }
-    }
     if total > 0.0
         && let Some(p) = sresp.interact_pointer_pos()
     {
@@ -2643,8 +2632,12 @@ pub(super) fn audio_badge_width(ui: &Ui, app: &App, small: bool) -> f32 {
             let mixing = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0).size().x * frame.mix_fade;
             quality + glyph + mixing
         }
-        QualityBadge::None => output_only_label(&app.audio.active_output())
-            .map_or(0.0, |label| widgets::galley(ui, label, badge_font(small), Color32::WHITE, 200.0).size().x),
+        QualityBadge::None => {
+            let label = output_only_label(&app.audio.active_output())
+                .map_or(0.0, |label| widgets::galley(ui, label, badge_font(small), Color32::WHITE, 200.0).size().x);
+            let mixing = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0).size().x * frame.mix_fade;
+            label + mixing
+        }
     }
 }
 
@@ -2733,22 +2726,37 @@ pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: boo
         }
         QualityBadge::None => {
             let active = app.audio.active_output();
-            let Some(label) = output_only_label(&active) else { return 0.0 };
+            let label = output_only_label(&active);
             let font = badge_font(small);
-            let g = widgets::galley(ui, label, font, Color32::WHITE, 200.0);
-            let h = g.size().y;
-            let rect = Rect::from_min_size(at, vec2(g.size().x, h));
-            let resp = ui.interact(rect, ui.scope_id().with("audio-badge-output"), Sense::click());
-            let resp = named(resp, tr!("player-audio-output")).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
-            let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.12);
-            let ink = theme::with_alpha(theme::text_dim(), 0.85 + 0.15 * hover);
-            ui.painter().galley(at, g, ink);
-            let dsp_bypassed = app.audio.status.bit_perfect();
-            // Stats carry their song's generation: one skipped past must not show for the next.
-            let stats = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s);
-            super::glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| output_only_menu(ui, &active, dsp_bypassed, stats));
-            rect.width()
+            let frame = mix_frame(ui.ctx(), app.mixing(), now);
+            let mixing = frame.mix_fade > 0.001;
+            if label.is_none() && !mixing {
+                return 0.0;
+            }
+            let g = label.map(|label| widgets::galley(ui, label, font.clone(), Color32::WHITE, 200.0));
+            let gm = widgets::galley(ui, tr!("player-quality-mixing"), font, Color32::WHITE, 200.0);
+            let w = g.as_ref().map_or(0.0, |g| g.size().x) + if mixing { gm.size().x * frame.mix_fade } else { 0.0 };
+            let h = g.as_ref().map_or(gm.size().y, |g| g.size().y);
+            let mut x = at.x;
+            if let Some(g) = &g {
+                let rect = Rect::from_min_size(at, vec2(w, h));
+                let resp = ui.interact(rect, ui.scope_id().with("audio-badge-output"), Sense::click());
+                let resp = named(resp, tr!("player-audio-output")).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+                let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.12);
+                let ink = theme::with_alpha(theme::text_dim(), 0.85 + 0.15 * hover);
+                ui.painter().galley(at, g.clone(), ink);
+                x += g.size().x;
+                let dsp_bypassed = app.audio.status.bit_perfect();
+                // Stats carry their song's generation: one skipped past must not show for the next.
+                let stats = app.stream_stats.as_ref().filter(|(g, _)| *g == app.generation).map(|(_, s)| s);
+                super::glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| output_only_menu(ui, &active, dsp_bypassed, stats));
+            }
+            if mixing {
+                let ink = theme::lerp_color(app.accent_color(), Color32::WHITE, 0.10);
+                mixing_label(app, ui, pos2(x, at.y + (h - gm.size().y) / 2.0), ink, frame, small);
+            }
+            w
         }
     }
 }
@@ -2766,7 +2774,10 @@ pub(super) fn audio_badge_icon_width(ui: &Ui, app: &App, small: bool) -> f32 {
             let mixing = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0).size().x;
             glyph * frame.quality_fade + mixing * frame.mix_fade
         }
-        _ => 0.0,
+        QualityBadge::None => {
+            let mixing = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0).size().x;
+            mixing * frame.mix_fade
+        }
     }
 }
 
@@ -2789,7 +2800,7 @@ pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, s
             return;
         }
         QualityBadge::Info(info) if has_quality_glyph(info) => info.clone(),
-        QualityBadge::Info(_) if frame.mix_fade > 0.001 => {
+        QualityBadge::Info(_) | QualityBadge::None if frame.mix_fade > 0.001 => {
             // No mark of its own while a blend runs: the compact name ripples in its place.
             let gm = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0);
             let accent = app.accent_color();
