@@ -2672,7 +2672,8 @@ pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: boo
             let resp = ui.interact(rect, ui.scope_id().with("audio-badge-upgrading"), Sense::click());
             let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("player-quality-preparing"));
             let mut x = at.x;
-            draw_lossless_wave(ui, pos2(x + gh * WAVE_ASPECT / 2.0, at.y + h / 2.0), gh, WaveAnim::Upgrading, now, mark);
+            let anim = wave_anim(app, ui).unwrap_or(WaveAnim::Upgrading);
+            draw_lossless_wave(ui, pos2(x + gh * WAVE_ASPECT / 2.0, at.y + h / 2.0), gh, anim, now, mark);
             x += gh * WAVE_ASPECT + 5.0;
             ui.painter().galley(pos2(x, at.y + (h - g.size().y) / 2.0), g, ink);
             glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| upgrading_details_menu(ui, app));
@@ -2782,7 +2783,8 @@ pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, s
             // same one the full badge's carries.
             let resp = ui.interact(rect, ui.scope_id().with("audio-badge-upgrading"), Sense::click());
             let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("player-quality-preparing"));
-            draw_lossless_wave(ui, center, gh, WaveAnim::Upgrading, now, mark);
+            let anim = wave_anim(app, ui).unwrap_or(WaveAnim::Upgrading);
+            draw_lossless_wave(ui, center, gh, anim, now, mark);
             glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| upgrading_details_menu(ui, app));
             return;
         }
