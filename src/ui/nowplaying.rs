@@ -47,6 +47,12 @@ struct NpOpen {
 pub(super) fn open_progress(ctx: &egui::Context, on: bool) -> f32 {
     let now = ctx.input(|i| i.time);
     let id = egui::Id::unique("np-open-spring");
+    // Reduce motion lands the flight at once.
+    if theme::speed() <= 0.0 {
+        let target = if on { 1.0 } else { 0.0 };
+        ctx.data_mut(|d| d.insert_temp(id, NpOpen { on, from: target, t0: now }));
+        return target;
+    }
     let mut a = ctx.data(|d| d.get_temp::<NpOpen>(id)).unwrap_or(NpOpen { on, from: 0.0, t0: now });
     let val = |a: NpOpen| -> f32 {
         let dur = if a.on { OPEN_SECS } else { CLOSE_SECS };
@@ -2497,6 +2503,25 @@ struct MixFrame {
 fn mix_frame(ctx: &egui::Context, mixing: bool, now: f64) -> MixFrame {
     let id = egui::Id::unique("np-mix-pulse");
     let mut p = ctx.data(|d| d.get_temp::<MixPulse>(id)).unwrap_or(MixPulse { cover: 0.0, depth: 0.0, phase: 0.0, ripple: 0.0, last: None });
+    // Reduce motion lands the blend at once: no cover ramp, no pulse, no ripple.
+    if theme::speed() <= 0.0 {
+        p.cover = if mixing { 1.0 } else { 0.0 };
+        p.depth = 0.0;
+        p.phase = 0.0;
+        p.ripple = 0.0;
+        p.last = Some(now);
+        ctx.data_mut(|d| d.insert_temp(id, p));
+        let active = mixing;
+        return MixFrame {
+            cover: p.cover,
+            depth: 0.0,
+            alpha: 1.0,
+            ripple: 0.0,
+            active,
+            quality_fade: if active { 0.0 } else { 1.0 },
+            mix_fade: if active { 1.0 } else { 0.0 },
+        };
+    }
     let dt = p.last.map_or(0.0, |l| ((now - l) as f32).clamp(0.0, 0.1));
     p.last = Some(now);
     p.cover = (p.cover + dt * if mixing { 1.0 / COVER_SEC } else { -1.0 / COVER_SEC }).clamp(0.0, 1.0);
