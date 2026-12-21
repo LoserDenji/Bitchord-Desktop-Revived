@@ -792,6 +792,11 @@ impl Monochrome {
         self.inner.lock().unwrap().added = added;
     }
 
+    /// Added custom Monochrome servers configured by the listener.
+    pub fn has_added_servers(&self) -> bool {
+        !self.inner.lock().unwrap().added.is_empty()
+    }
+
     /// The servers `which` names. The added ones run as their known kind, and as a relay
     /// too when it isn't sure yet, since a pasted link may be either.
     fn servers_for(&self, which: Which) -> Vec<Server> {
