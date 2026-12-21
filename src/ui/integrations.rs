@@ -412,10 +412,11 @@ impl App {
         self.discord_cleanup = Some(done.clone());
         let profile = self.backend.discord_profile();
         let backend = self.backend.clone();
+        let wake = backend.clone();
         backend.spawn(async move {
             let _ = tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await;
             done.store(true, Ordering::Release);
-            backend.wake();
+            wake.wake();
         });
         // Fall back to the plain IPC card while presence stays on.
         if self.discord_enabled && self.discord.is_none() {
