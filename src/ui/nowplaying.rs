@@ -2633,10 +2633,14 @@ pub(super) fn audio_badge_width(ui: &Ui, app: &App, small: bool) -> f32 {
             quality + glyph + mixing
         }
         QualityBadge::None => {
-            let label = output_only_label(&app.audio.active_output())
-                .map_or(0.0, |label| widgets::galley(ui, label, badge_font(small), Color32::WHITE, 200.0).size().x);
-            let mixing = widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0).size().x * frame.mix_fade;
-            label + mixing
+            let label = output_only_label(&app.audio.active_output());
+            let text = label.map_or(0.0, |label| widgets::galley(ui, label, badge_font(small), Color32::WHITE, 200.0).size().x);
+            let mixing = if frame.mix_fade > 0.001 {
+                widgets::galley(ui, tr!("player-quality-mixing"), badge_font(small), Color32::WHITE, 200.0).size().x * frame.mix_fade + if label.is_some() { 5.0 } else { 0.0 }
+            } else {
+                0.0
+            };
+            text + mixing
         }
     }
 }
@@ -2735,7 +2739,7 @@ pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: boo
             }
             let g = label.map(|label| widgets::galley(ui, label, font.clone(), Color32::WHITE, 200.0));
             let gm = widgets::galley(ui, tr!("player-quality-mixing"), font, Color32::WHITE, 200.0);
-            let w = g.as_ref().map_or(0.0, |g| g.size().x) + if mixing { gm.size().x * frame.mix_fade } else { 0.0 };
+            let w = g.as_ref().map_or(0.0, |g| g.size().x) + if mixing { gm.size().x * frame.mix_fade + if g.is_some() { 5.0 } else { 0.0 } } else { 0.0 };
             let h = g.as_ref().map_or(gm.size().y, |g| g.size().y);
             let mut x = at.x;
             if let Some(g) = &g {
@@ -2753,6 +2757,9 @@ pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: boo
                 super::glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| output_only_menu(ui, &active, dsp_bypassed, stats));
             }
             if mixing {
+                if g.is_some() {
+                    x += 5.0;
+                }
                 let ink = theme::lerp_color(app.accent_color(), Color32::WHITE, 0.10);
                 mixing_label(app, ui, pos2(x, at.y + (h - gm.size().y) / 2.0), ink, frame, small);
             }
