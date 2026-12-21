@@ -697,16 +697,13 @@ impl Service {
                 Ok(me) => me,
                 Err(_) => return Lookup::Unanswered,
             };
-            let id = me
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let username = me
-                .get("username")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
+            // A 2xx body with no id or username is not an account: treat it as unanswered.
+            let Some(id) = me.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_owned) else {
+                return Lookup::Unanswered;
+            };
+            let Some(username) = me.get("username").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_owned) else {
+                return Lookup::Unanswered;
+            };
             let name = me
                 .get("global_name")
                 .and_then(|v| v.as_str())
