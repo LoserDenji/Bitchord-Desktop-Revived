@@ -2717,7 +2717,7 @@ pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: boo
                     } else {
                         paint_quality_icon(ui, pos2(x + icon_w / 2.0, at.y + h / 2.0), gh, info.atmos, theme::with_alpha(tint, qf), true);
                     }
-                    x += icon_w + 5.0;
+                    x += (icon_w + 5.0) * qf;
                 }
                 if qf > 0.005 {
                     ui.painter().galley_with_override_text_color(pos2(x, at.y + (h - g.size().y) / 2.0), g.clone(), theme::with_alpha(ink, qf));
