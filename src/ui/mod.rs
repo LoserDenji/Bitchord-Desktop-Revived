@@ -2949,7 +2949,7 @@ impl eframe::App for App {
         glass::set_blur_enabled(!self.disable_blur);
         let look = self.look();
         // Now playing is dark; once it's most of the way up, so is the player bar under it.
-        let np = theme::anim_bool_timed(&ctx, "np-open", self.np_open && self.current().is_some(), 0.42);
+        let np = nowplaying::open_progress(&ctx, self.np_open && self.current().is_some());
         let light = self.light_pages(&ctx) && np < 0.5 && !self.fullscreen;
         theme::set_mode(&ctx, light);
         #[cfg(target_os = "linux")]
@@ -2988,6 +2988,10 @@ impl eframe::App for App {
         }
         if layout != mini::Layout::Full || np <= 0.001 {
             self.visualizer.hide();
+        }
+        if np <= 0.001 {
+            // The sheet is gone: the pill's art comes back from its flight.
+            shell::set_flight(&ctx, false);
         }
         // Mid-switch to or from the mini player, the frame stays as it is.
         titlebar::sync(&ctx, (layout != mini::Layout::Blank).then_some(layout == mini::Layout::Full));
