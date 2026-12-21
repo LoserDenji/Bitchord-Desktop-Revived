@@ -950,7 +950,13 @@ impl App {
                 // hides it. It never completes an ask; the ask's own close does.
                 if generation == self.generation {
                     self.upgrading_quality = active;
-                    self.upgraded_quality = upgraded;
+                    // A duplicate hide that landed nothing must not erase a success;
+                    // only the next active upgrade or a new song clears it.
+                    if active {
+                        self.upgraded_quality = false;
+                    } else if upgraded {
+                        self.upgraded_quality = true;
+                    }
                 }
             }
             Resp::ServerQueue(q) => self.adopt_server_queue(q),
