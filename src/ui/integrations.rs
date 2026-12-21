@@ -371,7 +371,11 @@ impl App {
                                 // later Connect would hand back over, auto-closing before the
                                 // page could say. `set_cookie`'s rule, for the token window.
                                 let profile = b.discord_profile();
-                                let _ = tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await;
+                                if !tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await.unwrap_or(false) {
+                                    // The old profile could not be deleted: the next sign-in
+                                    // gets a fresh one instead of reusing its session.
+                                    b.rotate_discord_profile();
+                                }
                                 verdict
                             }
                             // The vault write failed: keep the page's session for a retry.
@@ -418,8 +422,12 @@ impl App {
         let profile = self.backend.discord_profile();
         let backend = self.backend.clone();
         let wake = backend.clone();
+        let task = backend.clone();
         backend.spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await;
+            if !tokio::task::spawn_blocking(move || crate::login::forget(&profile)).await.unwrap_or(false) {
+                // Keep the old session out of the next Connect even if it couldn't be deleted.
+                task.rotate_discord_profile();
+            }
             done.store(true, Ordering::Release);
             wake.wake();
         });
