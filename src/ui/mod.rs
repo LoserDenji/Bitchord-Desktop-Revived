@@ -2771,9 +2771,8 @@ impl eframe::App for App {
             match r {
                 integrations::LinkOutcome::Connected(token, user) => {
                     self.discord_link_token = Some(token);
-                    if user.is_some() {
-                        self.discord_link_user = user;
-                    }
+                    // An unanswered lookup links without details: don't keep an old account name.
+                    self.discord_link_user = user;
                     self.set_discord_enabled(self.discord_enabled);
                     self.toast(match &self.discord_link_user {
                         Some(u) => format!("Discord connected as {}", u.name),
