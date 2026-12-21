@@ -2811,7 +2811,7 @@ pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, s
         }
         _ => return,
     };
-    let rect = Rect::from_center_size(center, vec2(gh * quality_mark_aspect(info.atmos), gh));
+    let rect = Rect::from_center_size(center, vec2(audio_badge_icon_width(ui, app, small), gh));
     let resp = ui.interact(rect, ui.scope_id().with("audio-badge"), Sense::click());
     let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand);
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
