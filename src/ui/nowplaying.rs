@@ -2335,30 +2335,50 @@ struct WaveState {
     settle: Option<f64>,
 }
 
+/// Records an upgrade start or landing in the shared wave state, so the finale
+/// still plays when no badge draws during the upgrade (the window is hidden to
+/// the tray, for one).
+pub(super) fn record_upgrade(ctx: &egui::Context, now: f64, track: Option<String>, active: bool, landed: bool) {
+    let id = egui::Id::unique("quality-wave");
+    let mut s = ctx.data(|d| d.get_temp::<WaveState>(id)).unwrap_or_default();
+    if active {
+        s.upgrading = true;
+        s.track = track;
+        s.settle = None;
+    } else if s.upgrading {
+        // the finale only plays for the track whose upgrade landed
+        if landed && s.track.is_some() && s.track == track {
+            s.settle = Some(now);
+        }
+        s.upgrading = false;
+    } else if landed && s.settle.is_none() && s.track.is_some() && s.track == track {
+        // a hide arriving after a duplicate must not lose the landing
+        s.settle = Some(now);
+    } else {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(id, s));
+}
+
 /// What the wave is doing this frame — `None` when the mark is the ordinary one.
 /// Shared through the context so the mini player's glyph and the full badge's stay
 /// in step.
-fn wave_anim(app: &App, ui: &Ui, landed: bool) -> Option<WaveAnim> {
+fn wave_anim(app: &App, ui: &Ui) -> Option<WaveAnim> {
     let now = ui.input(|i| i.time);
     let track = app.current().map(|t| t.id.clone());
     let id = egui::Id::unique("quality-wave");
     let mut s = ui.ctx().data(|d| d.get_temp::<WaveState>(id)).unwrap_or_default();
-    let anim;
-    if app.upgrading_quality {
-        s.upgrading = true;
-        s.track = track;
-        s.settle = None;
-        anim = Some(WaveAnim::Upgrading);
+    // A new song clears the indicator before any hide for the old one is read.
+    if s.upgrading && !app.upgrading_quality {
+        s.upgrading = false;
+    }
+    let anim = if s.upgrading {
+        Some(WaveAnim::Upgrading)
     } else {
-        if s.upgrading {
-            // the finale only plays for the track whose upgrade landed
-            s.settle = (landed && s.track.is_some() && s.track == track).then_some(now);
-            s.upgrading = false;
-        }
         let same = s.track.is_some() && s.track == track;
         s.settle = s.settle.filter(|t| same && now - t < 0.8);
-        anim = s.settle.map(WaveAnim::Settle);
-    }
+        s.settle.map(WaveAnim::Settle)
+    };
     ui.ctx().data_mut(|d| d.insert_temp(id, s));
     anim
 }
@@ -2670,7 +2690,7 @@ pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: boo
             let resp = ui.interact(rect, ui.scope_id().with("audio-badge-upgrading"), Sense::click());
             let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("player-quality-preparing"));
             let mut x = at.x;
-            let anim = wave_anim(app, ui, app.upgraded_quality).unwrap_or(WaveAnim::Upgrading);
+            let anim = wave_anim(app, ui).unwrap_or(WaveAnim::Upgrading);
             draw_lossless_wave(ui, pos2(x + gh * WAVE_ASPECT / 2.0, at.y + h / 2.0), gh, anim, now, mark);
             x += gh * WAVE_ASPECT + 5.0;
             ui.painter().galley(pos2(x, at.y + (h - g.size().y) / 2.0), g, ink);
@@ -2710,7 +2730,7 @@ pub(super) fn audio_badge(app: &mut App, ui: &mut Ui, at: egui::Pos2, small: boo
                     let icon_w = gh * quality_mark_aspect(info.atmos);
                     // An upgrade just landed for this song: the arches resolve and the
                     // wave seals in before the mark is the ordinary one again.
-                    if !info.atmos && let Some(anim) = wave_anim(app, ui, app.upgraded_quality) {
+                    if !info.atmos && let Some(anim) = wave_anim(app, ui) {
                         draw_lossless_wave(ui, pos2(x + icon_w / 2.0, at.y + h / 2.0), gh, anim, now, theme::with_alpha(tint, qf));
                     } else {
                         paint_quality_icon(ui, pos2(x + icon_w / 2.0, at.y + h / 2.0), gh, info.atmos, theme::with_alpha(tint, qf), true);
@@ -2802,7 +2822,7 @@ pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, s
             // same one the full badge's carries.
             let resp = ui.interact(rect, ui.scope_id().with("audio-badge-upgrading"), Sense::click());
             let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("player-quality-preparing"));
-            let anim = wave_anim(app, ui, app.upgraded_quality).unwrap_or(WaveAnim::Upgrading);
+            let anim = wave_anim(app, ui).unwrap_or(WaveAnim::Upgrading);
             draw_lossless_wave(ui, center, gh, anim, now, mark);
             glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| upgrading_details_menu(ui, app));
             return;
@@ -2828,7 +2848,7 @@ pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, s
     let tint = theme::with_alpha(accent, (0.85 + 0.15 * hover) * frame.quality_fade);
     // An upgrade just landed for this song: the arches resolve and the wave seals
     // in before the mark is the ordinary one again.
-    if !info.atmos && let Some(anim) = wave_anim(app, ui, app.upgraded_quality) {
+    if !info.atmos && let Some(anim) = wave_anim(app, ui) {
         draw_lossless_wave(ui, center, gh, anim, now, tint);
     } else {
         paint_quality_icon(ui, center, gh, info.atmos, tint, true);

@@ -957,6 +957,8 @@ impl App {
                     } else if upgraded {
                         self.upgraded_quality = true;
                     }
+                    let track = self.current().map(|t| t.id.clone());
+                    super::nowplaying::record_upgrade(ctx, now, track, active, self.upgraded_quality);
                 }
             }
             Resp::ServerQueue(q) => self.adopt_server_queue(q),
