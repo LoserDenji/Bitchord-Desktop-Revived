@@ -1,4 +1,5 @@
-//! Links to YouTube Music and YouTube, pasted into the app.
+//! Links to YouTube Music and YouTube, pasted into the app, to a jam, and to songs on
+//! other music services (`elsewhere`).
 
 use crate::model::Target;
 
@@ -11,6 +12,10 @@ pub enum Link {
     Resolve(String),
     /// A jam's code, and the Listen Together server its invite names, if any.
     Jam(String, Option<String>),
+    /// A song or album on another music service, found on YouTube Music by its details.
+    Elsewhere(crate::elsewhere::Item),
+    /// A Spotify playlist's id, for the transfer.
+    SpotifyPlaylist(String),
 }
 
 /// The first link in `text`.
@@ -40,6 +45,9 @@ fn parse_one(word: &str) -> Option<Link> {
     let (host, path) = address.split_once('/')?;
     let host = host.to_ascii_lowercase();
     let host = host.strip_prefix("www.").or(host.strip_prefix("m.")).unwrap_or(&host);
+    if let Some(link) = crate::elsewhere::parse(host, path, query) {
+        return Some(link);
+    }
     let mut path = path.split('/');
     let (first, second) = (path.next()?, path.next().unwrap_or(""));
     let param = |name: &str| query.split('&').find_map(|p| p.strip_prefix(name)?.strip_prefix('='));

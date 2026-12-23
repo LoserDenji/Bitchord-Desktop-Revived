@@ -635,6 +635,12 @@ impl App {
                 self.drop_pending_play();
             }
             (Link::Resolve(_), _) => {}
+            (Link::SpotifyPlaylist(id), _) => return transfer::open_playlist(self, id),
+            // Reading the other service and searching takes a few seconds.
+            (Link::Elsewhere(item), _) => {
+                self.toast(if item.album() { tr!("link-finding-album") } else { tr!("link-finding-song") });
+                self.drop_pending_play();
+            }
         }
         self.link_pending = Some(link.clone());
         self.backend.request(Req::Link { link, to: LinkUse::Open });
@@ -719,6 +725,14 @@ impl App {
         palette::shortcut(self, ctx);
         let keys = &self.keybinds.bindings;
         use keybinds::Cmd;
+        // A link pasted outside a text box opens, as one pasted in the search box does with Enter.
+        if !ctx.egui_wants_keyboard_input()
+            && !modal_open
+            && !backup_prompt_open
+            && let Some(link) = ctx.input(|i| crate::link::pasted(&i.events))
+        {
+            self.actions.push(Action::OpenLink(link, false));
+        }
         // Whether something is in front of the player: the palette, a menu, a dialog,
         // or the backup-stream prompt (counted from the frame it opens, before egui
         // has its modal layer).

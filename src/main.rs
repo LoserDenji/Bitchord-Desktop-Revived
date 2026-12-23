@@ -28,6 +28,7 @@ mod deeplink;
 mod destination;
 mod discord;
 mod discord_artwork;
+mod elsewhere;
 mod discord_link;
 mod dash;
 #[cfg(target_os = "macos")]

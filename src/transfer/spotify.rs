@@ -45,7 +45,7 @@ const KNOWN_HASHES: [(&str, &str); 6] = [
     ("searchTracks", "b02683192a98dde7966b5e6655a79eeb62713eab703eda9902c932818dd52751"),
 ];
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Track {
     pub name: String,
     pub artists: Vec<String>,
