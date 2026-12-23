@@ -344,7 +344,7 @@ mod tests {
 
         // Failed (a 403 past its refreshes, say).
         let failed = finished(mp4(1000), false);
-        failed.fail_for_test("HTTP 403", true);
+        failed.fail_for_test("HTTP 403", true, true);
         assert_eq!(whole(&failed), Err(Skip::Failed));
         // Stopped: skipped before it was all there.
         let stopped = finished(mp4(1000), false);
