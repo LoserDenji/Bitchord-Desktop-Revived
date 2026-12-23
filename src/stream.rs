@@ -66,6 +66,7 @@ fn block_count(total: u64) -> usize {
 }
 
 /// What a download fetches.
+#[derive(Clone)]
 pub enum Media {
     /// One file, in ranges: `FIRST` bytes, then `BLOCK`s.
     File(String),
@@ -224,6 +225,9 @@ pub struct Shared {
     changed: tokio::sync::Notify,
     /// Set when the download fails, for lock-free checks on the audio callback thread.
     failed: Arc<std::sync::atomic::AtomicBool>,
+    /// Told once when the download fails, whatever the cause, before a reader hears of it.
+    /// Held while it runs.
+    on_failed: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Ranking ladder for background quality upgrades:
@@ -311,6 +315,7 @@ impl Shared {
             done: tokio::sync::watch::Sender::new(false),
             changed: tokio::sync::Notify::new(),
             failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            on_failed: Mutex::new(None),
         })
     }
 
@@ -550,11 +555,21 @@ impl Shared {
         log::error!("download failed: {err}");
         FAIL_FROM.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
         self.failed.store(true, std::sync::atomic::Ordering::Release);
+        let mut hook = self.on_failed.lock().unwrap();
+        if let Some(tell) = hook.take() {
+            tell();
+        }
+        drop(hook);
         let mut inner = self.inner.lock().unwrap();
         inner.error = Some(err);
         inner.refused = refused;
         drop(inner);
         self.ready.notify_all();
+    }
+
+    /// Runs `f` when the download fails, as it fails: before a reader hears of it.
+    pub fn on_failed(&self, f: impl FnOnce() + Send + 'static) {
+        *self.on_failed.lock().unwrap() = Some(Box::new(f));
     }
 
     /// A failure handed in by a test, which never ran a download to fail.
