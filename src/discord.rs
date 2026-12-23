@@ -11,6 +11,8 @@
 //! gateway instead (`discord_link.rs`): the card is built once, here, for both.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
@@ -628,26 +630,55 @@ impl Updates {
     }
 }
 
+enum Msg {
+    Set(Option<Card>),
+    Probe,
+}
+
 pub struct Discord {
-    tx: Sender<Option<Card>>,
+    tx: Sender<Msg>,
+    connected: Arc<AtomicBool>,
+    probed: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Discord {
-    pub fn spawn() -> Option<Self> {
+    pub fn spawn(wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Option<Self> {
         let id = app_id();
         if id.is_empty() {
             log::warn!("discord: no application of this project's own in this build; the card stays off");
             return None;
         }
         let (tx, rx) = crossbeam_channel::unbounded();
-        let join = std::thread::Builder::new().name("discord".into()).spawn(move || run(&id, rx)).ok()?;
-        Some(Self { tx, join: Some(join) })
+        let connected = Arc::new(AtomicBool::new(false));
+        let probed = Arc::new(AtomicBool::new(false));
+        let worker_connected = Arc::clone(&connected);
+        let worker_probed = Arc::clone(&probed);
+        let join = std::thread::Builder::new()
+            .name("discord".into())
+            .spawn(move || run(&id, rx, worker_connected, worker_probed, wake))
+            .ok()?;
+        Some(Self { tx, connected, probed, join: Some(join) })
+    }
+
+    /// Whether the local Discord desktop IPC pipe is currently open.
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+    }
+
+    /// Whether the initial probe for a local Discord desktop client has finished.
+    pub fn has_probed(&self) -> bool {
+        self.probed.load(Ordering::Acquire)
+    }
+
+    /// Ask the worker to immediately probe or verify the local Discord desktop IPC pipe.
+    pub fn refresh(&self) {
+        let _ = self.tx.send(Msg::Probe);
     }
 
     /// `None` clears the status (paused / stopped).
     pub fn set(&self, card: Option<Card>) {
-        let _ = self.tx.send(card);
+        let _ = self.tx.send(Msg::Set(card));
     }
 
     /// The app is quitting: take the status down, then close the pipe. Discord keeps
@@ -655,7 +686,7 @@ impl Discord {
     /// to actually be sent — the worker finishes it before this returns — and a
     /// Discord that's closed anyway was never showing anything to keep.
     pub fn quit(mut self) {
-        let _ = self.tx.send(None);
+        let _ = self.tx.send(Msg::Set(None));
         drop(self.tx);
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -663,20 +694,98 @@ impl Discord {
     }
 }
 
-fn run(id: &str, rx: Receiver<Option<Card>>) {
+fn run(
+    id: &str,
+    rx: Receiver<Msg>,
+    connected: Arc<AtomicBool>,
+    probed: Arc<AtomicBool>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
+    let notify = || {
+        if let Some(w) = &wake {
+            w();
+        }
+    };
     let mut client: Option<DiscordIpcClient> = None;
     let mut want: Option<Card> = None;
     let mut dirty = false;
     let mut next_try = Instant::now();
+
+    // Probe immediately on launch so IPC-first routing knows right away whether
+    // a local Discord desktop client is answering before falling back to a token.
+    {
+        let mut c = DiscordIpcClient::new(id);
+        match c.connect() {
+            Ok(()) => {
+                log::info!("discord: connected");
+                connected.store(true, Ordering::Release);
+                client = Some(c);
+            }
+            Err(_) => {
+                next_try = Instant::now() + RETRY;
+            }
+        }
+        probed.store(true, Ordering::Release);
+        notify();
+    }
+
     loop {
         match rx.recv_timeout(RETRY) {
-            Ok(p) => {
+            Ok(Msg::Set(p)) => {
                 // Let a burst (skip, skip, seek) settle, then send only the last state.
                 std::thread::sleep(Duration::from_millis(400));
-                want = rx.try_iter().last().unwrap_or(p);
+                let mut latest = p;
+                for msg in rx.try_iter() {
+                    if let Msg::Set(next) = msg {
+                        latest = next;
+                    }
+                }
+                want = latest;
                 dirty = true;
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            Ok(Msg::Probe) => {
+                if client.is_none() {
+                    let mut c = DiscordIpcClient::new(id);
+                    match c.connect() {
+                        Ok(()) => {
+                            log::info!("discord: connected");
+                            connected.store(true, Ordering::Release);
+                            client = Some(c);
+                            if want.is_some() {
+                                dirty = true;
+                            }
+                        }
+                        Err(_) => {
+                            next_try = Instant::now() + RETRY;
+                        }
+                    }
+                    notify();
+                } else {
+                    // Verify the open pipe is still alive (detects a closed Discord client).
+                    dirty = true;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                // Verify the open pipe on the periodic tick so a closed Discord desktop
+                // client is detected even while the card hasn't changed; otherwise
+                // re-probe periodically so starting Discord later reclaims Rich Presence.
+                if client.is_some() {
+                    dirty = true;
+                } else if Instant::now() >= next_try {
+                    let mut c = DiscordIpcClient::new(id);
+                    match c.connect() {
+                        Ok(()) => {
+                            log::info!("discord: connected");
+                            connected.store(true, Ordering::Release);
+                            client = Some(c);
+                            notify();
+                        }
+                        Err(_) => {
+                            next_try = Instant::now() + RETRY;
+                        }
+                    }
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if !dirty {
@@ -690,7 +799,9 @@ fn run(id: &str, rx: Receiver<Option<Card>>) {
             match c.connect() {
                 Ok(()) => {
                     log::info!("discord: connected");
+                    connected.store(true, Ordering::Release);
                     client = Some(c);
+                    notify();
                 }
                 Err(_) => {
                     next_try = Instant::now() + RETRY;
@@ -724,12 +835,15 @@ fn run(id: &str, rx: Receiver<Option<Card>>) {
             }
             Err(e) => {
                 log::warn!("discord: {e}; reconnecting");
+                connected.store(false, Ordering::Release);
                 let _ = c.close();
                 client = None;
                 next_try = Instant::now() + RETRY;
+                notify();
             }
         }
     }
+    connected.store(false, Ordering::Release);
     if let Some(mut c) = client {
         let _ = c.close();
     }
