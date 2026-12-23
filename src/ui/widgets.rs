@@ -560,6 +560,28 @@ pub fn pill(ui: &mut Ui, label: &str, glyph: Option<char>, primary: bool) -> Res
     resp
 }
 
+/// A [`pill`] that can drop its label where the heading beside it needs the room: without
+/// it the pill is its icon alone, centered, and the label rides the hover instead.
+fn pill_labelled(ui: &mut Ui, label: &str, glyph: Option<char>, labelled: bool) -> Response {
+    // Laid out once; the colour is given when it's painted.
+    let text = ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(14.0), Color32::PLACEHOLDER);
+    let icon_w = if glyph.is_some() { 24.0 } else { 0.0 };
+    let width = if labelled { text.size().x + icon_w + 36.0 } else { 38.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 38.0), Sense::click());
+    let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+    let (fill, fg) = (theme::glass(0.10 + 0.08 * h), theme::text());
+    let r = rect.shrink(if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 });
+    ui.painter().rect_filled(r, 19.0, fill);
+    if let Some(g) = glyph {
+        icon_at(ui, if labelled { pos2(r.left() + 26.0, r.center().y) } else { r.center() }, g, 17.0, fg);
+    }
+    if labelled {
+        ui.painter().galley(pos2(r.left() + 18.0 + icon_w, r.center().y - text.size().y / 2.0), text, fg);
+    }
+    resp
+}
+
 /// A pill pinned to a rect of its own — `pill` lays itself out in a panel's flow, but
 /// art that carries its own buttons (home's hero, the artist's banner) pins theirs.
 /// Same look; `salt` keeps the id apart from other pills of the same label.
@@ -2477,7 +2499,30 @@ pub fn heading_link(ui: &mut Ui, title: &str, font: egui::FontId) -> bool {
 /// Returns (left, right, show-all clicked, action clicked).
 #[allow(clippy::too_many_arguments)]
 pub fn shelf_header_ext(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thumb: Option<&str>, arrows: Option<(bool, bool)>, show_all: bool, action: Option<&str>, hide: Option<&mut bool>) -> (bool, bool, bool, bool) {
-    let mut res = (false, false, false, false);
+    let (l, r, show_all, clicked) = shelf_header_buttons(ui, title, strap, strap_thumb, arrows, show_all, action.map(HeaderButton::new).as_slice(), hide);
+    (l, r, show_all, clicked.is_some())
+}
+
+/// A button in a shelf's heading.
+pub struct HeaderButton<'a> {
+    pub label: &'a str,
+    pub glyph: Option<char>,
+    pub hint: Option<&'a str>,
+    pub enabled: bool,
+}
+
+impl<'a> HeaderButton<'a> {
+    pub fn new(label: &'a str) -> Self {
+        Self { label, glyph: None, hint: None, enabled: true }
+    }
+}
+
+/// [`shelf_header`] with `buttons` left of the arrows, in order, and the ⋮ when `hide` is
+/// given. Where the title wouldn't fit on one line beside them, those with an icon show
+/// only that. Returns (left, right, show-all clicked, which button was clicked).
+#[allow(clippy::too_many_arguments)]
+pub fn shelf_header_buttons(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thumb: Option<&str>, arrows: Option<(bool, bool)>, show_all: bool, buttons: &[HeaderButton], hide: Option<&mut bool>) -> (bool, bool, bool, Option<usize>) {
+    let mut res = (false, false, false, None);
     let arrow_size = 18.0;
     ui.add_space(30.0);
     ui.horizontal(|ui| {
@@ -2488,14 +2533,19 @@ pub fn shelf_header_ext(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thu
             ui.add_space(4.0);
         }
         // The buttons' room is kept free, so a long title wraps before it: each icon
-        // button, plus the action pill's own width where there is one.
-        let buttons = 2 * usize::from(arrows.is_some()) + usize::from(hide.is_some());
-        let mut room = buttons as f32 * (arrow_size + ICON_BUTTON_PADDING + ui.spacing().item_spacing.x);
-        if let Some(label) = action {
-            room += pill_width(ui, label, None) + ui.spacing().item_spacing.x;
+        // button, plus the pills' own widths.
+        let icons = 2 * usize::from(arrows.is_some()) + usize::from(hide.is_some());
+        let mut room = icons as f32 * (arrow_size + ICON_BUTTON_PADDING + ui.spacing().item_spacing.x);
+        room += buttons.iter().map(|b| pill_width(ui, b.label, b.glyph) + ui.spacing().item_spacing.x).sum::<f32>();
+        // Where the title wouldn't fit on one line beside them, those with an icon show
+        // only it, keeping the shelf's height and the arrows' room.
+        let icon_only = buttons.iter().any(|b| b.glyph.is_some())
+            && galley(ui, title, theme::semibold(17.5), Color32::PLACEHOLDER, f32::INFINITY).size().x > ui.available_width() - room;
+        if icon_only {
+            room -= buttons.iter().filter(|b| b.glyph.is_some()).map(|b| pill_width(ui, b.label, b.glyph) - 38.0).sum::<f32>();
         }
         ui.vertical(|ui| {
-            if buttons > 0 || action.is_some() {
+            if icons > 0 || !buttons.is_empty() {
                 ui.set_max_width((ui.available_width() - room).max(40.0));
             }
             if let Some(s) = strap {
@@ -2507,7 +2557,7 @@ pub fn shelf_header_ext(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thu
                 ui.label(egui::RichText::new(title).font(theme::semibold(17.5)).color(theme::text()));
             }
         });
-        if arrows.is_some() || action.is_some() || hide.is_some() {
+        if arrows.is_some() || !buttons.is_empty() || hide.is_some() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(hide) = hide {
                     // Keyed by the title, so a menu left open closes when a refreshed Home puts
@@ -2534,8 +2584,15 @@ pub fn shelf_header_ext(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thu
                     });
                 }
                 // Left of the arrows, so they and the section menu line up with every other shelf's.
-                if let Some(label) = action {
-                    res.3 = pill(ui, label, None, false).clicked();
+                for (i, b) in buttons.iter().enumerate().rev() {
+                    let labelled = b.glyph.is_none() || !icon_only;
+                    let mut resp = ui.add_enabled_ui(b.enabled, |ui| pill_labelled(ui, b.label, b.glyph, labelled)).inner;
+                    if let Some(hint) = b.hint.or((!labelled).then_some(b.label)) {
+                        resp = resp.on_hover_text(hint);
+                    }
+                    if resp.clicked() {
+                        res.3 = Some(i);
+                    }
                 }
             });
         }
@@ -3623,6 +3680,55 @@ mod go_to_album_tests {
     fn without_an_album_there_is_no_go_to_album() {
         let t = Track { id: "F9apex1lPEw".into(), video: true, ..Default::default() };
         assert_eq!(go_to_album(&t, None), None);
+    }
+}
+
+#[cfg(test)]
+mod shelf_header_tests {
+    use super::{HeaderButton, shelf_header_buttons};
+    use crate::theme::icon;
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
+
+    /// `buttons` in the heading of a page `width` wide: which was clicked,
+    /// where each is, and where the cards start.
+    fn header(ctx: &egui::Context, width: f32, buttons: &[HeaderButton], events: Vec<Event>) -> (Option<usize>, Vec<Rect>, f32) {
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 400.0))), events, ..Default::default() };
+        let (mut clicked, mut below) = (None, 0.0);
+        let mut out = ctx.run_ui(raw, |ui| {
+            clicked = shelf_header_buttons(ui, "From your library", None, None, Some((false, true)), false, buttons, None).3;
+            below = ui.cursor().top();
+        });
+        out.textures_delta.clear();
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        let rects = buttons.iter().map(|b| {
+            let r = nodes.iter().find_map(|(_, n)| (n.label() == Some(b.label)).then(|| n.bounds()).flatten()).unwrap();
+            Rect::from_min_max(egui::pos2(r.x0 as f32, r.y0 as f32), egui::pos2(r.x1 as f32, r.y1 as f32))
+        });
+        (clicked, rects.collect(), below)
+    }
+
+    #[test]
+    fn a_shelf_s_buttons_are_told_apart_and_keep_its_height() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let buttons = [
+            HeaderButton { glyph: Some(icon::PLAY), ..HeaderButton::new("Play") },
+            HeaderButton { glyph: Some(icon::SHUFFLE), ..HeaderButton::new("Shuffle") },
+            HeaderButton::new("Show all"),
+        ];
+        let bare = header(&ctx, 900.0, &[], vec![]).2;
+        let (_, wide, below) = header(&ctx, 900.0, &buttons, vec![]);
+        assert!((below - bare).abs() <= 4.0, "{below} with buttons, {bare} without");
+        assert!(wide[0].right() < wide[1].left() && wide[1].right() < wide[2].left(), "{wide:?}");
+        for (i, r) in wide.iter().enumerate() {
+            let button = |pressed| Event::PointerButton { pos: r.center(), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            header(&ctx, 900.0, &buttons, vec![Event::PointerMoved(r.center()), button(true)]);
+            assert_eq!(header(&ctx, 900.0, &buttons, vec![button(false)]).0, Some(i));
+        }
+        // With no room for the title beside them, only those with an icon lose their label.
+        let narrow = header(&ctx, 440.0, &buttons, vec![]).1;
+        assert!(narrow[0].width() < wide[0].width() && narrow[1].width() < wide[1].width(), "{narrow:?}");
+        assert_eq!(narrow[2].width(), wide[2].width());
     }
 }
 
