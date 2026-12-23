@@ -216,6 +216,8 @@ pub struct Shared {
     pub feed: bool,
     /// HLS: each segment's start (s). Its blocks are the segments.
     pub segments: Option<Arc<[f64]>>,
+    /// A visionOS file (`mark_visionos_file`): what YouTube may refuse past its start.
+    visionos_file: std::sync::atomic::AtomicBool,
     /// Flips to true once the download task has stopped (complete, failed or cancelled).
     done: tokio::sync::watch::Sender<bool>,
     /// Wakes waiting workers: `limit` lifted, a reader moved or left, or cancelled.
@@ -305,6 +307,7 @@ impl Shared {
             info,
             feed,
             segments,
+            visionos_file: std::sync::atomic::AtomicBool::new(false),
             done: tokio::sync::watch::Sender::new(false),
             changed: tokio::sync::Notify::new(),
             failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -365,6 +368,15 @@ impl Shared {
     /// Every block is in memory: readers never wait and the buffer can be replayed.
     pub fn is_complete(&self) -> bool {
         self.inner.lock().unwrap().blocks.iter().all(Option::is_some)
+    }
+
+    /// It's the visionOS player's file, not its HLS or another source's stream.
+    pub fn mark_visionos_file(&self) {
+        self.visionos_file.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn visionos_file(&self) -> bool {
+        self.visionos_file.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Wait up to `max_wait` for the first `HEAD_BLOCKS` (~320 KB / ~10 s at 256 kbps, or
