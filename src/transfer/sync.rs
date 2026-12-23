@@ -90,8 +90,9 @@ pub struct Row {
 /// Where a link's songs go.
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum LinkDest {
-    /// The playlist's name, and its parts' IDs (more than one past 5,000 songs).
-    Playlists { title: String, ids: Vec<String> },
+    /// The playlist's name, its parts' IDs (more than one past 5,000 songs), and how
+    /// many songs each part holds — the fill of the one that fills next.
+    Playlists { title: String, ids: Vec<String>, #[serde(default)] counts: Vec<usize> },
     Liked,
 }
 
@@ -153,7 +154,7 @@ pub struct Link {
     /// writing to it, rather than recreating a stopped link or overwriting the
     /// newer setting.
     #[serde(default)]
-    generation: u64,
+    pub(super) generation: u64,
 }
 
 impl Link {
@@ -447,7 +448,12 @@ impl Transfer {
         let generation = self.next_generation();
         let link = self.with_job(|j| {
             let dest = match &j.dest {
-                Dest::Playlist(title) => LinkDest::Playlists { title: title.clone(), ids: j.created.clone() },
+                // Each part holds PLAYLIST_MAX of what was placed, the last the rest:
+                // what each part's room is, as the link goes on counting.
+                Dest::Playlist(title) => {
+                    let counts = (0..j.created.len()).map(|i| j.added.saturating_sub(i * PLAYLIST_MAX).min(PLAYLIST_MAX)).collect();
+                    LinkDest::Playlists { title: title.clone(), ids: j.created.clone(), counts }
+                }
                 Dest::Liked => LinkDest::Liked,
             };
             let songs = j.tracks.iter().zip(&j.results).map(|(t, r)| LinkSong { track: t.clone(), result: r.clone(), added: r.track().map(|t| t.id.clone()) }).collect();
@@ -615,13 +621,18 @@ impl Transfer {
         // ---- take out what's gone from Spotify, first: if this fails, the link isn't
         // saved, and the next check finds the same songs gone
         let mut removed = 0;
-        if link.remove && let LinkDest::Playlists { ids: parts, .. } = &link.dest {
+        if link.remove && let LinkDest::Playlists { ids: parts, counts, .. } = &mut link.dest {
+            // A link older than the counts, or shorter than its parts: every part is
+            // taken as full, so a new one is made rather than an unknown one filled.
+            if counts.len() != parts.len() {
+                *counts = vec![PLAYLIST_MAX; parts.len()];
+            }
             let mut drop = to_remove(&link.songs, &gone);
             if dry {
                 removed = drop.len();
             } else if !drop.is_empty() {
                 anyhow::ensure!(api.epoch() == epoch, tr!("transfer-error-account-changed"));
-                for part in parts {
+                for (i, part) in parts.iter().enumerate() {
                     if !self.still_owns(key, generation) {
                         return Ok(());
                     }
@@ -637,6 +648,7 @@ impl Transfer {
                     for batch in entries.chunks(200) {
                         retry(|| ytm::remove_videos_as(api, &account, part, batch)).await.context(tr!("sync-error-remove"))?;
                     }
+                    counts[i] = counts[i].saturating_sub(entries.len());
                     removed += entries.len();
                 }
             }
@@ -687,9 +699,24 @@ impl Transfer {
         let ids: Vec<String> = new.iter().map(|(_, id)| id.clone()).filter(|id| have.insert(id.clone())).collect();
         anyhow::ensure!(api.epoch() == epoch, tr!("transfer-error-account-changed"));
         if !ids.is_empty() && !dry {
-            match &mut link.dest {
-                LinkDest::Playlists { title, ids: parts } => {
-                    let mut room = (PLAYLIST_MAX * parts.len()).saturating_sub(have.len() - ids.len());
+            // The destination is taken out for the adds and put back after, so a part
+            // the check creates can be checkpointed into the link the moment it exists:
+            // a later batch failing mustn't lose its id (the next check would make
+            // another for the same songs, and Duplicates::Skip can't see across
+            // playlist ids).
+            let mut dest = std::mem::replace(&mut link.dest, LinkDest::Liked);
+            match dest {
+                LinkDest::Playlists { title, ids: mut parts, counts: mut counts } => {
+                    // A link older than the counts, or shorter than its parts: every
+                    // part is taken as full, so a new one is made rather than an
+                    // unknown one overflowed.
+                    if counts.len() != parts.len() {
+                        counts = vec![PLAYLIST_MAX; parts.len()];
+                    }
+                    // The last part is the one that fills, and only its own room
+                    // counts — not the space the earlier parts freed, which an append
+                    // to the last one can't reach.
+                    let mut room = PLAYLIST_MAX.saturating_sub(*counts.last().unwrap_or(&PLAYLIST_MAX));
                     for batch in ids.chunks(200) {
                         if !self.still_owns(key, generation) {
                             return Ok(());
@@ -701,12 +728,20 @@ impl Transfer {
                             return Err(if not_found(&e) { anyhow::Error::new(PlaylistGone) } else { e.context(tr!("transfer-error-add")) });
                         }
                         room -= fits.len();
+                        if let Some(count) = counts.last_mut() {
+                            *count += fits.len();
+                        }
                         if !over.is_empty() {
                             let part_title = if parts.is_empty() { title.clone() } else { format!("{title} ({})", parts.len() + 1) };
                             parts.push(ytm::create_playlist_with_as(api, &account, &part_title, over).await.context(tr!("transfer-error-create"))?);
+                            counts.push(over.len());
                             room = PLAYLIST_MAX - over.len();
+                            let mut checkpoint = link.clone();
+                            checkpoint.dest = LinkDest::Playlists { title: title.clone(), ids: parts.clone(), counts: counts.clone() };
+                            self.put_link(checkpoint);
                         }
                     }
+                    link.dest = LinkDest::Playlists { title, ids: parts, counts };
                 }
                 LinkDest::Liked => {
                     let _turn = crate::backend::LIKES.lock().await;
@@ -717,6 +752,7 @@ impl Transfer {
                         retry(|| ytm::set_like_as(api, &account, id, true)).await.context(tr!("transfer-error-like"))?;
                         tokio::time::sleep(crate::backend::LIKE_GAP).await;
                     }
+                    link.dest = LinkDest::Liked;
                 }
             }
         }
@@ -736,6 +772,35 @@ impl Transfer {
         link.last_checked = Some(now());
         self.put_link(link);
         Ok(())
+    }
+
+    /// The review's transfer made another part of the link's playlist: kept in the link
+    /// the moment it exists — a failure later mustn't leave the part out of it while
+    /// its songs are in, unmarked, for the next check to re-add into a part it knows.
+    /// Only while the same instance of the link (its `generation`) is the one on file:
+    /// stopped or resynced meanwhile, the newer one owns its parts.
+    pub(super) fn note_review_part(&self, key: &str, generation: u64, part: String, songs: usize) {
+        if let Some(mut link) = self.link(key).filter(|l| l.generation == generation)
+            && let LinkDest::Playlists { ids, counts, .. } = &mut link.dest
+        {
+            ids.push(part);
+            counts.push(songs);
+            self.put_link(link);
+        }
+    }
+
+    /// A review's batch of `songs` landed in part `part` of the link's playlist: its
+    /// count keeps step as the review goes, so the room a later check computes stays
+    /// true even if the review fails before its songs settle into the link.
+    pub(super) fn note_review_added(&self, key: &str, generation: u64, part: &str, songs: usize) {
+        if let Some(mut link) = self.link(key).filter(|l| l.generation == generation)
+            && let LinkDest::Playlists { ids, counts, .. } = &mut link.dest
+            && let Some(i) = ids.iter().position(|id| id == part)
+            && i < counts.len()
+        {
+            counts[i] += songs;
+            self.put_link(link);
+        }
     }
 
     /// Go through a link's doubtful songs in the transfer's review; the ones picked are

@@ -22,6 +22,7 @@ use crate::model::Track as YtTrack;
 use crate::ytm;
 use crate::ytmapi::Api;
 use spotify::{Source, Track};
+use sync::LinkDest;
 
 /// Doubtful songs looked up at once for review (two signed-in searches each). More gets
 /// the account rate limited on long lists.
@@ -159,6 +160,12 @@ pub struct Job {
     /// A review of a synced playlist's doubtful songs, not a transfer: the songs are
     /// these places in its link, and go into the playlist it has.
     pub review: bool,
+    /// For a review, the songs the part it appends to already holds: its room comes
+    /// off the first cut, where a fresh transfer cuts whole parts.
+    held: usize,
+    /// For a review, the link's generation when it started: stopped or resynced
+    /// while it runs, its parts and counts are not the newer one's to take.
+    link_gen: u64,
     link_songs: Vec<usize>,
 }
 
@@ -590,6 +597,8 @@ impl Transfer {
             art: None,
             sync,
             review,
+            held: 0,
+            link_gen: 0,
             link_songs: Vec::new(),
         });
         drop(checking);
@@ -712,6 +721,14 @@ impl Transfer {
             // A review: the link's doubtful songs, into the playlist it has.
             _ if review => {
                 let (link, at) = self.review_songs(source.key())?;
+                // The room left in the part it appends to, and the link's generation:
+                // songs beyond that room go to a part of their own, and the parts and
+                // counts the review makes land on this instance of the link only.
+                let held = match &link.dest {
+                    LinkDest::Playlists { counts, .. } => counts.last().copied().unwrap_or(PLAYLIST_MAX),
+                    LinkDest::Liked => 0,
+                };
+                let link_gen = link.generation;
                 self.with_job(|j| {
                     j.name = link.name.clone();
                     j.art = link.art.clone();
@@ -719,6 +736,8 @@ impl Transfer {
                     j.results = at.iter().map(|&i| link.songs[i].result.clone()).collect();
                     j.read = (at.len(), at.len());
                     j.created = link.playlist().map(str::to_owned).into_iter().collect();
+                    j.held = held;
+                    j.link_gen = link_gen;
                     j.link_songs = at;
                 });
             }
@@ -936,18 +955,41 @@ impl Transfer {
 
     /// Create the playlist (parts of 5,000 for longer lists) and add the songs a batch at
     /// a time. Progress is saved after each step, so a retry never makes a second
-    /// playlist or adds a batch twice.
+    /// playlist or adds a batch twice. A review appends to the link's last part, whose
+    /// room comes off the first cut: its songs can't be sent to a part already fuller
+    /// than the link ever accounted for, and a part the review creates is kept in the
+    /// link the moment it exists — a failure later mustn't lose its id.
     async fn create_playlists(&self, api: &Api, title: &str, ids: &[String]) -> Result<Vec<String>> {
         const BATCH: usize = 200;
-        let parts: Vec<&[String]> = ids.chunks(PLAYLIST_MAX).collect();
+        // A review appends to the link's last part; a transfer starts from none. The
+        // parts and counts the review leaves in the link are this instance's to make
+        // only while the same instance of the link is the one on file.
+        let (held, review) = self.with_job(|j| (if j.review { j.held } else { 0 }, j.review.then(|| (j.source.key().to_owned(), j.link_gen))));
+        // Part 0 is the part there already is for a review, its slice cut to the room
+        // left in it (nothing at all when it's full); a transfer's parts are whole
+        // PLAYLIST_MAX slices. `base` — where a part's songs start in `ids` — is what
+        // the resume counts from, in `j.added`.
+        let mut bounds: Vec<(usize, usize)> = Vec::new();
+        {
+            let first = PLAYLIST_MAX.saturating_sub(held).min(ids.len());
+            bounds.push((0, first));
+            let mut start = first;
+            while start < ids.len() {
+                let end = (start + PLAYLIST_MAX).min(ids.len());
+                bounds.push((start, end));
+                start = end;
+            }
+        }
+        let parts = bounds.len();
         self.with_job(|j| j.saving = (j.added.min(ids.len()), ids.len()));
-        for (n, part) in parts.iter().enumerate() {
-            let base = n * PLAYLIST_MAX;
+        for (n, &(start, end)) in bounds.iter().enumerate() {
+            let part = &ids[start..end];
+            let base = start;
             let id = match self.with_job(|j| j.created.get(n).cloned()) {
                 Some(id) => id,
                 None => {
                     self.checkpoint().await?;
-                    let part_title = if parts.len() > 1 { format!("{title} ({})", n + 1) } else { title.to_owned() };
+                    let part_title = if parts > 1 { format!("{title} ({})", n + 1) } else { title.to_owned() };
                     let first = &part[..part.len().min(BATCH)];
                     // Not retried here: one that timed out may still have made the playlist.
                     let id = ytm::create_playlist_with(api, &part_title, first).await.context(tr!("transfer-error-create"))?;
@@ -957,6 +999,9 @@ impl Transfer {
                         j.saving.0 = j.added;
                     });
                     self.save();
+                    if let Some((key, link_gen)) = &review {
+                        self.note_review_part(key, *link_gen, id.clone(), first.len());
+                    }
                     self.wake();
                     id
                 }
@@ -975,6 +1020,9 @@ impl Transfer {
                     j.saving.0 = j.added;
                 });
                 self.save();
+                if let Some((key, link_gen)) = &review {
+                    self.note_review_added(key, *link_gen, &id, batch.len());
+                }
                 self.wake();
             }
         }
