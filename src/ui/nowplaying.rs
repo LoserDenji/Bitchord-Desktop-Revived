@@ -1434,7 +1434,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let on_sleeve = sresp.hovered() || sresp.dragged() || ui.rect_contains_pointer(col);
     let was_open = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
     // Asked every frame: it keeps track of when Alt went down.
-    let alt = super::shell::alt_alone(ui);
+    let alt = super::shell::alt_alone(ui.ctx());
     let open = heat.is_some() && on_sleeve && (was_open || alt);
     ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
     let heat_shown = if heat.is_some() { theme::anim_bool(ui.ctx(), "np-heat", open, 0.2) } else { 0.0 };

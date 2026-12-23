@@ -36,6 +36,7 @@ mod native_atmos;
 mod downloads;
 mod hires;
 mod heatmap;
+mod hook;
 mod images;
 mod jam;
 mod innertube;
