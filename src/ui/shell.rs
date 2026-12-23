@@ -1158,7 +1158,7 @@ fn link_row(ui: &mut Ui, app: &mut App, link: Link) {
                 Link::Song { .. } | Link::Page(Target::Song(_)) => (icon::MUSIC, tr!("link-play-song")),
                 Link::Page(Target::Album(_)) => (icon::DISC_3, tr!("link-open-album")),
                 Link::Page(Target::Playlist(_)) => (icon::LIST_MUSIC, tr!("link-open-playlist")),
-                Link::Page(Target::Artist(_)) => (icon::USER, tr!("link-open-artist")),
+                Link::Page(Target::Artist(_)) | Link::SongArtist { .. } => (icon::USER, tr!("link-open-artist")),
                 Link::Resolve(_) => (icon::LINK, tr!("link-open")),
                 Link::Jam(_, _) => (icon::USERS, tr!("nav-listen-together")),
                 Link::Elsewhere(item) if item.album() => (icon::DISC_3, tr!("link-find-album")),

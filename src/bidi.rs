@@ -90,6 +90,29 @@ pub fn job_based(text: &str, font: egui::FontId, color: egui::Color32, base: Opt
     job
 }
 
+/// Where bytes `range` of `text` land in its display order (the text of [`job_based`]
+/// with `Some(rtl)`): the smallest range there holding all of them. A left-to-right run
+/// and a stretch of RTL letters keep their order, so a name inside one maps exactly.
+pub fn visual_range(text: &str, rtl: bool, range: Range<usize>) -> Range<usize> {
+    let mut out: Option<Range<usize>> = None;
+    // Each line keeps its place and its length; only its pieces move.
+    let mut line_start = 0;
+    for line in text.split('\n') {
+        let mut at = line_start;
+        for (piece, logical) in visual_pieces(line, rtl) {
+            let (from, to) = (line_start + logical.start, line_start + logical.end);
+            let (a, b) = (range.start.max(from), range.end.min(to));
+            if a < b {
+                let r = at + (a - from)..at + (b - from);
+                out = Some(out.map_or(r.clone(), |o| o.start.min(r.start)..o.end.max(r.end)));
+            }
+            at += piece.len();
+        }
+        line_start += line.len() + 1;
+    }
+    out.unwrap_or(range.start..range.start)
+}
+
 /// A line in display order, in pieces: whole left-to-right runs, single RTL words (or
 /// stretches of RTL letters), and single other characters between them, each with the
 /// bytes of `line` it shows. `rtl`: the line reads right to left.
