@@ -451,6 +451,20 @@ impl Rtsp {
 
     /// Sends a request and waits for the answer, which has to be 200 OK.
     fn request(&mut self, method: &str, uri: Option<&str>, headers: &[(&str, String)], body: Option<(&str, &[u8])>) -> anyhow::Result<Response> {
+        let res = self.exchange(method, uri, headers, body)?;
+        log::debug!("airplay: {method} {} → {} {:?}", uri.unwrap_or(""), res.status, res.headers);
+        match res.status {
+            200 => Ok(res),
+            401 | 403 | 470 if self.cipher.is_some() || method == "POST" => bail!(Failure::PairingRefused),
+            401 | 403 | 470 => bail!(Failure::NeedsPairing),
+            453 => bail!(Failure::Busy),
+            s => bail!("{method} failed ({s})"),
+        }
+    }
+
+    /// Sends a request and waits for the answer, whatever it says: an error only when the
+    /// connection failed.
+    fn exchange(&mut self, method: &str, uri: Option<&str>, headers: &[(&str, String)], body: Option<(&str, &[u8])>) -> anyhow::Result<Response> {
         self.cseq += 1;
         // Apple TVs answer a sender that doesn't call itself "AirPlay/…" (or "iTunes/…") with 403.
         let mut req = format!(
@@ -504,14 +518,7 @@ impl Rtsp {
                 }
             }
         };
-        log::debug!("airplay: {method} {} → {} {:?}", uri.unwrap_or(""), res.status, res.headers);
-        match res.status {
-            200 => Ok(res),
-            401 | 403 | 470 if self.cipher.is_some() || method == "POST" => bail!(Failure::PairingRefused),
-            401 | 403 | 470 => bail!(Failure::NeedsPairing),
-            453 => bail!(Failure::Busy),
-            s => bail!("{method} failed ({s})"),
-        }
+        Ok(res)
     }
 
     fn fill_response(&mut self, deadline: Instant) -> std::io::Result<usize> {
