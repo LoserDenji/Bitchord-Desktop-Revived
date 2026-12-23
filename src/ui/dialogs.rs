@@ -397,7 +397,7 @@ impl App {
         let enter = [Some(&r_title), Some(&r_artist), r_album.as_ref(), r_dur.as_ref()]
             .into_iter()
             .flatten()
-            .any(|r| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            .any(|r| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
         ui.add_space(16.0);
         let can_search = !d.searching && !d.title.trim().is_empty();
         let (search_clicked, import_clicked, cancel) = dialog_buttons(
