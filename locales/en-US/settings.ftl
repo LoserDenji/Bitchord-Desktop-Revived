@@ -179,6 +179,8 @@ settings-hidden-home = Hidden on Home
 settings-hidden-home-none = Nothing is hidden. To hide a section on Home, use the ⋮ next to its title.
 settings-hidden-home-show = Show
 settings-close-to-tray = Close to tray
+# Under Close to tray on Linux, when the desktop has no tray to put the icon in.
+settings-tray-no-host = This desktop has no tray to put the icon in. On GNOME, the AppIndicator extension adds one.
 settings-song-notifications = Song notifications
 settings-media-controls = Media controls
 settings-media-controls-desc = Shows the song in the system's media controls, such as the overlay Windows shows for the media and volume keys. When off, the keyboard's media keys no longer reach the app.

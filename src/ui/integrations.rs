@@ -832,6 +832,8 @@ impl App {
     /// "Close to tray": × hides the window behind the tray icon; the icon brings it
     /// back or quits. eframe keeps running `logic` while the window is hidden.
     ///
+    /// On Linux the desktop may have no tray (`tray_visible`): × closes the app then.
+    ///
     /// The icon itself is always up (ForkChord's tray: Open, transport, Launch at
     /// login, Quit), from the first frame, so the transport buttons work with the
     /// window open too. The hidden window must still never become unreachable, so
@@ -925,7 +927,7 @@ impl App {
                     self.started_at.elapsed().as_secs_f32()
                 );
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            } else if self.tray.is_some() {
+            } else if self.tray_visible() {
                 log::info!("closing to the tray");
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -936,7 +938,7 @@ impl App {
         // While the icon is up, re-register it now and then: Shell_NotifyIcon can
         // succeed and the icon still never show (the report behind this fix), and
         // a fresh registration is the only way to heal it. Windows only — macOS's
-        // menu bar item and the GTK icon don't vanish like this, and re-creating
+        // menu bar item and the Linux icon don't vanish like this, and re-creating
         // them would only flicker.
         #[cfg(windows)]
         if self.tray.is_some() && self.tray_registered_at.is_none_or(|t| t.elapsed() >= TRAY_REREGISTER) {
@@ -1019,6 +1021,11 @@ impl App {
             self.tray_click = None;
             self.tray_single_click(ctx, frame, &mut assumed_playing);
         }
+    }
+
+    /// Whether a tray icon is there to bring a hidden window back.
+    pub(super) fn tray_visible(&self) -> bool {
+        self.tray.as_ref().is_some_and(|t| t.visible())
     }
 
     /// macOS: the red button and ⌘W hide the window and the music plays on, as Mac apps

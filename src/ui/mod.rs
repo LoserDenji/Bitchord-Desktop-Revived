@@ -1305,7 +1305,7 @@ pub struct App {
     /// Clicking × hides the window to the tray instead of quitting.
     close_to_tray: bool,
     /// A left click on the tray icon plays or pauses instead of showing or hiding the window
-    /// (Windows and macOS: on Linux a click always opens the icon's menu).
+    /// (on some Linux desktops a click opens the icon's menu instead).
     tray_click_plays: bool,
     /// When a tray click that plays or pauses came, while it may still turn out a double-click.
     tray_click: Option<std::time::Instant>,
