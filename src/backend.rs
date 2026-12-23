@@ -629,8 +629,8 @@ pub enum Resp {
     /// them was spent on the save), so the song's lyrics have to be asked for again.
     CustomLyricsSaveFailed { video_id: String, edit: u64 },
     Segments { video_id: String, segments: Vec<crate::sponsorblock::Segment> },
-    /// `Ok(None)`: YouTube has no graph for it. `Err`: the lookup failed (offline, say).
-    Heatmap { video_id: String, heatmap: Result<Option<crate::heatmap::Heatmap>, String> },
+    /// The video's replay graph and like count. `Err`: the lookup failed (offline, say).
+    Heatmap { video_id: String, info: Result<crate::heatmap::WatchInfo, String> },
     /// Romanization/translation for one source's lines, arriving after them.
     LyricsExtras { video_id: String, source: String, target: String, extras: crate::translate::Extras, generation: u64 },
     /// `None`: there's no cover to take colours from (the song has none, or it couldn't
@@ -2164,8 +2164,8 @@ impl Backend {
                     Resp::Segments { video_id, segments }
                 }
                 Req::Heatmap { video_id } => {
-                    let heatmap = crate::heatmap::fetch(&self.http(), &video_id).await.map_err(|e| format!("{e:#}"));
-                    Resp::Heatmap { video_id, heatmap }
+                    let info = crate::heatmap::fetch(&self.http(), &video_id).await.map_err(|e| format!("{e:#}"));
+                    Resp::Heatmap { video_id, info }
                 }
                 Req::LyricsExtras { video_id, source, lines, lang, target, translate, generation } => {
                     let key = format!("{video_id}_{source}");
