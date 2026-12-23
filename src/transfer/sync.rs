@@ -474,13 +474,12 @@ impl Transfer {
     /// otherwise it's the schedule's, which says what it added and keeps quiet about a
     /// failure until it has failed three times.
     async fn run_check(&self, api: &Api, key: &str, scheduled: bool) {
-        if self.running() {
-            return;
-        }
         {
-            // One at a time.
+            // One at a time, and the running test inside the hold: a job installing
+            // beside this (its own admission under the same hold) mustn't slip past a
+            // running() read made before the lock was taken.
             let mut checking = self.checking.lock().unwrap();
-            if checking.is_some() {
+            if self.running() || checking.is_some() {
                 return;
             }
             *checking = Some(key.to_owned());

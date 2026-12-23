@@ -549,7 +549,11 @@ impl Transfer {
     }
 
     fn start_with(self: &Arc<Self>, rt: &crate::backend::Backend, source: Source, dest: Dest, resume: bool, sync: bool, review: bool) {
-        if self.running() || self.checking.lock().unwrap().is_some() {
+        // Admission and the job install under one hold of `checking`: a check admitted
+        // between the two (its own running() read made outside the lock) would work the
+        // same playlist through put_link beside this job.
+        let checking = self.checking.lock().unwrap();
+        if self.running() || checking.is_some() {
             return;
         }
         if !resume && !review {
@@ -584,6 +588,7 @@ impl Transfer {
             review,
             link_songs: Vec::new(),
         });
+        drop(checking);
         let (this, api) = (self.clone(), rt.api());
         *self.pinned.lock().unwrap() = Some((api.clone(), api.epoch()));
         rt.spawn(async move {
