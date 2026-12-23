@@ -954,9 +954,13 @@ impl App {
                 self.go(Page::Playlist(id));
             }
             Resp::PlaylistChanged { id, message, seq } => {
-                // Done's toast told of its own adds already.
-                let quiet = message == "status-playlist-added" && self.done_adds.answered_playlist(&id);
-                self.on_playlist_changed(id, message, seq, !quiet);
+                // Done's toast says the adds were sent, not that they landed: one that
+                // lands (or a duplicate's question) is what says so. The marker is still
+                // taken here, so a late question or failure can't take it for a newer ask.
+                if message == "status-playlist-added" {
+                    self.done_adds.answered_playlist(&id);
+                }
+                self.on_playlist_changed(id, message, seq, true);
             }
             Resp::AlreadyInPlaylist { id, tracks, done } => {
                 let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
