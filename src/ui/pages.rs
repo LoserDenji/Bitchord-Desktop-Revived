@@ -1646,7 +1646,11 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let preview = is_album && !c.thumbs.is_empty();
     ui.horizontal_top(|ui| {
         let (img, img_resp) = ui.allocate_exact_size(Vec2::splat(232.0), if editable || preview { Sense::click() } else { Sense::hover() });
-        widgets::soft_shadow(ui, img, 10.0, 40.0, 0.5);
+        // A faint close shadow under a wide, light one: the cover sits on the page
+        // without a dark halo round it. Lighter still on a pale page.
+        let k = if theme::light() { 0.6 } else { 1.0 };
+        widgets::soft_shadow_placed(ui, img.translate(vec2(0.0, 4.0)), 10.0, 12.0, 0.16 * k);
+        widgets::soft_shadow_placed(ui, img.translate(vec2(0.0, 14.0)), 10.0, 44.0, 0.26 * k);
         paint_cover(ui, img, &c.thumbs, theme::card_radius() + 2.0, 1.0);
         if let Some(s) = &sprite {
             widgets::paint_motion(ui, img, theme::card_radius() + 2.0, s);
