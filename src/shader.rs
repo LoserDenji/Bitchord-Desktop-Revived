@@ -254,7 +254,11 @@ struct Wgpu {
 #[derive(Clone)]
 pub struct Background {
     gl: Arc<Mutex<Option<Gl>>>,
-    pending: Arc<Mutex<Option<Art>>>,
+    /// The previous art and the new one, both uploaded at the next paint.
+    pending: Arc<Mutex<Option<(Art, Art)>>>,
+    /// What the two slots hold, kept here too: a song skipped mid-fade hands over from
+    /// the mix on screen (see [`Background::set_art`]).
+    shown: Arc<Mutex<Shown>>,
     /// Drawn through wgpu, whose state lives with the renderer (`gl` stays empty).
     wgpu: bool,
 }
@@ -347,7 +351,7 @@ impl Background {
             upload_wgpu(&rs.queue, t, &idle);
         }
         rs.renderer.write().callback_resources.insert(Wgpu { pipeline, uniforms, tex, groups, cur: 0 });
-        Self { gl: Default::default(), pending: Default::default(), wgpu: true }
+        Self { gl: Default::default(), pending: Default::default(), shown: Default::default(), wgpu: true }
     }
 
     pub fn new(gl: &glow::Context) -> anyhow::Result<Self> {
@@ -400,6 +404,7 @@ impl Background {
             let this = Self {
                 gl: Arc::new(Mutex::new(Some(Gl { program, vao, tex, cur: 0, loc }))),
                 pending: Default::default(),
+                shown: Default::default(),
                 wgpu: false,
             };
             // Both slots start with the idle backdrop.
@@ -411,9 +416,12 @@ impl Background {
         }
     }
 
-    /// Queue new art; it is uploaded on the GL thread at the next paint.
-    pub fn set_art(&self, art: Art) {
-        *self.pending.lock().unwrap() = Some(art);
+    /// Queue new art, to crossfade to from what shows now: `blend` (0..1) of the way
+    /// from the previous art to the current. It is uploaded on the GL thread at the
+    /// next paint.
+    pub fn set_art(&self, art: Art, blend: f32) {
+        let prev = self.shown.lock().unwrap().hand_over(&art, blend);
+        *self.pending.lock().unwrap() = Some((prev, art));
     }
 
     pub fn paint(&self, painter: &egui::Painter, rect: egui::Rect, p: Params) {
@@ -427,10 +435,11 @@ impl Background {
             let mut guard = gl_state.lock().unwrap();
             let Some(s) = guard.as_mut() else { return };
             unsafe {
-                if let Some(art) = pending.lock().unwrap().take() {
+                if let Some((prev, art)) = pending.lock().unwrap().take() {
                     // New art goes into the other slot; the app animates `blend` 0→1.
                     s.cur ^= 1;
                     upload(gl, s.tex[s.cur], &art);
+                    upload(gl, s.tex[s.cur ^ 1], &prev);
                 }
                 gl.use_program(Some(s.program));
                 gl.bind_vertex_array(Some(s.vao));
@@ -469,8 +478,42 @@ impl Background {
     }
 }
 
+/// The art in the background's two slots: the one fading out and the one fading in.
+struct Shown {
+    prev: Art,
+    cur: Art,
+}
+
+impl Default for Shown {
+    /// Both slots start with the idle backdrop.
+    fn default() -> Self {
+        let idle = crate::art::idle();
+        Self { prev: idle.clone(), cur: idle }
+    }
+}
+
+impl Shown {
+    /// `next` comes in with the fade from `prev` to `cur` at `blend`: what fades out is
+    /// what's on screen, their mix, so a song skipped mid-fade doesn't snap back to
+    /// either. The mix is what the shader then draws in the fading-out slot.
+    fn hand_over(&mut self, next: &Art, blend: f32) -> Art {
+        let blend = blend.clamp(0.0, 1.0);
+        let out = if blend >= 1.0 {
+            self.cur.clone()
+        } else if blend <= 0.0 {
+            self.prev.clone()
+        } else {
+            let rgba = self.prev.rgba.iter().zip(&self.cur.rgba).map(|(&a, &b)| (f32::from(a) + (f32::from(b) - f32::from(a)) * blend).round() as u8).collect();
+            Art { rgba, accent: self.cur.accent }
+        };
+        self.prev = out.clone();
+        self.cur = next.clone();
+        out
+    }
+}
+
 struct WgpuPaint {
-    pending: Arc<Mutex<Option<Art>>>,
+    pending: Arc<Mutex<Option<(Art, Art)>>>,
     rect: egui::Rect,
     p: Params,
 }
@@ -485,10 +528,11 @@ impl eframe::egui_wgpu::CallbackTrait for WgpuPaint {
         resources: &mut eframe::egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let Some(s) = resources.get_mut::<Wgpu>() else { return Vec::new() };
-        if let Some(art) = self.pending.lock().unwrap().take() {
+        if let Some((prev, art)) = self.pending.lock().unwrap().take() {
             // New art goes into the other slot; the app animates `blend` 0→1.
             s.cur ^= 1;
             upload_wgpu(queue, &s.tex[s.cur], &art);
+            upload_wgpu(queue, &s.tex[s.cur ^ 1], &prev);
         }
         let p = &self.p;
         let px = self.rect.size() * screen.pixels_per_point;
@@ -526,5 +570,45 @@ unsafe fn upload(gl: &glow::Context, tex: glow::Texture, art: &Art) {
     unsafe {
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
         gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, SIZE as i32, SIZE as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&art.rgba)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flat(v: u8) -> Art {
+        Art { rgba: vec![v; (SIZE * SIZE * 4) as usize], accent: egui::Color32::WHITE }
+    }
+
+    /// New art over a finished fade hands over the current art, over one just begun the
+    /// previous art, and over one partway the mix on screen.
+    #[test]
+    fn hand_over_starts_from_what_shows() {
+        let mut s = Shown { prev: flat(0), cur: flat(200) };
+        let out = s.hand_over(&flat(100), 1.0);
+        assert_eq!(out.rgba[0], 200);
+        assert_eq!(s.cur.rgba[0], 100);
+
+        let mut s = Shown { prev: flat(0), cur: flat(200) };
+        assert_eq!(s.hand_over(&flat(100), 0.0).rgba[0], 0);
+
+        let mut s = Shown { prev: flat(0), cur: flat(200) };
+        let out = s.hand_over(&flat(100), 0.25);
+        assert_eq!(out.rgba[0], 50);
+        assert_eq!((s.prev.rgba[0], s.cur.rgba[0]), (50, 100));
+    }
+
+    /// Skips faster than any fade: each new cover takes over from the last mix, so the
+    /// picture fading out is always the one that was on screen.
+    #[test]
+    fn rapid_skips_hand_over_in_turn() {
+        let mut s = Shown { prev: flat(0), cur: flat(200) };
+        s.hand_over(&flat(100), 0.5);
+        assert_eq!(s.prev.rgba[0], 100);
+        // Again before anything was drawn: blend still 0, so what fades out stays the same.
+        let out = s.hand_over(&flat(40), 0.0);
+        assert_eq!(out.rgba[0], 100);
+        assert_eq!(s.cur.rgba[0], 40);
     }
 }

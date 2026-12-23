@@ -1046,6 +1046,10 @@ pub struct App {
     /// for the addons before the song starts.
     disable_direct_stream: bool,
     accent: Color32,
+    /// The cover accent being faded out from, as the accent comes in with the background.
+    accent_from: Color32,
+    /// [`Self::art_blend_at`] for this frame.
+    art_blend: f32,
     /// The still cover of the song playing, as the accent and background were last set
     /// from it (`art_key` says whose it is).
     track_art: Option<crate::art::Art>,
@@ -1892,6 +1896,8 @@ impl App {
             disable_direct_stream,
             art_changed: -10.0,
             accent: theme::RED,
+            accent_from: theme::RED,
+            art_blend: 1.0,
             theme_id: crate::preset::DEFAULT_ID.to_owned(),
             chrome_applied: None,
             // Dev hook: YTM_APPEARANCE=light|dark|system tries a mode without saving it.
@@ -2598,6 +2604,11 @@ impl App {
         self.sync_colours(now);
     }
 
+    /// How far the background is through its crossfade to the latest art, 0..1 eased.
+    fn art_blend_at(&self, now: f64) -> f32 {
+        theme::ease_in_out(((now - self.art_changed) / 1.4) as f32)
+    }
+
     /// The playing song's cover colours, preferring its visible animated cover.
     fn cover_colours(&self) -> Option<&crate::art::Art> {
         let id = self.current_id()?;
@@ -2693,8 +2704,12 @@ impl App {
             return;
         }
         let owned = art.clone();
+        // A fade still under way hands over from its middle: both the background's
+        // slots and the accent start from what shows now, not from either cover alone.
+        let blend = self.art_blend_at(now);
+        self.accent_from = theme::lerp_color(self.accent_from, self.worn.as_ref().map_or(self.accent, |(_, a)| a.accent), blend);
         if let Some(bg) = &self.bg {
-            bg.set_art(owned.clone());
+            bg.set_art(owned.clone(), blend);
         }
         // The wgpu blur frosts whatever the background wears (egui-prismglass's
         // backdrop image), so its glass surfaces follow the same source selection
@@ -2792,7 +2807,10 @@ impl App {
         // Now playing wears the playing cover's accent (the song before's while the new
         // art is on its way); the pages wear their scoped artwork's, or the idle
         // backdrop's when nothing adapts — the app as it stands with nothing playing.
-        let c = self.look().accent(self.worn_accent().unwrap_or(self.accent));
+        let c = self.worn_accent().unwrap_or(self.accent);
+        // The accent fades with the background's crossfade instead of changing at once.
+        let c = if self.art_blend < 1.0 { theme::lerp_color(self.accent_from, c, self.art_blend) } else { c };
+        let c = self.look().accent(c);
         if theme::light() {
             // A pale cover colour would barely show on light pages: deepen it.
             let luma = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
@@ -3481,6 +3499,12 @@ impl eframe::App for App {
         // Shortcuts above can open or close now playing (or move the page) after `logic`
         // synchronized: catch the colours up before the accent and background read them.
         self.sync_colours(now);
+        self.art_blend = self.art_blend_at(now);
+        if self.art_blend < 1.0 {
+            // The crossfade to new art (and its accent) finishes even while paused, on
+            // pages that draw no art at all.
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
         // The glass materials read this off the static, not off the app: the widgets that
         // draw surfaces can't see `self` (glass.rs).
         glass::set_blur_enabled(!self.disable_blur);
