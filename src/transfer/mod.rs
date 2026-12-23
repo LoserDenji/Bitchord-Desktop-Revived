@@ -598,8 +598,15 @@ impl Transfer {
                 match res {
                     Ok(()) => {}
                     Err(_) if this.cancel.load(Ordering::Relaxed) => {
-                        this.forget(&job.source);
+                        // A review rides the link a stopped transfer shares its source
+                        // with: cancelling it can't take that transfer's progress with
+                        // it — its file is another flow's.
+                        if !job.review {
+                            this.forget(&job.source);
+                        }
                         *guard = None;
+                        drop(guard);
+                        *this.resumable.lock().unwrap() = this.find_resumable();
                     }
                     Err(e) => {
                         log::warn!("spotify transfer: {e:#}");
