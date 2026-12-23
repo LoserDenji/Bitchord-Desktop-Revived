@@ -971,9 +971,12 @@ impl App {
                 if done {
                     self.done_adds.answered(&id, &video_ids);
                 }
-                // Ticked in the Add to playlist dialog: not after all.
+                // Ticked in the Add to playlist dialog: not after all — but only one
+                // YouTube Music said was there when it opened. A pick made since isn't
+                // this failure's to take out: the failed add was an earlier ask's.
                 if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
                     && tracks.iter().any(|t| video_ids.contains(&t.id))
+                    && ticks.opened_with(&id)
                 {
                     ticks.take_out(&id);
                 }
