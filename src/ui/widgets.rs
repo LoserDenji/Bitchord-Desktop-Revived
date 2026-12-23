@@ -1809,6 +1809,12 @@ pub fn soft_shadow(ui: &Ui, rect: Rect, radius: f32, blur: f32, alpha: f32) {
     ui.painter().add(s.as_shape(rect, CornerRadius::same(radius as u8)));
 }
 
+/// [`soft_shadow`] exactly where `rect` is, for a caller that already moved it by its own offset.
+pub fn soft_shadow_placed(ui: &Ui, rect: Rect, radius: f32, blur: f32, alpha: f32) {
+    let s = egui::epaint::Shadow { offset: [0, 0], blur: blur as u8, spread: 0, color: theme::shade(alpha) };
+    ui.painter().add(s.as_shape(rect, CornerRadius::same(radius as u8)));
+}
+
 /// What's playing, published by the app each frame so cards can show a pause button
 /// on the item that's playing.
 #[derive(Clone, Default)]
