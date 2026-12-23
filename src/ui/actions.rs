@@ -514,7 +514,7 @@ impl App {
             }
             Action::OpenNowPlaying(open) => {
                 if self.current().is_some() {
-                    self.np_open = open;
+                    self.set_np_open(open);
                 }
             }
             Action::Mini(on) => {
@@ -950,7 +950,7 @@ impl App {
     /// screen is the video's, as F is on YouTube.
     pub(super) fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         if !self.np_open {
-            self.np_open = true;
+            self.set_np_open(true);
             self.set_fullscreen(ctx, true);
         } else if self.fullscreen {
             self.set_fullscreen(ctx, false);
@@ -969,11 +969,7 @@ impl App {
     /// The player bar's queue button: in now playing its Up next panel, elsewhere the
     /// side drawer.
     pub(super) fn toggle_queue(&mut self) {
-        if self.np_open {
-            self.np_tab = if self.queue_shown() { NpTab::Art } else { NpTab::UpNext };
-        } else {
-            self.queue_open = !self.queue_open;
-        }
+        (self.np_tab, self.queue_open) = queue_toggled(self.np_open, self.np_tab, self.queue_open);
     }
 
     /// Into the mini player or back. Full screen ends first, a frame ahead.
@@ -1037,9 +1033,19 @@ impl App {
         !super::queue::pauses_in(self.page_queue_list().as_ref(), self.queue_list.as_ref(), self.queue.plays_elsewhere())
     }
 
+    /// Open or close now playing, carrying the queue drawer's open state into Up next (#1075).
+    pub(super) fn set_np_open(&mut self, open: bool) {
+        if open && !self.np_open {
+            self.np_tab = np_tab_on_open(self.np_tab, self.queue_open);
+        }
+        self.np_open = open;
+    }
+
     /// Now playing open or shut (N), on the panel it was last on. Full screen goes with it.
     pub(super) fn toggle_now_playing(&mut self, ctx: &egui::Context) {
-        (self.np_open, self.np_tab) = now_playing_toggled(self.np_open, self.np_tab, self.current().is_some());
+        let (open, tab) = now_playing_toggled(self.np_open, self.np_tab, self.current().is_some());
+        self.np_tab = if open && !self.np_open { np_tab_on_open(tab, self.queue_open) } else { tab };
+        self.np_open = open;
         if self.fullscreen && !self.np_open {
             self.set_fullscreen(ctx, false);
         }
@@ -1129,6 +1135,29 @@ fn now_playing_toggled(open: bool, tab: NpTab, song: bool) -> (bool, NpTab) {
     (!open && song, tab)
 }
 
+/// The panel now playing opens on: `UpNext` when the queue drawer is open, `Art` when the
+/// queue was closed while now playing was shut, and otherwise whatever panel was left open.
+fn np_tab_on_open(tab: NpTab, queue_open: bool) -> NpTab {
+    if queue_open {
+        NpTab::UpNext
+    } else if tab == NpTab::UpNext {
+        NpTab::Art
+    } else {
+        tab
+    }
+}
+
+/// Queue state after Q, the bar's queue button, or now playing's Up next chip: keeps
+/// `queue_open` and now playing's `UpNext` tab in sync (#1075).
+fn queue_toggled(np_open: bool, tab: NpTab, queue_open: bool) -> (NpTab, bool) {
+    if np_open {
+        let open = tab != NpTab::UpNext;
+        (if open { NpTab::UpNext } else { NpTab::Art }, open)
+    } else {
+        (tab, !queue_open)
+    }
+}
+
 
 /// Subscribing and unsubscribing from artist pages: one at a time, and what each settled,
 /// so an artist page asked for before a change can't undo it.
@@ -1193,6 +1222,25 @@ mod bare_key_tests {
         let release = Event::Key { key: Key::N, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE };
         let held = Event::Key { key: Key::N, physical_key: None, pressed: true, repeat: true, modifiers: Modifiers::NONE };
         assert_eq!(bare_keys(&[release, held], false, false), BareKeys::default());
+    }
+
+    #[test]
+    fn queue_open_state_is_shared_between_drawer_and_now_playing() {
+        // Opening now playing with the queue drawer open selects Up next regardless of prior tab.
+        for tab in [NpTab::Lyrics, NpTab::UpNext, NpTab::Comments, NpTab::Art] {
+            assert!(np_tab_on_open(tab, true) == NpTab::UpNext);
+        }
+        // Opening now playing with the queue drawer closed leaves Up next, but keeps other panels.
+        assert!(np_tab_on_open(NpTab::UpNext, false) == NpTab::Art);
+        for tab in [NpTab::Lyrics, NpTab::Comments, NpTab::Art] {
+            assert!(np_tab_on_open(tab, false) == tab);
+        }
+        // Toggling the queue inside now playing updates `queue_open` too.
+        assert!(queue_toggled(true, NpTab::Lyrics, false) == (NpTab::UpNext, true));
+        assert!(queue_toggled(true, NpTab::UpNext, true) == (NpTab::Art, false));
+        // Toggling the queue outside now playing flips `queue_open` without altering `np_tab`.
+        assert!(queue_toggled(false, NpTab::Lyrics, false) == (NpTab::Lyrics, true));
+        assert!(queue_toggled(false, NpTab::UpNext, true) == (NpTab::UpNext, false));
     }
 
     #[test]

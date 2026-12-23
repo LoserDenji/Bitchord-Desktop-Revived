@@ -547,7 +547,7 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
     ui.painter().circle_filled(r.rect.center(), 17.0, theme::glass(0.09 + 0.07 * h));
     glyphs::draw(ui, r.rect.center(), 18.0, glyphs::QUEUE, if on { accent } else { ink(h) });
     if r.clicked() {
-        app.np_tab = if on { NpTab::Art } else { NpTab::UpNext };
+        app.toggle_queue();
     }
 
     edge_volume(app, ui, full, content);
