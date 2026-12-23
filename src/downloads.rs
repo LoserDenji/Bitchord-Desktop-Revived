@@ -375,6 +375,12 @@ pub fn song_for(video_id: &str) -> Option<Track> {
         .and_then(|e| e.song.clone())
 }
 
+/// A downloaded song's length in seconds, if it's known.
+pub fn duration(video_id: &str) -> Option<u32> {
+    let ms = STATE.read().unwrap().index.get(video_id).map(|e| e.duration_ms)?;
+    (ms > 0).then_some((ms / 1000) as u32)
+}
+
 /// The file `id` plays from: its own, or its song version's when it's a music video.
 fn file_of(id: &str) -> Option<PathBuf> {
     let st = STATE.read().unwrap();

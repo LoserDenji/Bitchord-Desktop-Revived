@@ -161,6 +161,11 @@ impl Lists {
         self.opened.iter_mut().find(|o| o.c.id == id).map(|o| &mut o.c)
     }
 
+    /// A song's length in seconds, if a kept album or playlist lists it with one.
+    pub fn duration(&self, song: &str) -> Option<u32> {
+        self.opened.iter().flat_map(|o| &o.c.tracks).filter(|t| t.id == song).find_map(|t| t.duration)
+    }
+
     /// A load of it is under way.
     pub fn loading(&self, id: &str) -> bool {
         self.running.contains_key(id)
@@ -735,6 +740,22 @@ pub(super) mod tests {
     fn load_whole(lists: &mut Lists, id: &str, songs: &[&str], keep: &[&str]) {
         let s = lists.load(id, false, false).unwrap();
         assert_eq!(lists.arrived(s.load, collection(id, songs), false, keep), Some(Arrival::Done(Done::Kept)));
+    }
+
+    #[test]
+    fn a_songs_length_comes_from_whichever_kept_list_has_it() {
+        let mut lists = Lists::default();
+        for id in ["first", "second"] {
+            let load = start(&mut lists, id);
+            lists.arrived(load, collection(id, &["a", "b"]), false, &[]);
+        }
+        // The other list has the song too, without a length.
+        for (list, song, secs) in [("first", 0, 245), ("second", 1, 180)] {
+            lists.collection_mut(list).unwrap().tracks[song].duration = Some(secs);
+        }
+        assert_eq!(lists.duration("a"), Some(245));
+        assert_eq!(lists.duration("b"), Some(180));
+        assert_eq!(lists.duration("gone"), None);
     }
 
     fn page_of(songs: &[&str]) -> (Vec<Track>, Vec<Option<String>>) {

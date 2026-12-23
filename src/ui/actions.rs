@@ -13,6 +13,14 @@ use super::queue::{QueueFill, QueueList};
 use super::undo::Undo;
 use super::{Action, App, Dialog, LibTab, NpTab, Page, jam, keybinds, pages, palette, transfer};
 
+/// Home's songs come without a length, which Up next would leave blank. It's taken from
+/// the downloads, the queue, or a recently opened album or playlist, with no extra requests.
+fn known_length(app: &App, t: &mut Track) {
+    if t.duration.is_none() {
+        t.duration = crate::downloads::duration(&t.id).or_else(|| app.queue.duration(&t.id)).or_else(|| app.lists.duration(&t.id));
+    }
+}
+
 /// Whether playback is the whole loaded part of a playlist, and if it was reordered.
 fn playlist_fill_order(opened: &[Track], played: &[Track]) -> Option<bool> {
     if opened.len() != played.len() {
@@ -196,6 +204,8 @@ impl App {
                     }
                     return;
                 }
+                let mut t = t;
+                known_length(self, &mut t);
                 let start = self.queue.play_next(t);
                 self.toast(tr!("status-playing-next"));
                 if start {
@@ -213,6 +223,8 @@ impl App {
                     }
                     return;
                 }
+                let mut t = t;
+                known_length(self, &mut t);
                 let start = self.queue.enqueue(t);
                 self.toast(tr!("status-added-queue"));
                 if start {
@@ -302,6 +314,8 @@ impl App {
             }
             Action::Undo => self.undo(),
             Action::QueueInsert { gap, track } => {
+                let mut track = track;
+                known_length(self, &mut track);
                 self.queue.insert_at(gap, track);
                 self.toast(tr!("status-added-queue"));
                 self.prefetch_next();
@@ -594,7 +608,10 @@ impl App {
     /// song's Play next and Add to queue do.
     pub(super) fn queue_tracks(&mut self, tracks: Vec<Track>, next: bool) {
         let hidden = self.hide_explicit;
-        let tracks: Vec<Track> = tracks.into_iter().filter(|t| !(hidden && t.explicit)).collect();
+        let mut tracks: Vec<Track> = tracks.into_iter().filter(|t| !(hidden && t.explicit)).collect();
+        for t in &mut tracks {
+            known_length(self, t);
+        }
         if tracks.is_empty() {
             return;
         }
