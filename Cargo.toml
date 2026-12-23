@@ -166,6 +166,10 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 # The tray icon on Windows and macOS.
 tray-icon = "0.26.1"
 
+[target.'cfg(windows)'.dependencies]
+# The audio thread at the system's audio priority, so playback doesn't break up when the CPU is busy.
+cpal = { version = "0.18.2", features = ["realtime"] }
+
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 # Recognize song: recording what plays (recognize/capture.rs). The version rodio plays
 # through, so there's one cpal in the app; no older than 0.18.2, for its fixed macOS
