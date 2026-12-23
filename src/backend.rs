@@ -4331,12 +4331,18 @@ impl Backend {
                     }
                 }
                 // The TV player answers where YouTube asks this one to sign in: a fraction
-                // of a second asked, and yt-dlp plays what it can't.
+                // of a second asked, and yt-dlp plays what it can't. Unless it's resting:
+                // several songs failed or one was cut off lately, so asking it would have
+                // the song wait on it, ads and all, before yt-dlp (`tv::Record`).
                 if premium == Some(false) {
-                    match self.resolve_from(Source::Tv, video_id, if best { stream::Format::Aac } else { stream::Format::Opus }, cancel).await {
-                        Ok(s) => return Ok((Source::Tv, s)),
-                        Err(e) if !e.is::<ytdlp::Cancelled>() => log::warn!("TV player failed for {video_id} ({e:#}); using yt-dlp"),
-                        Err(e) => return Err(e),
+                    if self.tv.lock().unwrap().resting(std::time::Instant::now()) {
+                        log::info!("{video_id}: Tv failed several songs or cut one off lately; passing it over");
+                    } else {
+                        match self.resolve_from(Source::Tv, video_id, if best { stream::Format::Aac } else { stream::Format::Opus }, cancel).await {
+                            Ok(s) => return Ok((Source::Tv, s)),
+                            Err(e) if !e.is::<ytdlp::Cancelled>() => log::warn!("TV player failed for {video_id} ({e:#}); using yt-dlp"),
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
                 // An episode of a podcast added by RSS: YouTube doesn't have its audio,
