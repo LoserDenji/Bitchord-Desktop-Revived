@@ -171,7 +171,8 @@ pub enum Req {
     /// the UI lists it, for a hi-res source's search.
     Play { video_id: String, generation: u64, at: std::time::Duration, report: bool, song_of: Option<Track>, song: Option<Track>, track: Option<Track> },
     /// Resolve and download a track ahead of time so skipping to it is instant.
-    Prefetch { video_id: String, song_of: Option<Track>, track: Option<Track> },
+    /// `restored`: it's last session's song, paused there at this position: Play starts it.
+    Prefetch { video_id: String, song_of: Option<Track>, track: Option<Track>, restored: Option<std::time::Duration> },
     /// Open and queue the next track's decoder ahead of the current song's end for gapless playback.
     StageNext { video_id: String, after: u64, generation: u64, song_of: Option<Track>, fallback_duration_ms: u64, track: Option<Track> },
     /// A staged gapless track began playing: promote its buffer to `current` and report the play.
@@ -1110,6 +1111,54 @@ impl Drop for EarlyVideo {
     }
 }
 
+/// What a prefetch was asked as (`Backend::asked_as`): the play it's for, the account
+/// and channel (`ytmapi::Api::epoch`) and the stream settings — the fork's
+/// `backup_stream_revision`, which High quality and the backup stream both bump.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct AskedAs {
+    generation: u64,
+    epoch: u64,
+    revision: u64,
+}
+
+impl AskedAs {
+    fn read(generation: &std::sync::atomic::AtomicU64, api: &ytmapi::Api, revision: &std::sync::atomic::AtomicU64) -> Self {
+        Self { generation: generation.load(Ordering::Relaxed), epoch: api.epoch(), revision: revision.load(Ordering::Relaxed) }
+    }
+}
+
+/// The stream fetched ahead, if any, stops and goes.
+fn drop_prefetch(prefetched: &PrefetchSlot) {
+    if let Some((_, (s, ..))) = prefetched.lock().unwrap().take() {
+        s.cancel();
+    }
+}
+
+/// What a play of `video_id` starts from, of what's open already: the stream fetched
+/// ahead of it (the next song's, or a restored song's), or else `replay`, the current
+/// song's, which leaves the next one's prefetch be. A prefetch of anything else is moot
+/// now (playback went elsewhere), and stops.
+fn take_prefetched(prefetched: &PrefetchSlot, video_id: &str, replay: Option<Opened>, usable: impl Fn(&Arc<Shared>, &Source) -> bool) -> Option<Opened> {
+    let taken = prefetched.lock().unwrap().take();
+    match taken {
+        // Not one whose download failed (refused, say): that opens afresh.
+        // Nor a file stream fetched before file streams turned out to be cut off.
+        Some((id, (s, source, deferred, fallback))) if id == video_id && usable(&s, &source) => Some((s, source, deferred, fallback)),
+        // Replaying the current song keeps the next one's prefetch.
+        other if replay.is_some() => {
+            *prefetched.lock().unwrap() = other;
+            replay
+        }
+        // Playback went elsewhere: that prefetch is moot.
+        other => {
+            if let Some((_, (s, ..))) = other {
+                s.cancel();
+            }
+            None
+        }
+    }
+}
+
 /// How long a play waits for a music video's song version before playing the video.
 const PLAY_SONG_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
 /// A lookup still going after this starts the music video's own stream alongside, so
@@ -1486,6 +1535,7 @@ impl Backend {
         if !self.api.sign_out_of(&first) {
             return;
         }
+        self.account_changed();
         log::warn!("signed-in session no longer valid");
         // Said at once: the cleanup can take seconds, and a sign-in may land meanwhile.
         let _ = self.tx.send(Resp::LoggedIn(false));
@@ -1503,6 +1553,7 @@ impl Backend {
         let epoch = self.api.switch_channel(page_id, epoch)?;
         *premium = Err(None);
         drop(premium);
+        self.account_changed();
         self.warm_signed_in();
         log::info!("switched channel");
         Ok(epoch)
@@ -1510,6 +1561,7 @@ impl Backend {
 
     async fn forget_session(&self) {
         self.api.sign_out();
+        self.account_changed();
         self.forget_signed_in().await;
     }
 
@@ -2238,8 +2290,8 @@ impl Backend {
                         Resp::PlayError { generation, msg: format!("{e:#}"), offer_backup_at: None, without_premium }
                     }
                 },
-                Req::Prefetch { video_id, song_of, track } => {
-                    self.prefetch(video_id, song_of, track).await?;
+                Req::Prefetch { video_id, song_of, track, restored } => {
+                    self.prefetch(video_id, song_of, track, restored).await?;
                     return Ok(None);
                 }
                 Req::StageNext { video_id, after, generation, song_of, fallback_duration_ms, track } => {
@@ -2785,22 +2837,43 @@ impl Backend {
     /// Open the next song's stream ahead of time, once the playing one has downloaded.
     /// `song_of`: the music video it stands for, whose song version is what will play.
     /// `track`: the song as listed, for a hi-res source's search.
-    async fn prefetch(&self, video_id: String, song_of: Option<Track>, track: Option<Track>) -> anyhow::Result<()> {
+    /// `restored`: last session's song, paused at this position at launch: Play takes this
+    /// stream, its start and the position's part fetched already (`stream::warm_at`), and
+    /// nothing past them unless it plays.
+    async fn prefetch(&self, video_id: String, song_of: Option<Track>, track: Option<Track>, restored: Option<std::time::Duration>) -> anyhow::Result<()> {
         // For the play it was asked during: a skip in the meantime makes it moot, and so
         // does a later prefetch (the queue changed: another song is next now).
         static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let ticket = LATEST.fetch_add(1, Ordering::Relaxed) + 1;
-        let backup_stream_revision = self.backup_stream_revision.load(Ordering::Relaxed);
-        let generation = self.audio.status.wanted_gen.load(Ordering::Relaxed);
+        // Taken before anything is waited for: a jam, a quality change or another account
+        // or channel meanwhile makes what's opened stale.
+        let asked = self.asked_as();
+        let stale = || self.asked_as() != asked || LATEST.load(Ordering::Relaxed) != ticket;
+        // At launch, high quality with Premium needs the solver, which takes a few seconds:
+        // opened before it's ready, this would be the standard stream, and Play would take it.
+        if restored.is_some()
+            && self.hq.load(Ordering::Relaxed)
+            && !self.jsc.ready()
+            && !self.known_not_premium()
+            && let Some(session) = self.api.account()
+            && self.is_premium(&session).await
+            && let Err(e) = self.jsc.warm(&self.http()).await
+        {
+            log::warn!("solver warm-up failed: {e:#}");
+        }
+        if stale() {
+            return Ok(());
+        }
         // Looked up now, so the play doesn't wait for it.
         let song = self.song_version(&video_id, song_of.as_ref(), PREFETCH_SONG_WAIT).await;
         let meta = song.clone().or_else(|| song_of.clone()).or_else(|| track);
         let video_id = song.map_or(video_id, |s| s.id);
-        let moot = || {
-            self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation
-                || LATEST.load(Ordering::Relaxed) != ticket
-                || self.prefetched.lock().unwrap().as_ref().is_some_and(|(id, _)| *id == video_id)
-        };
+        // A saved download or a kept copy opens at once anyway: nothing of it is read into
+        // memory for a Play that may not come.
+        if restored.is_some() && self.on_disk(&video_id) {
+            return Ok(());
+        }
+        let moot = || stale() || self.prefetched.lock().unwrap().as_ref().is_some_and(|(id, _)| *id == video_id);
         if moot() {
             return Ok(());
         }
@@ -2815,18 +2888,49 @@ impl Backend {
         if moot() {
             return Ok(());
         }
-        let mut prefetched = self.prefetched.lock().unwrap();
-        // Even a switch back to the original setting can leave a stream from the other mode.
-        if self.backup_stream_revision.load(Ordering::Relaxed) != backup_stream_revision {
-            return Ok(());
-        }
-        log::debug!("prefetch {video_id}");
-        let (found, deferred_addons) = found?;
-        let opened = self.start_stream(&video_id, found, true, deferred_addons);
-        if let Some((_, (old, ..))) = prefetched.replace((video_id, opened)) {
-            old.cancel();
+        let shared = {
+            let mut prefetched = self.prefetched.lock().unwrap();
+            // High quality, the backup stream, the sources or the account changed
+            // meanwhile: it was opened for the old ones.
+            if stale() {
+                return Ok(());
+            }
+            log::debug!("prefetch {video_id}{}", if restored.is_some() { " (last session's song)" } else { "" });
+            let (found, deferred_addons) = found?;
+            let opened = self.start_stream(&video_id, found, true, deferred_addons);
+            let shared = opened.0.clone();
+            if let Some((_, (old, ..))) = prefetched.replace((video_id.clone(), opened)) {
+                old.cancel();
+            }
+            shared
+        };
+        // Paused partway in: that part too, so Play doesn't wait for it.
+        if let Some(at) = restored.filter(|at| !at.is_zero()) {
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = stream::warm_at(&shared, at) {
+                    log::debug!("prefetch {video_id} at {at:?}: {e:#}");
+                }
+            })
+            .await?;
         }
         Ok(())
+    }
+
+    /// What a prefetch asked now is for: once any of it changes, it's moot.
+    fn asked_as(&self) -> AskedAs {
+        AskedAs::read(&self.audio.status.wanted_gen, &self.api, &self.backup_stream_revision)
+    }
+
+    /// Signed in, out or as another channel: the stream fetched ahead was found as the old
+    /// account (Premium's, say), and stops. It's fetched again when due.
+    fn account_changed(&self) {
+        drop_prefetch(&self.prefetched);
+    }
+
+    /// Whether `video_id` plays from a file on this computer: a saved download, or a copy
+    /// kept on disk (when that's on).
+    fn on_disk(&self, video_id: &str) -> bool {
+        crate::downloads::path(video_id).is_some() || (self.audio_cache.load(Ordering::Relaxed) > 0 && crate::audio_cache::kept(&self.data_dir, video_id))
     }
 
     /// A song's lyrics and whether they are user-saved custom lyrics. Custom lyrics come
@@ -2948,6 +3052,7 @@ impl Backend {
             log::warn!("cookie sign-in rejected: {e:#}; cookie names: {names:?}");
         })?;
         self.api.sign_in(session);
+        self.account_changed();
         // The sign-in window's copy of the session would go stale as the app takes new
         // cookies, and opening it again would show Google the old ones, which it treats
         // as stolen and signs the session out. Keep only the app's copy.
@@ -2998,26 +3103,7 @@ impl Backend {
             false
         });
         let replay = self.current.lock().unwrap().take().filter(|(id, s)| !reverted && *id == video_id && s.is_complete()).map(|(_, s)| s);
-        let ready = {
-            let mut prefetched = self.prefetched.lock().unwrap();
-            match prefetched.take() {
-                // Not one whose download failed (refused, say): that opens afresh.
-                // Nor a file stream fetched before file streams turned out to be cut off.
-                Some((id, (s, source, deferred, fallback))) if id == video_id && self.stream_usable(&s) && (!reverted || source.music_source().is_none()) => Some((s, source, deferred, fallback)),
-                // Replaying the current song keeps the next one's prefetch.
-                other if replay.is_some() => {
-                    *prefetched = other;
-                    replay.map(|s| (s, Source::Feed, None, None))
-                }
-                // Playback went elsewhere: that prefetch is moot.
-                other => {
-                    if let Some((_, (s, ..))) = other {
-                        s.cancel();
-                    }
-                    None
-                }
-            }
-        };
+        let ready = take_prefetched(&self.prefetched, &video_id, replay.map(|s| (s, Source::Feed, None, None)), |s, source| self.stream_usable(s) && (!reverted || source.music_source().is_none()));
         // The staged stream, for the same song and only if nothing fresher came in.
         let (ready, staged_reader) = match (ready, staged) {
             (Some((r, d, f, fb)), Some(st)) if !Arc::ptr_eq(&r, &st.shared) => {
@@ -5574,6 +5660,68 @@ mod playback_tests {
 
         drop(playing);
         assert!(shared.is_stopped(), "the download stops when its last reader goes away");
+    }
+
+    /// Last session's song, fetched ahead at launch: Play starts from that stream, which
+    /// goes on fetching (nothing is looked up or fetched again).
+    #[test]
+    fn play_takes_the_restored_songs_prefetch() {
+        let head = Shared::new(1 << 20, 0, None, stream::Format::Aac, None, true);
+        let prefetched: PrefetchSlot = Arc::new(std::sync::Mutex::new(Some(("v".to_owned(), (head.clone(), Source::Feed, None, None)))));
+        let ready = take_prefetched(&prefetched, "v", None, |_, _| true);
+        assert!(ready.is_some_and(|(s, ..)| Arc::ptr_eq(&s, &head)));
+        assert!(prefetched.lock().unwrap().is_none());
+        assert!(!head.cancelled());
+    }
+
+    /// A prefetch asked before a wait (the solver's, at launch) is moot once a skip, a
+    /// quality change or a jam (the backup stream, the sources) or another account or
+    /// channel came meanwhile; and a sign-in, sign-out or channel switch stops the one
+    /// already fetched ahead.
+    #[test]
+    fn a_prefetch_is_moot_once_the_account_or_settings_change() {
+        use std::sync::atomic::AtomicU64;
+        let api = ytmapi::Api::new(&std::env::temp_dir().join("bitchord-prefetch-asked-as-test"));
+        let (generation, revision) = (AtomicU64::new(1), AtomicU64::new(0));
+        let asked = AskedAs::read(&generation, &api, &revision);
+        assert_eq!(AskedAs::read(&generation, &api, &revision), asked);
+
+        api.sign_out();
+        assert_ne!(AskedAs::read(&generation, &api, &revision), asked, "another account's prefetch was kept");
+        let asked = AskedAs::read(&generation, &api, &revision);
+        revision.fetch_add(1, Ordering::Relaxed);
+        assert_ne!(AskedAs::read(&generation, &api, &revision), asked, "a prefetch for the old quality or stream was kept");
+        let asked = AskedAs::read(&generation, &api, &revision);
+        generation.store(2, Ordering::Relaxed);
+        assert_ne!(AskedAs::read(&generation, &api, &revision), asked, "a prefetch from before a skip was kept");
+
+        let head = Shared::new(1 << 20, 0, None, stream::Format::Aac, None, true);
+        let prefetched: PrefetchSlot = Arc::new(std::sync::Mutex::new(Some(("v".to_owned(), (head.clone(), Source::Feed, None, None)))));
+        drop_prefetch(&prefetched);
+        assert!(prefetched.lock().unwrap().is_none() && head.cancelled());
+    }
+
+    /// Another song played first: the restored song's prefetch stops, and isn't kept.
+    /// So does one that can't be played from any more (a refused download, an expired URL
+    /// that wouldn't refresh): the song opens afresh.
+    #[test]
+    fn playing_something_else_stops_the_restored_songs_prefetch() {
+        let head = Shared::new(1 << 20, 0, None, stream::Format::Aac, None, true);
+        let prefetched: PrefetchSlot = Arc::new(std::sync::Mutex::new(Some(("v".to_owned(), (head.clone(), Source::Feed, None, None)))));
+        assert!(take_prefetched(&prefetched, "other", None, |_, _| true).is_none());
+        assert!(prefetched.lock().unwrap().is_none() && head.cancelled());
+
+        let failed = Shared::new(1 << 20, 0, None, stream::Format::Aac, None, true);
+        let prefetched: PrefetchSlot = Arc::new(std::sync::Mutex::new(Some(("v".to_owned(), (failed.clone(), Source::Feed, None, None)))));
+        assert!(take_prefetched(&prefetched, "v", None, |_, _| false).is_none());
+        assert!(prefetched.lock().unwrap().is_none() && failed.cancelled());
+
+        // Replaying the current song keeps the next one's.
+        let next = Shared::new(1 << 20, 0, None, stream::Format::Aac, None, true);
+        let current = Shared::from_bytes(vec![0; 16], 1000, None);
+        let prefetched: PrefetchSlot = Arc::new(std::sync::Mutex::new(Some(("next".to_owned(), (next.clone(), Source::Feed, None, None)))));
+        assert!(take_prefetched(&prefetched, "v", Some((current.clone(), Source::Feed, None, None)), |_, _| true).is_some_and(|(s, ..)| Arc::ptr_eq(&s, &current)));
+        assert!(prefetched.lock().unwrap().as_ref().is_some_and(|(id, (s, ..))| id == "next" && Arc::ptr_eq(s, &next)) && !next.cancelled());
     }
 }
 
