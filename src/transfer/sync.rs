@@ -143,6 +143,11 @@ pub struct Link {
     /// When a check last ran, whether or not it worked (Unix seconds).
     #[serde(default)]
     last_tried: Option<u64>,
+    /// Signed back in to Spotify: the check that ran as nobody failed on its say-so,
+    /// so this one is due at once, `last_checked` notwithstanding — an hour or six
+    /// could otherwise pass before it takes the sign-in it was waiting for.
+    #[serde(default)]
+    retry_now: bool,
 }
 
 impl Link {
@@ -192,6 +197,9 @@ impl Link {
     fn due(&self, auto: Auto, now: u64, started: u64) -> bool {
         if auto == Auto::Off || matches!(self.problem, Some(Problem::Unreadable | Problem::PlaylistGone)) {
             return false;
+        }
+        if self.retry_now {
+            return true;
         }
         let last = self.last_tried.or(self.last_checked).unwrap_or(0);
         match (self.failures, auto) {
@@ -392,6 +400,7 @@ impl Transfer {
         let waiting: Vec<Link> = self.links.lock().unwrap().iter().filter(|l| l.problem == Some(Problem::SpotifySignIn)).cloned().collect();
         for mut link in waiting {
             (link.problem, link.error, link.failures, link.last_tried) = (None, None, 0, None);
+            link.retry_now = true;
             self.put_link(link);
         }
     }
@@ -431,7 +440,7 @@ impl Transfer {
                 Dest::Liked => LinkDest::Liked,
             };
             let songs = j.tracks.iter().zip(&j.results).map(|(t, r)| LinkSong { track: t.clone(), result: r.clone(), added: r.track().map(|t| t.id.clone()) }).collect();
-            Link { version: LINK_VERSION, key: j.source.key().to_owned(), name: j.name.clone(), art: j.art.clone(), dest, account, songs, last_checked: Some(now()), last_added: 0, error: None, problem: None, remove: false, last_removed: 0, failures: 0, last_tried: None }
+            Link { version: LINK_VERSION, key: j.source.key().to_owned(), name: j.name.clone(), art: j.art.clone(), dest, account, songs, last_checked: Some(now()), last_added: 0, error: None, problem: None, remove: false, last_removed: 0, failures: 0, last_tried: None, retry_now: false }
         });
         self.put_link(link);
     }
@@ -479,6 +488,9 @@ impl Transfer {
         self.wake();
         let res = self.check(api, key).await;
         if let Some(mut link) = self.link(key) {
+            // The retry the sign-in asked for has been asked for: whatever the check
+            // found, it doesn't stay due at once.
+            link.retry_now = false;
             link.last_tried = Some(now());
             match res {
                 Ok(()) => {
@@ -760,7 +772,7 @@ mod tests {
     }
 
     fn link() -> Link {
-        Link { version: LINK_VERSION, key: "k".into(), name: "n".into(), art: None, dest: LinkDest::Liked, account: Default::default(), songs: Vec::new(), last_checked: None, last_added: 0, error: None, problem: None, remove: false, last_removed: 0, failures: 0, last_tried: None }
+        Link { version: LINK_VERSION, key: "k".into(), name: "n".into(), art: None, dest: LinkDest::Liked, account: Default::default(), songs: Vec::new(), last_checked: None, last_added: 0, error: None, problem: None, remove: false, last_removed: 0, failures: 0, last_tried: None, retry_now: false }
     }
 
     #[test]
@@ -774,6 +786,12 @@ mod tests {
         assert!(l.due(Auto::Hours, started - 10 + 6 * HOUR, started));
         l.last_tried = Some(now);
         assert!(!l.due(Auto::Start, now + 30 * HOUR, started), "once a run");
+        // Signed back in to Spotify after a check failed on it: due at once, a recent
+        // check notwithstanding (the sign-in is what it was waiting for).
+        l.retry_now = true;
+        assert!(l.due(Auto::Hours, now, started));
+        assert!(!l.due(Auto::Off, now, started));
+        l.retry_now = false;
 
         l.failures = 1;
         assert!(!l.due(Auto::Hours, now + HOUR - 1, started));
