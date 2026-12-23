@@ -97,7 +97,6 @@ tao = "0.37.1"
 tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
 wry = "0.57.0"
 rfd = "0.17.2"
-tray-icon = "0.26.1"
 url = "2.5.8"
 # The opt-in renderer: Vulkan, Metal on macOS (renderer.rs).
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "metal"] }
@@ -143,8 +142,9 @@ linux-raw-sys = "0.12"
 tempfile = "3.27.0"
 # The Secret Service (GNOME Keyring, KWallet) for the sign-ins.
 keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust"] }
-# The tray icon needs GTK running on a thread of its own.
-gtk = "0.18"
+# The tray icon (tray.rs), over D-Bus. On async-io, as the other users of zbus 5 here are:
+# its default, tokio, would switch them too, and they would panic outside a tokio runtime.
+ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }
 # The desktop's light or dark style from the settings portal (theme.rs); souvlaki's
 # MPRIS uses it already.
 dbus = "0.9"
@@ -161,6 +161,10 @@ keyring = { version = "3.6.3", features = ["apple-native"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSButton", "NSControl", "NSEvent", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSScreen", "NSTrackingArea", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSAppleEventDescriptor", "NSAppleEventManager", "NSGeometry", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSString", "NSUserDefaults"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+# The tray icon on Windows and macOS.
+tray-icon = "0.26.1"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 # Recognize song: recording what plays (recognize/capture.rs). The version rodio plays
