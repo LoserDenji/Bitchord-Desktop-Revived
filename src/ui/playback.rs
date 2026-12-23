@@ -996,8 +996,10 @@ impl App {
         // A few hundred bytes each: a long run's worth is let go at once.
         if self.heatmaps.len() >= 500 {
             self.heatmaps.clear();
+            self.likes.clear();
         }
         self.heatmaps.insert(id.clone(), None);
+        self.likes.insert(id.clone(), None);
         self.backend.request(Req::Heatmap { video_id: id });
     }
 
@@ -1010,6 +1012,13 @@ impl App {
             None => self.playing_id()?,
         };
         self.heatmaps.get(id)?.as_ref().filter(|h| h.fits(secs))
+    }
+
+    /// How many people like what plays on YouTube, once known and when not hidden.
+    // Shown in a follow-up change.
+    #[allow(dead_code)]
+    pub(crate) fn playing_likes(&self) -> Option<u64> {
+        *self.likes.get(self.playing_id()?)?
     }
 
     /// `playing`'s lyrics are the ones to show, asked for when `ask_lyrics` says. The same
