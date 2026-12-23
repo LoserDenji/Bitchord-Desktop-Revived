@@ -3217,9 +3217,13 @@ impl eframe::App for App {
                     self.discord_link_token = Some(token);
                     // An unanswered lookup links without details: don't keep an old account name.
                     self.discord_link_user = user;
-                    self.discord_sent = None;
-                    self.discord_updates = Default::default();
                     let ipc_active = self.discord_enabled && self.discord.as_ref().is_some_and(|d| d.is_connected());
+                    // Preserve active local IPC sent-state when only saving a standby fallback token
+                    // so stopping playback still sends a clear to the local Discord client.
+                    if !ipc_active {
+                        self.discord_sent = None;
+                        self.discord_updates = Default::default();
+                    }
                     self.toast(match (&self.discord_link_user, ipc_active) {
                         (Some(u), true) => format!("Fallback Discord account saved as {} (local IPC is active)", u.name),
                         (None, true) => "Fallback Discord token saved (local IPC is active)".to_owned(),

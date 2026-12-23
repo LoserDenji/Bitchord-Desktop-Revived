@@ -481,9 +481,16 @@ impl App {
         self.discord_link_notice = None;
         self.discord_token_draft.clear();
         self.discord_show_token = false;
-        self.discord_sent = None;
-        self.discord_updates = Default::default();
-        self.discord_route = DiscordRoute::Off;
+        // Preserve active local IPC tracking when only removing a standby fallback token
+        // so stopping playback still sends a clear to the local Discord client.
+        let keeping_ipc = self.discord_route == DiscordRoute::LocalIpc
+            && self.discord_enabled
+            && self.discord.as_ref().is_some_and(|d| d.is_connected());
+        if !keeping_ipc {
+            self.discord_sent = None;
+            self.discord_updates = Default::default();
+            self.discord_route = DiscordRoute::Off;
+        }
         if self.discord_enabled && self.discord.is_none() {
             self.discord = spawn_discord_ipc(&self.backend);
         }
