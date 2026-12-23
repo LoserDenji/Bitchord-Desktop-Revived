@@ -41,6 +41,7 @@ mod saved;
 mod settings_file;
 mod seek_wheel;
 mod shell;
+mod song_sound;
 mod sorts;
 mod steer;
 mod storage;
@@ -1111,6 +1112,9 @@ pub struct App {
     /// for every song. Its room is saved, as a taste.
     reverb: u8,
     reverb_room: crate::audio::reverb::RoomSize,
+    /// Songs with a sound of their own. While one plays, the equalizer and the speed's
+    /// fields above are that song's, and the usual ones wait in here.
+    song_sound: song_sound::SongSound,
     /// The next song starts because this one is ending: crossfade into it.
     handoff: Option<crate::audio::Blend>,
     /// The handoff just begun, for the play that starts the next song to pick up.
@@ -1568,6 +1572,7 @@ impl App {
         let connect = connect::ConnectUi::new(&backend);
         let (pinned_a, pinned_b) = distinct_pins(pinned(get("pinned_a"), get("pinned_a_name")), pinned(get("pinned_b"), get("pinned_b_name")));
         let mut app = Self {
+            song_sound: song_sound::SongSound::load(backend.data_dir()),
             backend,
             audio,
             ch,
@@ -3369,6 +3374,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(wait);
             return;
         }
+        self.sync_song_sound();
         self.sync_tempo();
         self.sync_server_queue(refocused, now);
         self.tick_updates(ctx, now);
@@ -3982,12 +3988,14 @@ impl App {
         storage.set_string("time_left", b(self.time_left));
         storage.set_string("artist_column", b(self.artist_column));
         self.transition.save(storage);
-        storage.set_string("eq", b(self.eq_on));
-        storage.set_string("eq_gains", self.eq_gains.map(|g| g.to_string()).join(","));
+        // Not a remembered song's, when one is playing.
+        let usual = self.usual_sound();
+        storage.set_string("eq", b(usual.eq.on));
+        storage.set_string("eq_gains", usual.eq.gains.map(|g| g.to_string()).join(","));
         storage.set_string("eq_no_clip", b(self.eq_no_clip));
         storage.set_string("tempo", b(self.tempo_on));
-        storage.set_string("keep_pitch", b(self.keep_pitch));
-        storage.set_string("reverb_room", self.reverb_room.key().to_owned());
+        storage.set_string("keep_pitch", b(usual.tempo.keep_pitch));
+        storage.set_string("reverb_room", usual.tempo.room.key().to_owned());
         storage.set_string("show_roman", b(self.show_roman));
         storage.set_string("roman_only", b(self.roman_only));
         storage.set_string("show_trans", b(self.show_trans));
@@ -4017,6 +4025,7 @@ impl App {
             storage.set_string(SESSION_KEY, s);
         }
         if !test_run {
+            self.song_sound.save();
             self.note_where_left();
             storage.set_string("resume_points", serde_json::to_string(&self.resume).unwrap_or_default());
             storage.set_string("playlist_left_at", serde_json::to_string(&self.left_lists).unwrap_or_default());
@@ -4205,6 +4214,8 @@ struct StagedNext {
     repeat_one: bool,
     want_song: bool,
     track: Track,
+    /// Its own, kept up to date until it plays (`sync_staged`).
+    speed: std::sync::Arc<crate::audio::tempo::Speed>,
 }
 
 

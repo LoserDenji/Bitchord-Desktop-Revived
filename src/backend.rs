@@ -173,8 +173,9 @@ pub enum Req {
     /// Resolve and download a track ahead of time so skipping to it is instant.
     /// `restored`: it's last session's song, paused there at this position: Play starts it.
     Prefetch { video_id: String, song_of: Option<Track>, track: Option<Track>, restored: Option<std::time::Duration> },
-    /// Open and queue the next track's decoder ahead of the current song's end for gapless playback.
-    StageNext { video_id: String, after: u64, generation: u64, song_of: Option<Track>, fallback_duration_ms: u64, track: Option<Track> },
+    /// Open and queue the next track's decoder ahead of the current song's end for gapless
+    /// playback, to play at `speed`.
+    StageNext { video_id: String, after: u64, generation: u64, song_of: Option<Track>, fallback_duration_ms: u64, track: Option<Track>, speed: std::sync::Arc<crate::audio::tempo::Speed> },
     /// A staged gapless track began playing: promote its buffer to `current` and report the play.
     GaplessStarted { track: Track, generation: u64 },
     /// A video's stream, for showing it: the tallest at most `max_height`.
@@ -2312,8 +2313,8 @@ impl Backend {
                     self.prefetch(video_id, song_of, track, restored).await?;
                     return Ok(None);
                 }
-                Req::StageNext { video_id, after, generation, song_of, fallback_duration_ms, track } => {
-                    self.stage_next(&video_id, after, generation, song_of.as_ref(), fallback_duration_ms, track.as_ref()).await?;
+                Req::StageNext { video_id, after, generation, song_of, fallback_duration_ms, track, speed } => {
+                    self.stage_next(&video_id, after, generation, song_of.as_ref(), fallback_duration_ms, track.as_ref(), speed).await?;
                     return Ok(None);
                 }
                 Req::GaplessStarted { track, generation } => {
@@ -3394,7 +3395,8 @@ impl Backend {
 
     /// Open the next song's decoder ahead of the current track's end and queue it for
     /// gapless handoff. Errors fail quietly so normal end-of-track advance still runs.
-    async fn stage_next(&self, listed: &str, after: u64, generation: u64, song_of: Option<&Track>, fallback_duration_ms: u64, track: Option<&Track>) -> anyhow::Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_next(&self, listed: &str, after: u64, generation: u64, song_of: Option<&Track>, fallback_duration_ms: u64, track: Option<&Track>, speed: std::sync::Arc<crate::audio::tempo::Speed>) -> anyhow::Result<()> {
         let still_staged = || {
             self.audio.status.wanted_gen.load(Ordering::Relaxed) == after
                 && self.audio.status.staged_gen.load(Ordering::Acquire) == generation
@@ -3482,7 +3484,7 @@ impl Backend {
                         info
                     });
                     let metadata = Box::new(crate::audio::GaplessMetadata { song, stats, info });
-                    let tempo = Box::new(crate::audio::tempo::Tempo::new(decoder, this.audio.status.speed_arc(), std::time::Duration::ZERO, song_ms.clone()));
+                    let tempo = Box::new(crate::audio::tempo::Tempo::new(decoder, speed, std::time::Duration::ZERO, song_ms.clone()));
                     if shared2.warm_head(std::time::Duration::from_secs(1)) && valid() {
                         this.audio.send(AudioCmd::QueueNext { after, generation, tempo, song_ms, shared: shared2, fallback_duration_ms, metadata });
                     } else {

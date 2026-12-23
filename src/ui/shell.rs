@@ -2053,17 +2053,26 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
     let bp = app.bit_perfect_active();
     let bypassed = jam || bp;
     let changed = !bypassed && ((app.speed - 1.0).abs() > 0.001 || app.reverb > 0);
+    let own = app.song_sound.is_own();
+    let resp = if own {
+        resp.on_hover_ui(|ui| ui.label(egui::RichText::new(tr!("player-sound-saved")).font(theme::regular(13.0)).color(theme::text_dim())))
+    } else {
+        resp
+    };
     let r = resp.rect;
     let h = theme::anim_bool(&ctx, resp.id.with("h"), resp.hovered(), 0.15);
     if h > 0.0 {
         ui.painter().rect_filled(r, r.height() / 2.0, theme::glass(0.10 * h));
     }
-    let color = if changed { theme::text() } else { theme::lerp_color(theme::text_dim(), theme::text(), h) };
+    let color = if changed || own { theme::text() } else { theme::lerp_color(theme::text_dim(), theme::text(), h) };
     let speed = if bypassed { 1.0 } else { app.speed };
     let g = widgets::galley(ui, &super::pages::times(speed), theme::semibold(12.5), color, 60.0);
     ui.painter().galley(r.center() - g.size() / 2.0, g, color);
-    if changed {
-        ui.painter().circle_filled(pos2(r.center().x, (r.bottom() + 3.0).min(dot_floor)), 2.0, accent);
+    // The dot is a short bar while the song plays with a sound of its own.
+    let wide = theme::anim_bool(&ctx, resp.id.with("own"), own, 0.2);
+    if changed || own {
+        let dot = Rect::from_center_size(pos2(r.center().x, (r.bottom() + 3.0).min(dot_floor)), vec2(4.0 + 8.0 * wide, 4.0));
+        ui.painter().rect_filled(dot, 2.0, accent);
     }
     // A small card over the button: the speed, its slider under it.
     glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| {
@@ -2122,6 +2131,19 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
                 }
             });
             ui.add_space(4.0);
+            ui.add_enabled_ui(app.current().is_some(), |ui| {
+                let mut on = own;
+                ui.horizontal(|ui| {
+                    ui.add_space(pad);
+                    ui.label(egui::RichText::new(tr!("player-remember-song")).font(theme::semibold(13.5)).color(theme::text()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(pad);
+                        if super::pages::toggle(ui, &mut on, tr!("player-remember-song")).changed() {
+                            app.set_song_remembered(on);
+                        }
+                    });
+                });
+            });
             // Always there, so the card keeps its size while the slider moves.
             ui.add_space(5.0);
             let (d, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
