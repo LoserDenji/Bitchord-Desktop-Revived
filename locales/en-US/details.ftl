@@ -7,6 +7,8 @@ login-lyrics = Verifying lyrics access
 # The sign-in window's Edit menu on macOS, which holds Cut, Copy, Paste and Select All.
 login-menu-edit = Edit
 backend-unexpected-reply = YouTube didn't respond properly
+backend-tool-downloading = { $name } is still downloading; try again in a moment
+backend-tool-failed = couldn't download { $name }
 backend-proxy-region = YouTube Music isn't available where your proxy connects from. Try another proxy or server (Settings › Network)
 backend-region = YouTube Music isn't available in the country this connection comes from
 backend-bot-check = Google is asking this connection to prove it isn't a bot, so YouTube Music won't answer the app for now. Try again later or from another network
