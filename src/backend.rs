@@ -2272,6 +2272,11 @@ impl Backend {
                         [one] => ytm::create_playlist(api, &title, Some(one)).await?,
                         many => ytm::create_playlist_with(api, &title, many).await?,
                     };
+                    // Signed in as someone else while it was made: the playlist, its
+                    // card and its page are the old account's, not this one's to show.
+                    if api.epoch() != epoch {
+                        return Ok(None);
+                    }
                     note_new_playlist(&self.new_playlists, &id);
                     Resp::PlaylistCreated { id, title, songs: video_ids.len() }
                 }

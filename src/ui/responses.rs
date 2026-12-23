@@ -1584,6 +1584,10 @@ impl App {
         self.library = None;
         self.history = None;
         self.uploads = None;
+        // Playlists made here lately belong to the account that made them: keep_made
+        // would otherwise put the last account's into this one's list for their two
+        // minutes.
+        self.made_playlists = Vec::new();
         // Whether it's subscribed is this account's (or channel's) to say.
         self.artist = None;
         self.subscriptions = Default::default();
