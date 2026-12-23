@@ -30,6 +30,10 @@ const CDN_PARALLEL: usize = 6;
 /// host while still leaving it room to breathe.
 const ADDON_PARALLEL: usize = 3;
 
+/// Decoded audio of a rendition. `Clone` because `ResolvedStream` is (a kept yt-dlp
+/// answer is reused through it): no yt-dlp stream ever carries one of these, but the
+/// field rides the same struct.
+#[derive(Clone)]
 pub struct Audio {
     #[cfg(target_os = "macos")]
     pub native: Option<std::sync::Arc<crate::native_atmos::Source>>,
