@@ -148,6 +148,12 @@ pub struct Link {
     /// could otherwise pass before it takes the sign-in it was waiting for.
     #[serde(default)]
     retry_now: bool,
+    /// Which instance of the link this is: bumped when it's made, adopted, or its
+    /// removal setting is toggled — a check that started on an earlier one stops
+    /// writing to it, rather than recreating a stopped link or overwriting the
+    /// newer setting.
+    #[serde(default)]
+    generation: u64,
 }
 
 impl Link {
@@ -385,6 +391,9 @@ impl Transfer {
     pub fn set_remove(&self, key: &str, on: bool) {
         if let Some(mut link) = self.link(key) {
             link.remove = on;
+            // A check running on the older setting doesn't overwrite this one: it's a
+            // newer instance of the link now.
+            link.generation = self.next_generation();
             self.put_link(link);
         }
     }
@@ -427,6 +436,7 @@ impl Transfer {
         if let (Some(mut link), Some(scope)) = (self.link(key), Self::scope(api)) {
             link.account = scope;
             (link.problem, link.error, link.failures) = (None, None, 0);
+            link.generation = self.next_generation();
             self.put_link(link);
         }
     }
@@ -434,13 +444,14 @@ impl Transfer {
     /// A finished transfer becomes a link.
     pub(super) fn link_job(&self, api: &Api) {
         let Some(account) = Self::scope(api) else { return };
+        let generation = self.next_generation();
         let link = self.with_job(|j| {
             let dest = match &j.dest {
                 Dest::Playlist(title) => LinkDest::Playlists { title: title.clone(), ids: j.created.clone() },
                 Dest::Liked => LinkDest::Liked,
             };
             let songs = j.tracks.iter().zip(&j.results).map(|(t, r)| LinkSong { track: t.clone(), result: r.clone(), added: r.track().map(|t| t.id.clone()) }).collect();
-            Link { version: LINK_VERSION, key: j.source.key().to_owned(), name: j.name.clone(), art: j.art.clone(), dest, account, songs, last_checked: Some(now()), last_added: 0, error: None, problem: None, remove: false, last_removed: 0, failures: 0, last_tried: None, retry_now: false }
+            Link { version: LINK_VERSION, key: j.source.key().to_owned(), name: j.name.clone(), art: j.art.clone(), dest, account, songs, last_checked: Some(now()), last_added: 0, error: None, problem: None, remove: false, last_removed: 0, failures: 0, last_tried: None, retry_now: false, generation }
         });
         self.put_link(link);
     }
@@ -461,6 +472,18 @@ impl Transfer {
             }
         }
         self.put_link(link);
+    }
+
+    /// The next link generation (see [`Link::generation`]).
+    fn next_generation(&self) -> u64 {
+        self.link_gen.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Whether the link on file is still this check's own: stopped, resynced or its
+    /// removal toggled while it ran, and the newer decision owns what happens next —
+    /// the check's snapshot is not the one to write back.
+    fn still_owns(&self, key: &str, generation: u64) -> bool {
+        self.link(key).is_some_and(|l| l.generation == generation)
     }
 
     /// Read the Spotify playlist again and add what's new. Runs on its own, beside
@@ -485,8 +508,12 @@ impl Transfer {
             *checking = Some(key.to_owned());
         }
         self.wake();
+        // The link this check is for: stopped, resynced or re-set while it runs, and
+        // its outcome is not the current one's to take (a fresh link's first check
+        // isn't "tried and failed", a stopped one doesn't come back to life).
+        let generation = self.link(key).map(|l| l.generation);
         let res = self.check(api, key).await;
-        if let Some(mut link) = self.link(key) {
+        if let Some(mut link) = self.link(key).filter(|l| generation.is_some_and(|g| l.generation == g)) {
             // The retry the sign-in asked for has been asked for: whatever the check
             // found, it doesn't stay due at once.
             link.retry_now = false;
@@ -554,6 +581,14 @@ impl Transfer {
         let mut link = self.link(key).context("no such synced playlist")?;
         let epoch = api.epoch();
         anyhow::ensure!(self.own_link(&link, api), tr!("sync-error-other-account"));
+        // This check's instance of the link: stopped, resynced or re-set while it runs,
+        // and the newer decision owns what happens next — not this snapshot.
+        let generation = link.generation;
+        // Everything the check asks of YouTube Music goes as the sign-in and channel
+        // that own the link, so a switch while it waits (the likes lock, a slow match)
+        // doesn't read or write another account's playlist under this link's name. The
+        // epoch checks before the writes and the commit drop one that switched anyway.
+        let account = api.account().context(tr!("transfer-error-account-changed"))?.clone();
         let source = link.source();
         let cookie = self.cookie();
         if cookie.is_none() && source == Source::Liked {
@@ -587,21 +622,20 @@ impl Transfer {
             } else if !drop.is_empty() {
                 anyhow::ensure!(api.epoch() == epoch, tr!("transfer-error-account-changed"));
                 for part in parts {
-                    let there = match retry(|| ytm::playlist(api, part, true, Some(PLAYLIST_MAX))).await {
+                    if !self.still_owns(key, generation) {
+                        return Ok(());
+                    }
+                    // Every entry of the part, the rows YouTube greys out included: what
+                    // the link added is still there to take out even when it can't play.
+                    let there = match retry(|| ytm::playlist_entries_as(api, &account, part, Some(PLAYLIST_MAX))).await {
                         Ok(there) => there,
                         Err(e) if not_found(&e) => return Err(anyhow::Error::new(PlaylistGone)),
                         Err(e) => return Err(e.context(tr!("sync-error-remove"))),
                     };
                     // One entry each: a copy the user added themself stays.
-                    let entries: Vec<(String, String)> = there
-                        .tracks
-                        .iter()
-                        .zip(there.set_ids.iter().chain(std::iter::repeat(&None)))
-                        .filter(|(t, _)| drop.remove(&t.id))
-                        .map(|(t, set)| (t.id.clone(), set.clone().unwrap_or_default()))
-                        .collect();
+                    let entries: Vec<(String, String)> = there.into_iter().filter(|(v, _)| drop.remove(v.as_str())).collect();
                     for batch in entries.chunks(200) {
-                        retry(|| ytm::remove_videos(api, part, batch)).await.context(tr!("sync-error-remove"))?;
+                        retry(|| ytm::remove_videos_as(api, &account, part, batch)).await.context(tr!("sync-error-remove"))?;
                     }
                     removed += entries.len();
                 }
@@ -657,27 +691,30 @@ impl Transfer {
                 LinkDest::Playlists { title, ids: parts } => {
                     let mut room = (PLAYLIST_MAX * parts.len()).saturating_sub(have.len() - ids.len());
                     for batch in ids.chunks(200) {
+                        if !self.still_owns(key, generation) {
+                            return Ok(());
+                        }
                         let (fits, over) = batch.split_at(room.min(batch.len()));
                         if let (false, Some(part)) = (fits.is_empty(), parts.last())
-                            && let Err(e) = retry(|| ytm::add_videos(api, part, fits, ytm::Duplicates::Skip)).await
+                            && let Err(e) = retry(|| ytm::add_videos_as(api, &account, part, fits, ytm::Duplicates::Skip)).await
                         {
                             return Err(if not_found(&e) { anyhow::Error::new(PlaylistGone) } else { e.context(tr!("transfer-error-add")) });
                         }
                         room -= fits.len();
                         if !over.is_empty() {
                             let part_title = if parts.is_empty() { title.clone() } else { format!("{title} ({})", parts.len() + 1) };
-                            parts.push(ytm::create_playlist_with(api, &part_title, over).await.context(tr!("transfer-error-create"))?);
+                            parts.push(ytm::create_playlist_with_as(api, &account, &part_title, over).await.context(tr!("transfer-error-create"))?);
                             room = PLAYLIST_MAX - over.len();
                         }
                     }
                 }
                 LinkDest::Liked => {
                     let _turn = crate::backend::LIKES.lock().await;
-                    let liked = retry(|| ytm::playlist(api, "LM", true, Some(20_000))).await.context(tr!("transfer-error-read-liked"))?;
+                    let liked = retry(|| ytm::playlist_as(api, &account, "LM", Some(20_000))).await.context(tr!("transfer-error-read-liked"))?;
                     let liked: HashSet<String> = liked.tracks.into_iter().map(|t| t.id).collect();
                     // Oldest first, so Liked Music ends up in Spotify's order.
                     for id in ids.iter().rev().filter(|id| !liked.contains(*id)) {
-                        retry(|| ytm::set_like(api, id, true)).await.context(tr!("transfer-error-like"))?;
+                        retry(|| ytm::set_like_as(api, &account, id, true)).await.context(tr!("transfer-error-like"))?;
                         tokio::time::sleep(crate::backend::LIKE_GAP).await;
                     }
                 }
@@ -687,6 +724,12 @@ impl Transfer {
             for (i, id) in new {
                 link.songs[i].added = Some(id);
             }
+        }
+        // The account or the link changed under the check: its songs and its numbers
+        // are not the current one's to take — the newer decision owns what's written.
+        anyhow::ensure!(api.epoch() == epoch, tr!("transfer-error-account-changed"));
+        if !self.still_owns(key, generation) {
+            return Ok(());
         }
         link.last_added = ids.len();
         link.last_removed = removed;
@@ -771,7 +814,7 @@ mod tests {
     }
 
     fn link() -> Link {
-        Link { version: LINK_VERSION, key: "k".into(), name: "n".into(), art: None, dest: LinkDest::Liked, account: Default::default(), songs: Vec::new(), last_checked: None, last_added: 0, error: None, problem: None, remove: false, last_removed: 0, failures: 0, last_tried: None, retry_now: false }
+        Link { version: LINK_VERSION, key: "k".into(), name: "n".into(), art: None, dest: LinkDest::Liked, account: Default::default(), songs: Vec::new(), last_checked: None, last_added: 0, error: None, problem: None, remove: false, last_removed: 0, failures: 0, last_tried: None, retry_now: false, generation: 0 }
     }
 
     #[test]

@@ -241,6 +241,9 @@ pub struct Transfer {
     pub signing_in: AtomicBool,
     /// Bumped on every sign-in or sign-out, so a slow account read can't undo a newer one.
     account_gen: std::sync::atomic::AtomicU64,
+    /// The next link generation: a link stopped, resynced or re-set while a check runs
+    /// is another instance of it, and the check's snapshot is not the one to write back.
+    link_gen: std::sync::atomic::AtomicU64,
     cancel: AtomicBool,
     /// The YouTube Music sign-in and channel the running job goes to (`Api::epoch`).
     pinned: Mutex<Option<(Arc<Api>, u64)>>,
@@ -287,6 +290,7 @@ impl Transfer {
             checking: Mutex::new(None),
             signing_in: AtomicBool::new(false),
             account_gen: Default::default(),
+            link_gen: Default::default(),
             cancel: AtomicBool::new(false),
             pinned: Mutex::new(None),
             review_done: tokio::sync::Notify::new(),
