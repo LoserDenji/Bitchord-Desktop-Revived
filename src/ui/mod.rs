@@ -1126,6 +1126,9 @@ pub struct App {
     /// YouTube's "Most replayed" graphs this run, by video id: `None` while one is on its
     /// way, or when the video has none.
     heatmaps: HashMap<String, Option<crate::heatmap::Heatmap>>,
+    /// The same videos' public like counts, from the same answers: `None` while on their
+    /// way, or when they're hidden.
+    likes: HashMap<String, Option<u64>>,
     /// Background animation clock: advances only while music plays, so pausing
     /// freezes the motion instead of jumping when resumed.
     bg_time: f64,
@@ -1911,6 +1914,7 @@ impl App {
             reverb_room: get("reverb_room").map(|v| crate::audio::reverb::RoomSize::from_key(&v)).unwrap_or_default(),
             segments: None,
             heatmaps: HashMap::new(),
+            likes: HashMap::new(),
             segment_skipped: None,
             bg_time: 0.0,
             last_frame: 0.0,

@@ -3330,7 +3330,7 @@ fn parse_duration(s: &str) -> Option<u32> {
 }
 
 /// "3.6B plays", "40.1M", "12K subscribers" → the number.
-fn count(s: &str) -> Option<u64> {
+pub(crate) fn count(s: &str) -> Option<u64> {
     let n = s.split_whitespace().next()?.replace(',', "");
     let (num, mult) = match n.chars().last()? {
         'K' => (&n[..n.len() - 1], 1e3),
