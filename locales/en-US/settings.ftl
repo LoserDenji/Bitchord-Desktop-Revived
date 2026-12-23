@@ -95,6 +95,20 @@ settings-reverb-room = Room
 settings-reverb-hall = Hall
 settings-reverb-big-hall = Big hall
 settings-playback-speed-jam-note = Back to normal while you're in a jam, so everyone hears the same song.
+
+## Remembered songs: those with an equalizer, speed and effects of their own.
+
+settings-remembered-songs = Remembered songs
+# In a song's list of settings, after its speed: { $preset } is an equalizer preset, "Custom" or "Off".
+settings-remembered-eq = Equalizer: { $preset }
+settings-remembered-forget = Forget
+settings-remembered-forget-all = Forget all
+settings-remembered-count =
+    { $count ->
+        [one] { $count } song
+       *[other] { $count } songs
+    }
+
 settings-songs-not-videos = Play songs, not music videos
 settings-show-music-videos = Show music videos
 settings-video-quality = Video quality

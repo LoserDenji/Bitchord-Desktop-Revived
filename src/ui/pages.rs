@@ -3574,6 +3574,7 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
     settings_audio_output(app, ui);
     settings_equalizer(app, ui);
     settings_tempo(app, ui);
+    settings_remembered(app, ui);
     settings_ratings(app, ui);
 }
 
@@ -3736,7 +3737,7 @@ fn settings_tempo(app: &mut App, ui: &mut Ui) {
     let note = if jam { Some(tempo_in_jam()) } else if bp { Some(BIT_PERFECT_BYPASS) } else { None };
     settings_section(ui, "Playback speed", None, note, |ui| {
         ui.add_enabled_ui(!bp, |ui| {
-            setting_row(ui, "Playback speed", Some("Play songs faster or slower, also from a button in the player bar. Lyrics stay in time. Back to 1× each time BitChord starts."), |ui| {
+            setting_row(ui, "Playback speed", Some("Play songs faster or slower, also from a button in the player bar. Lyrics stay in time. Back to 1× each time BitChord starts, except for songs you had it remember."), |ui| {
                 toggle(ui, &mut app.tempo_on, "Playback speed");
             });
             ui.add_enabled_ui(app.tempo_on && !jam, |ui| {
@@ -3767,9 +3768,83 @@ fn settings_tempo(app: &mut App, ui: &mut Ui) {
                         }
                     }
                 });
+                divider(ui);
+                remember_song_row(app, ui);
             });
         });
     });
+}
+
+/// "Remember for this song", in the equalizer's and the speed's settings: one switch, as
+/// both are remembered together.
+fn remember_song_row(app: &mut App, ui: &mut Ui) {
+    let own = app.song_sound.is_own();
+    // Which song that is: Settings can cover the player.
+    let title = app.current().map(|t| t.title.clone());
+    ui.add_enabled_ui(title.is_some(), |ui| {
+        setting_row(ui, tr!("player-remember-song"), title.as_deref(), |ui| {
+            let mut on = own;
+            if toggle(ui, &mut on, tr!("player-remember-song")).changed() {
+                app.set_song_remembered(on);
+            }
+        });
+    });
+}
+
+/// Settings › Playback › Remembered songs: those with a sound of their own, and what it
+/// is, each with a button that forgets it. Only once there are any.
+fn settings_remembered(app: &mut App, ui: &mut Ui) {
+    // Before "Show all".
+    const SHOWN: usize = 8;
+    let count = app.song_sound.songs().len();
+    if count == 0 {
+        return;
+    }
+    let all_id = egui::Id::unique("remembered-songs-all");
+    // A search looks through all of them.
+    let all = filtering() || ui.data(|d| d.get_temp(all_id).unwrap_or(false));
+    settings_section(ui, tr!("settings-remembered-songs"), None, None, |ui| {
+        let mut forget = None;
+        for (i, song) in app.song_sound.songs().take(if all { count } else { SHOWN }).enumerate() {
+            if i > 0 {
+                divider(ui);
+            }
+            let desc = std::iter::once(song.artist.clone()).filter(|a| !a.is_empty()).chain(remembered_parts(song)).collect::<Vec<_>>().join(" · ");
+            setting_row(ui, &song.title, Some(&desc), |ui| {
+                if widgets::pill(ui, tr!("settings-remembered-forget"), None, false).clicked() {
+                    forget = Some(song.clone());
+                }
+            });
+        }
+        if let Some(song) = forget {
+            app.forget_song(&song);
+        }
+        if count > 1 {
+            divider(ui);
+            setting_row(ui, &tr!("settings-remembered-count", count = count), None, |ui| {
+                if widgets::pill(ui, tr!("settings-remembered-forget-all"), None, false).clicked() {
+                    app.forget_all_songs();
+                }
+                if !all && count > SHOWN && widgets::pill(ui, tr!("nav-show-all"), None, false).clicked() {
+                    ui.data_mut(|d| d.insert_temp(all_id, true));
+                }
+            });
+        }
+    });
+}
+
+/// What a remembered song is set to: "1.25×", "Reverb 40%", "Equalizer: Rock".
+fn remembered_parts(song: &super::song_sound::Saved) -> Vec<String> {
+    use crate::audio::eq;
+    let tempo = song.tempo.unwrap_or_default();
+    let mut parts: Vec<_> = [((tempo.speed - 1.0).abs() > 0.001).then(|| times(tempo.speed)), (tempo.reverb > 0).then(|| reverb_amount(tempo.reverb))].into_iter().flatten().collect();
+    let preset = if song.eq.on {
+        eq::preset_name(&song.eq.gains).unwrap_or(tr!("settings-custom")).to_owned()
+    } else {
+        tr!("ui-off").to_owned()
+    };
+    parts.push(tr!("settings-remembered-eq", preset = preset));
+    parts
 }
 
 /// Settings › Playback › Song ratings: the like half of YouTube Music's ratings, read
@@ -3829,6 +3904,9 @@ fn settings_equalizer(app: &mut App, ui: &mut Ui) {
                     app.set_eq();
                 }
             });
+            // Whether the equalizer is on or off: off can be what the song is to have.
+            divider(ui);
+            remember_song_row(app, ui);
             ui.add_enabled_ui(app.eq_on, |ui| {
                 divider(ui);
                 setting_row(ui, tr!("settings-preset"), None, |ui| {

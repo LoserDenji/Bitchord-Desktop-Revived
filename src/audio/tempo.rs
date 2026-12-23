@@ -17,7 +17,8 @@ use std::time::Duration;
 pub const MIN_SPEED: f32 = 0.5;
 pub const MAX_SPEED: f32 = 2.0;
 
-/// The listener's speed, read by every song's `Tempo`.
+/// A song's speed and pitch, read by its `Tempo` as it plays. Each play has one of its own,
+/// so what's set for a song never reaches the one before it or the one after.
 pub struct Speed {
     /// f32 bits.
     bits: AtomicU32,
@@ -224,6 +225,11 @@ impl<S: rodio::Source> Tempo<S> {
 
     pub fn inner(&self) -> &S {
         &self.inner
+    }
+
+    /// The speed and pitch this song plays at, each play having its own.
+    pub fn speed(&self) -> &Arc<Speed> {
+        &self.speed
     }
 
     fn ch(&self) -> usize {
@@ -621,6 +627,25 @@ mod tests {
         let (t, _, _) = tempo_with(sine(440.0, 1.0), 1.0, true);
         let want: Vec<f32> = sine(440.0, 1.0).collect();
         assert_eq!(t.collect::<Vec<_>>(), want);
+    }
+
+    #[test]
+    fn songs_fading_into_each_other_each_keep_their_own_speed() {
+        let (mut old, old_speed, old_pos) = tempo_with(sine(440.0, 4.0), 1.5);
+        let (mut new, new_speed, new_pos) = tempo_with(sine(440.0, 4.0), 1.0);
+        let half = |t: &mut Tempo<rodio::buffer::SamplesBuffer>| {
+            let out: Vec<f32> = t.by_ref().take(RATE as usize).collect();
+            hz(&left(&out))
+        };
+        // Changed for the new song: the one fading out goes on as it was.
+        new_speed.set(0.5);
+        half(&mut new);
+        assert!((half(&mut old) - 1.5 * 440.0).abs() < 30.0);
+        assert_eq!(old_speed.get(), 1.5);
+        // Two half seconds each, at their own speeds since.
+        let ms = |pos: &AtomicU64| pos.load(Ordering::Relaxed) as f32;
+        assert!((ms(&old_pos) - 1500.0).abs() < 60.0, "{}", ms(&old_pos));
+        assert!((ms(&new_pos) - 1500.0).abs() < 60.0, "{}", ms(&new_pos));
     }
 
     #[test]

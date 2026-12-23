@@ -902,6 +902,7 @@ impl App {
         let mid_song = self.jam.follows() && self.handoff.is_some();
         let blend = !self.bit_perfect_active() && ((self.handoff.is_some() || self.transition.blend_skips) && from.is_zero() || mid_song);
         self.audio.send(if blend { AudioCmd::Handoff { natural: self.handoff } } else { AudioCmd::Stop });
+        self.song_sound.crossfading_into = blend.then_some(self.generation);
         self.audio.send(AudioCmd::Warm);
         self.buffering = true;
         self.seek_drag = None;
@@ -909,6 +910,7 @@ impl App {
         let song_of = if carried.is_none() && (at.is_zero() || as_song) { self.song_of_current(&track) } else { None };
         self.playing_as = carried.clone().map(|song| PlayingAs { generation: self.generation, listed: track.id.clone(), song });
         self.song_lookup = song_of.is_some().then_some(self.generation);
+        self.start_sound(std::sync::Arc::default());
         self.backend.request(Req::Play { video_id: track.id.clone(), generation: self.generation, at: from, report, song_of, song: carried, track: Some(track.clone()) });
         if mixing {
             // The outgoing song keeps the art, lyrics and media info it still deserves.
@@ -1096,12 +1098,23 @@ impl App {
 
     /// Every frame: a jam starting or ending changes it too. Normal in a jam, where
     /// everyone hears the same song at the same moment (and no reverb, which is only
-    /// for here: downloads don't get it either).
-    pub(super) fn sync_tempo(&self) {
-        let normal = self.jam.active() || !self.tempo_on;
-        self.audio.set_speed(if normal { 1.0 } else { self.speed });
-        self.audio.set_keep_pitch(self.keep_pitch);
-        self.audio.set_reverb(if normal { 0 } else { self.reverb }, self.reverb_room);
+    /// for here: downloads don't get it either). What's shown is what's heard.
+    pub(super) fn sync_tempo(&mut self) {
+        let in_use = self.tempo_in_use();
+        let tempo = self.sound().tempo.heard(in_use);
+        tempo.put_in(&self.audio.status.speed_arc());
+        if self.sound_waits() {
+            return;
+        }
+        // Crossfaded into, they come in along with the song.
+        let over = self.song_sound.crossfading_into.take().map_or(0, |generation| self.audio.status.fades_in(generation));
+        // Told again even when they're the same: skipped to in the middle of a crossfade, its
+        // glide would go on without the song it was for.
+        let anew = std::mem::take(&mut self.song_sound.starting);
+        if std::mem::take(&mut self.song_sound.eq_due) || anew {
+            self.audio.set_eq(self.eq_on, &self.eq_gains, self.eq_no_clip, over);
+        }
+        self.audio.set_reverb(tempo.reverb, tempo.room, over, anew);
     }
 
     /// Apply the transition settings to the engine: the mode's crossfade length and
@@ -1227,13 +1240,17 @@ impl App {
         }
         let repeat_one = self.repeats_one();
         let Some(track) = self.gapless_next(repeat_one).cloned() else { return };
+        // The song playing may have changed since the last frame.
+        self.sync_song_sound();
+        let speed = std::sync::Arc::<crate::audio::tempo::Speed>::default();
+        self.staged_tempo(&track.id, None).put_in(&speed);
         let song_of = self.song_of(&track);
         let generation = self.alloc_generation();
         let fallback_duration_ms = track.duration.map_or(0, |d| d as u64 * 1000);
         self.audio.status.staged_gen.store(generation, Ordering::Release);
-        self.staged = Some(StagedNext { after, generation, repeat_one, want_song: song_of.is_some(), track: track.clone() });
+        self.staged = Some(StagedNext { after, generation, repeat_one, want_song: song_of.is_some(), track: track.clone(), speed: speed.clone() });
         let video_id = track.id.clone();
-        self.backend.request(Req::StageNext { video_id, after, generation, song_of, fallback_duration_ms, track: Some(track) });
+        self.backend.request(Req::StageNext { video_id, after, generation, song_of, fallback_duration_ms, track: Some(track), speed });
     }
 
     /// Drop any staged gapless next track (when the queue, repeat/shuffle, or settings change).
@@ -1245,7 +1262,8 @@ impl App {
     }
 
     /// Every frame: if what plays next no longer matches the staged gapless track, drop it so
-    /// the audio engine won't play the wrong one.
+    /// the audio engine won't play the wrong one. One that does is kept at its speed, which
+    /// may change until then.
     pub(super) fn sync_staged(&mut self) {
         let Some(staged) = &self.staged else { return };
         let repeat_one = self.repeats_one();
@@ -1255,7 +1273,9 @@ impl App {
             && staged.after == self.generation
             && staged.repeat_one == repeat_one
             && expected.is_some_and(|t| t.id == staged.track.id && self.wants_song_version(t) == staged.want_song);
-        if !matches {
+        if matches {
+            self.staged_tempo(&staged.track.id, None).put_in(&staged.speed);
+        } else {
             self.clear_staged();
         }
     }
@@ -1309,6 +1329,9 @@ impl App {
         self.left_at_end();
         self.left_from = self.current().map(|t| t.id.clone());
         self.generation = generation;
+        // The song that now plays came with its own speed (staged at `stage_next`), its own
+        // sound going in around it.
+        self.start_sound(staged.speed);
         // A gapless handoff (including Repeat One) is a new play for scrobbling.
         self.scrobble_unscrobbled_generation = Some(generation);
         // The next song starts from the setting, not the switch's choice of the one before.
@@ -1353,7 +1376,16 @@ impl App {
     }
 
     pub(crate) fn set_eq(&self) {
-        self.audio.set_eq(self.eq_on, &self.eq_gains, self.eq_no_clip);
+        self.audio.set_eq(self.eq_on, &self.eq_gains, self.eq_no_clip, 0);
+    }
+
+    /// The song now current plays at `speed`, its own: set before it can start, not with the
+    /// next frame, and out of the way of the one before, which may still be fading out.
+    fn start_sound(&mut self, speed: std::sync::Arc<crate::audio::tempo::Speed>) {
+        self.audio.use_speed(speed);
+        self.song_sound.starting = true;
+        self.sync_song_sound();
+        self.sync_tempo();
     }
 
     pub(super) fn bit_perfect_active(&self) -> bool {
