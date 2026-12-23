@@ -2,6 +2,8 @@
 //! itself gets (see `ytmapi.rs` for the transport): home feed, search, albums,
 //! playlists, artists, radio, charts, the library, and edits to it.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
 use crate::backend::{ArtistPage, Collection, ShelfLink};
@@ -932,11 +934,27 @@ fn fill_artist_profiles(artists: &mut [Link], profiles: &[Link]) {
 
 /// A playlist (including mixes and Liked Music), with up to `limit` tracks (`None`: all of them).
 pub async fn playlist(api: &Api, id: &str, auth: bool, limit: Option<usize>) -> anyhow::Result<Collection> {
-    let (mut pl, mut token, limit) = playlist_start(api, id, auth, limit).await?;
-    while pl.tracks.len() < limit {
-        let Some(t) = token.take() else { break };
-        let (more, ids, next) = playlist_more(api, &t, auth).await?;
-        if more.is_empty() {
+    playlist_account(api, api.account().as_deref(), id, auth, limit).await
+}
+
+/// Like [`playlist`], as `account` (`auth` still gates whether it rides the request):
+/// a synced playlist's reads run as the sign-in that owns them, not one picked while
+/// they waited.
+async fn playlist_account(api: &Api, account: Option<&Session>, id: &str, auth: bool, limit: Option<usize>) -> anyhow::Result<Collection> {
+    let (mut pl, mut token, limit) = playlist_start_as(api, id, account, auth, limit).await?;
+    // A page can come back only greyed-out rows and still go on: the filter leaves
+    // nothing of it, so loading follows the token through, ending only where it ends
+    // or repeats (the guard the export loader already has — a token leading nowhere
+    // can't loop).
+    let mut seen = HashSet::new();
+    while pl.tracks.len() < limit
+        && let Some(t) = token.take()
+    {
+        if !seen.insert(t.clone()) {
+            break;
+        }
+        let (more, ids, next) = playlist_more_as(api, &t, account.filter(|_| auth)).await?;
+        if more.is_empty() && next.is_none() {
             break;
         }
         pl.tracks.extend(more);
