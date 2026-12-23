@@ -868,8 +868,8 @@ pub struct App {
     show_video: bool,
     /// The tallest a music video plays at, one of [`VIDEO_QUALITIES`].
     video_quality: u32,
-    /// The video on show or on its way, by id.
-    video: Option<(String, Option<crate::video::Player>)>,
+    /// The video on show or on its way, by id. Its lookup goes on while the `Arc` is here.
+    video: Option<(String, Option<crate::video::Player>, std::sync::Arc<()>)>,
     video_frame: Option<egui::TextureHandle>,
     /// Full screen fills the screen with the video, past the black bars that came with it.
     video_fill: bool,
