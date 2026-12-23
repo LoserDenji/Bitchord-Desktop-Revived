@@ -666,7 +666,7 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
         if i == 1 {
             card_row(ui, "local-hits", "All time hits", &app.all_time_hits, &mut app.actions);
         }
-        if app.hidden_home.contains(&s.title) {
+        if app.hidden_home.iter().any(|t| same_home_section(t, &s.title)) {
             continue;
         }
         let mut hide = false;
@@ -782,6 +782,13 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
 /// would leave it short, one row, which does reach it or shows every card.
 fn speed_dial_rows(cards: usize, visible: usize) -> usize {
     if cards.div_ceil(2) >= visible { 2 } else { 1 }
+}
+
+/// Whether two section titles are one section: YouTube Music sends Listen again as Speed
+/// dial too, so hiding either hides both.
+fn same_home_section(a: &str, b: &str) -> bool {
+    let listen_again = |t: &str| matches!(t, "Listen again" | "Speed dial");
+    a == b || (listen_again(a) && listen_again(b))
 }
 
 /// Card width for a shelf entry: 16:9 widescreen (`tile` wide and tall) for videos when
@@ -5184,7 +5191,9 @@ fn settings_home(app: &mut App, ui: &mut Ui) {
             });
         }
         if let Some(i) = show {
-            app.hidden_home.remove(i);
+            // Both names of Listen again go, or the one left would keep it hidden.
+            let title = app.hidden_home.remove(i);
+            app.hidden_home.retain(|t| !same_home_section(t, &title));
         }
     });
 }
@@ -6436,7 +6445,7 @@ mod banner_tests {
 
 #[cfg(test)]
 mod speed_dial_tests {
-    use super::{CARD, Card, Target, Track, card_width, speed_dial_columns, speed_dial_rows, speed_dial_two_rows, speed_dial_wide};
+    use super::{CARD, Card, Target, Track, card_width, same_home_section, speed_dial_columns, speed_dial_rows, speed_dial_two_rows, speed_dial_wide};
 
     fn item(video: bool) -> Card {
         Card { title: String::new(), subtitle: String::new(), thumbs: Vec::new(), target: Target::Song(Track { video, ..Default::default() }), round: false, links: Vec::new(), album: None }
@@ -6444,6 +6453,16 @@ mod speed_dial_tests {
 
     fn shelf_width(columns: usize) -> f32 {
         columns as f32 * (CARD + 18.0) - 18.0
+    }
+
+    /// Hidden under one name, Listen again stays hidden under the other.
+    #[test]
+    fn hidden_listen_again_and_speed_dial_are_one_section() {
+        assert!(same_home_section("Listen again", "Speed dial"));
+        assert!(same_home_section("Speed dial", "Listen again"));
+        assert!(same_home_section("Covers", "Covers"));
+        assert!(!same_home_section("Listen again", "Quick picks"));
+        assert!(!same_home_section("Covers", "Speed dial"));
     }
 
     /// Two rows while their columns reach the page's edge, so the shelf pages by as many
