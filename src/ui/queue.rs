@@ -654,6 +654,11 @@ impl Queue {
         }
     }
 
+    /// A song's length in seconds, if one of the tracks in the queue has it.
+    pub fn duration(&self, id: &str) -> Option<u32> {
+        self.tracks.iter().filter(|t| t.id == id).find_map(|t| t.duration)
+    }
+
     /// Play `t` after the current song: true when nothing was playing, so it starts now.
     pub fn play_next(&mut self, t: Track) -> bool {
         let at = self.index.map_or(0, |i| i + 1).min(self.tracks.len());
@@ -1058,6 +1063,15 @@ mod tests {
         assert!(!q.name_album("a", &album("Other")));
         assert!(!q.name_album("gone", &album("Found")));
         assert_eq!(q.current().and_then(|t| t.album.as_ref()).map(|a| a.name.as_str()), Some("Found"));
+    }
+
+    #[test]
+    fn a_songs_length_comes_from_whichever_track_has_it() {
+        let mut q = queue(&["a", "b", "a"], 0, Repeat::Off);
+        q.tracks[2].duration = Some(245);
+        assert_eq!(q.duration("a"), Some(245));
+        assert_eq!(q.duration("b"), None);
+        assert_eq!(q.duration("gone"), None);
     }
 
     fn queue(songs: &[&str], index: usize, repeat: Repeat) -> Queue {
