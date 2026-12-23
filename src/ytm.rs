@@ -2563,6 +2563,14 @@ pub fn forget_speed_dial() {
 
 /// Keep a card's pin toggle, if its menu carries one: only Listen again's do.
 fn note_speed_dial(target: &Target, menu: &Value) {
+    // A request the account signed out of since it started: its card's toggles are the
+    // old account's, and saved::reset has cleared the map for the new one (the
+    // library-toggle cache below the file is guarded the same way).
+    if let Ok(epoch) = REQUEST_EPOCH.try_with(|e| *e)
+        && epoch != library_epoch()
+    {
+        return;
+    }
     if let Some(t) = parse_speed_dial(menu) {
         speed_dials().insert(speed_dial_key(target), t);
     }
