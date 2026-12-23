@@ -5187,7 +5187,7 @@ fn settings_home(app: &mut App, ui: &mut Ui) {
 /// Settings › Window.
 fn settings_window(app: &mut App, ui: &mut Ui) {
     settings_section(ui, tr!("settings-window"), None, None, |ui| {
-        setting_row(ui, tr!("settings-close-to-tray"), Some("Clicking × hides the window and keeps the music playing. The tray icon is always up: left-click brings the window back, and its menu has the transport buttons, Launch at login and Quit. If the icon never shows up, launching BitChord again brings the window back; --no-tray starts a session without an icon, where × quits for real. On Linux, clicking the song in the system's media controls brings it back too, and Ctrl+Q quits."), |ui| {
+        setting_row(ui, tr!("settings-close-to-tray"), Some("Clicking × hides the window and keeps the music playing. The tray icon is always up: left-click shows or hides the window, and its menu has the transport buttons, Launch at login and Quit. If the icon never shows up, launching BitChord again brings the window back; --no-tray starts a session without an icon, where × quits for real. On Linux, clicking the song in the system's media controls brings it back too, and Ctrl+Q quits."), |ui| {
             toggle(ui, &mut app.close_to_tray, tr!("settings-close-to-tray"));
         });
         // A Wayland window can only be minimized, and can't bring itself back: from the
@@ -5204,7 +5204,7 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
         // doesn't depend on Close to tray, so the row gates on it existing at all.
         if !app.tray_off && !cfg!(target_os = "linux") {
             divider(ui);
-            setting_row(ui, tr!("window-tray-click-plays"), Some("A click on the icon plays or pauses, a moment later, instead of bringing the window back. A double-click brings it back, as does a click with nothing to play."), |ui| {
+            setting_row(ui, tr!("window-tray-click-plays"), Some("A click on the icon plays or pauses, a moment later, instead of showing or hiding the window. A double-click shows or hides it, as does a click with nothing to play."), |ui| {
                 toggle(ui, &mut app.tray_click_plays, tr!("window-tray-click-plays"));
             });
         }

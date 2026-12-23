@@ -775,7 +775,7 @@ impl App {
     /// instead of hiding.
     /// Settle one expired single tray click: toggle playback (accounting for any
     /// toggle this same pass already sent, which the audio thread hasn't applied
-    /// yet) or, with nothing queued, bring the window back.
+    /// yet) or, with nothing queued, show or hide the window.
     fn tray_single_click(&mut self, ctx: &egui::Context, frame: &eframe::Frame, assumed: &mut Option<bool>) {
         if self.queue.index.is_some() {
             let playing = assumed.unwrap_or_else(|| self.playing());
@@ -783,7 +783,18 @@ impl App {
                 *assumed = Some(!playing);
             }
         } else {
+            self.toggle_window(ctx, frame);
+        }
+    }
+
+    /// A tray click with nothing to play, or with the setting off: the window shows
+    /// when hidden, hides when shown — as the close-to-tray path hides it.
+    fn toggle_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.hidden_to_tray || ctx.input(|i| i.viewport().minimized == Some(true)) {
             self.bring_back(ctx, is_wayland(frame));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden_to_tray = true;
         }
     }
 
@@ -881,18 +892,21 @@ impl App {
         let mut assumed_playing: Option<bool> = None;
         for cmd in crate::tray::take() {
             match cmd {
-                crate::tray::Cmd::Click(_) if !self.tray_click_plays => {
+                crate::tray::Cmd::Click(at) if !self.tray_click_plays => {
                     self.tray_click = None;
-                    self.bring_back(ctx, is_wayland(frame));
+                    // A double-click shows or hides the window only once.
+                    if tray_click_toggles(&mut self.tray_toggled, at, crate::tray::double_click_time()) {
+                        self.toggle_window(ctx, frame);
+                    }
                 }
-                // Playing or pausing waits to see it isn't a double-click, which shows
-                // the window. The stamps are the clicks' own, not this frame's, so a
+                // Playing or pausing waits to see it isn't a double-click, which shows or
+                // hides the window. The stamps are the clicks' own, not this frame's, so a
                 // delayed frame draining two clicks 600 ms apart doesn't fuse them.
                 crate::tray::Cmd::Click(at) => {
                     let interval = crate::tray::double_click_time();
                     if let Some(prev) = self.tray_click.take() {
                         if at.saturating_duration_since(prev) < interval {
-                            self.bring_back(ctx, is_wayland(frame));
+                            self.toggle_window(ctx, frame);
                             continue;
                         }
                         // The pending click expired at its own stamp: settle it as
@@ -1434,6 +1448,16 @@ fn tray_click_due(ctx: &egui::Context, at: std::time::Instant, wait: std::time::
     left.is_zero()
 }
 
+/// Whether a tray click at `now` shows or hides the window: not within `wait` (the
+/// double-click time) of the `last` one that did, so a double-click does it only once.
+fn tray_click_toggles(last: &mut Option<std::time::Instant>, now: std::time::Instant, wait: std::time::Duration) -> bool {
+    if last.is_some_and(|at| now.saturating_duration_since(at) <= wait) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1473,5 +1497,17 @@ mod tests {
         let (at, wait) = (std::time::Instant::now(), std::time::Duration::from_secs(60));
         let asked = asked_after_tray_wake(|ctx, n| assert!(n == usize::MAX || !tray_click_due(ctx, at, wait)));
         assert!(asked.iter().any(|d| !d.is_zero() && *d <= wait), "asked: {asked:?}");
+    }
+
+    #[test]
+    fn a_tray_double_click_toggles_the_window_once() {
+        let (start, wait) = (std::time::Instant::now(), std::time::Duration::from_millis(500));
+        let mut last = None;
+        let mut click = |ms| tray_click_toggles(&mut last, start + std::time::Duration::from_millis(ms), wait);
+        assert!(click(0));
+        assert!(!click(300));
+        // Counted from the click that toggled, not the ignored one.
+        assert!(click(600));
+        assert!(!click(700));
     }
 }
