@@ -284,6 +284,12 @@ impl Transfer {
     }
 
     pub(super) fn load_links(&self) -> Vec<Link> {
+        // The setting is read even with no link ever made: `set_auto` writes it without
+        // the links folder, and a restart would otherwise come back Off — the atomic's
+        // starting value — until the first link exists.
+        let auto = std::fs::read_to_string(self.dir().join("sync")).ok();
+        let auto = Auto::ALL.into_iter().find(|a| Some(a.key()) == auto.as_deref().map(str::trim)).unwrap_or(Auto::Hours);
+        self.auto.store(auto as u8, Ordering::Relaxed);
         let Ok(dir) = std::fs::read_dir(self.links_dir()) else { return Vec::new() };
         let mut links: Vec<Link> = dir
             .flatten()
@@ -293,9 +299,6 @@ impl Transfer {
             .collect();
         links.sort_by_key(|l| l.name.to_lowercase());
         *self.rows.lock().unwrap() = links.iter().map(Link::row).collect();
-        let auto = std::fs::read_to_string(self.dir().join("sync")).ok();
-        let auto = Auto::ALL.into_iter().find(|a| Some(a.key()) == auto.as_deref().map(str::trim)).unwrap_or(Auto::Hours);
-        self.auto.store(auto as u8, Ordering::Relaxed);
         links
     }
 
