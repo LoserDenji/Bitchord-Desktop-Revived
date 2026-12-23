@@ -170,7 +170,7 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
                     }
                 }
             } else if let Some(bg) = app.bg.as_ref().filter(|_| art && !app.disable_blur) {
-                let blend = theme::ease_in_out(((now - app.art_changed) / 1.4) as f32);
+                let blend = app.art_blend_at(now);
                 // Paused playback and a Solid page preset schedule no other frame for this
                 // fade, so it would stall at its first value until other input arrives.
                 if blend < 1.0 {
