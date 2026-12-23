@@ -1632,7 +1632,7 @@ impl View {
             // The pill belongs to its line: it fades out with the line's text.
             let fade = lerp(dim, 1.0, text_lit);
             if b.instrumental {
-                paint_instrumental(&painter, &cfg, b, &xf, t, line_w - cfg.size * 0.5);
+                paint_instrumental(&painter, &cfg, b, &xf, t, line_w - cfg.size * 0.5, blur);
             } else {
                 // A line being sung comes in sharp over its blurred copy as that clears: the copy
                 // can't show words lit, and they'd all turn up at once when the blur ran out.
@@ -2103,22 +2103,23 @@ fn light_paint(
         };
         let dim = theme::anim(&ctx, ("lyr-dim", f.key, i), dim, 0.3);
 
+        // Sonora's haze: the blur is stepped, never animated — a line holds its
+        // picture and snaps to the next radius, so each blurs once per distance
+        // it's shown at, not once per frame of a fade. The instrumental beads take
+        // the same radius as the words beside them.
+        let blur_on = match cfg.blur_scope {
+            BlurScope::All => true,
+            BlurScope::Past => past,
+            BlurScope::Upcoming => !past || reveal > 0.0,
+        };
+        let target = if cfg.blur > 0.0 && blur_on && !sung_now { (cfg.blur * (1.0 + 0.35 * (dist - 1.0).clamp(0.0, 3.0))).min(9.0) } else { 0.0 };
+        let r = (target * 2.0).round() / 2.0;
         if b.instrumental {
             // No per-line transform here: the identity maps content coordinates
             // straight onto the screen.
             let xf = Xf { origin: pos2(0.0, 0.0), scale: 1.0, content };
-            paint_instrumental(&painter, cfg, b, &xf, t, line_w - cfg.size * 0.5);
+            paint_instrumental(&painter, cfg, b, &xf, t, line_w - cfg.size * 0.5, r);
         } else {
-            // Sonora's haze: the blur is stepped, never animated — a line holds its
-            // picture and snaps to the next radius, so each blurs once per distance
-            // it's shown at, not once per frame of a fade.
-            let blur_on = match cfg.blur_scope {
-                BlurScope::All => true,
-                BlurScope::Past => past,
-                BlurScope::Upcoming => !past || reveal > 0.0,
-            };
-            let target = if cfg.blur > 0.0 && blur_on && !sung_now { (cfg.blur * (1.0 + 0.35 * (dist - 1.0).clamp(0.0, 3.0))).min(9.0) } else { 0.0 };
-            let r = (target * 2.0).round() / 2.0;
             if r >= 0.75 {
                 let line_key = (hash((f.key, ppp.to_bits(), cfg.shadow)), i);
                 let made = glow.cached_line(&ctx, line_key, r, 1.0).or_else(|| {
@@ -3500,7 +3501,7 @@ fn gap_times(start: f64, dur: f64) -> (f64, f64, f64) {
 
 /// An intermission: three beads that light one after another as the silence runs out,
 /// breathe once per bead, then puff out and vanish before the next line.
-fn paint_instrumental(painter: &egui::Painter, cfg: &Cfg, b: &Block, xf: &Xf, t: f64, content_w: f32) {
+fn paint_instrumental(painter: &egui::Painter, cfg: &Cfg, b: &Block, xf: &Xf, t: f64, content_w: f32, blur: f32) {
     let em = cfg.size;
     // The beads' proportions are the BitChord player's: 13 dp across with 5 dp between
     // them at a 34 sp lyric size.
@@ -3535,6 +3536,15 @@ fn paint_instrumental(painter: &egui::Painter, cfg: &Cfg, b: &Block, xf: &Xf, t:
     if alpha <= 0.001 || grow <= 0.001 {
         return;
     }
+    // Upcoming (and past) lines blur as a whole; the beads take the same radius.
+    let bead = |c: Pos2, r: f32, col: Color32| {
+        if blur > 0.05 {
+            let s = egui::epaint::Shadow { offset: [0, 0], blur: blur.round().clamp(1.0, 255.0) as u8, spread: 0, color: col };
+            painter.add(s.as_shape(Rect::from_center_size(c, Vec2::splat(r * 2.0)), egui::CornerRadius::same(r.ceil().min(255.0) as u8)));
+        } else {
+            painter.circle_filled(c, r, col);
+        }
+    };
     // One breath to each bead it lights, all three on the same phase; once the third is
     // lit the row holds still and waits for the exit. Raised cosine, so every turn round
     // is the same movement as the last.
@@ -3554,13 +3564,13 @@ fn paint_instrumental(painter: &egui::Painter, cfg: &Cfg, b: &Block, xf: &Xf, t:
         // The transparent card's beads go white over a white window: the same drop the
         // lines' words get, under the resting bead before the lit one paints over it.
         if cfg.shadow {
-            painter.circle_filled(c + vec2(0.0, 1.5), r, theme::with_alpha(Color32::BLACK, 0.65 * alpha));
-            painter.circle_filled(c + vec2(-0.9, 0.8), r, theme::with_alpha(Color32::BLACK, 0.30 * alpha));
-            painter.circle_filled(c + vec2(0.9, 0.8), r, theme::with_alpha(Color32::BLACK, 0.30 * alpha));
+            bead(c + vec2(0.0, 1.5), r, theme::with_alpha(Color32::BLACK, 0.65 * alpha));
+            bead(c + vec2(-0.9, 0.8), r, theme::with_alpha(Color32::BLACK, 0.30 * alpha));
+            bead(c + vec2(0.9, 0.8), r, theme::with_alpha(Color32::BLACK, 0.30 * alpha));
         }
-        painter.circle_filled(c, r, theme::with_alpha(Color32::WHITE, GAP_DOT_REST * alpha));
+        bead(c, r, theme::with_alpha(Color32::WHITE, GAP_DOT_REST * alpha));
         if lit > 0.0 {
-            painter.circle_filled(c, r, theme::with_alpha(cfg.active, lit * alpha));
+            bead(c, r, theme::with_alpha(cfg.active, lit * alpha));
         }
     }
 }
@@ -3609,6 +3619,63 @@ mod tests {
     fn spread_romanization_spaces_take_no_singing_time() {
         let part = |start, dur, text: &str| Part { start, dur, text: text.to_owned(), bg: false };
         assert_eq!(spread(" ai  tai", 0, 500), vec![part(0, 200, " ai  "), part(200, 300, "tai")]);
+    }
+
+    /// Upcoming instrumental beads take the line's blur, like neighboring lyric lines.
+    #[test]
+    fn upcoming_instrumental_dots_blur_with_the_line() {
+        use crate::lyrics::{Line, Lyrics, Provider, Sync};
+        let ctx = shot_ctx();
+        let style: &'static crate::preset::LyricStyle = Box::leak(Box::new(crate::preset::LyricStyle { blur: 6.0, ..Default::default() }));
+        let lines = vec![
+            Line { start: 0, dur: 2000, text: "now singing".into(), ..Default::default() },
+            Line { start: 2000, dur: 4000, instrumental: true, ..Default::default() },
+            Line { start: 6000, dur: 2000, text: "next line".into(), ..Default::default() },
+        ];
+        let lyrics = Lyrics { lines, sync: Sync::Line, provider: Provider::BLyricsRich, language: None, songwriters: vec![], unison: None };
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 500.0));
+
+        let shapes_at = |t: f64| {
+            let mut view = View::default();
+            let mut now = 100.0;
+            let mut last = Vec::new();
+            for _ in 0..8 {
+                let input = egui::RawInput { time: Some(now), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+                now += 1.0 / 60.0;
+                let mut out = ctx.run_ui(input, |ui| {
+                    let f = Frame { lyrics: &lyrics, key: 1, roman: vec![], trans: vec![], roman_only: false, t: t - RICHSYNC_OFFSET, playing: true, now, rect, style, accent: Color32::RED, centered: false, own: Own::default(), glow_boost: 0.0, light: false, soft: false, copy_menu: false };
+                    view.show(ui, f);
+                });
+                last = out.shapes;
+                out.textures_delta.clear();
+            }
+            last
+        };
+
+        let counts = |shapes: &[egui::epaint::ClippedShape]| {
+            fn walk(shape: &Shape, circles: &mut usize, blurred: &mut usize) {
+                match shape {
+                    Shape::Vec(v) => v.iter().for_each(|s| walk(s, circles, blurred)),
+                    Shape::Circle(c) if c.fill.a() > 0 && c.stroke.is_empty() => *circles += 1,
+                    Shape::Rect(r) if r.blur_width > 0.0 && (r.rect.width() - r.rect.height()).abs() < 0.5 => *blurred += 1,
+                    _ => {}
+                }
+            }
+            let (mut circles, mut blurred) = (0, 0);
+            for clipped in shapes {
+                walk(&clipped.shape, &mut circles, &mut blurred);
+            }
+            (circles, blurred)
+        };
+
+        // The break being sung stays sharp.
+        let (sung_circles, _) = counts(&shapes_at(3.0));
+        assert!(sung_circles >= 3, "the sung break still draws three sharp dots, got {sung_circles} circles");
+
+        // The same break, still upcoming, takes the line's blur.
+        let (up_circles, up_blurred) = counts(&shapes_at(0.5));
+        assert_eq!(up_circles, 0, "upcoming dots should not stay sharp circles, got {up_circles}");
+        assert!(up_blurred >= 3, "upcoming dots should be drawn blurred, got {up_blurred}");
     }
 
     #[test]
