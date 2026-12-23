@@ -132,9 +132,10 @@ const PROBE_EVERY: Duration = Duration::from_millis(250);
 fn after_probe(status: Option<u16>, left: Duration) -> Option<Duration> {
     match status {
         Some(200 | 206) => None,
-        Some(403) => Some(left.min(PROBE_EVERY)),
+        // Held back, or the request got no answer (a dropped connection): asked again.
+        Some(403) | None => Some(left.min(PROBE_EVERY)),
         // Not the hold: the rest of the wait, as before.
-        _ => Some(left),
+        Some(_) => Some(left),
     }
 }
 
@@ -1101,6 +1102,21 @@ pub(crate) mod tests {
 
     fn soon() -> Instant {
         Instant::now() + Duration::from_secs(60)
+    }
+
+    #[test]
+    fn a_held_back_stream_is_asked_again_until_it_opens() {
+        let left = Duration::from_millis(4600);
+        // Open: no more waiting, whatever yt-dlp said.
+        assert_eq!(after_probe(Some(206), left), None);
+        assert_eq!(after_probe(Some(200), left), None);
+        // Still held back: asked again soon, but not past `available_at`.
+        assert_eq!(after_probe(Some(403), left), Some(PROBE_EVERY));
+        assert_eq!(after_probe(Some(403), Duration::from_millis(100)), Some(Duration::from_millis(100)));
+        // A connection dropped says nothing: asked again as well.
+        assert_eq!(after_probe(None, left), Some(PROBE_EVERY));
+        // Some other answer: the rest of the wait, as before probing.
+        assert_eq!(after_probe(Some(500), left), Some(left));
     }
 
     #[tokio::test(start_paused = true)]
