@@ -129,11 +129,7 @@ pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Opti
         painter.rect_filled(screen, 0.0, base_color(app));
     }
     if let Some(bg) = bg {
-        let blend = theme::ease_in_out(((now - app.art_changed) / 1.4) as f32);
-        if blend < 1.0 {
-            // The crossfade to new art finishes even while paused.
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
-        }
+        let blend = app.art_blend_at(now);
         let level = if app.reactive_bg && app.playing() { app.audio.status.level() * b.reactive } else { 0.0 };
         let still = mode == BgMode::CoverStatic;
         bg.paint(
