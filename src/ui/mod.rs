@@ -651,6 +651,8 @@ pub struct App {
     queue_pending: Vec<(Target, bool, u64)>,
     /// The last link to play or open whose answer (`Req::Link`) isn't here yet.
     link_pending: Option<Link>,
+    /// Clicks on unlinked artist credits so far, to number each one's lookup.
+    link_asks: u64,
     /// The song a link is playing and where in it the link starts it, while it's started
     /// (`play_from_link`).
     link_start: Option<(String, Duration)>,
@@ -1636,6 +1638,7 @@ impl App {
             play_pending: None,
             queue_pending: Vec::new(),
             link_pending: None,
+            link_asks: 0,
             link_start: None,
             link_preview: None,
             bg,
@@ -2296,7 +2299,7 @@ impl App {
         self.page_art_asked.clear();
         self.reset_search();
         // A page still looked up from a link isn't the newest place to go any more.
-        self.link_pending.take_if(|l| matches!(l, Link::Resolve(_) | Link::Elsewhere(_)));
+        self.link_pending.take_if(|l| matches!(l, Link::Resolve(_) | Link::Elsewhere(_) | Link::SongArtist { .. }));
         self.xfer.page_shown(&self.page);
         if let Some(id) = self.page_list().map(str::to_owned) {
             self.lists.move_to_front(&id);

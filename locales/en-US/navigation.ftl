@@ -24,6 +24,7 @@ nav-search-podcasts = Search songs, albums, artists, podcasts
 # A YouTube Music or YouTube link pasted into the search box.
 link-open = Open link
 link-not-found = Nothing was found behind that link
+link-artist-not-found = Could not find an artist profile for { $artist }
 link-play-song = Play this song
 link-open-album = Open this album
 link-open-playlist = Open this playlist
