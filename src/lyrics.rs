@@ -418,11 +418,6 @@ impl Client {
         }
     }
 
-    /// Whether `video_id` has saved custom lyrics on disk.
-    pub fn has_custom(&self, video_id: &str) -> bool {
-        custom_file(&self.custom_dir, video_id).is_some_and(|p| p.is_file())
-    }
-
     /// Atomically save the user's own lyrics for `video_id`.
     pub fn save_custom(&self, video_id: &str, set: &LyricsSet) -> anyhow::Result<()> {
         let path = custom_file(&self.custom_dir, video_id).ok_or_else(|| anyhow::anyhow!("invalid video id"))?;
