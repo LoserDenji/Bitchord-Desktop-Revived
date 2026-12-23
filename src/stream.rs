@@ -232,7 +232,7 @@ pub struct Shared {
     /// as it fails: before a reader hears of it. Held while it runs: no other worker's
     /// failure is heard before it's done. One that `gives_way` tells of any failure,
     /// and `f` hears whether it was for good.
-    on_refused: Mutex<OnRefused>,
+    on_refused: Mutex<Option<OnRefused>>,
     /// Told once when the download fails, whatever the cause, before a reader hears of it.
     /// Held while it runs.
     on_failed: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -588,11 +588,6 @@ impl Shared {
         inner.refused = refused;
         drop(inner);
         self.ready.notify_all();
-    }
-
-    /// The download failed on HTTP 403s that fresh URLs didn't get past.
-    pub fn refused(&self) -> bool {
-        self.inner.lock().unwrap().refused
     }
 
     /// Runs `f` when the download fails on HTTP 403s that fresh URLs didn't get past, as
