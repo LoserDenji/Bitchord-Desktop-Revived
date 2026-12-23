@@ -29,7 +29,7 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cmd {
-    /// A left click on the icon, stamped when it was queued: brings the window back, or
+    /// A left click on the icon, stamped when it was queued: shows or hides the window, or
     /// plays/pauses if the setting says so. A double-click is two of these close together
     /// (on Windows, its own event between them is ignored).
     Click(std::time::Instant),
