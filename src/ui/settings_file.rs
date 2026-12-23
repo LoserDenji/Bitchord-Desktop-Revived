@@ -189,6 +189,20 @@ impl App {
             }
             Picked::Import(Err(bad)) => self.toast(bad.say()),
             Picked::Import(Ok(settings)) => {
+                // The addon sources live in sources.json, which wins over the app's
+                // settings once it exists: an import that changed them only here would
+                // come back the old ones after the restart. The exit save writes that
+                // file from the in-memory list, so the imported one is put there now,
+                // split the way startup splits it.
+                if let Some(hires_source) = settings.get("hires_source").map(String::as_str) {
+                    let hires_sources: Vec<String> = super::dedupe_hires(hires_source.lines().map(str::trim).filter(|l| !l.is_empty()));
+                    let disabled: HashSet<String> = settings.get("hires_disabled").map(String::as_str).into_iter().flat_map(|d| d.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned)).collect();
+                    let hires_enabled: Vec<bool> = hires_sources.iter().map(|s| !disabled.contains(s.as_str())).collect();
+                    let on: Vec<&str> = hires_sources.iter().enumerate().filter(|(i, _)| hires_enabled[*i]).map(|(_, s)| s.as_str()).collect();
+                    self.backend.set_hires_source(&on.join("\n"));
+                    self.hires_sources = hires_sources;
+                    self.hires_enabled = hires_enabled;
+                }
                 for (k, v) in &settings {
                     storage.set_string(k, v.clone());
                 }
