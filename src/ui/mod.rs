@@ -58,6 +58,7 @@ pub use titlebar::set_view as set_titlebar_view;
 mod transfer;
 mod transition;
 mod recognize;
+mod hook_preview;
 mod undo;
 mod vector;
 mod visualizer;
@@ -1247,6 +1248,8 @@ pub struct App {
     recognize: Arc<crate::recognize::Recognizer>,
     /// It paused our playback to listen; play again once it has.
     recognizing: recognize::Recognizing,
+    /// Alt over a song row: the preview of its hook it's playing.
+    hook_preview: hook_preview::HookPreview,
     /// Whether the window runs under Wayland, refreshed each frame (it can't be raised
     /// or focused there; the recognize card brings the app back without a frame at hand).
     wayland: bool,
@@ -1991,6 +1994,7 @@ impl App {
             xfer: Default::default(),
             recognize: crate::recognize::Recognizer::new(),
             recognizing: Default::default(),
+            hook_preview: Default::default(),
             wayland: false,
             jam: Default::default(),
             connect,
@@ -3325,6 +3329,7 @@ impl eframe::App for App {
         #[cfg(windows)]
         self.mini.sync_spaces(ctx, frame);
         recognize::tick(self, ctx);
+        hook_preview::tick(self, ctx);
         self.tray_window(ctx, frame);
         crate::tray::finish_interaction();
         #[cfg(target_os = "macos")]
