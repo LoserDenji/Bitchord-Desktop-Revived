@@ -861,21 +861,27 @@ impl Transfer {
         };
 
         let elapsed = self.with_job(|j| j.started.elapsed());
+        // The link is finalized while the job still runs (phase Saving): once Done is
+        // published, dismiss or a new start can replace the job — settle_review and
+        // link_job read the shared job, and the first to find it gone would panic,
+        // while a newer job's data is the wrong one to write into the link.
+        if review {
+            if !dry {
+                self.settle_review(source.key());
+            }
+        } else {
+            if self.with_job(|j| j.sync) {
+                self.link_job(api);
+            }
+            // A review's source can carry a stopped transfer's progress file: not
+            // its to take — only a finished transfer forgets its own.
+            self.forget(&source);
+        }
         self.with_job(|j| {
             let added = if dest == Dest::Liked && !dry { j.liked } else { ids.len() };
             j.summary = Some(Summary { added, duplicates, already, playlists, elapsed });
             j.phase = Phase::Done;
         });
-        if review {
-            if !dry {
-                self.settle_review(source.key());
-            }
-            return Ok(());
-        }
-        if self.with_job(|j| j.sync) {
-            self.link_job(api);
-        }
-        self.forget(&source);
         Ok(())
     }
 
