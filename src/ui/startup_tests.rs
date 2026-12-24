@@ -55,6 +55,11 @@ fn app(storage: Option<&dyn eframe::Storage>) -> (App, egui::Context) {
     egui_extras::install_image_loaders(&ctx);
     ctx.add_bytes_loader(std::sync::Arc::new(crate::images::HttpImages::new(backend.clone())));
     let glass = glass::Glass::install(&ctx, None, None);
+    // On macOS the tray is a muda::Menu, which AppKit only lets the main thread
+    // create — and a test thread isn't it. The deadlock this test guards against is
+    // in key handling, not the tray, so the no-tray session is what it runs there;
+    // elsewhere the tray path runs as a plain launch does.
+    let no_tray = cfg!(target_os = "macos");
     let mut app = App::new(
         backend,
         audio,
@@ -62,7 +67,7 @@ fn app(storage: Option<&dyn eframe::Storage>) -> (App, egui::Context) {
         None,
         None,
         glass,
-        false,
+        no_tray,
         storage,
     );
     // Fonts and theme the way the first frame finds them.
@@ -138,5 +143,4 @@ fn the_first_frames_run_with_a_saved_session_and_close_to_tray() {
     // eframe asks the viewport for `Visible(true)` only via `post_rendering`; here the
     // pass having run at all is the point, plus the app must not have hidden itself.
     assert!(!app.hidden_to_tray, "a plain start must not hide the window");
-    assert!(app.tray.is_none() || true, "headless has no tray icon; only that it didn't block");
 }
