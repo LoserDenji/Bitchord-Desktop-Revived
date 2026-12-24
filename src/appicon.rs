@@ -185,6 +185,7 @@ pub(crate) static SKIP_SYNC: std::sync::atomic::AtomicBool = std::sync::atomic::
 pub fn sync_shortcuts(id: &'static str, data_dir: &Path) {
     // The startup fixture runs App::new, which calls this; on Windows it would point the
     // user's real BitChord shortcuts at the test binary. The fixture sets this first.
+    #[cfg(test)]
     if SKIP_SYNC.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
