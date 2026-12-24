@@ -178,7 +178,17 @@ mod window {
 /// Create the Start menu shortcut and point every shortcut to this exe at the chosen
 /// icon, in the background. The installer rewrites its shortcuts on each update, so
 /// this also runs at launch.
+/// Set by the startup test: shortcuts stay untouched while it runs (see `sync_shortcuts`).
+#[cfg(test)]
+pub(crate) static SKIP_SYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn sync_shortcuts(id: &'static str, data_dir: &Path) {
+    // The startup fixture runs App::new, which calls this; on Windows it would point the
+    // user's real BitChord shortcuts at the test binary. The fixture sets this first.
+    #[cfg(test)]
+    if SKIP_SYNC.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let data_dir = data_dir.to_owned();
     std::thread::Builder::new()
         .name("app-icon".into())

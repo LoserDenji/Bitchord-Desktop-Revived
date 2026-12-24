@@ -1094,6 +1094,14 @@ pub struct AudioHandle {
 }
 
 impl AudioHandle {
+    /// A handle with no audio thread behind it, for the crate's tests: sending to it
+    /// goes nowhere, as it does when the audio thread is gone.
+    #[cfg(test)]
+    pub(crate) fn stand_in() -> Self {
+        let (tx, _rx) = unbounded();
+        Self { tx, status: Arc::new(AudioStatus::default()) }
+    }
+
     pub fn send(&self, cmd: AudioCmd) {
         let _ = self.tx.send(cmd);
     }

@@ -400,6 +400,34 @@ begin
     Result := 10;
 end;
 
+// Point the app's shortcuts at the exe's own icon (the classic one) again, after a
+// profile reset that succeeded: the reset removed app_icon, so the saved choice the
+// shortcuts were created with (see ShortcutIcon) is gone with the rest of the data.
+// Recreates both links where [Icons] wrote them — Setup still runs elevated here, so
+// an all-users install's common Start-menu shortcut is writable; the app itself,
+// launched unelevated, could not repair it.
+procedure ResetShortcutIcons();
+var
+  Exe, GroupLink, DesktopLink: String;
+begin
+  Exe := ExpandConstant('{app}\{#AppExe}');
+  GroupLink := ExpandConstant('{group}\{#AppName}.lnk');
+  DesktopLink := ExpandConstant('{autodesktop}\{#AppName}.lnk');
+  // An empty IconFilename points the link at ShortcutTo's own icon — the classic one.
+  if FileExists(GroupLink) then begin
+    DeleteFile(GroupLink);
+    CreateShellLink(GroupLink, '', Exe, '', ExpandConstant('{app}'), '', 0, SW_SHOWNORMAL);
+    Log('Start-menu shortcut back on the classic icon.');
+  end;
+  // Only when the desktop shortcut was asked for; [Icons] makes it under the
+  // desktopicon task, and a task unchecked leaves no link to rewrite.
+  if IsTaskSelected('desktopicon') and FileExists(DesktopLink) then begin
+    DeleteFile(DesktopLink);
+    CreateShellLink(DesktopLink, '', Exe, '', ExpandConstant('{app}'), '', 0, SW_SHOWNORMAL);
+    Log('Desktop shortcut back on the classic icon.');
+  end;
+end;
+
 procedure ResetInstallProfile;
 var
   code: Integer;
@@ -419,6 +447,12 @@ begin
     failure := 'Profile reset exited with code ' + IntToStr(code) + '.'
   else begin
     ProfileResetSucceeded := True;
+    // The reset took the saved icon choice with it, so the app comes back on the
+    // classic one — and the shortcuts, already written with the saved choice (the
+    // unelevated ShortcutIcon path), must say so too. All-users shortcuts need
+    // elevation to rewrite, which Setup still has here; the app itself may not.
+    // An already-elevated Setup never gets here: it can't reset the profile.
+    ResetShortcutIcons();
     exit;
   end;
   ProfileResetSucceeded := False;

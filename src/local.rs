@@ -430,6 +430,10 @@ mod tests {
 
     #[test]
     fn an_added_song_carries_its_cover() {
+        // The whole sequence runs under the tests' shared store lock: the startup
+        // fixture's App::new re-inits this store, and without the lock it can land
+        // between this init and these assertions and wipe the index (testlock.rs).
+        let _store = crate::testlock::STORE.lock().unwrap_or_else(|e| e.into_inner());
         let mut png = Vec::new();
         image::RgbImage::from_pixel(5, 4, image::Rgb([200, 40, 90])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
         let dir = std::env::temp_dir().join("bitchord-local-covers");

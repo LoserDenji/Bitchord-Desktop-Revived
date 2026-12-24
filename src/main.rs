@@ -80,6 +80,9 @@ mod webmusic;
 mod ytdlp;
 mod ytm;
 mod ytmapi;
+// The lock the store-touching tests share with the startup fixture (testlock.rs).
+#[cfg(test)]
+mod testlock;
 
 use std::sync::{Arc, OnceLock};
 
