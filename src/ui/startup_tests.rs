@@ -43,6 +43,9 @@ impl eframe::Storage for Strings {
 /// fail the way they do offline, and `cargo test` stays hermetic.
 fn app(storage: Option<&dyn eframe::Storage>) -> (App, egui::Context) {
     let _store = crate::testlock::STORE.lock().unwrap_or_else(|e| e.into_inner());
+    // App::new syncs the Start-menu/desktop shortcuts with this exe's icon; pointed at
+    // the test binary, that would rewrite the user's real shortcuts (appicon.rs).
+    crate::appicon::SKIP_SYNC.store(true, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("bitchord-startup-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -110,6 +113,11 @@ fn watched<T>(what: &'static str, secs: u64, f: impl FnOnce() -> T) -> T {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        // The frame may have finished while the last sleep ran: look once more before
+        // taking the whole test process down.
+        if watch.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
         }
         eprintln!("STARTUP TEST: stuck in {what}");
         std::process::abort();
