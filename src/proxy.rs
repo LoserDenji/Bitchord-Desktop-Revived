@@ -55,6 +55,14 @@ const VAULT: &str = "proxy";
 
 static ACTIVE: OnceLock<Setting> = OnceLock::new();
 
+/// The tests' own setting: a port nothing listens on, so no request leaves the machine
+/// — the startup fixture's app runs the way it does offline (startup_tests.rs).
+#[cfg(test)]
+pub(crate) fn init_hermetic() {
+    let s = Setting::Custom("http://127.0.0.1:1".to_owned());
+    let _ = ACTIVE.set(s);
+}
+
 /// Read the setting once at launch (child processes take their parent's).
 pub fn init(data_dir: &Path) {
     let s = match std::env::var(CHILD_ENV) {

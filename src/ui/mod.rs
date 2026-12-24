@@ -1805,8 +1805,7 @@ impl App {
             tray_registered_at: None,
             tray_retry_at: None,
             tray_off: no_tray,
-            tray_error: None,
-            show_asserts: 0,
+            tray_error: None,            show_asserts: 0,
             started_at: std::time::Instant::now(),
             exiting: false,
             window_hidden: false,
@@ -3136,6 +3135,14 @@ impl App {
         // A jam keeps in step with the others' positions.
         let jam = self.jam.active().then_some(Duration::from_secs(1));
         [self.scrobble_wait(), sleep, buffering, jam].into_iter().flatten().min()
+    }
+
+    /// For the startup test: a session with no tray icon, the way `--no-tray` runs, but
+    /// without that flag's other effect — "Close to tray" stays as saved, because the
+    /// deadlock the test guards against doesn't depend on it (see startup_tests.rs).
+    #[cfg(test)]
+    pub(crate) fn test_without_tray_icon(&mut self) {
+        self.tray_off = true;
     }
 
     /// Saves while the window is hidden. eframe saves only on frames it draws, none of

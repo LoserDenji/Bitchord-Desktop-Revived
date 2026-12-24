@@ -38,8 +38,11 @@ impl eframe::Storage for Strings {
 
 /// The real wiring `main` does, against a throwaway data folder: the backend with its
 /// own runtime, an audio handle (no thread: headless has no device, and the App only
-/// ever sends to it), and the channels between them.
+/// ever sends to it), and the channels between them. The proxy is pointed at a port
+/// nothing listens on, so the fixture never reaches the network — the app's requests
+/// fail the way they do offline, and `cargo test` stays hermetic.
 fn app(storage: Option<&dyn eframe::Storage>) -> (App, egui::Context) {
+    let _store = crate::testlock::STORE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("bitchord-startup-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -48,6 +51,7 @@ fn app(storage: Option<&dyn eframe::Storage>) -> (App, egui::Context) {
     let (_media_tx, media_rx) = unbounded();
     let ctx = egui::Context::default();
     let audio = crate::audio::AudioHandle::stand_in();
+    crate::proxy::init_hermetic();
     let backend = {
         let ctx = ctx.clone();
         Backend::new(dir, resp_tx, audio.clone(), std::sync::Arc::new(move || ctx.request_repaint())).unwrap()
@@ -55,11 +59,6 @@ fn app(storage: Option<&dyn eframe::Storage>) -> (App, egui::Context) {
     egui_extras::install_image_loaders(&ctx);
     ctx.add_bytes_loader(std::sync::Arc::new(crate::images::HttpImages::new(backend.clone())));
     let glass = glass::Glass::install(&ctx, None, None);
-    // On macOS the tray is a muda::Menu, which AppKit only lets the main thread
-    // create — and a test thread isn't it. The deadlock this test guards against is
-    // in key handling, not the tray, so the no-tray session is what it runs there;
-    // elsewhere the tray path runs as a plain launch does.
-    let no_tray = cfg!(target_os = "macos");
     let mut app = App::new(
         backend,
         audio,
@@ -67,9 +66,14 @@ fn app(storage: Option<&dyn eframe::Storage>) -> (App, egui::Context) {
         None,
         None,
         glass,
-        no_tray,
+        false,
         storage,
     );
+    // No tray icon anywhere: on a developer's desktop the test would otherwise put a
+    // live one in the notification area (Linux starts GTK for it), and on macOS AppKit
+    // only lets the main thread create the menu, which a test thread isn't. "Close to
+    // tray" stays as saved — the deadlock under test doesn't depend on the tray.
+    app.test_without_tray_icon();
     // Fonts and theme the way the first frame finds them.
     crate::theme::install_fonts(&ctx, "");
     crate::theme::install_style(&ctx);

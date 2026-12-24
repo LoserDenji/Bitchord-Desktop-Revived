@@ -860,9 +860,12 @@ mod tests {
     }
 
     /// The only test that sets up `STATE`: saving, linking videos and what the Downloads
-    /// page takes on, in a folder of its own.
+    /// page takes on, in a folder of its own. Under the tests' shared store lock, like
+    /// local's: the startup fixture's App::new re-inits this store mid-sequence without
+    /// it (testlock.rs).
     #[test]
     fn saves_link_videos_and_are_taken_on() {
+        let _store = crate::testlock::STORE.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("bitchord-downloads-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
