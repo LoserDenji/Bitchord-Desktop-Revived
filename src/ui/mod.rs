@@ -57,6 +57,9 @@ pub use titlebar::set_view as set_titlebar_view;
 mod transfer;
 mod transition;
 mod recognize;
+// The startup regression test (its own file: it drives the whole App).
+#[cfg(test)]
+mod startup_tests;
 mod undo;
 mod vector;
 mod visualizer;

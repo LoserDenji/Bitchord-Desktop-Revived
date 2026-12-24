@@ -725,8 +725,12 @@ impl App {
         let covered = player_covered(self.palette.is_open(), modal_open, backup_prompt_open);
         // N, and 0 to 9, pressed on their own (#1059): now playing open or shut, and
         // a jump to that tenth of the song — with the same guards ← and → have, so
-        // not while typing and not with something in front of the player.
-        let bare = ctx.input(|i| bare_keys(&i.events, ctx.egui_wants_keyboard_input(), covered));
+        // not while typing and not with something in front of the player. The typing
+        // question goes before the closure: asked inside it, it would take the
+        // context's lock again while `ctx.input` holds it, and the frame — the whole
+        // app, at startup — would stand still waiting on itself.
+        let typing = ctx.egui_wants_keyboard_input();
+        let bare = ctx.input(|i| bare_keys(&i.events, typing, covered));
         // A combination set to the bare key itself (TogglePlay=N, Mute=5) owns the
         // press — saved bindings too — so its alias stands down, or one press would do
         // both of them.
