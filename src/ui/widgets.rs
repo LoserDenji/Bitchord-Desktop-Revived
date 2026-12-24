@@ -1123,13 +1123,19 @@ fn dissolve(ui: &Ui, site: egui::Id, url: &str, uv: Rect, ready: bool, paint: &m
 /// before it, which would fade back up over the file's own cover. Its ready texture is
 /// kept with it: the dissolve's painters would otherwise load the uri again under their
 /// own size hint and miss, leaving the outgoing art blank while the re-read runs.
-/// Rewritten only when it isn't already what's said: the file's cover paints every frame.
+/// Rewritten only when it isn't already what's said — the url, and the texture it names:
+/// a trim that cleared the texture cache reloads it under a new id, and the stored one
+/// would paint a texture that has been freed.
 fn shown_file_cover(ui: &Ui, site: egui::Id, t: &Track, uv: Rect, texture: egui::load::SizedTexture) {
     let ctx = ui.ctx();
     let now = ctx.input(|i| i.time);
     let key = site.with("cover-shown");
     let url = format!("{}{}", crate::images::FILE_COVER, t.id);
-    if ctx.data(|d| d.get_temp::<Shown>(key)).as_ref().is_none_or(|s| s.url != url || s.to.is_some()) {
+    if ctx
+        .data(|d| d.get_temp::<Shown>(key))
+        .as_ref()
+        .is_none_or(|s| s.url != url || s.to.is_some() || s.texture.as_ref().is_none_or(|kept| kept.id != texture.id))
+    {
         ctx.data_mut(|d| d.insert_temp(key, Shown { url, uv, to: None, swap_at: now, fade_from: None, texture: Some(texture) }));
     }
 }
