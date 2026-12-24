@@ -1154,6 +1154,10 @@ enum UpgradeRequest {
     Automatic,
     Manual,
     AtmosRecheck,
+    /// A settled Windows route change re-evaluates the current song against the
+    /// cached addon/provider answers before asking the network again.
+    #[cfg(windows)]
+    WindowsRoute,
     Song(u64),
     SavedFallback(u64),
 }
@@ -1305,6 +1309,328 @@ fn lossless_stereo(info: Option<&hires::Info>) -> bool {
     info.is_some_and(|i| !i.atmos && i.lossless() && i.channels.is_none_or(|c| c == 2))
 }
 
+/// Windows source preference: follow the active endpoint route, always prefer
+/// verified Atmos, or always prefer stereo/lossless. Other platforms keep the
+/// existing boolean preference.
+#[cfg(any(windows, test))]
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindowsQuality {
+    #[default]
+    Auto,
+    Atmos,
+    Stereo,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsQuality {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Atmos,
+            2 => Self::Stereo,
+            _ => Self::Auto,
+        }
+    }
+
+    fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowsPolicy {
+    quality: WindowsQuality,
+    immersive: bool,
+    decoders: bool,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsPolicy {
+    pub(crate) fn new(quality: WindowsQuality, immersive: bool, decoders: bool) -> Self {
+        Self { quality, immersive, decoders }
+    }
+
+    pub(crate) fn prefer_atmos(self) -> bool {
+        match self.quality {
+            WindowsQuality::Auto => self.immersive,
+            WindowsQuality::Atmos => true,
+            WindowsQuality::Stereo => false,
+        }
+    }
+
+    pub(crate) fn atmos_fallback_allowed(self) -> bool {
+        // Auto without an immersive route still accepts unsolicited Atmos as a
+        // fallback ranked below lossless, but an endpoint with no local Dolby
+        // decoder cannot play it; Stereo skips Atmos entirely.
+        match self.quality {
+            WindowsQuality::Auto => self.decoders || self.immersive,
+            WindowsQuality::Atmos => true,
+            WindowsQuality::Stereo => false,
+        }
+    }
+
+    fn automatic(self) -> bool {
+        matches!(self.quality, WindowsQuality::Auto)
+    }
+
+    pub(crate) fn upgrade_mode(self) -> UpgradeMode {
+        UpgradeMode::Windows {
+            prefer_atmos: self.prefer_atmos(),
+            allow_atmos_fallback: self.atmos_fallback_allowed(),
+            automatic: self.automatic(),
+        }
+    }
+
+    fn key(self) -> (bool, bool, bool) {
+        (self.prefer_atmos(), self.atmos_fallback_allowed(), self.automatic())
+    }
+
+    pub(crate) fn find_policy(self, atmos: bool) -> hires::FindPolicy {
+        windows_find_policy(atmos, self.atmos_fallback_allowed())
+    }
+}
+
+/// Whether the current stream could be improved for this Windows preference.
+/// Lossless under a lossless preference and Atmos under an Atmos preference are
+/// already settled, so route changes there must not start another lookup.
+#[cfg(any(windows, test))]
+fn windows_should_lookup(info: Option<&hires::Info>, prefer_atmos: bool) -> bool {
+    match info {
+        Some(info) => {
+            if prefer_atmos {
+                !info.atmos
+            } else {
+                info.atmos || !info.lossless()
+            }
+        }
+        None => true,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_find_policy(atmos: bool, fallback_allowed: bool) -> hires::FindPolicy {
+    hires::FindPolicy { lossless_first: !atmos, skip_atmos: !fallback_allowed }
+}
+
+#[cfg(any(windows, test))]
+type WindowsPolicyKey = (bool, bool, bool);
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WindowsApplied {
+    generation: u64,
+    video_id: String,
+    policy: WindowsPolicyKey,
+    revision: u64,
+    /// The lookup for this policy was cancelled by a temporary route/policy
+    /// change; returning to the same policy is owed one re-evaluation.
+    retry: bool,
+    /// How many prepared handoffs for this policy the engine has rejected
+    /// without a publish in between. The first arms the retry a transient
+    /// route flip needs; a persistent one (an output that will not open)
+    /// must not re-arm every re-evaluation. A committed publish clears it,
+    /// and a forced observation starts a fresh record.
+    rejections: u8,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct WindowsState {
+    quality: std::sync::atomic::AtomicU8,
+    /// Last (generation, video id, effective policy key) evaluated for playback.
+    applied: std::sync::Mutex<Option<WindowsApplied>>,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsState {
+    /// Record the playback start and invalidate queued lookups for a following
+    /// song. The generation check shares the applied record's lock so a stale
+    /// callback cannot bump the revision or replace the newer play's policy.
+    fn note_playback(
+        &self,
+        wanted_gen: &std::sync::atomic::AtomicU64,
+        revision: &std::sync::atomic::AtomicU64,
+        generation: u64,
+        video_id: &str,
+        policy: WindowsPolicyKey,
+        follow: bool,
+    ) -> bool {
+        let mut applied = self.applied.lock().unwrap();
+        if wanted_gen.load(Ordering::Acquire) != generation {
+            return false;
+        }
+        let revision = if follow { revision.fetch_add(1, Ordering::AcqRel) + 1 } else { revision.load(Ordering::Acquire) };
+        *applied = Some(WindowsApplied { generation, video_id: video_id.to_owned(), policy, revision, retry: false, rejections: 0 });
+        true
+    }
+
+    /// True once per new generation/video/effective policy, once more for a
+    /// policy whose lookup was cancelled while returning to it, and whenever a
+    /// committed upgrade needs the final policy re-evaluated (`force`). Repeated
+    /// reports for the policy already evaluated do not start another lookup.
+    fn observe(
+        &self,
+        wanted_gen: &std::sync::atomic::AtomicU64,
+        revision: &std::sync::atomic::AtomicU64,
+        generation: u64,
+        video_id: &str,
+        policy: WindowsPolicyKey,
+        force: bool,
+    ) -> Option<u64> {
+        let mut applied = self.applied.lock().unwrap();
+        if wanted_gen.load(Ordering::Acquire) != generation {
+            return None;
+        }
+        let same = applied.as_ref().is_some_and(|a| a.generation == generation && a.video_id == video_id && a.policy == policy);
+        let retry = applied.as_ref().is_some_and(|a| a.retry);
+        if !force && same && !retry {
+            return None;
+        }
+        // The rejections carry over the retry's own re-evaluation — the count is
+        // what bounds the loop a stubborn output would otherwise drive — and a
+        // forced evaluation or a different policy starts from a clean slate.
+        let rejections = if force || !same { 0 } else { applied.as_ref().map_or(0, |a| a.rejections) };
+        let revision = revision.fetch_add(1, Ordering::AcqRel) + 1;
+        *applied = Some(WindowsApplied { generation, video_id: video_id.to_owned(), policy, revision, retry: false, rejections });
+        Some(revision)
+    }
+
+    /// Remember that a lookup was aborted by a temporary route/policy change.
+    /// The applied policy is retryable when it is either the policy that was
+    /// cancelled or the policy now in effect. A newer applied evaluation owns
+    /// its own lookup and an explicit song choice clears the retry separately.
+    fn mark_cancelled(
+        &self,
+        wanted_gen: &std::sync::atomic::AtomicU64,
+        generation: u64,
+        video_id: &str,
+        lookup_policy: WindowsPolicyKey,
+        current_policy: WindowsPolicyKey,
+        lookup_revision: u64,
+    ) -> bool {
+        let mut applied = self.applied.lock().unwrap();
+        if wanted_gen.load(Ordering::Acquire) != generation {
+            return false;
+        }
+        let Some(applied) = applied.as_mut() else { return false };
+        if applied.generation != generation
+            || applied.video_id != video_id
+            || applied.revision > lookup_revision
+            || (applied.policy != lookup_policy && applied.policy != current_policy)
+        {
+            return false;
+        }
+        applied.retry = true;
+        true
+    }
+
+    /// A revision-keyed lookup (a following song's choice) was cancelled by a
+    /// newer revision before it started; let its applied policy retry once.
+    fn mark_cancelled_applied(
+        &self,
+        wanted_gen: &std::sync::atomic::AtomicU64,
+        generation: u64,
+        video_id: &str,
+        lookup_revision: u64,
+    ) -> bool {
+        let mut applied = self.applied.lock().unwrap();
+        if wanted_gen.load(Ordering::Acquire) != generation {
+            return false;
+        }
+        let Some(applied) = applied.as_mut() else { return false };
+        if applied.generation != generation || applied.video_id != video_id || applied.revision > lookup_revision {
+            return false;
+        }
+        applied.retry = true;
+        true
+    }
+
+    /// The engine refused a prepared handoff — most tellingly an output that
+    /// would not open. The first refusal for an applied policy arms the one
+    /// settled re-evaluation a transient route flip needs; further ones must
+    /// not re-arm it, or the UI's retry re-arm would drive an endless reopen
+    /// loop on a stubborn output. The counter clears when an upgrade
+    /// publishes, on a forced observation, and with a new policy.
+    fn mark_engine_rejected(
+        &self,
+        wanted_gen: &std::sync::atomic::AtomicU64,
+        generation: u64,
+        video_id: &str,
+        lookup_policy: WindowsPolicyKey,
+        current_policy: WindowsPolicyKey,
+        lookup_revision: u64,
+    ) -> bool {
+        let mut applied = self.applied.lock().unwrap();
+        if wanted_gen.load(Ordering::Acquire) != generation {
+            return false;
+        }
+        let Some(applied) = applied.as_mut() else { return false };
+        if applied.generation != generation
+            || applied.video_id != video_id
+            || applied.revision > lookup_revision
+            || (applied.policy != lookup_policy && applied.policy != current_policy)
+        {
+            return false;
+        }
+        applied.rejections = applied.rejections.saturating_add(1);
+        // An outstanding retry — this refusal's own or a policy change's — is
+        // observe's to consume; a later refusal counts, but neither re-arms
+        // nor clears it.
+        applied.retry = applied.retry || applied.rejections <= 1;
+        true
+    }
+
+    /// A handoff was committed and published: the engine and its output are
+    /// demonstrably accepting them, so any earlier refusal was transient and
+    /// the count starts fresh.
+    fn clear_rejections(&self, generation: u64, video_id: &str) {
+        let mut applied = self.applied.lock().unwrap();
+        if let Some(applied) = applied.as_mut().filter(|a| a.generation == generation && a.video_id == video_id) {
+            applied.rejections = 0;
+        }
+    }
+
+    fn note_revision(&self, revision: u64) {
+        let mut applied = self.applied.lock().unwrap();
+        if let Some(applied) = applied.as_mut() {
+            applied.revision = revision;
+            applied.retry = false;
+        }
+    }
+
+    fn retry_pending(&self, generation: u64) -> bool {
+        self.applied.lock().unwrap().as_ref().is_some_and(|applied| applied.generation == generation && applied.retry)
+    }
+
+    fn clear_retry_for(&self, video_id: &str) {
+        let mut applied = self.applied.lock().unwrap();
+        if let Some(applied) = applied.as_mut().filter(|applied| applied.video_id == video_id) {
+            applied.retry = false;
+        }
+    }
+
+    fn policy_matches(&self, generation: u64, video_id: &str, policy: WindowsPolicyKey) -> bool {
+        self.applied.lock().unwrap().as_ref().is_some_and(|applied| {
+            applied.generation == generation && applied.video_id == video_id && applied.policy == policy && !applied.retry
+        })
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_policy_key(mode: UpgradeMode) -> Option<WindowsPolicyKey> {
+    match mode {
+        UpgradeMode::Windows { prefer_atmos, allow_atmos_fallback, automatic } => Some((prefer_atmos, allow_atmos_fallback, automatic)),
+        _ => None,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_policy_or_revision_changed(mode: UpgradeMode, policy: WindowsPolicy, revision: u64, current_revision: u64) -> bool {
+    let Some(mode_policy) = windows_policy_key(mode) else { return false };
+    policy.key() != mode_policy || revision != current_revision
+}
+
 /// How long the prepared upgrade waits for the audio engine to say it committed.
 /// Past it the command is left to see a dropped acknowledgement and stand down.
 const UPGRADE_ACCEPT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1403,6 +1729,9 @@ pub struct Backend {
     sources: Arc<std::sync::RwLock<Vec<(MusicSource, bool)>>>,
     /// Ask the addons for Dolby Atmos renditions when they offer one.
     atmos: Arc<std::sync::atomic::AtomicBool>,
+    /// Windows route-aware source preference.
+    #[cfg(windows)]
+    windows: Arc<WindowsState>,
     song_quality: Arc<std::sync::Mutex<SongQuality>>,
     /// Play YouTube first and upgrade to hi-res in the background (see
     /// `set_disable_direct_stream`): the addons are still asked, but only once the
@@ -1477,7 +1806,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), #[cfg(windows)] windows: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -4217,20 +4546,26 @@ impl Backend {
         };
         // Startup and prefetch are for a new play. Never carry a one-play
         // override into a queued repeat of the same song.
-        let prefer_atmos = self.atmos.load(Ordering::Relaxed);
+        let prefer_atmos = self.effective_prefer_atmos();
         let atmos = prefer_atmos && !self.song_quality.lock().unwrap().saved.contains_key(&track.id);
         let http = self.http();
         let budget = if matches!(lookup, hires::Lookup::Upgrade { .. } | hires::Lookup::AtmosRecheck) { UPGRADE_ADDON_WAIT } else { HIRES_WAIT };
         let deadline = tokio::time::Instant::now() + budget;
-        let mut found = hires::find(&http, sources, track, atmos, deadline, lookup).await;
+        // On Windows without an Atmos ask (non-immersive Auto, Stereo, or a saved
+        // Lossless override), a verified Atmos copy an addon returns unsolicited
+        // is a fallback behind lossless, not the winner by default.
+        let policy = self.hires_policy(atmos);
+        let mut found = hires::find_with_policy(&http, sources, track, atmos, deadline, lookup, policy).await;
         // Startup is the last source before a playback error. A saved preference
-        // shouldn't make a Dolby-only song unplayable.
+        // shouldn't make a Dolby-only song unplayable. Only an effective Atmos
+        // preference asks for a Dolby-only fallback; Auto on a non-immersive
+        // route must not send a new explicit Atmos search after a miss.
         if found.is_none() && prefer_atmos && !atmos && matches!(lookup, hires::Lookup::Startup) {
             // The stereo pass can spend its whole window waiting on one slow addon,
             // so the retry needs a budget of its own: an inherited deadline would
             // already be past, and a Dolby-only song would stay unplayable.
             let deadline = tokio::time::Instant::now() + budget;
-            found = hires::find(&http, sources, track, true, deadline, lookup).await;
+            found = hires::find_with_policy(&http, sources, track, true, deadline, lookup, self.hires_policy(true)).await;
         }
         let Some(found) = found else {
             log::info!("hi-res: no copy of \"{}\" on {} source(s)", track.title, sources.len());
@@ -4445,6 +4780,284 @@ impl Backend {
         self.atmos.store(on, Ordering::Relaxed);
     }
 
+    /// The preference used by automatic lookups and upgrades. Windows follows
+    /// the route in Auto mode; every other platform keeps the boolean setting.
+    fn effective_prefer_atmos(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.windows_policy().prefer_atmos()
+        }
+        #[cfg(not(windows))]
+        {
+            self.atmos.load(Ordering::Relaxed)
+        }
+    }
+
+    /// The addon lookup preference for this request. Non-Windows platforms keep
+    /// the ordinary policy; Windows holds unsolicited Atmos behind lossless when
+    /// not asking for it, and skips it altogether under Stereo.
+    fn hires_policy(&self, atmos: bool) -> hires::FindPolicy {
+        #[cfg(windows)]
+        {
+            self.windows_policy().find_policy(atmos)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = atmos;
+            hires::FindPolicy::default()
+        }
+    }
+
+    /// The mode for an automatic or manual upgrade with no per-song override.
+    fn automatic_upgrade_mode(&self) -> UpgradeMode {
+        #[cfg(windows)]
+        {
+            self.windows_policy().upgrade_mode()
+        }
+        #[cfg(not(windows))]
+        {
+            UpgradeMode::Better
+        }
+    }
+
+    /// Whether an in-flight upgrade still matches the current source policy.
+    fn upgrade_mode_current(&self, mode: UpgradeMode) -> bool {
+        match mode {
+            UpgradeMode::Better | UpgradeMode::Lossless => true,
+            UpgradeMode::DolbyFallback => self.effective_prefer_atmos(),
+            UpgradeMode::Windows { prefer_atmos, allow_atmos_fallback, automatic } => {
+                #[cfg(windows)]
+                {
+                    let policy = self.windows_policy();
+                    policy.key() == (prefer_atmos, allow_atmos_fallback, automatic)
+                        && mode.windows_route_matches(self.audio.status.windows_immersive())
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (prefer_atmos, allow_atmos_fallback, automatic);
+                    false
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn windows_quality(&self) -> WindowsQuality {
+        WindowsQuality::from_u8(self.windows.quality.load(Ordering::Acquire))
+    }
+
+    #[cfg(windows)]
+    fn windows_policy(&self) -> WindowsPolicy {
+        WindowsPolicy::new(
+            self.windows_quality(),
+            self.audio.status.windows_immersive(),
+            self.audio.status.windows_dolby_decoders(),
+        )
+    }
+
+    #[cfg(windows)]
+    fn windows_note_playback(&self, generation: u64, video_id: &str) -> bool {
+        // A route report that raced the start must not run a second lookup next
+        // to the automatic upgrade that follows. Explicit song overrides keep
+        // their own revision untouched. A stale callback leaves both the
+        // revision and the applied policy of the newer play alone.
+        let policy = self.windows_policy().key();
+        let prefs = self.song_quality.lock().unwrap();
+        let follow = prefs.choice(generation, video_id) == SongChoice::Follow;
+        let status = &self.audio.status;
+        self.windows.note_playback(&status.wanted_gen, &status.quality_revision, generation, video_id, policy, follow)
+    }
+
+    /// Choose how Windows picks between verified Atmos and lossless copies.
+    /// The UI reports settled route/quality changes after its own debounce; an
+    /// actual effective-policy change immediately invalidates queued upgrades
+    /// for a current song following the default, while per-song overrides keep
+    /// their own revision.
+    #[cfg(windows)]
+    pub fn set_windows_quality(&self, quality: WindowsQuality) {
+        let before = self.windows_policy().key();
+        let previous = self.windows.quality.swap(quality.as_u8(), Ordering::AcqRel);
+        if previous == quality.as_u8() {
+            return;
+        }
+        log::info!("windows audio quality: {quality:?}");
+        if before == self.windows_policy().key() {
+            return;
+        }
+        let generation = self.audio.status.wanted_gen.load(Ordering::Acquire);
+        let current_id = {
+            let current = self.current.lock().unwrap();
+            match current.as_ref() {
+                Some((id, stream)) if !stream.is_stopped() => Some(id.clone()),
+                _ => None,
+            }
+        };
+        let prefs = self.song_quality.lock().unwrap();
+        if current_id.is_some_and(|id| prefs.choice(generation, &id) == SongChoice::Follow)
+            && self.audio.status.wanted_gen.load(Ordering::Acquire) == generation
+        {
+            self.audio.status.quality_revision.fetch_add(1, Ordering::AcqRel);
+        }
+        drop(prefs);
+        // The revision covers only the current song: a copy prefetched or staged
+        // for the next one was prepared under the policy just rejected, so it
+        // plays there only after a fresh fetch, like a high-quality toggle.
+        let mut prefetched = self.prefetched.lock().unwrap();
+        if let Some((_, (stream, ..))) = prefetched.take() {
+            stream.cancel();
+        }
+        drop(prefetched);
+        self.audio.status.staged_gen.store(0, Ordering::Release);
+        self.audio.send(AudioCmd::ClearNext);
+    }
+
+    #[cfg(windows)]
+    pub fn windows_route_policy_matches(&self, generation: u64, video_id: &str) -> bool {
+        self.audio.status.wanted_gen.load(Ordering::Acquire) == generation
+            && self.windows.policy_matches(generation, video_id, self.windows_policy().key())
+    }
+
+    #[cfg(windows)]
+    pub fn windows_route_retry_pending(&self, generation: u64) -> bool {
+        self.audio.status.wanted_gen.load(Ordering::Acquire) == generation && self.windows.retry_pending(generation)
+    }
+
+    /// A settled Windows route/capability/quality change during playback. The
+    /// UI has already debounced the change; re-evaluate immediately once per new
+    /// generation, track and effective policy, skipping local, reverted and
+    /// per-song-overridden plays.
+    #[cfg(windows)]
+    pub fn windows_route_changed(&self, generation: u64, track: &crate::model::Track) {
+        self.windows_route_evaluate(generation, track, false);
+    }
+
+    #[cfg(windows)]
+    fn windows_route_evaluate(&self, generation: u64, track: &crate::model::Track, force: bool) {
+        if crate::local::is_local(&track.id) || self.audio.status.wanted_gen.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let policy = self.windows_policy();
+        let should_lookup = {
+            let current = self.current.lock().unwrap();
+            let Some((id, stream)) = current.as_ref() else { return };
+            if id != &track.id || stream.is_stopped() {
+                return;
+            }
+            windows_should_lookup(stream.info.as_ref(), policy.prefer_atmos())
+        };
+        let prefs = self.song_quality.lock().unwrap();
+        if self.reverted.lock().unwrap().contains(&track.id) || prefs.choice(generation, &track.id) != SongChoice::Follow {
+            return;
+        }
+        // A prepared or in-flight upgrade built for the old policy must not land
+        // after the route changes. The engine checks this revision as well as
+        // the backend's own checks, so no stale Atmos/lossless handoff survives.
+        let status = &self.audio.status;
+        let Some(revision) = self.windows.observe(&status.wanted_gen, &status.quality_revision, generation, &track.id, policy.key(), force) else {
+            return;
+        };
+        drop(prefs);
+        if !should_lookup {
+            return;
+        }
+        let this = self.clone();
+        let track = track.clone();
+        self.rt.spawn(async move {
+            // The route/quality may change again before this task runs: the
+            // newer report bumped the revision or changed the policy key.
+            if this.audio.status.wanted_gen.load(Ordering::Acquire) != generation
+                || this.audio.status.quality_revision.load(Ordering::Acquire) != revision
+                || this.windows_policy().key() != policy.key()
+                || this.reverted.lock().unwrap().contains(&track.id)
+                || this.song_choice(generation, &track.id) != SongChoice::Follow
+            {
+                this.windows_note_cancelled_policy(generation, &track.id, policy.key(), revision);
+                return;
+            }
+            let playing = {
+                let current = this.current.lock().unwrap();
+                current.as_ref().is_some_and(|(id, stream)| id == &track.id && !stream.is_stopped())
+            };
+            if !playing {
+                return;
+            }
+            this.try_upgrade_hires(&track.id, generation, &track, UpgradeRequest::WindowsRoute).await;
+        });
+    }
+
+    /// After an accepted upgrade publishes, a route/quality change that arrived
+    /// while it waited for the engine has left `current` describing the old copy.
+    /// Re-evaluate the final policy against the copy now playing; an explicit
+    /// per-song choice keeps owning its own lookup.
+    #[cfg(windows)]
+    fn windows_after_publish(&self, generation: u64, track: &crate::model::Track, mode: UpgradeMode, revision: u64) {
+        if self.audio.status.wanted_gen.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let policy = self.windows_policy();
+        let current_revision = self.audio.status.quality_revision.load(Ordering::Acquire);
+        if !windows_policy_or_revision_changed(mode, policy, revision, current_revision) {
+            return;
+        }
+        let should_lookup = {
+            let current = self.current.lock().unwrap();
+            let Some((id, stream)) = current.as_ref() else { return };
+            if id != &track.id || stream.is_stopped() {
+                return;
+            }
+            windows_should_lookup(stream.info.as_ref(), policy.prefer_atmos())
+        };
+        if !should_lookup {
+            return;
+        }
+        if self.reverted.lock().unwrap().contains(&track.id) || self.song_choice(generation, &track.id) != SongChoice::Follow {
+            return;
+        }
+        self.windows_route_evaluate(generation, track, true);
+    }
+
+    #[cfg(windows)]
+    fn windows_note_cancelled_policy(&self, generation: u64, video_id: &str, lookup_policy: WindowsPolicyKey, revision: u64) {
+        let current_policy = self.windows_policy().key();
+        let prefs = self.song_quality.lock().unwrap();
+        if prefs.choice(generation, video_id) != SongChoice::Follow || self.reverted.lock().unwrap().contains(video_id) {
+            return;
+        }
+        let status = &self.audio.status;
+        self.windows.mark_cancelled(&status.wanted_gen, generation, video_id, lookup_policy, current_policy, revision);
+    }
+
+    #[cfg(windows)]
+    fn windows_note_cancelled(&self, generation: u64, video_id: &str, mode: UpgradeMode, revision: u64) {
+        let Some(policy) = windows_policy_key(mode) else { return };
+        self.windows_note_cancelled_policy(generation, video_id, policy, revision);
+    }
+
+    #[cfg(windows)]
+    fn windows_note_cancelled_applied(&self, generation: u64, video_id: &str, revision: u64) {
+        let prefs = self.song_quality.lock().unwrap();
+        if prefs.choice(generation, video_id) != SongChoice::Follow || self.reverted.lock().unwrap().contains(video_id) {
+            return;
+        }
+        let status = &self.audio.status;
+        self.windows.mark_cancelled_applied(&status.wanted_gen, generation, video_id, revision);
+    }
+
+    /// The engine refused a handoff the policy had prepared: bounded, so a
+    /// persistent open failure re-arms one settled re-evaluation, not one per
+    /// refusal.
+    #[cfg(windows)]
+    fn windows_note_engine_rejected(&self, generation: u64, video_id: &str, mode: UpgradeMode, revision: u64) {
+        let Some(policy) = windows_policy_key(mode) else { return };
+        let current_policy = self.windows_policy().key();
+        let prefs = self.song_quality.lock().unwrap();
+        if prefs.choice(generation, video_id) != SongChoice::Follow || self.reverted.lock().unwrap().contains(video_id) {
+            return;
+        }
+        let status = &self.audio.status;
+        self.windows.mark_engine_rejected(&status.wanted_gen, generation, video_id, policy, current_policy, revision);
+    }
+
     pub fn load_lossless_songs(&self, saved: &str) {
         *self.song_quality.lock().unwrap() = SongQuality::load(saved);
     }
@@ -4492,6 +5105,22 @@ impl Backend {
         }
     }
 
+    /// Whether resetting a per-song override to the default should look again
+    /// for the stream the default policy prefers.
+    fn follow_upgrade_wanted(&self, id: &str) -> bool {
+        #[cfg(windows)]
+        {
+            let prefer_atmos = self.effective_prefer_atmos();
+            let current = self.current.lock().unwrap();
+            current.as_ref().is_none_or(|(current_id, stream)| current_id != id || windows_should_lookup(stream.info.as_ref(), prefer_atmos))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = id;
+            self.atmos.load(Ordering::Relaxed)
+        }
+    }
+
     pub fn choose_song_quality(&self, generation: u64, track: &Track, listed: &str, choice: SongChoice) {
         if self.audio.status.wanted_gen.load(Ordering::Acquire) != generation {
             return;
@@ -4499,7 +5128,10 @@ impl Backend {
         let revision = {
             let mut prefs = self.song_quality.lock().unwrap();
             prefs.choose(generation, &track.id, listed, choice);
-            self.audio.status.quality_revision.fetch_add(1, Ordering::AcqRel) + 1
+            let revision = self.audio.status.quality_revision.fetch_add(1, Ordering::AcqRel) + 1;
+            #[cfg(windows)]
+            self.windows.note_revision(revision);
+            revision
         };
         let want_lossless = choice != SongChoice::Follow;
         let done = match choice {
@@ -4520,7 +5152,7 @@ impl Backend {
         }
         if !want_lossless {
             self.song_notice(generation, revision, done);
-            if !self.atmos.load(Ordering::Relaxed) {
+            if !self.follow_upgrade_wanted(&track.id) {
                 return;
             }
         } else {
@@ -4560,7 +5192,10 @@ impl Backend {
                         return;
                     }
                     prefs.once = None;
-                    status.quality_revision.fetch_add(1, Ordering::AcqRel) + 1
+                    let revision = status.quality_revision.fetch_add(1, Ordering::AcqRel) + 1;
+                    #[cfg(windows)]
+                    this.windows.note_revision(revision);
+                    revision
                 } else {
                     revision
                 };
@@ -4570,7 +5205,7 @@ impl Backend {
                 // default its Dolby lookup — a saved preference already had its lossless
                 // answer — unless a newer choice or skip moved past this revision.
                 if !switched && choice == SongChoice::Once
-                    && this.atmos.load(Ordering::Relaxed)
+                    && this.effective_prefer_atmos()
                     && this.song_quality.lock().unwrap().choice(generation, &track.id) == SongChoice::Follow
                     && this.audio.status.wanted_gen.load(Ordering::Acquire) == generation
                     && this.audio.status.quality_revision.load(Ordering::Acquire) == revision
@@ -4583,13 +5218,17 @@ impl Backend {
 
     /// Send a song back to YouTube audio: later plays of it skip the hi-res sources.
     pub fn revert_quality(&self, video_id: &str) {
-        let mut reverted = self.reverted.lock().unwrap();
-        // One id per user action; a session that long has forgotten songs worth
-        // re-asking the sources about anyway.
-        if reverted.len() >= 512 {
-            reverted.clear();
+        {
+            let mut reverted = self.reverted.lock().unwrap();
+            // One id per user action; a session that long has forgotten songs worth
+            // re-asking the sources about anyway.
+            if reverted.len() >= 512 {
+                reverted.clear();
+            }
+            reverted.insert(video_id.to_owned());
         }
-        reverted.insert(video_id.to_owned());
+        #[cfg(windows)]
+        self.windows.clear_retry_for(video_id);
     }
 
     /// Allow hi-res sources again for a song that was sent back to YouTube audio.
@@ -4604,6 +5243,14 @@ impl Backend {
     }
 
     async fn upgrade_after_start(&self, video_id: String, generation: u64, track: Track) {
+        #[cfg(windows)]
+        if !self.windows_note_playback(generation, &video_id) {
+            return;
+        }
+        #[cfg(not(windows))]
+        if self.audio.status.wanted_gen.load(Ordering::Acquire) != generation {
+            return;
+        }
         let revision = self.audio.status.quality_revision.load(Ordering::Acquire);
         let saved = self.song_choice(generation, &video_id) == SongChoice::Always;
         self.try_upgrade_hires(&video_id, generation, &track, UpgradeRequest::Automatic).await;
@@ -4635,7 +5282,7 @@ impl Backend {
 
     fn can_recheck_atmos(&self, video_id: &str, generation: u64) -> bool {
         if generation != self.audio.status.wanted_gen.load(Ordering::Relaxed)
-            || !self.atmos.load(Ordering::Relaxed)
+            || !self.effective_prefer_atmos()
             || self.song_choice(generation, video_id) != SongChoice::Follow
             || !self.source_on(MusicSource::Addons)
         {
@@ -4660,14 +5307,37 @@ impl Backend {
             (self.audio.status.quality_revision.load(Ordering::Acquire), prefs.choice(generation, video_id))
         };
         let fallback = matches!(request, UpgradeRequest::SavedFallback(_));
-        if matches!(request, UpgradeRequest::Song(r) | UpgradeRequest::SavedFallback(r) if r != revision)
-            || (recheck && choice != SongChoice::Follow)
-            || (fallback && (choice != SongChoice::Always || !self.atmos.load(Ordering::Relaxed)))
+        #[cfg(windows)]
+        let windows_route = matches!(request, UpgradeRequest::WindowsRoute);
+        #[cfg(not(windows))]
+        let windows_route = false;
+        if matches!(request, UpgradeRequest::Song(r) | UpgradeRequest::SavedFallback(r) if r != revision) {
+            #[cfg(windows)]
+            if let UpgradeRequest::Song(r) = request {
+                self.windows_note_cancelled_applied(generation, video_id, r);
+            }
+            return false;
+        }
+        if ((recheck || windows_route) && choice != SongChoice::Follow)
+            || (fallback && (choice != SongChoice::Always || !self.effective_prefer_atmos()))
+            || (recheck && !self.effective_prefer_atmos())
         {
             return false;
         }
-        let mode = if fallback { UpgradeMode::DolbyFallback } else if choice != SongChoice::Follow { UpgradeMode::Lossless } else { UpgradeMode::Better };
+        let mode = if fallback {
+            UpgradeMode::DolbyFallback
+        } else if choice != SongChoice::Follow {
+            UpgradeMode::Lossless
+        } else {
+            self.automatic_upgrade_mode()
+        };
         let lossless = mode == UpgradeMode::Lossless;
+        if !self.upgrade_mode_current(mode) {
+            #[cfg(windows)]
+            self.windows_note_cancelled(generation, video_id, mode, revision);
+            return false;
+        }
+        let prefer_atmos = self.effective_prefer_atmos();
         if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
             return false;
         }
@@ -4685,10 +5355,15 @@ impl Backend {
             return false;
         }
 
-        // Only a song override can replace Atmos (tier 4) with stereo.
-        let playing_tier = self.current.lock().unwrap().as_ref().filter(|(id, _)| id == video_id)
-            .map_or(0, |(_, s)| stream::upgrade_tier(s.info.as_ref()));
-        if (playing_tier == 4 && !lossless) || (fallback && playing_tier > 1) {
+        // Only a song override (or a Windows route that prefers lossless) can
+        // replace Atmos (tier 4) with stereo.
+        let (playing_tier, playing_atmos) = self.current.lock().unwrap().as_ref().filter(|(id, _)| id == video_id)
+            .map_or((0, false), |(_, s)| (stream::upgrade_tier(s.info.as_ref()), s.info.as_ref().is_some_and(|i| i.atmos)));
+        let atmos_is_top = match mode {
+            UpgradeMode::Windows { prefer_atmos, .. } => prefer_atmos,
+            _ => true,
+        };
+        if (playing_atmos && playing_tier == 4 && !lossless && atmos_is_top) || (fallback && playing_tier > 1) {
             return false;
         }
 
@@ -4706,8 +5381,13 @@ impl Backend {
             // is the song's first Atmos ask, and on addons without library-only search
             // a recheck never even looks.
             UpgradeRequest::AtmosRecheck => hires::Lookup::AtmosRecheck,
+            // A settled route change re-evaluates against cached answers first.
+            #[cfg(windows)]
+            UpgradeRequest::WindowsRoute => hires::Lookup::Upgrade { fresh: false },
             _ => hires::Lookup::Upgrade { fresh: matches!(request, UpgradeRequest::Manual | UpgradeRequest::Song(_)) },
         };
+        let ask_atmos = !lossless && prefer_atmos;
+        let find_policy = self.hires_policy(ask_atmos);
         let mut ranks = 0usize;
         for (kind, on) in sources {
             if !on || kind == MusicSource::Youtube || (lossless && kind == MusicSource::JioSaavn) {
@@ -4720,9 +5400,8 @@ impl Backend {
             asks.spawn(async move {
                 if kind == MusicSource::Addons {
                     let clients = this.hires.read().unwrap().clone();
-                    let atmos = !lossless && this.atmos.load(Ordering::Relaxed);
                     let deadline = tokio::time::Instant::now() + UPGRADE_ADDON_WAIT;
-                    let (_tasks, mut found) = hires::lookup_tasks(&this.http(), &clients, &track, atmos, deadline, lookup);
+                    let (_tasks, mut found) = hires::lookup_tasks_with_policy(&this.http(), &clients, &track, ask_atmos, deadline, lookup, find_policy);
                     let mut until = deadline;
                     while let Ok(Some(event)) = tokio::time::timeout_at(until, found.recv()).await {
                         let stream = match event {
@@ -4761,16 +5440,26 @@ impl Backend {
             id == video_id && playing.accepts(stream.info.as_ref(), mode)
         });
         loop {
+            let policy_ok = self.upgrade_mode_current(mode)
+                && (!recheck || self.effective_prefer_atmos())
+                && (!fallback || self.effective_prefer_atmos());
             if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation
                 || self.audio.status.quality_revision.load(Ordering::Acquire) != revision
-                || ((recheck || fallback) && !self.atmos.load(Ordering::Relaxed))
+                || !policy_ok
                 || self.reverted.lock().unwrap().contains(video_id)
             {
                 asks.abort_all();
+                #[cfg(windows)]
+                self.windows_note_cancelled(generation, video_id, mode, revision);
                 if let Some(flying) = install.take() {
                     // An install the engine may already have taken finishes its
                     // publication; its own checks drop it if the song moved on.
-                    upgraded |= matches!(flying.task.await, Ok(InstallOutcome::Finished(true)));
+                    let published = matches!(flying.task.await, Ok(InstallOutcome::Finished(true)));
+                    upgraded |= published;
+                    #[cfg(windows)]
+                    if published {
+                        self.windows_after_publish(generation, track, mode, revision);
+                    }
                 }
                 log::debug!("hi-res upgrade for {video_id} cancelled while waiting");
                 return upgraded;
@@ -4786,7 +5475,13 @@ impl Backend {
                             pending.push(spare);
                         }
                     }
-                    Ok(InstallOutcome::Finished(done)) => upgraded |= done,
+                    Ok(InstallOutcome::Finished(done)) => {
+                        upgraded |= done;
+                        #[cfg(windows)]
+                        if done {
+                            self.windows_after_publish(generation, track, mode, revision);
+                        }
+                    }
                     Err(_) => {}
                 }
                 if matches!(request, UpgradeRequest::Song(_)) && lossless && self.playing_lossless(video_id) {
@@ -4875,8 +5570,14 @@ impl Backend {
             log::debug!("hi-res upgrade for {video_id} dropped: generation changed");
             return InstallOutcome::Finished(false);
         }
-        if self.reverted.lock().unwrap().contains(video_id) || (recheck && !self.atmos.load(Ordering::Relaxed)) {
-            log::debug!("hi-res upgrade for {video_id} dropped: reverted to YouTube");
+        let reverted = self.reverted.lock().unwrap().contains(video_id);
+        let policy_stale = (recheck && !self.effective_prefer_atmos()) || !self.upgrade_mode_current(mode);
+        if reverted || policy_stale {
+            #[cfg(windows)]
+            if policy_stale {
+                self.windows_note_cancelled(generation, video_id, mode, revision);
+            }
+            log::debug!("hi-res upgrade for {video_id} dropped: reverted to YouTube or source policy changed");
             return InstallOutcome::Finished(false);
         }
 
@@ -4971,7 +5672,9 @@ impl Backend {
             return InstallOutcome::Cut;
         }
 
-        if mode == UpgradeMode::Lossless {
+        let windows_lossless = matches!(mode, UpgradeMode::Windows { prefer_atmos: false, .. })
+            && shared.info.as_ref().is_some_and(|i| !i.atmos && i.lossless());
+        if mode == UpgradeMode::Lossless || windows_lossless {
             let spec = decoder.source_spec(&shared);
             if !spec.lossless || spec.atmos || spec.downmixed {
                 shared.cancel();
@@ -4988,10 +5691,15 @@ impl Backend {
         }
         let stats = stream::Stats::of(&shared, &decoder);
 
+        let policy_stale = !self.upgrade_mode_current(mode) || (recheck && !self.effective_prefer_atmos());
         if (recheck && !self.can_recheck_atmos(video_id, generation))
-            || (mode == UpgradeMode::DolbyFallback && !self.atmos.load(Ordering::Relaxed))
+            || policy_stale
             || self.reverted.lock().unwrap().contains(video_id)
         {
+            #[cfg(windows)]
+            if policy_stale {
+                self.windows_note_cancelled(generation, video_id, mode, revision);
+            }
             shared.cancel();
             return InstallOutcome::Finished(false);
         }
@@ -5003,15 +5711,29 @@ impl Backend {
         let pending = self.begin_pending_commit(generation, !lossless_stereo(shared.info.as_ref()));
         let (accepted_tx, mut accepted_rx) = tokio::sync::oneshot::channel();
         self.audio.send(AudioCmd::Upgrade { generation, decoder, shared: shared.clone(), at: actual_pos, seekable, seek, accepted: Some(accepted_tx), revision, mode });
-        let accepted = match tokio::time::timeout(UPGRADE_ACCEPT_WAIT, &mut accepted_rx).await {
-            Ok(Ok(order)) => order,
-            Ok(Err(_)) => None,
-            // The engine may have answered just as the wait expired.
-            Err(_) => finish_upgrade_wait(&mut accepted_rx),
+        let accept_deadline = tokio::time::Instant::now() + UPGRADE_ACCEPT_WAIT;
+        let accepted = loop {
+            tokio::select! {
+                result = &mut accepted_rx => break result.ok().flatten(),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
+                    if tokio::time::Instant::now() >= accept_deadline {
+                        // The engine may have answered just as the wait expired.
+                        break finish_upgrade_wait(&mut accepted_rx);
+                    }
+                }
+            }
         };
         let Some(order) = accepted else {
             self.end_pending_commit(pending);
             shared.cancel();
+            // The engine can reject for a route flip it saw at command time that
+            // reverted before this check, leaving every policy signal unchanged,
+            // so a rejection asks for one settled re-evaluation even when the
+            // signals catch nothing. The note is bounded per applied policy, so
+            // a persistent open failure cannot re-arm an endless reopen loop,
+            // and non-Windows modes no-op through the mode's policy key.
+            #[cfg(windows)]
+            self.windows_note_engine_rejected(generation, video_id, mode, revision);
             log::info!("{video_id}: the audio engine didn't take the upgrade, or couldn't open its output; keeping the playing copy");
             return InstallOutcome::Finished(false);
         };
@@ -5038,6 +5760,11 @@ impl Backend {
         self.end_pending_commit(pending);
         // Committed and published: the indicator's end may now say an upgrade happened.
         progress.succeed();
+        // The engine and its output demonstrably accepted a handoff: any earlier
+        // refusal was transient, so the Windows route retry's refusal count
+        // starts fresh rather than suppressing the next settled re-evaluation.
+        #[cfg(windows)]
+        self.windows.clear_rejections(generation, video_id);
         if let Some(info) = published_info {
             let _ = self.tx.send(Resp::AudioInfo { generation, info });
         }
@@ -6236,6 +6963,407 @@ mod upgrade_tests {
 
     fn playing(codec: &str, bitrate: Option<u32>, total: u64, duration_ms: u64) -> std::sync::Arc<Shared> {
         Shared::new(total, duration_ms, None, stream::Format::Aac, Some(info(codec, bitrate)), false)
+    }
+
+    #[test]
+    fn windows_quality_follows_route_and_preserves_explicit_choices() {
+        let auto = WindowsPolicy::new(WindowsQuality::Auto, true, true);
+        assert!(auto.prefer_atmos());
+        assert_eq!(auto.upgrade_mode(), UpgradeMode::Windows { prefer_atmos: true, allow_atmos_fallback: true, automatic: true });
+        assert!(auto.atmos_fallback_allowed());
+        assert_eq!(auto.key(), (true, true, true));
+
+        let auto_stereo = WindowsPolicy::new(WindowsQuality::Auto, false, true);
+        assert!(!auto_stereo.prefer_atmos());
+        assert_eq!(auto_stereo.upgrade_mode(), UpgradeMode::Windows { prefer_atmos: false, allow_atmos_fallback: true, automatic: true });
+        // A route without spatial audio still allows unsolicited Atmos as a fallback.
+        assert!(auto_stereo.atmos_fallback_allowed());
+        assert_eq!(auto_stereo.key(), (false, true, true));
+        assert_eq!(auto_stereo.find_policy(false), hires::FindPolicy { lossless_first: true, skip_atmos: false });
+
+        let auto_no_decoders = WindowsPolicy::new(WindowsQuality::Auto, false, false);
+        assert!(!auto_no_decoders.prefer_atmos());
+        assert!(!auto_no_decoders.atmos_fallback_allowed());
+        assert_eq!(auto_no_decoders.upgrade_mode(), UpgradeMode::Windows { prefer_atmos: false, allow_atmos_fallback: false, automatic: true });
+        assert_eq!(auto_no_decoders.key(), (false, false, true));
+        assert_eq!(auto_no_decoders.find_policy(false), hires::FindPolicy { lossless_first: true, skip_atmos: true });
+
+        let auto_passthrough = WindowsPolicy::new(WindowsQuality::Auto, true, false);
+        assert!(auto_passthrough.prefer_atmos());
+        assert!(auto_passthrough.atmos_fallback_allowed());
+        assert_eq!(auto_passthrough.upgrade_mode(), UpgradeMode::Windows { prefer_atmos: true, allow_atmos_fallback: true, automatic: true });
+        assert_eq!(auto_passthrough.find_policy(true), hires::FindPolicy { lossless_first: false, skip_atmos: false });
+
+        let atmos = WindowsPolicy::new(WindowsQuality::Atmos, false, true);
+        assert!(atmos.prefer_atmos());
+        assert_eq!(atmos.upgrade_mode(), UpgradeMode::Windows { prefer_atmos: true, allow_atmos_fallback: true, automatic: false });
+        assert!(atmos.atmos_fallback_allowed());
+        assert_eq!(atmos.key(), (true, true, false));
+
+        let stereo = WindowsPolicy::new(WindowsQuality::Stereo, true, true);
+        assert!(!stereo.prefer_atmos());
+        assert_eq!(stereo.upgrade_mode(), UpgradeMode::Windows { prefer_atmos: false, allow_atmos_fallback: false, automatic: false });
+        assert!(!stereo.atmos_fallback_allowed());
+        assert_eq!(stereo.key(), (false, false, false));
+
+        // Only route-following Auto goes stale when the settled route flips;
+        // forced Atmos/Stereo and ordinary modes stay valid.
+        let auto = auto.upgrade_mode();
+        assert!(auto.windows_route_matches(true));
+        assert!(!auto.windows_route_matches(false));
+        let auto_stereo = auto_stereo.upgrade_mode();
+        assert!(auto_stereo.windows_route_matches(false));
+        assert!(!auto_stereo.windows_route_matches(true));
+        for forced in [atmos.upgrade_mode(), stereo.upgrade_mode(), UpgradeMode::Better, UpgradeMode::Lossless, UpgradeMode::DolbyFallback] {
+            assert!(forced.windows_route_matches(false));
+            assert!(forced.windows_route_matches(true));
+        }
+
+        assert_eq!(WindowsQuality::default(), WindowsQuality::Auto);
+        assert_eq!(WindowsQuality::from_u8(WindowsQuality::Stereo.as_u8()), WindowsQuality::Stereo);
+        // Non-immersive Auto keeps unsolicited Atmos as a fallback behind lossless;
+        // Stereo skips it entirely.
+        assert_eq!(windows_find_policy(false, true), hires::FindPolicy { lossless_first: true, skip_atmos: false });
+        assert_eq!(windows_find_policy(false, false), hires::FindPolicy { lossless_first: true, skip_atmos: true });
+        assert_eq!(windows_find_policy(true, true), hires::FindPolicy { lossless_first: false, skip_atmos: false });
+    }
+
+    #[test]
+    fn windows_ladder_prefers_lossless_over_an_atmos_downmix_and_keeps_fallbacks() {
+        let info = |codec: &str, bitrate: Option<u32>, rate: Option<u32>, bits: Option<u32>, atmos: bool| hires::Info {
+            source: "Addon".into(),
+            host: "example".into(),
+            codec: codec.into(),
+            quality: String::new(),
+            bitrate_kbps: bitrate,
+            sample_rate: rate,
+            bit_depth: bits,
+            channels: None,
+            atmos,
+            size: 1,
+            duration_ms: 1,
+        };
+        let low = info("AAC", Some(128), None, None, false);
+        let high = info("AAC", Some(320), None, None, false);
+        let flac = info("FLAC", None, Some(44_100), Some(16), false);
+        let hires = info("FLAC", None, Some(96_000), Some(24), false);
+        let atmos = info("E-AC-3", Some(768), Some(48_000), None, true);
+        let shared = |i: Option<hires::Info>| Shared::new(0, 0, None, stream::Format::Aac, i, false);
+        let (low, high, flac, hires, atmos) = (shared(Some(low)), shared(Some(high)), shared(Some(flac)), shared(Some(hires)), shared(Some(atmos)));
+
+        let downmix_last = UpgradeMode::Windows { prefer_atmos: false, allow_atmos_fallback: true, automatic: true };
+        // Lossless copies outrank an Atmos downmix; an Atmos fallback can still
+        // replace lossy audio and a better lossless copy can replace it later.
+        assert!(!flac.accepts(Some(&info("FLAC", None, Some(44_100), Some(16), false)), downmix_last));
+        assert!(hires.preferred_over(&flac, downmix_last));
+        assert!(flac.preferred_over(&atmos, downmix_last));
+        assert!(hires.preferred_over(&atmos, downmix_last));
+        assert!(!atmos.preferred_over(&flac, downmix_last));
+        assert!(!atmos.preferred_over(&hires, downmix_last));
+        assert!(atmos.preferred_over(&low, downmix_last));
+        assert!(atmos.preferred_over(&high, downmix_last));
+        assert!(flac.preferred_over(&high, downmix_last));
+        assert!(high.preferred_over(&low, downmix_last), "the 256+ kbps lossy rung stays an upgrade");
+        // An unverified/empty current copy is still a lossy starting point.
+        let youtube = shared(None);
+        assert!(atmos.preferred_over(&youtube, downmix_last));
+        assert!(flac.preferred_over(&youtube, downmix_last));
+
+        // Stereo skips Atmos copies altogether, while still replacing an Atmos
+        // downmix that was already playing with a lossless copy.
+        let stereo = UpgradeMode::Windows { prefer_atmos: false, allow_atmos_fallback: false, automatic: false };
+        assert!(!atmos.preferred_over(&youtube, stereo));
+        assert!(!atmos.preferred_over(&low, stereo));
+        assert!(flac.preferred_over(&atmos, stereo));
+        assert!(hires.preferred_over(&atmos, stereo));
+        assert!(!atmos.preferred_over(&flac, stereo));
+
+        let atmos_first = UpgradeMode::Windows { prefer_atmos: true, allow_atmos_fallback: true, automatic: true };
+        assert!(atmos.preferred_over(&hires, atmos_first));
+        assert!(atmos.preferred_over(&flac, atmos_first));
+        assert!(hires.preferred_over(&flac, atmos_first));
+        assert!(!flac.preferred_over(&atmos, atmos_first));
+        assert!(!hires.preferred_over(&atmos, atmos_first));
+        assert!(atmos.preferred_over(&low, UpgradeMode::DolbyFallback));
+        assert!(atmos.preferred_over(&high, UpgradeMode::DolbyFallback));
+        assert!(!atmos.preferred_over(&flac, UpgradeMode::DolbyFallback));
+        assert!(flac.preferred_over(&atmos, UpgradeMode::Lossless));
+    }
+
+    #[test]
+    fn windows_recheck_only_when_the_playing_copy_is_not_settled() {
+        let info = |lossless: bool, atmos: bool| hires::Info {
+            source: "Addon".into(),
+            host: "example".into(),
+            codec: if atmos { "E-AC-3" } else if lossless { "FLAC" } else { "AAC" }.into(),
+            quality: String::new(),
+            bitrate_kbps: None,
+            sample_rate: None,
+            bit_depth: None,
+            channels: None,
+            atmos,
+            size: 1,
+            duration_ms: 1,
+        };
+        let lossless = info(true, false);
+        let atmos = info(false, true);
+        let lossy = info(false, false);
+        assert!(!windows_should_lookup(Some(&lossless), false));
+        assert!(windows_should_lookup(Some(&lossless), true));
+        assert!(windows_should_lookup(Some(&atmos), false));
+        assert!(!windows_should_lookup(Some(&atmos), true));
+        assert!(windows_should_lookup(Some(&lossy), false));
+        assert!(windows_should_lookup(Some(&lossy), true));
+        assert!(windows_should_lookup(None, false));
+        assert!(windows_should_lookup(None, true));
+    }
+
+    #[test]
+    fn windows_route_dedups_last_applied_policy() {
+        let state = WindowsState::default();
+        let wanted = std::sync::atomic::AtomicU64::new(7);
+        let revision = std::sync::atomic::AtomicU64::new(0);
+        let (immersive, stereo) = ((true, true, true), (false, false, false));
+        let downmix = (false, true, true);
+        assert!(state.note_playback(&wanted, &revision, 7, "song", immersive, true));
+        assert_eq!(revision.load(Ordering::Acquire), 1);
+        assert!(state.policy_matches(7, "song", immersive));
+        assert_eq!(state.observe(&wanted, &revision, 7, "song", immersive, false), None);
+        assert_eq!(revision.load(Ordering::Acquire), 1);
+        assert!(state.observe(&wanted, &revision, 7, "song", downmix, false).is_some());
+        assert_eq!(state.observe(&wanted, &revision, 7, "song", downmix, false), None, "same effective policy is a no-op");
+        assert!(state.observe(&wanted, &revision, 7, "song", stereo, false).is_some(), "Stereo differs in the fallback policy");
+        wanted.store(8, Ordering::Release);
+        assert!(state.observe(&wanted, &revision, 8, "song", stereo, false).is_some(), "new generation");
+        assert!(state.observe(&wanted, &revision, 8, "next", stereo, false).is_some(), "new track");
+        wanted.store(9, Ordering::Release);
+        assert!(state.note_playback(&wanted, &revision, 9, "later", immersive, true));
+        assert_eq!(state.observe(&wanted, &revision, 9, "later", immersive, false), None);
+        assert!(state.observe(&wanted, &revision, 9, "later", downmix, false).is_some());
+    }
+
+    #[test]
+    fn windows_stale_playback_cannot_bump_or_replace_the_new_play() {
+        let state = WindowsState::default();
+        let wanted = std::sync::atomic::AtomicU64::new(7);
+        let revision = std::sync::atomic::AtomicU64::new(0);
+        let (old, new) = ((false, true, true), (true, true, true));
+        assert!(state.note_playback(&wanted, &revision, 7, "old", old, true));
+        assert_eq!(revision.load(Ordering::Acquire), 1);
+        wanted.store(8, Ordering::Release);
+        assert!(!state.note_playback(&wanted, &revision, 7, "old", old, true), "stale callback is rejected");
+        assert_eq!(revision.load(Ordering::Acquire), 1);
+        assert!(state.note_playback(&wanted, &revision, 8, "new", new, true));
+        assert_eq!(revision.load(Ordering::Acquire), 2);
+        assert!(!state.note_playback(&wanted, &revision, 7, "old", old, true));
+        assert_eq!(revision.load(Ordering::Acquire), 2, "stale callback did not cancel the new lookup");
+        assert!(state.policy_matches(8, "new", new));
+        assert!(!state.policy_matches(8, "old", old));
+
+        let state = WindowsState::default();
+        let wanted = std::sync::atomic::AtomicU64::new(8);
+        let revision = std::sync::atomic::AtomicU64::new(4);
+        assert!(!state.note_playback(&wanted, &revision, 7, "old", old, true));
+        assert_eq!(revision.load(Ordering::Acquire), 4);
+        assert!(state.observe(&wanted, &revision, 8, "new", new, false).is_some(), "stale note left no applied record to suppress the new play");
+    }
+
+    #[test]
+    fn windows_note_keeps_explicit_song_overrides_revision_free() {
+        let state = WindowsState::default();
+        let wanted = std::sync::atomic::AtomicU64::new(7);
+        let revision = std::sync::atomic::AtomicU64::new(3);
+        let stereo = (false, false, false);
+        assert!(state.note_playback(&wanted, &revision, 7, "song", stereo, false));
+        assert_eq!(revision.load(Ordering::Acquire), 3, "explicit override keeps its own revision");
+        assert!(state.policy_matches(7, "song", stereo));
+    }
+
+    #[test]
+    fn windows_cancelled_lookup_rechecks_once_when_its_policy_returns() {
+        let state = WindowsState::default();
+        let wanted = std::sync::atomic::AtomicU64::new(7);
+        let revision = std::sync::atomic::AtomicU64::new(0);
+        let stereo = (false, false, false);
+        let atmos = (true, true, true);
+        assert!(state.note_playback(&wanted, &revision, 7, "song", stereo, true));
+        let lookup_revision = revision.load(Ordering::Acquire);
+        assert!(state.mark_cancelled(&wanted, 7, "song", stereo, stereo, lookup_revision));
+        assert!(state.retry_pending(7));
+        assert!(!state.policy_matches(7, "song", stereo), "a cancelled lookup must not look like a settled baseline");
+        let recheck = state.observe(&wanted, &revision, 7, "song", stereo, false);
+        assert_eq!(recheck, Some(2), "returning to the cancelled policy re-evaluates once");
+        assert!(!state.retry_pending(7));
+        assert_eq!(state.observe(&wanted, &revision, 7, "song", stereo, false), None, "the retry is consumed");
+        assert!(!state.mark_cancelled(&wanted, 7, "song", stereo, stereo, lookup_revision), "an older revision cannot re-arm the retry");
+
+        assert!(state.observe(&wanted, &revision, 7, "song", atmos, false).is_some());
+        let atmos_revision = revision.load(Ordering::Acquire);
+        assert!(state.mark_cancelled(&wanted, 7, "song", atmos, atmos, atmos_revision));
+        assert!(!state.mark_cancelled(&wanted, 7, "song", stereo, stereo, atmos_revision), "another policy cannot consume the retry");
+        assert!(state.observe(&wanted, &revision, 7, "song", stereo, false).is_some(), "a settled policy change takes its own lookup");
+    }
+
+    #[test]
+    fn windows_cancelled_lookup_retries_the_policy_the_change_returned_to() {
+        let state = WindowsState::default();
+        let wanted = std::sync::atomic::AtomicU64::new(7);
+        let revision = std::sync::atomic::AtomicU64::new(0);
+        let stereo = (false, false, false);
+        let atmos = (true, true, true);
+        assert!(state.note_playback(&wanted, &revision, 7, "song", stereo, true));
+        // A lookup prepared for Atmos aborts when the route returns to Stereo,
+        // whose earlier lookup was replaced; Stereo is owed one retry.
+        assert!(state.mark_cancelled(&wanted, 7, "song", atmos, stereo, 2));
+        assert!(state.retry_pending(7));
+        assert_eq!(state.observe(&wanted, &revision, 7, "song", stereo, false), Some(2), "the returned policy retries once");
+        assert!(!state.retry_pending(7));
+        // A newer applied evaluation owns the lookup even for the same policy.
+        let newer = revision.load(Ordering::Acquire);
+        assert!(state.observe(&wanted, &revision, 7, "song", stereo, true).is_some());
+        assert!(!state.mark_cancelled(&wanted, 7, "song", stereo, stereo, newer), "an older lookup cannot cancel the newer evaluation");
+    }
+
+    #[test]
+    fn windows_cancelled_lookup_accepts_a_bump_before_it_loaded_and_applied_retries() {
+        let state = WindowsState::default();
+        let wanted = std::sync::atomic::AtomicU64::new(7);
+        let revision = std::sync::atomic::AtomicU64::new(0);
+        let stereo = (false, false, false);
+        assert!(state.note_playback(&wanted, &revision, 7, "song", stereo, true));
+        // A quality change bumps the revision after playback was noted, without
+        // rewriting the applied record; a lookup that loaded the newer revision
+        // still belongs to this applied policy.
+        let bumped = revision.fetch_add(1, Ordering::AcqRel) + 1;
+        assert!(state.mark_cancelled(&wanted, 7, "song", stereo, stereo, bumped));
+        assert!(state.retry_pending(7));
+        assert!(!state.policy_matches(7, "song", stereo));
+        // A following song's revision-keyed lookup cancelled before it starts
+        // also keeps its applied policy retryable, unless a newer choice owns it.
+        let state = WindowsState::default();
+        let wanted = std::sync::atomic::AtomicU64::new(9);
+        assert!(state.note_playback(&wanted, &revision, 9, "song", stereo, true));
+        let choice_rev = revision.fetch_add(1, Ordering::AcqRel) + 1;
+        assert!(state.mark_cancelled_applied(&wanted, 9, "song", choice_rev));
+        assert!(state.retry_pending(9));
+        state.note_revision(choice_rev + 1);
+        assert!(!state.mark_cancelled_applied(&wanted, 9, "song", choice_rev), "a newer revision owns the retry");
+    }
+
+    #[test]
+    fn windows_engine_rejections_arm_one_retry_per_applied_policy() {
+        let state = WindowsState::default();
+        let wanted = std::sync::atomic::AtomicU64::new(7);
+        let revision = std::sync::atomic::AtomicU64::new(0);
+        let stereo = (false, false, false);
+        assert!(state.note_playback(&wanted, &revision, 7, "song", stereo, true));
+        // The engine refuses the first handoff — an output that never opened,
+        // say. One retry is armed, and a second refusal while that retry is
+        // still outstanding leaves it for observe to consume.
+        let r = revision.load(Ordering::Acquire);
+        assert!(state.mark_engine_rejected(&wanted, 7, "song", stereo, stereo, r));
+        assert!(state.retry_pending(7));
+        assert!(state.mark_engine_rejected(&wanted, 7, "song", stereo, stereo, r));
+        assert!(state.retry_pending(7), "a later refusal neither clears nor re-arms an outstanding retry");
+        // The retry's own re-evaluation carries the refusal forward.
+        assert_eq!(state.observe(&wanted, &revision, 7, "song", stereo, false), Some(2));
+        assert!(!state.retry_pending(7));
+        // The engine refuses the retry too: no further retry is armed, so the
+        // UI's re-arm cannot drive an endless reopen loop on it.
+        let r2 = revision.load(Ordering::Acquire);
+        assert!(state.mark_engine_rejected(&wanted, 7, "song", stereo, stereo, r2));
+        assert!(!state.retry_pending(7), "a persistent open failure must not re-arm");
+        // A committed publish clears the refusals: the output demonstrably
+        // opened, so a later refusal is transient and arms again.
+        state.clear_rejections(7, "song");
+        assert!(state.mark_engine_rejected(&wanted, 7, "song", stereo, stereo, r2));
+        assert!(state.retry_pending(7), "the cleared count arms the first retry again");
+        // Another song's publish leaves this record alone, and its own clear
+        // spares the armed retry — only observe consumes that.
+        state.clear_rejections(7, "other");
+        assert!(state.retry_pending(7));
+        state.clear_rejections(7, "song");
+        assert!(state.retry_pending(7), "clearing the count keeps the armed retry");
+        // A forced re-evaluation starts from a clean slate as well.
+        assert!(state.observe(&wanted, &revision, 7, "song", stereo, true).is_some());
+        let r4 = revision.load(Ordering::Acquire);
+        assert!(state.mark_engine_rejected(&wanted, 7, "song", stereo, stereo, r4));
+        assert!(state.retry_pending(7), "the fresh record arms the first retry again");
+        // A different policy starts its own count.
+        let atmos = (true, true, true);
+        assert!(state.observe(&wanted, &revision, 7, "song", atmos, false).is_some());
+        let r5 = revision.load(Ordering::Acquire);
+        assert!(state.mark_engine_rejected(&wanted, 7, "song", atmos, atmos, r5));
+        assert!(state.retry_pending(7), "a new policy starts its own first refusal");
+    }
+
+    #[test]
+    fn windows_post_accept_publication_evaluates_the_final_policy_once() {
+        let state = WindowsState::default();
+        let wanted = std::sync::atomic::AtomicU64::new(7);
+        let revision = std::sync::atomic::AtomicU64::new(0);
+        let atmos = (true, true, false);
+        let stereo = (false, false, false);
+        assert!(state.note_playback(&wanted, &revision, 7, "song", atmos, true));
+        let accepted_revision = revision.load(Ordering::Acquire);
+        // Stereo route change while the accepted Atmos commit waits: the backend
+        // still describes FLAC, so this observes Stereo but does not look up yet.
+        let observed = state.observe(&wanted, &revision, 7, "song", stereo, false);
+        assert_eq!(observed, Some(2));
+        let mode = UpgradeMode::Windows { prefer_atmos: true, allow_atmos_fallback: true, automatic: false };
+        let policy = WindowsPolicy::new(WindowsQuality::Stereo, true, true);
+        assert!(windows_policy_or_revision_changed(mode, policy, accepted_revision, revision.load(Ordering::Acquire)));
+        // Publication keeps the accepted copy, then forces one evaluation for the
+        // final policy even though that policy key was already observed.
+        let final_revision = state.observe(&wanted, &revision, 7, "song", stereo, true);
+        assert_eq!(final_revision, Some(3), "post-accept evaluation bypasses applied-key dedup once");
+        assert_eq!(state.observe(&wanted, &revision, 7, "song", stereo, false), None, "and is bounded to that one check");
+    }
+
+    #[test]
+    fn windows_post_accept_only_retries_windows_upgrades_whose_policy_or_revision_changed() {
+        let stereo_policy = WindowsPolicy::new(WindowsQuality::Stereo, true, true);
+        let auto_policy = WindowsPolicy::new(WindowsQuality::Auto, false, true);
+        let stereo_mode = UpgradeMode::Windows { prefer_atmos: false, allow_atmos_fallback: false, automatic: false };
+        let atmos_mode = UpgradeMode::Windows { prefer_atmos: true, allow_atmos_fallback: true, automatic: false };
+        assert_eq!(windows_policy_key(stereo_mode), Some((false, false, false)));
+        assert_eq!(windows_policy_key(atmos_mode), Some((true, true, false)));
+        assert_eq!(windows_policy_key(UpgradeMode::Lossless), None);
+        assert!(!windows_policy_or_revision_changed(stereo_mode, stereo_policy, 2, 2));
+        assert!(windows_policy_or_revision_changed(stereo_mode, stereo_policy, 1, 2), "revision changed");
+        assert!(windows_policy_or_revision_changed(stereo_mode, auto_policy, 2, 2), "policy changed");
+        assert!(windows_policy_or_revision_changed(atmos_mode, stereo_policy, 2, 2), "policy changed from Atmos to Stereo");
+        assert!(!windows_policy_or_revision_changed(UpgradeMode::Lossless, stereo_policy, 1, 2), "explicit lossless keeps its own lookup");
+    }
+
+    #[test]
+    fn windows_note_revision_transfers_ownership_from_an_older_lookup() {
+        let state = WindowsState::default();
+        let wanted = std::sync::atomic::AtomicU64::new(7);
+        let revision = std::sync::atomic::AtomicU64::new(0);
+        let stereo = (false, false, false);
+        assert!(state.note_playback(&wanted, &revision, 7, "song", stereo, true));
+        let new_revision = revision.fetch_add(1, Ordering::AcqRel) + 1;
+        state.note_revision(new_revision);
+        assert!(!state.mark_cancelled(&wanted, 7, "song", stereo, stereo, 1), "the older lookup revision no longer owns the applied record");
+        assert!(state.mark_cancelled(&wanted, 7, "song", stereo, stereo, new_revision));
+        assert!(state.retry_pending(7));
+        state.note_revision(new_revision + 1);
+        assert!(!state.retry_pending(7), "a new song choice supersedes a pending route retry");
+    }
+
+    #[test]
+    fn windows_explicit_retry_clears_are_scoped_to_the_song() {
+        let state = WindowsState::default();
+        let wanted = std::sync::atomic::AtomicU64::new(7);
+        let revision = std::sync::atomic::AtomicU64::new(0);
+        let stereo = (false, false, false);
+        assert!(state.note_playback(&wanted, &revision, 7, "song", stereo, true));
+        assert!(state.mark_cancelled(&wanted, 7, "song", stereo, stereo, 1));
+        state.clear_retry_for("other");
+        assert!(state.retry_pending(7), "another song's revert cannot clear this retry");
+        state.clear_retry_for("song");
+        assert!(!state.retry_pending(7), "reverting the song clears its pending retry");
     }
 
     #[test]

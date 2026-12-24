@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha1::Digest;
 
@@ -27,6 +28,11 @@ pub const COVER: &str = "local-cover:";
 /// What rodio opens with a hint (see `Format::File`): the extensions local music takes.
 /// WMA is missing on purpose — YouTube Music takes it for upload, nothing here decodes it.
 const EXTS: &[&str] = &["mp3", "m4a", "mp4", "m4b", "aac", "flac", "ogg", "oga", "wav", "webm", "mka", "mkv"];
+
+/// Decoded stereo PCM a local Dolby file may allocate (about 23 minutes at
+/// 48 kHz/16-bit): longer recordings fall back instead of exhausting memory.
+#[cfg(any(windows, test))]
+const LOCAL_PCM_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Entry {
@@ -138,15 +144,37 @@ pub fn path(id: &str) -> Option<PathBuf> {
     STATE.read().unwrap().index.iter().find(|e| e.track.id == id).map(|e| e.path.clone())
 }
 
-/// A song's audio, as a complete stream buffer for playback. Nothing is transcoded:
-/// the bytes go in as they are on disk, and the decoder reads the format from them.
+/// A song's audio, as a complete stream buffer for playback.
 pub fn open(id: &str) -> Option<Arc<Shared>> {
     let entry = STATE.read().unwrap().index.iter().find(|e| e.track.id == id).cloned()?;
-    let data = std::fs::read(&entry.path).ok()?;
+    let data = Bytes::from(std::fs::read(&entry.path).ok()?);
     let duration_ms = entry.track.duration.map(|s| s as u64 * 1000).unwrap_or(0);
     let ext = entry.path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
     log::info!("local {}: playing {}", entry.track.title, entry.path.display());
+    #[cfg(windows)]
+    if hint(&ext) == "m4a" && let Some(shared) = dolby_file(data.clone()) {
+        return Some(shared);
+    }
     Some(Shared::from_bytes_with_format(data, duration_ms, None, Format::File { hint: hint(&ext), mime: None }, None))
+}
+
+#[cfg(windows)]
+pub(crate) fn dolby_file(data: Bytes) -> Option<Arc<Shared>> {
+    dolby_file_with_limit(data, LOCAL_PCM_BYTES)
+}
+
+#[cfg(any(windows, test))]
+fn dolby_file_with_limit(data: Bytes, pcm_limit: usize) -> Option<Arc<Shared>> {
+    if !crate::stream::dolby_mp4::single_dolby_track(&data) { return None; }
+    let audio = crate::dash::decode_dolby_track_with_limit(data, 0, pcm_limit).ok()?;
+    let format = Format::Pcm { rate: audio.sample_rate, channels: 2 };
+    let info = crate::hires::Info {
+        source: tr!("lyrics-source-local-file").to_owned(), host: String::new(), quality: String::new(),
+        codec: audio.codec.to_owned(), atmos: audio.atmos, bitrate_kbps: Some(audio.bitrate_kbps),
+        sample_rate: Some(audio.sample_rate), channels: Some(audio.channels as u8), bit_depth: None,
+        size: audio.source_size, duration_ms: audio.duration_ms,
+    };
+    Some(Shared::from_rendition(audio, None, format, Some(info)))
 }
 
 /// Take files in: each is read for its tags and duration (a header's worth of disk
@@ -260,6 +288,11 @@ fn read_tags(path: &Path, ext: &str) -> (Track, Option<u32>, Option<Picture>) {
         }
         Err(e) => log::warn!("local {}: couldn't open: {e}", path.display()),
     }
+    // Symphonia doesn't always expose a sample rate for AC-3 and E-AC-3.
+    #[cfg(windows)]
+    if duration.is_none() && hint(ext) == "m4a" {
+        duration = crate::stream::dolby_mp4::duration(path);
+    }
     // A tagless file still has its name: "Artist - Title" splits, the rest is the title.
     if track.title.is_empty() {
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().trim();
@@ -369,6 +402,14 @@ mod tests {
     fn local_ids_are_marked() {
         assert!(is_local("local:1234"));
         assert!(!is_local("dQw4w9WgXcQ"));
+    }
+
+    #[test]
+    fn dolby_file_returns_none_when_the_pcm_budget_is_exceeded() {
+        let frame = crate::dash::test_dolby_frame();
+        let two = Bytes::from(crate::dash::test_dolby_mp4(&[&frame, &frame]));
+        assert!(dolby_file_with_limit(two.clone(), 1024).is_none());
+        assert!(dolby_file_with_limit(two, 2048).is_some());
     }
 
     #[test]

@@ -1,11 +1,14 @@
 //! Audio out of a DASH manifest: the addon hands over an MPD whose Dolby Atmos (E-AC-3
 //! JOC) or hi-res FLAC rendition is fetched whole, decoded to stereo PCM, so the player
-//! seeks and mixes it like any other file. Windows has no E-AC-3 decoder of its own and
-//! symphonia doesn't carry one; filmcraft-ac3 does that decode here, symphonia the FLAC.
+//! seeks and mixes it like any other file. Keep the original Dolby track for native
+//! renderers; filmcraft-ac3 supplies the transport, visualizer and stereo fallback.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
+use bytes::Bytes;
+
+use crate::video::{be32, be64};
 use filmcraft_ac3::{Decoder, parse_header};
 use futures_util::StreamExt;
 use symphonia::core::audio::SampleBuffer;
@@ -19,6 +22,11 @@ use symphonia::core::probe::Hint;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// A rendition bigger than this isn't a song; don't hold it in memory.
 const MAX_BYTES: usize = 96 * 1024 * 1024;
+/// Encoded bytes demuxed into memory for one Dolby track. Streaming direct
+/// renditions are already capped at MAX_BYTES; a larger local file extracts
+/// only its table-referenced sample bytes within this bound, or keeps the
+/// no-copy mdat scan when its tables are unsupported.
+const MAX_DEMUX_BYTES: usize = MAX_BYTES;
 /// Segments fetched at once from a CDN: the file is spread wide and six lanes
 /// fill it fast.
 const CDN_PARALLEL: usize = 6;
@@ -31,7 +39,7 @@ const CDN_PARALLEL: usize = 6;
 const ADDON_PARALLEL: usize = 3;
 
 pub struct Audio {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub native: Option<std::sync::Arc<crate::native_atmos::Source>>,
     /// Interleaved PCM. FLAC is float32 to retain its decoded 24-bit precision;
     /// Dolby keeps the existing signed 16-bit downmix.
@@ -85,7 +93,7 @@ pub async fn fetch_with_hints(
         let origin = plan.starts[0];
         let (channels, verified_bit_depth) = probe_flac_init(&init).unwrap_or((0, None));
         return Ok(Audio {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             native: None,
             pcm: Vec::new(), decoded_float: true, source_size: 0,
             sample_rate: plan.sample_rate, duration_ms: plan.duration_ms,
@@ -132,7 +140,7 @@ pub async fn fetch_with_hints(
         return tokio::task::spawn_blocking(move || {
             let mut bytes = Vec::with_capacity(source_size as usize);
             for part in encoded { bytes.extend_from_slice(&part); }
-            decode_dolby(&bytes, bandwidth / 1000)
+            decode_dolby(bytes, bandwidth / 1000)
         }).await?;
     }
     let (pcm, sample_rate, src_channels, verified_bit_depth) = tokio::task::spawn_blocking(move || decode_flac(encoded)).await??;
@@ -142,7 +150,7 @@ pub async fn fetch_with_hints(
     anyhow::ensure!(sample_rate > 0, "the rendition states no sample rate");
     let duration_ms = pcm.len() as u64 / 8 * 1000 / sample_rate as u64;
     Ok(Audio {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         native: None,
         pcm,
         progressive: None,
@@ -164,8 +172,9 @@ pub async fn fetch_dolby_mp4(http: &reqwest::Client, url: &str) -> anyhow::Resul
     let download = || async {
         let mut response = http.get(url).timeout(Duration::from_secs(50)).header("User-Agent", crate::hires::agent())
             .send().await?.error_for_status()?;
-        anyhow::ensure!(response.content_length().is_none_or(|n| n <= MAX_BYTES as u64), "the rendition is too large");
-        let mut bytes = Vec::new();
+        let content_length = response.content_length();
+        anyhow::ensure!(content_length.is_none_or(|n| n <= MAX_BYTES as u64), "the rendition is too large");
+        let mut bytes = Vec::with_capacity(content_length.unwrap_or(0) as usize);
         while let Some(chunk) = response.chunk().await? {
             anyhow::ensure!(bytes.len() + chunk.len() <= MAX_BYTES, "the rendition is too large");
             bytes.extend_from_slice(&chunk);
@@ -187,7 +196,7 @@ pub async fn fetch_dolby_mp4(http: &reqwest::Client, url: &str) -> anyhow::Resul
             }
         }
     };
-    tokio::task::spawn_blocking(move || decode_dolby_track(&bytes, 0)).await?
+    tokio::task::spawn_blocking(move || decode_dolby_track(bytes, 0)).await?
 }
 
 #[cfg(target_os = "macos")]
@@ -518,7 +527,7 @@ fn has_primary_syncframe(payload: &[u8]) -> bool {
 
 /// One payload's primary frames, decoded and folded into the running downmix in
 /// byte order. The first decoded frame decides the codec label and the JOC claim.
-fn decode_primary_frames(payload: &[u8], decoder: &mut Decoder, mix: &mut DolbyMix) -> anyhow::Result<()> {
+fn decode_primary_frames(payload: &[u8], decoder: &mut Decoder, mix: &mut DolbyMix, pcm_limit: usize) -> anyhow::Result<()> {
     let mut i = 0;
     while let Some((at, h)) = next_syncframe(payload, i) {
         i = at + h.frame_bytes;
@@ -536,7 +545,7 @@ fn decode_primary_frames(payload: &[u8], decoder: &mut Decoder, mix: &mut DolbyM
                         mix.atmos = has_joc(frame, &d.header).unwrap_or(false);
                     }
                 }
-                downmix(&d.channels, &mut mix.pcm);
+                downmix(&d.channels, &mut mix.pcm, pcm_limit)?;
             }
             // Enhanced coupling / AHT and the like: this copy can't play, so the
             // caller falls back to the addon's next one.
@@ -549,24 +558,38 @@ fn decode_primary_frames(payload: &[u8], decoder: &mut Decoder, mix: &mut DolbyM
 
 /// DASH and single-file responses share this path so a misleading codec
 /// hint cannot affect the badge, upgrade ranking or native handoff.
-fn decode_dolby(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Result<Audio> {
+fn decode_dolby(bytes: impl Into<Bytes>, bitrate_kbps: u32) -> anyhow::Result<Audio> {
+    decode_dolby_with_limit(bytes, bitrate_kbps, usize::MAX)
+}
+
+fn decode_dolby_with_limit(bytes: impl Into<Bytes>, bitrate_kbps: u32, pcm_limit: usize) -> anyhow::Result<Audio> {
+    let bytes = bytes.into();
     let mut decoder = Decoder::new();
     let mut mix = DolbyMix { pcm: Vec::new(), rate: 0, channels: 0, atmos: false, codec: "AC-3" };
-    for payload in mdat_payloads(bytes) {
-        decode_primary_frames(payload, &mut decoder, &mut mix)?;
+    for payload in mdat_payloads(bytes.as_ref()) {
+        decode_primary_frames(payload, &mut decoder, &mut mix, pcm_limit)?;
     }
+    finish_dolby(bytes, bitrate_kbps, mix, true, None)
+}
+
+fn finish_dolby(bytes: Bytes, bitrate_kbps: u32, mix: DolbyMix, single: bool, _packets: Option<&[u8]>) -> anyhow::Result<Audio> {
     anyhow::ensure!(mix.rate > 0, "no Dolby syncframes in the rendition");
     let source_size = bytes.len() as u64;
     let duration_ms = mix.pcm.len() as u64 / 4 * 1000 / mix.rate as u64;
     anyhow::ensure!(duration_ms > 0, "the rendition decoded to nothing");
     Ok(Audio {
         #[cfg(target_os = "macos")]
-        native: if mix.atmos { native_source(bytes) } else { None },
+        native: if mix.atmos && single { native_source(bytes.as_ref()) } else { None },
+        #[cfg(windows)]
+        native: if single {
+            crate::native_atmos::Source::from_mp4(bytes, _packets, mix.atmos, mix.pcm.len() / 4)
+        } else { None },
         pcm: mix.pcm, sample_rate: mix.rate, duration_ms, codec: mix.codec, atmos: mix.atmos, source_size,
         bitrate_kbps: if bitrate_kbps > 0 { bitrate_kbps } else { (source_size * 8 / duration_ms) as u32 },
-        // Only Atmos plays its coded layout (natively on macOS); every other
-        // Dolby path is heard as the stereo downmix above.
-        bit_depth: 0, verified_bit_depth: None, channels: if mix.atmos { mix.channels } else { 2 }, decoded_float: false, progressive: None,
+        // Windows can also play ordinary DD+ in surround. The PCM transport
+        // stays stereo independently of the encoded layout.
+        bit_depth: 0, verified_bit_depth: None, channels: if cfg!(windows) || mix.atmos { mix.channels } else { 2 },
+        decoded_float: false, progressive: None,
     })
 }
 
@@ -577,10 +600,27 @@ fn decode_dolby(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Result<Audio> {
 /// one decoded, its frames in packet order. AVPlayer cannot be pointed at a chosen
 /// track, so a file with more than one track stays on this stereo decode. A file
 /// the demuxer cannot read keeps the whole-file scan.
-fn decode_dolby_track(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Result<Audio> {
-    let Some((tracks, payloads)) = demux_track_payloads(bytes) else {
+pub(crate) fn decode_dolby_track(bytes: impl Into<Bytes>, bitrate_kbps: u32) -> anyhow::Result<Audio> {
+    decode_dolby_track_with_limit(bytes, bitrate_kbps, usize::MAX)
+}
+
+/// The same decode for a local file: every PCM append is checked against
+/// `pcm_limit` before growth, and the extracted track packets or bounded
+/// sample-table extraction share the bound. Streaming callers keep the old
+/// `decode_dolby_track` entry point and its limits.
+pub(crate) fn decode_dolby_track_with_limit(bytes: impl Into<Bytes>, bitrate_kbps: u32, pcm_limit: usize) -> anyhow::Result<Audio> {
+    let bytes = bytes.into();
+    let limit = pcm_limit.min(MAX_DEMUX_BYTES);
+    let staged = match demux_track_payloads(&bytes, limit) {
+        Some(staged) => Some(staged),
+        // Past the staging bound, follow the sample tables directly instead of
+        // losing track boundaries to the whole-mdat scan.
+        None if bytes.len() > limit => sample_table_track_payloads(bytes.as_ref(), limit),
+        None => None,
+    };
+    let Some((tracks, payloads)) = staged else {
         log::debug!("Dolby MP4: not demuxable, scanning every mdat");
-        return decode_dolby(bytes, bitrate_kbps);
+        return decode_dolby_with_limit(bytes, bitrate_kbps, pcm_limit);
     };
     let Some(track) = select_dolby_track(&tracks, &payloads) else {
         anyhow::bail!("no Dolby syncframes in the rendition");
@@ -588,25 +628,14 @@ fn decode_dolby_track(bytes: &[u8], bitrate_kbps: u32) -> anyhow::Result<Audio> 
     let mut decoder = Decoder::new();
     let mut mix = DolbyMix { pcm: Vec::new(), rate: 0, channels: 0, atmos: false, codec: "AC-3" };
     let (buf, lens) = &payloads[&track];
-    let mut start = 0;
+    let mut start = 0usize;
     for &len in lens {
-        let end = start + len;
-        decode_primary_frames(&buf[start..end], &mut decoder, &mut mix)?;
+        let end = start.checked_add(len).ok_or_else(|| anyhow::anyhow!("Dolby track packet lengths overflow"))?;
+        let payload = buf.get(start..end).ok_or_else(|| anyhow::anyhow!("Dolby track packet lies outside its payload"))?;
+        decode_primary_frames(payload, &mut decoder, &mut mix, pcm_limit)?;
         start = end;
     }
-    anyhow::ensure!(mix.rate > 0, "no Dolby syncframes in the rendition");
-    let source_size = bytes.len() as u64;
-    let duration_ms = mix.pcm.len() as u64 / 4 * 1000 / mix.rate as u64;
-    anyhow::ensure!(duration_ms > 0, "the rendition decoded to nothing");
-    Ok(Audio {
-        #[cfg(target_os = "macos")]
-        // More than one track and AVPlayer would pick its own audio; the stereo
-        // decode this function just ran is the one that plays.
-        native: if mix.atmos && tracks.len() == 1 { native_source(bytes) } else { None },
-        pcm: mix.pcm, sample_rate: mix.rate, duration_ms, codec: mix.codec, atmos: mix.atmos, source_size,
-        bitrate_kbps: if bitrate_kbps > 0 { bitrate_kbps } else { (source_size * 8 / duration_ms) as u32 },
-        bit_depth: 0, verified_bit_depth: None, channels: if mix.atmos { mix.channels } else { 2 }, decoded_float: false, progressive: None,
-    })
+    finish_dolby(bytes, bitrate_kbps, mix, tracks.len() == 1, Some(buf))
 }
 
 /// One track's packet bytes in one buffer, with each packet's length.
@@ -614,10 +643,13 @@ type TrackPayloads = HashMap<u32, (Vec<u8>, Vec<usize>)>;
 
 /// Every track's packet payloads out of an MP4, read through the same demuxer the
 /// FLAC path uses. `None` when the file doesn't demux.
-fn demux_track_payloads(bytes: &[u8]) -> Option<(Vec<u32>, TrackPayloads)> {
-    // A trait-object source must own its bytes, so the file is staged once for
-    // the demuxer; the packets it hands out are that copy's only product.
-    let whole = bytes::Bytes::copy_from_slice(bytes);
+fn demux_track_payloads(bytes: &Bytes, limit: usize) -> Option<(Vec<u32>, TrackPayloads)> {
+    // Past the staging bound, skip the demuxer so the caller can follow its
+    // sample table or mdat scan without paying to stage a track copy.
+    if bytes.len() > limit { return None; }
+    // A trait-object source must own its bytes. Bytes lets the demuxer share
+    // the caller's immutable buffer instead of copying the whole file again.
+    let whole = bytes.clone();
     let mss = MediaSourceStream::new(Box::new(SegmentedBytes::new(vec![whole])), Default::default());
     let mut hint = Hint::new();
     hint.mime_type("audio/mp4");
@@ -633,6 +665,8 @@ fn demux_track_payloads(bytes: &[u8]) -> Option<(Vec<u32>, TrackPayloads)> {
             Err(_) => return None,
         };
         let (buf, lens) = payloads.entry(packet.track_id()).or_default();
+        let total = buf.len().checked_add(packet.data.len()).filter(|&total| total <= limit)?;
+        buf.reserve(total - buf.len());
         buf.extend_from_slice(&packet.data);
         lens.push(packet.data.len());
     }
@@ -644,17 +678,186 @@ fn demux_track_payloads(bytes: &[u8]) -> Option<(Vec<u32>, TrackPayloads)> {
 /// parameters empty, so there is no track type to ask — the frames themselves are
 /// the track's credentials.
 fn select_dolby_track(tracks: &[u32], payloads: &TrackPayloads) -> Option<u32> {
-    tracks.iter().copied().find(|&track| {
-        payloads.get(&track).is_some_and(|(buf, lens)| {
-            let mut start = 0;
-            lens.iter().any(|&len| {
-                let end = start + len;
-                let found = has_primary_syncframe(&buf[start..end]);
-                start = end;
-                found
-            })
-        })
+    tracks.iter().copied().find(|&track| payloads.get(&track).is_some_and(has_primary_payloads))
+}
+
+fn has_primary_payloads((buf, lens): &(Vec<u8>, Vec<usize>)) -> bool {
+    let mut start = 0usize;
+    lens.iter().any(|&len| {
+        let Some(payload) = start.checked_add(len).and_then(|end| buf.get(start..end)) else { return false };
+        let found = has_primary_syncframe(payload);
+        start += len;
+        found
     })
+}
+
+/// One box starting at `at`: kind, body and the offset just past it.
+fn box_at(bytes: &[u8], at: usize) -> Option<(&[u8], &[u8], usize)> {
+    let size = u64::from(be32(bytes, at)?);
+    let left = (bytes.len() - at) as u64;
+    let (header, end) = match size {
+        0 => (8u64, left),
+        1 => (16, be64(bytes, at + 8)?),
+        n => (8, n),
+    };
+    if header > end || end > left { return None; }
+    let kind = bytes.get(at + 4..at + 8)?;
+    let body_start = at + header as usize;
+    let end = at + end as usize;
+    Some((kind, &bytes[body_start..end], end))
+}
+
+/// The unique box of `kind` in `boxes`, matching the complete-box walk the
+/// local-file validation uses.
+fn unique_box<'a>(mut boxes: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+    let mut found = None;
+    while !boxes.is_empty() {
+        let (found_kind, body, end) = box_at(boxes, 0)?;
+        if found_kind == kind && found.replace(body).is_some() { return None; }
+        boxes = &boxes[end..];
+    }
+    found
+}
+
+/// One audio track's referenced sample bytes copied out in sample order within
+/// `limit`. `None` for tables this minimal sample-table reader does not cover,
+/// or when the referenced bytes exceed the bound.
+fn sample_table_track(body: &[u8], bytes: &[u8], limit: usize) -> Option<(Vec<u8>, Vec<usize>)> {
+    let mdia = unique_box(body, b"mdia")?;
+    if unique_box(mdia, b"hdlr")?.get(8..12)? != b"soun" { return Some((Vec::new(), Vec::new())); }
+    let minf = unique_box(mdia, b"minf")?;
+    let stbl = unique_box(minf, b"stbl")?;
+    let stsz = unique_box(stbl, b"stsz")?;
+    let fixed_size = be32(stsz, 4)?;
+    let sample_count = be32(stsz, 8)?;
+    let sizes = if fixed_size == 0 {
+        let len = (sample_count as usize).checked_mul(4)?;
+        stsz.get(12..12usize.checked_add(len)?)?
+    } else {
+        &[][..]
+    };
+    let stsc = unique_box(stbl, b"stsc")?;
+    let stsc_count = be32(stsc, 4)?;
+    let stsc_len = (stsc_count as usize).checked_mul(12)?;
+    let stsc_entries = stsc.get(8..8usize.checked_add(stsc_len)?)?;
+    let mut previous = 0;
+    for i in 0..stsc_count as usize {
+        let first_chunk = be32(stsc_entries, i * 12)?;
+        let per_chunk = be32(stsc_entries, i * 12 + 4)?;
+        if first_chunk == 0 || per_chunk == 0 || (i > 0 && first_chunk < previous) { return None; }
+        previous = first_chunk;
+    }
+    let (offsets, stride, chunk_count) = match unique_box(stbl, b"stco") {
+        Some(stco) => {
+            let count = be32(stco, 4)?;
+            let len = (count as usize).checked_mul(4)?;
+            (stco.get(8..8usize.checked_add(len)?)?, 4usize, count)
+        }
+        None => {
+            let co64 = unique_box(stbl, b"co64")?;
+            let count = be32(co64, 4)?;
+            let len = (count as usize).checked_mul(8)?;
+            (co64.get(8..8usize.checked_add(len)?)?, 8usize, count)
+        }
+    };
+    if sample_count == 0 { return Some((Vec::new(), Vec::new())); }
+    if stsc_count == 0 { return None; }
+    // Packet lengths stay alongside the copied bytes, so stage only a table whose
+    // payload and length entries both fit the caller's bound. The sizes slice was
+    // checked above, so a fixed-size table rejects a huge count before allocation.
+    let (payload_bytes, packets) = if fixed_size > 0 {
+        let packets = sample_count as usize;
+        (packets.checked_mul(fixed_size as usize)?, packets)
+    } else {
+        let (mut payload_bytes, mut packets) = (0usize, 0usize);
+        for size in sizes.chunks_exact(4) {
+            let size = be32(size, 0)? as usize;
+            if size > 0 {
+                payload_bytes = payload_bytes.checked_add(size)?;
+                packets = packets.checked_add(1)?;
+            }
+        }
+        (payload_bytes, packets)
+    };
+    let staged = payload_bytes.checked_add(packets.checked_mul(std::mem::size_of::<usize>())?)?;
+    if staged > limit { return None; }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(payload_bytes).ok()?;
+    let mut lens = Vec::new();
+    lens.try_reserve_exact(packets).ok()?;
+    let mut sample = 0u32;
+    let mut entry = 0usize;
+    let mut first_chunk = be32(stsc_entries, 0)?;
+    let mut per_chunk = be32(stsc_entries, 4)?;
+    for chunk in 0..chunk_count {
+        let number = chunk + 1;
+        while entry + 1 < stsc_count as usize && be32(stsc_entries, (entry + 1) * 12)? <= number {
+            entry += 1;
+            first_chunk = be32(stsc_entries, entry * 12)?;
+            per_chunk = be32(stsc_entries, entry * 12 + 4)?;
+        }
+        if number < first_chunk { continue; }
+        let chunk_offset = if stride == 4 { u64::from(be32(offsets, chunk as usize * 4)?) } else { be64(offsets, chunk as usize * 8)? };
+        let mut within = 0u64;
+        for _ in 0..per_chunk {
+            if sample >= sample_count { break; }
+            let size = if fixed_size > 0 { fixed_size } else { be32(sizes, sample as usize * 4)? };
+            if size == 0 {
+                sample += 1;
+                continue;
+            }
+            let start = usize::try_from(chunk_offset.checked_add(within)?).ok()?;
+            let end = start.checked_add(size as usize)?;
+            let data = bytes.get(start..end)?;
+            let total = buf.len().checked_add(data.len())?;
+            if total > limit { return None; }
+            buf.extend_from_slice(data);
+            lens.push(data.len());
+            within += u64::from(size);
+            sample += 1;
+        }
+        if sample >= sample_count { break; }
+    }
+    (sample == sample_count).then_some((buf, lens))
+}
+
+/// A bounded fallback for a non-fragmented MP4 past the staging bound: read
+/// each audio track's sample table in place and copy only the first track with
+/// a primary syncframe, preserving its sample boundaries without staging the
+/// whole file. Fragmented or unsupported tables keep the zero-copy mdat scan.
+fn sample_table_track_payloads(bytes: &[u8], limit: usize) -> Option<(Vec<u32>, TrackPayloads)> {
+    let mut rest = bytes;
+    let mut moov = None;
+    let mut fragmented = false;
+    while !rest.is_empty() {
+        let (kind, body, end) = box_at(rest, 0)?;
+        match kind {
+            b"moov" => if moov.replace(body).is_some() { return None; },
+            b"moof" => fragmented = true,
+            _ => {}
+        }
+        rest = &rest[end..];
+    }
+    if fragmented { return None; }
+    let moov = moov?;
+    let mut rest = moov;
+    let mut tracks = Vec::new();
+    let mut selected = None;
+    while !rest.is_empty() {
+        let (kind, body, end) = box_at(rest, 0)?;
+        if kind == b"trak" {
+            let track = tracks.len() as u32;
+            tracks.push(track);
+            if selected.is_none() {
+                let payload = sample_table_track(body, bytes, limit)?;
+                if has_primary_payloads(&payload) { selected = Some((track, payload)); }
+            }
+        }
+        rest = &rest[end..];
+    }
+    let mut payloads = HashMap::new();
+    if let Some((track, payload)) = selected { payloads.insert(track, payload); }
+    Some((tracks, payloads))
 }
 
 /// A seekable view over the init segment and media fragments. Symphonia's MP4
@@ -808,7 +1011,7 @@ fn decode_flac(parts: Vec<bytes::Bytes>) -> anyhow::Result<(Vec<u8>, u32, u16, O
 }
 
 /// Top-level mdat payloads of an (fragmented) MP4.
-fn mdat_payloads(bytes: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn mdat_payloads(bytes: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i + 8 <= bytes.len() {
@@ -830,10 +1033,21 @@ fn mdat_payloads(bytes: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// The bytes a stereo i16 downmix of `frames` adds, refusing overflow and any
+/// total past the budget before the PCM buffer grows.
+fn pcm_growth(current: usize, frames: usize, limit: usize) -> anyhow::Result<usize> {
+    let added = frames.checked_mul(4).ok_or_else(|| anyhow::anyhow!("decoded PCM size overflow"))?;
+    let next = current.checked_add(added).ok_or_else(|| anyhow::anyhow!("decoded PCM size overflow"))?;
+    anyhow::ensure!(next <= limit, "decoded Dolby PCM exceeds the {limit}-byte budget");
+    Ok(next)
+}
+
 /// The 5.1 bed (WAV order L R C LFE Ls Rs) folded to stereo, centre and surrounds
 /// at -3 dB, LFE left out; smaller layouts keep their front pair.
-fn downmix(channels: &[Vec<f32>], pcm: &mut Vec<u8>) {
+fn downmix(channels: &[Vec<f32>], pcm: &mut Vec<u8>, limit: usize) -> anyhow::Result<()> {
     let n = channels.first().map_or(0, Vec::len);
+    let next = pcm_growth(pcm.len(), n, limit)?;
+    pcm.reserve_exact(next - pcm.len());
     let sample = |s: f32| (s.clamp(-1.0, 1.0) * 32767.0) as i16;
     let mut push = |l: f32, r: f32| {
         pcm.extend_from_slice(&sample(l).to_le_bytes());
@@ -853,6 +1067,7 @@ fn downmix(channels: &[Vec<f32>], pcm: &mut Vec<u8>) {
         // L R C LFE Ls Rs
         _ => for i in 0..n { push(channels[0][i] + C * (channels[2][i] + channels[4][i]), channels[1][i] + C * (channels[2][i] + channels[5][i])); },
     }
+    Ok(())
 }
 
 fn wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
@@ -872,6 +1087,151 @@ fn wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
     out.extend_from_slice(&data.to_le_bytes());
     out.extend_from_slice(pcm);
     out
+}
+
+#[cfg(test)]
+fn test_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 8);
+    out.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(body);
+    out
+}
+
+/// A valid mono 48 kHz E-AC-3 syncframe with zero audio coefficients: 256
+/// samples (one block), which the stereo i16 downmix turns into 1024 bytes.
+#[cfg(test)]
+pub(crate) fn test_dolby_frame() -> Vec<u8> {
+    test_dolby_frame_with(false)
+}
+
+#[cfg(test)]
+pub(crate) fn test_atmos_dolby_frame() -> Vec<u8> {
+    test_dolby_frame_with(true)
+}
+
+#[cfg(test)]
+fn test_dolby_frame_with(joc: bool) -> Vec<u8> {
+    struct Bits { bytes: Vec<u8>, bit: usize }
+    impl Bits {
+        fn put(&mut self, bits: u32, value: u32) {
+            for i in (0..bits).rev() {
+                if self.bit.is_multiple_of(8) { self.bytes.push(0); }
+                if (value >> i) & 1 != 0 {
+                    let at = self.bit / 8;
+                    self.bytes[at] |= 1 << (7 - self.bit % 8);
+                }
+                self.bit += 1;
+            }
+        }
+    }
+    let words: u32 = 32;
+    let mut w = Bits { bytes: Vec::new(), bit: 0 };
+    w.put(16, 0x0B77);
+    w.put(2, 0); // strmtyp: independent
+    w.put(3, 0); // substreamid
+    w.put(11, words - 1);
+    w.put(2, 0); // 48 kHz
+    w.put(2, 0); // one block
+    w.put(3, 1); // mono
+    w.put(1, 0); // lfeon
+    w.put(5, 16); // bsid: E-AC-3
+    w.put(5, 31); // dialnorm
+    w.put(1, 0); // compre
+    w.put(1, 0); // mixmdate
+    w.put(1, 0); // infomdate
+    w.put(1, 0); // convsync
+    if joc {
+        w.put(1, 1); // addbsie
+        w.put(6, 1); // addbsil: two bytes
+        w.put(8, 1); // flag extension type A (JOC)
+        w.put(8, 8); // complexity 1..=16
+    } else {
+        w.put(1, 0); // addbsie
+    }
+    w.put(2, 0); // snroffststr
+    w.put(8, 0); // transproce … spxattene
+    w.put(2, 1); // chexpstr[0]: D15 exponents
+    w.put(1, 0); // convexpstre
+    w.put(10, 0); // frmcsnroffst, frmfsnroffst
+    w.put(1, 0); // dynrnge
+    w.put(1, 0); // spxinu
+    w.put(6, 0); // chbwcod
+    w.put(4, 10); // absolute exponent
+    for _ in 0..24 { w.put(7, 62); } // zero deltas
+    w.put(2, 0); // gainrng
+    w.put(1, 0); // convsnroffste
+    let mut bytes = w.bytes;
+    bytes.resize(words as usize * 2, 0);
+    bytes
+}
+
+/// A minimal single-track E-AC-3 MP4 Symphonia can demux, with one packet per
+/// passed frame. The moov carries the sample tables and mdat holds the frames.
+#[cfg(test)]
+pub(crate) fn test_dolby_mp4(frames: &[&[u8]]) -> Vec<u8> {
+    fn put_u32(out: &mut [u8], at: usize, value: u32) {
+        out[at..at + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    assert!(!frames.is_empty());
+    let ftyp = test_box(b"ftyp", b"M4A \0\0\0\0isom");
+    let samples = frames.len() as u32;
+    let duration = samples * 256;
+    let build_moov = |chunk_offset: u32| {
+        let mut mvhd = vec![0u8; 26];
+        put_u32(&mut mvhd, 12, 48_000);
+        put_u32(&mut mvhd, 16, duration);
+        put_u32(&mut mvhd, 20, 0x0001_0000);
+        mvhd[24] = 1;
+        let mut tkhd = vec![0u8; 38];
+        put_u32(&mut tkhd, 12, 1);
+        put_u32(&mut tkhd, 20, duration);
+        tkhd[36] = 1;
+        let mut mdhd = vec![0u8; 24];
+        put_u32(&mut mdhd, 12, 48_000);
+        put_u32(&mut mdhd, 16, duration);
+        let mut hdlr = vec![0u8; 24];
+        hdlr[8..12].copy_from_slice(b"soun");
+        let mvhd = test_box(b"mvhd", &mvhd);
+        let tkhd = test_box(b"tkhd", &tkhd);
+        let mdhd = test_box(b"mdhd", &mdhd);
+        let hdlr = test_box(b"hdlr", &hdlr);
+        let mut stsd = vec![0u8; 8];
+        put_u32(&mut stsd, 4, 1);
+        stsd.extend(test_box(b"ec-3", &[0; 28]));
+        let stsd = test_box(b"stsd", &stsd);
+        let mut stts = vec![0u8; 12];
+        put_u32(&mut stts, 4, 1);
+        put_u32(&mut stts, 8, samples);
+        stts.extend(256u32.to_be_bytes());
+        let stts = test_box(b"stts", &stts);
+        let mut stsc = vec![0u8; 16];
+        put_u32(&mut stsc, 4, 1);
+        put_u32(&mut stsc, 8, 1);
+        put_u32(&mut stsc, 12, samples);
+        stsc.extend(1u32.to_be_bytes());
+        let stsc = test_box(b"stsc", &stsc);
+        let mut stsz = vec![0u8; 12];
+        put_u32(&mut stsz, 8, samples);
+        for frame in frames {
+            stsz.extend((frame.len() as u32).to_be_bytes());
+        }
+        let stsz = test_box(b"stsz", &stsz);
+        let mut stco = vec![0u8; 12];
+        put_u32(&mut stco, 4, 1);
+        put_u32(&mut stco, 8, chunk_offset);
+        let stco = test_box(b"stco", &stco);
+        let stbl = test_box(b"stbl", &[stsd, stts, stsc, stsz, stco].concat());
+        let minf = test_box(b"minf", &stbl);
+        let mdia = test_box(b"mdia", &[mdhd, hdlr, minf].concat());
+        let trak = test_box(b"trak", &[tkhd, mdia].concat());
+        test_box(b"moov", &[mvhd, trak].concat())
+    };
+    let moov_len = build_moov(0).len();
+    let mdat = test_box(b"mdat", &frames.concat());
+    let chunk_offset = (ftyp.len() + moov_len + 8) as u32;
+    let moov = build_moov(chunk_offset);
+    [ftyp, moov, mdat].concat()
 }
 
 #[cfg(test)]
@@ -991,12 +1351,136 @@ mod tests {
     }
 
     #[test]
+    fn the_verified_atmos_fixture_is_decoded_as_atmos() {
+        let audio = decode_dolby_track(test_dolby_mp4(&[&test_atmos_dolby_frame()]), 0).unwrap();
+        assert!(audio.atmos);
+        assert_eq!(audio.pcm.len(), 256 * 4);
+    }
+
+    #[test]
+    fn local_pcm_budget_is_checked_before_growth_in_both_decode_paths() {
+        let frame = test_dolby_frame();
+        let frame_pcm = 256 * 4;
+        let two = Bytes::from(test_dolby_mp4(&[&frame, &frame]));
+        assert!(demux_track_payloads(&two, 1024).is_some(), "the synthetic MP4 must exercise the demux path");
+        assert!(demux_track_payloads(&two, 32).is_none(), "demux payloads have their own byte bound");
+        assert!(downmix(&[vec![0.0; 256]], &mut Vec::new(), frame_pcm).is_ok());
+        let mut pcm = Vec::new();
+        assert!(downmix(&[vec![0.0; 256]], &mut pcm, frame_pcm - 1).is_err());
+        assert!(pcm.is_empty(), "budget failure must happen before appending");
+        assert!(pcm_growth(0, usize::MAX, usize::MAX).is_err());
+        assert!(pcm_growth(usize::MAX, 1, usize::MAX).is_err());
+        assert!(pcm_growth(0, 3, 12).is_ok());
+        assert!(pcm_growth(0, 3, 11).is_err());
+
+        let mut decoder = Decoder::new();
+        let mut mix = DolbyMix { pcm: Vec::new(), rate: 0, channels: 0, atmos: false, codec: "AC-3" };
+        let err = decode_primary_frames(&[frame.clone(), frame.clone()].concat(), &mut decoder, &mut mix, frame_pcm).unwrap_err();
+        assert!(err.to_string().contains("budget"), "{err:#}");
+        assert_eq!(mix.pcm.len(), frame_pcm, "the second frame must not grow the buffer");
+
+        let err = match decode_dolby_track_with_limit(two.clone(), 0, frame_pcm) {
+            Err(err) => err,
+            Ok(_) => panic!("two frames must exceed the one-frame budget"),
+        };
+        assert_eq!(err.to_string(), "decoded Dolby PCM exceeds the 1024-byte budget");
+        let one = decode_dolby_track_with_limit(test_dolby_mp4(&[&frame]), 0, frame_pcm).unwrap();
+        assert_eq!(one.pcm.len(), frame_pcm);
+        let fallback = Bytes::from(test_box(b"mdat", &[frame.clone(), frame.clone()].concat()));
+        assert!(demux_track_payloads(&fallback, 1024).is_none(), "the fallback fixture has no moov");
+        assert!(decode_dolby_track_with_limit(fallback, 0, frame_pcm).is_err());
+        // Streaming callers keep the existing unbounded behavior.
+        let full = decode_dolby_track(two, 0).unwrap();
+        assert_eq!(full.pcm.len(), 2 * frame_pcm);
+    }
+
+    #[test]
+    fn demux_staging_stops_at_the_bound_before_copying() {
+        let frame = test_dolby_frame();
+        let frame_pcm = 256 * 4;
+        let two = test_dolby_mp4(&[&frame, &frame]);
+        let mut padded = two.clone();
+        padded.extend(test_box(b"free", &vec![0u8; 2048]));
+        let padded = Bytes::from(padded);
+        let limit = 2048;
+        assert!(limit >= 2 * frame.len() && limit < padded.len());
+        assert!(demux_track_payloads(&padded, limit).is_none(), "a file larger than the bound must skip demux staging");
+        assert!(demux_track_payloads(&padded, padded.len()).is_some(), "within the bound the demux path still runs");
+        let err = match decode_dolby_track_with_limit(padded.clone(), 0, frame_pcm) {
+            Err(err) => err,
+            Ok(_) => panic!("two frames must exceed the one-frame budget"),
+        };
+        assert_eq!(err.to_string(), "decoded Dolby PCM exceeds the 1024-byte budget");
+        let fallback = decode_dolby_track_with_limit(padded.clone(), 0, limit).unwrap();
+        assert_eq!(fallback.pcm.len(), 2 * frame_pcm);
+    }
+
+    #[test]
+    fn an_unreferenced_mdat_frame_is_not_decoded_past_the_staging_bound() {
+        let frame = test_dolby_frame();
+        let frame_pcm = 256 * 4;
+        let mut mp4 = test_dolby_mp4(&[&frame]);
+        // Add a complete frame after the referenced sample and keep it inside mdat.
+        let mdat = mp4.len() - frame.len() - 8;
+        let size = u32::from_be_bytes(mp4[mdat..mdat + 4].try_into().unwrap());
+        mp4[mdat..mdat + 4].copy_from_slice(&(size + frame.len() as u32).to_be_bytes());
+        mp4.extend_from_slice(&frame);
+        let mp4 = Bytes::from(mp4);
+        let mut padded = mp4.to_vec();
+        padded.extend(test_box(b"free", &vec![0u8; 2048]));
+        let padded = Bytes::from(padded);
+        assert!(padded.len() > 2 * frame_pcm);
+        assert!(demux_track_payloads(&padded, frame_pcm).is_none(), "the file must skip demux staging");
+        assert!(demux_track_payloads(&mp4, mp4.len()).is_some(), "the sample table demuxes the referenced frame alone");
+        let audio = decode_dolby_track_with_limit(padded.clone(), 0, frame_pcm).unwrap();
+        assert_eq!(audio.pcm.len(), frame_pcm);
+        assert_eq!(audio.duration_ms, 256 * 1000 / 48_000);
+        let roomy = decode_dolby_track_with_limit(padded.clone(), 0, 2 * frame_pcm).unwrap();
+        assert_eq!(roomy.pcm.len(), frame_pcm);
+        assert_eq!(roomy.duration_ms, 256 * 1000 / 48_000);
+    }
+
+    fn sample_table_trak(sample_count: u32, chunk_offset: u32) -> Vec<u8> {
+        let mut hdlr = vec![0u8; 24];
+        hdlr[8..12].copy_from_slice(b"soun");
+        let mut stsz = vec![0u8; 12];
+        stsz[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsz[8..12].copy_from_slice(&sample_count.to_be_bytes());
+        let mut stsc = vec![0u8; 16];
+        stsc[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsc[8..12].copy_from_slice(&1u32.to_be_bytes());
+        stsc[12..16].copy_from_slice(&sample_count.to_be_bytes());
+        stsc.extend_from_slice(&1u32.to_be_bytes());
+        let mut stco = vec![0u8; 12];
+        stco[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stco[8..12].copy_from_slice(&chunk_offset.to_be_bytes());
+        let stbl = test_box(b"stbl", &[test_box(b"stsz", &stsz), test_box(b"stsc", &stsc), test_box(b"stco", &stco)].concat());
+        let minf = test_box(b"minf", &stbl);
+        test_box(b"mdia", &[test_box(b"hdlr", &hdlr), minf].concat())
+    }
+
+    #[test]
+    fn sample_table_budget_includes_packet_length_metadata() {
+        let sample_count = 8u32;
+        let chunk_offset = 16usize;
+        let payload = vec![0x5a; sample_count as usize];
+        let mut bytes = vec![0u8; chunk_offset];
+        bytes.extend_from_slice(&payload);
+        let trak = sample_table_trak(sample_count, chunk_offset as u32);
+        let exact = payload.len() + sample_count as usize * std::mem::size_of::<usize>();
+        let (found, lens) = sample_table_track(&trak, &bytes, exact).expect("exact budget fits");
+        assert_eq!(found, payload);
+        assert_eq!(lens, vec![1; sample_count as usize]);
+        assert!(sample_table_track(&trak, &bytes, exact - 1).is_none(), "packet lengths count against the staging bound");
+    }
+
+    #[test]
     fn a_demuxable_file_without_dolby_frames_selects_no_track() {
         let file = bytes::Bytes::from_static(include_bytes!("../tests/fixtures/dash-flac.mp4"));
         // The fixture demuxes (the FLAC test reads its fragments through the same
         // reader), so the demux path runs and selects no track rather than falling
         // back to scanning every mdat.
-        let err = match decode_dolby_track(&file, 0) {
+        let err = match decode_dolby_track(file, 0) {
             Err(e) => e,
             Ok(_) => panic!("a FLAC-only fixture has no Dolby track to decode"),
         };
