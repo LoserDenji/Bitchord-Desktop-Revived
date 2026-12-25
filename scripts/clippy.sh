@@ -30,13 +30,12 @@ if [ -z "$driver" ] || [ ! -x "$driver" ]; then
   echo "scripts/clippy.sh: clippy-driver not found — run scripts/bootstrap.sh first" >&2
   exit 1
 fi
+# the caller's own directory stays: a forwarded --manifest-path or a relative
+# CARGO_TARGET_DIR must keep resolving the way the caller meant them — the
+# script's contract (env.sh sourced first) already puts that in the checkout
 repo=$(cd "$(dirname "$0")/.." && pwd) || exit 1
-if ! cd "$repo"; then
-  echo "scripts/clippy.sh: cannot enter $repo" >&2
-  exit 1
-fi
 # every failure below stops before cargo runs anything
-if ! mkdir -p target; then
+if ! mkdir -p "$repo/target"; then
   echo "scripts/clippy.sh: cannot create $repo/target" >&2
   exit 1
 fi
