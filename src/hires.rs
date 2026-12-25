@@ -496,16 +496,15 @@ impl Client {
         let manifest = self.manifest(http).await?;
         anyhow::ensure!(!manifest.auth, "{AUTH_DESKTOP_MSG}");
         let found = self.search(http, &manifest, query, false, Lookup::Playback).await?;
-        let addon = manifest.name.clone().unwrap_or_else(|| self.host());
         Ok(found.into_iter().map(|candidate| {
             let key = format!("{ROW_KEY_PREFIX}{}::{}", self.row_tag(), candidate.id);
-            // The addon's own name stands in where the row names no artist, the way
-            // BitChord-PC's rows fall back to the source's name.
-            let artist = if candidate.artist.is_empty() { addon.clone() } else { candidate.artist.clone() };
+            // A row that names no artist carries none, rather than the addon's name:
+            // the track's fields are also what a metadata re-resolution matches by,
+            // and the addon's name would never match the song's own artist.
             let track = crate::model::Track {
                 id: key.clone(),
                 title: candidate.title.clone(),
-                artists: vec![crate::model::Link { name: artist, id: None }],
+                artists: (!candidate.artist.is_empty()).then(|| vec![crate::model::Link { name: candidate.artist.clone(), id: None }]).unwrap_or_default(),
                 album: candidate.album.clone().map(|name| crate::model::Link { name, id: None }),
                 duration: candidate.duration,
                 thumbs: candidate.artwork.clone().map(|url| vec![crate::model::Thumb { url, width: 0, height: 0 }]).unwrap_or_default(),
@@ -521,9 +520,11 @@ impl Client {
     }
 
     /// Open the stream behind one search row — the exact copy the listener picked:
-    /// no re-matching, no race (BitChord-PC's `streamOf`).
+    /// no re-matching, no race (BitChord-PC's `streamOf`). `Startup` is the lookup
+    /// that opens a manifest rendition for playback: a row has no YouTube copy to
+    /// defer behind, so its own rendition is needed the moment the row plays.
     pub async fn open_row(self: &Arc<Self>, http: &reqwest::Client, row: &Candidate) -> anyhow::Result<Option<Stream>> {
-        self.open(http, row, false, Lookup::Playback).await
+        self.open(http, row, false, Lookup::Startup).await
     }
 
     /// This link's tag in a row key: the base URL hashed, stable across sessions the
@@ -2381,8 +2382,9 @@ mod tests {
         assert_eq!(first.track.album.as_ref().map(|a| a.name.as_str()), Some("First"));
         assert_eq!(first.track.thumbs.first().map(|t| t.url.as_str()), Some("https://art/a.jpg"));
         assert_eq!(first.track.duration, Some(181));
-        // No artist on the row: the addon's own name stands in, as BitChord-PC does.
-        assert_eq!(second.track.artist_line(), "One Source");
+        // No artist on the row: it carries none, rather than the addon's name — the
+        // fields are what a metadata re-resolution matches by.
+        assert_eq!(second.track.artist_line(), "");
         // The key opens this addon's copy of exactly this row.
         assert!(is_row_key(&first.key), "the row's id is its key");
         assert!(first.key.starts_with("src:"), "BitChord-PC's own prefix");
