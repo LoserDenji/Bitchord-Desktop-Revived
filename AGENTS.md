@@ -68,6 +68,7 @@ faster recipe, add it to docs/sandbox.md in the same commit.
 cargo check              # type-check — fast, needs no .so files
 cargo check --tests      # also type-check the tests — the quick loop
 cargo clippy --locked --all-targets -- -D warnings   # the lint gate; clippy comes with bootstrap
+scripts/clippy.sh       # the same gate in this sandbox: cargo's own exec of clippy-driver is SIGKILLed here, so the gate rides a shell wrapper (docs/sandbox.md)
 cargo test --no-run      # compile tests — needs the .so files from bootstrap
 CARGO_PROFILE_TEST_DEBUG=false cargo test --locked -j1   # compile and run everything (without -j1 the sandbox OOM-kills the final crate's rustc's)
 cargo test module_name:: # one module's tests
