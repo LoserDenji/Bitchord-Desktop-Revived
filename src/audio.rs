@@ -1124,6 +1124,11 @@ impl<S: rodio::Source> rodio::Source for Meter<S> {
         // A seek that didn't land leaves the ramps and the RMS windows as they were.
         if done.is_ok() {
             self.ramp = None;
+            // A seek cancels the in-ramp mid-flight; nothing else would clear the flag
+            // after this, and it gates bit-perfect and native playback until reset.
+            if self.seen_out == 0 {
+                self.status.meter_ramping.store(false, Ordering::Relaxed);
+            }
             self.acc = 0.0;
             self.analysis_acc = 0.0;
             self.n = 0;
