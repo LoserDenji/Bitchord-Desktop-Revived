@@ -2502,24 +2502,11 @@ impl App {
             Page::NewReleases if self.explore.is_none() => Some(Req::Explore(self.preferred_artist_ids())),
             Page::Mood(p) if self.mood.as_ref().is_none_or(|m| &m.params != p) => Some(Req::Mood(p.clone())),
             // The empty search is the page's landing state: nothing to ask for.
-            // The Addons scope asks the addons' own servers (BitChord-PC's `searchAddons`)
-            // instead of YouTube Music.
-            Page::Search(q) if !q.trim().is_empty() && (if self.search_addons {
+            Page::Search(q) if !q.trim().is_empty() && (if self.search_addons && self.xfer.picking.is_none() {
                 self.addon_search.as_ref().is_none_or(|s| &s.query != q)
             } else {
                 self.search.as_ref().is_none_or(|s| &s.query != q || s.scope != self.search_scope)
-            }) => if self.search_addons {
-                let ask = self.next_search_ask();
-                Some(Req::SearchAddons { query: q.clone(), ask })
-            } else {
-                match self.search_scope {
-                    crate::ytm::Scope::Everywhere => Some(self.search_req(q)),
-                    scope => {
-                        let ask = self.next_search_ask();
-                        Some(Req::SearchIn { query: q.clone(), scope, ask })
-                    }
-                }
-            },
+            }) => Some(self.search_request(q)),
             Page::Album(id) | Page::Playlist(id) => {
                 self.visit_list(id, matches!(self.page, Page::Album(_)));
                 None
@@ -2599,6 +2586,25 @@ impl App {
     }
 
     /// The request for a search of everything: the Spotify import's own query goes signed out.
+    /// The request the search page's current scope makes for `q`: the page-load pass
+    /// and a scope chip's click both come through here. The Addons scope stands down
+    /// while a transfer pick is armed — its rows play from their own addons and can't
+    /// stand in for a YouTube match.
+    fn search_request(&mut self, q: &str) -> Req {
+        if self.search_addons && self.xfer.picking.is_none() {
+            let ask = self.next_search_ask();
+            Req::SearchAddons { query: q.to_owned(), ask }
+        } else {
+            match self.search_scope {
+                crate::ytm::Scope::Everywhere => self.search_req(q),
+                scope => {
+                    let ask = self.next_search_ask();
+                    Req::SearchIn { query: q.to_owned(), scope, ask }
+                }
+            }
+        }
+    }
+
     fn search_req(&mut self, q: &str) -> Req {
         let ask = self.next_search_ask();
         if self.xfer.signed_out_query.as_deref() == Some(q) {

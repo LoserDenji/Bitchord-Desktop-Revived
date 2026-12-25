@@ -297,12 +297,18 @@ impl App {
     }
 
     /// The entry a click makes: the item itself, with the artwork it was shown with.
+    /// The Addons scope's rows record the same way, from its own answer.
     fn search_click_entry(&self, a: &Action) -> Option<super::RecentSearch> {
-        let r = self.search.as_ref()?;
+        let query = if self.search_addons {
+            self.addon_search.as_ref().map(|s| s.query.clone())?
+        } else {
+            self.search.as_ref()?.query.clone()
+        };
+        let r = if self.search_addons { None } else { self.search.as_ref() };
         let best = |thumbs: &[crate::model::Thumb]| thumbs.iter().max_by_key(|t| t.width).map(|t| t.url.clone());
         let song = |t: &Track| {
             Some(super::RecentSearch {
-                query: r.query.clone(),
+                query: query.clone(),
                 target: Some(crate::model::Target::Song(t.clone())),
                 title: t.title.clone(),
                 subtitle: format!("Song • {}", t.artist_line()),
@@ -311,6 +317,7 @@ impl App {
             })
         };
         let card = |target: &crate::model::Target| {
+            let r = r?;
             let c = r.artists.iter().chain(&r.albums).chain(&r.playlists).find(|c| c.target == *target)?;
             Some(super::RecentSearch {
                 query: r.query.clone(),
@@ -402,7 +409,11 @@ impl App {
                 }
             }
             Resp::SearchAddons { ask, query, tracks } => {
-                if ask == self.search_ask {
+                // The ask alone can accept an answer for a query the page has since
+                // left for a cached earlier one: the query on the page decides too,
+                // so the rows shown are never swapped out from under the listener.
+                if ask == self.search_ask && matches!(&self.page, Page::Search(q) if q == &query) {
+                    self.expect_search_click(&query);
                     self.addon_search = Some(AddonSearch { query, tracks });
                     self.loading = false;
                 }

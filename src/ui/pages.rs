@@ -1119,12 +1119,16 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
                 app.search_addons = false;
                 app.search = None;
                 app.addon_search = None;
+                search_again(app, q);
             }
         }
-        if app.has_addon_source() && widgets::chip(ui, tr!("nav-search-addons"), app.search_addons).clicked() && !app.search_addons {
+        // No Addons chip while a transfer pick is armed: its rows play from their own
+        // addons and can't stand in for the YouTube match the pick is for.
+        if !pick && app.has_addon_source() && widgets::chip(ui, tr!("nav-search-addons"), app.search_addons).clicked() && !app.search_addons {
             app.search_addons = true;
             app.search = None;
             app.addon_search = None;
+            search_again(app, q);
         }
     });
     if q.trim().is_empty() {
@@ -1136,8 +1140,8 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         }
         return;
     }
-    if app.search_addons {
-        search_addons(app, ui, q, pick, now);
+    if app.search_addons && !pick {
+        search_addons(app, ui, q, now);
         return;
     }
     if app.search.as_ref().is_none_or(|r| r.query != q) {
@@ -1352,7 +1356,20 @@ fn search_play(t: &Track, pick: bool, current: &widgets::PlayingSong) -> Action 
 /// plays from the addon that returned it — its id is that copy's queue key — as a
 /// list in order, not a radio, which would have nothing to seed from a key that
 /// isn't a video id.
-fn search_addons(app: &mut App, ui: &mut Ui, q: &str, pick: bool, now: f64) {
+/// Ask for `q` under the scope just chosen, at once: a chip click cleared the old
+/// answer, and nothing else would re-ask until the field is submitted again.
+fn search_again(app: &mut App, q: &str) {
+    if q.trim().is_empty() {
+        return;
+    }
+    app.loading = true;
+    app.load_failed = false;
+    let req = app.search_request(q);
+    let load = app.next_load();
+    app.backend.request_load(req, load);
+}
+
+fn search_addons(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     if app.addon_search.as_ref().is_none_or(|s| s.query != q) {
         ui.add_space(14.0);
         placeholder(app, ui, now, 2, CARD);
@@ -1371,12 +1388,10 @@ fn search_addons(app: &mut App, ui: &mut Ui, q: &str, pick: bool, now: f64) {
     }
     ui.add_space(14.0);
     ui.horizontal(|ui| {
-        if !pick {
-            // The pill's height from the start, so the heading is centred beside it.
-            ui.set_min_height(38.0);
-        }
+        // The pill's height from the start, so the heading is centred beside it.
+        ui.set_min_height(38.0);
         ui.label(RichText::new(tr!("nav-songs")).font(theme::bold(24.0)));
-        if !pick && widgets::pill(ui, tr!("ui-play"), Some(icon::PLAY), true).clicked() {
+        if widgets::pill(ui, tr!("ui-play"), Some(icon::PLAY), true).clicked() {
             acts.push(Action::PlayFound(tracks.iter().map(|&t| t.clone()).collect()));
         }
     });
@@ -1389,14 +1404,10 @@ fn search_addons(app: &mut App, ui: &mut Ui, q: &str, pick: bool, now: f64) {
         ui.push_id(i, |ui| {
             row_drag::grip(ui, drag, ids, i, t);
             // The album beside the artist, as every other song row shows it.
-            let o = RowOpts { pick, dur_w, ..rows.opts(liked, t, None, true) };
+            let o = RowOpts { dur_w, ..rows.opts(liked, t, None, true) };
             let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
-            if widgets::row_activated(ui, &resp, pick) {
-                if pick {
-                    acts.push(Action::TransferPick(t.clone()));
-                } else {
-                    acts.push(Action::Play(list.clone(), i));
-                }
+            if widgets::row_activated(ui, &resp, false) {
+                acts.push(Action::Play(list.clone(), i));
             }
         });
     }

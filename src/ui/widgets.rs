@@ -1660,8 +1660,9 @@ pub fn song_menu(ui: &mut Ui, t: &Track, album: Option<&str>, liked: bool, remov
     {
         acts.push(Action::Open(Target::Album(id)));
     }
-    // A radio needs a YouTube song to seed from; a local file isn't one.
-    if !crate::local::is_local(&t.id)
+    // A radio needs a YouTube song to seed from; a local file and an Addons search
+    // row (its key isn't a video id) aren't one.
+    if !crate::local::is_local(&t.id) && !crate::hires::is_row_key(&t.id)
         && menu_action(ui, Some(icon::RADIO), tr!("player-start-radio"))
     {
         acts.push(Action::Radio(t.clone()));
@@ -1702,7 +1703,10 @@ pub fn song_actions(ui: &mut Ui, t: &Track, liked: bool, remove: Option<&Playlis
         }
         return;
     }
-    if like {
+    // An Addons search row has no YouTube side: its key isn't a video id, so the
+    // catalog's like, playlist, download and library entries have nothing to act on.
+    let addon_row = crate::hires::is_row_key(&t.id);
+    if like && !addon_row {
         if menu_action_star(ui, liked, if liked { tr!("ui-unlike") } else { tr!("ui-like-song") }) {
             acts.push(Action::Like(t.clone(), !liked));
         }
@@ -1712,7 +1716,7 @@ pub fn song_actions(ui: &mut Ui, t: &Track, liked: bool, remove: Option<&Playlis
     if menu_action(ui, Some(if hidden { icon::LIST_PLUS } else { icon::LIST_MINUS }), if hidden { tr!("ui-unhide-song") } else { tr!("ui-hide-song") }) {
         acts.push(Action::Hide(t.id.clone(), !hidden));
     }
-    if menu_action(ui, Some(icon::LIST_PLUS), tr!("ui-add-playlist")) {
+    if !addon_row && menu_action(ui, Some(icon::LIST_PLUS), tr!("ui-add-playlist")) {
         acts.push(Action::AddToPlaylist(vec![t.clone()]));
     }
     if let Some(remove) = remove
@@ -1734,14 +1738,14 @@ pub fn song_actions(ui: &mut Ui, t: &Track, liked: bool, remove: Option<&Playlis
             }
         }
         None => {
-            if menu_action(ui, Some(icon::DOWNLOAD), tr!("settings-download")) {
+            if !addon_row && menu_action(ui, Some(icon::DOWNLOAD), tr!("settings-download")) {
                 acts.push(Action::Download(t.clone()));
             }
         }
     }
     // Only a song whose own row, signed in, carried YouTube Music's Save to library toggle:
     // an upload's, an episode's and a signed-out one's don't.
-    if let Some(saved) = super::saved::song(&t.id)
+    if !addon_row && let Some(saved) = super::saved::song(&t.id)
         && menu_action(ui, Some(icon::LIBRARY), if saved { tr!("ui-remove-library") } else { tr!("ui-save-library") })
     {
         acts.push(Action::SaveToLibrary(Target::Song(t.clone()), !saved));
