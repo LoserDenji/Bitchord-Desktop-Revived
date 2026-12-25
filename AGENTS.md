@@ -221,6 +221,27 @@ morph once that PR lands.
 
 ---
 
+## Porting from Sonora
+
+[Sonora](https://github.com/sonorahq/sonora) is a GPUI Rust client, so a
+port means re-creating the look in egui, not applying a diff. Read it without
+paying for it in disk: clone shallow. Where the pieces live:
+
+- `crates/views/src/screens/settings/` — its settings screens; `accounts.rs`
+  is the streaming services page Settings › Music sources takes its layout
+  from.
+- `crates/views/src/shared/marks.rs` — the services' brand colours and which
+  icon file each mark draws.
+- `assets/icons/common/` — the icon files, with `LICENSE` naming what each
+  mark is and where it comes from (the brand marks are Simple Icons, CC0).
+
+The marks themselves are already flattened into `src/ui/marks.rs` by
+`scripts/svg2marks.py` (see `docs/repo-map.md`): adding one means pointing
+that script at a Sonora checkout and regenerating, never tracing an SVG by
+hand.
+
+---
+
 ## The fork's own behavior contracts
 
 Deliberate divergences a port or a cleanup must not quietly take out

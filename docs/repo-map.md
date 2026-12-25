@@ -7,7 +7,10 @@
 - `src/ui/` — `nowplaying.rs` (the big overlay), `mini.rs` (the mini
   player), `karaoke.rs` (synced lyrics), `palette.rs` (the command palette
   and the section checklist below), `storage.rs` (Settings › Storage),
-  `dialogs.rs`, `widgets.rs`, `glass.rs` / `island_glass.rs` (the Liquid
+  `marks.rs` (the streaming services' marks in Settings › Music sources,
+  generated from Sonora's icon files by `scripts/svg2marks.py` — regenerate
+  with it, never by hand), `dialogs.rs`, `widgets.rs`, `glass.rs` /
+  `island_glass.rs` (the Liquid
   Glass surfaces, and the player island's own backdrop), `shell.rs`
   (sidebar, top bar, player bar), `hero.rs` (Home's carousel),
   `titlebar.rs`, `macos_menu.rs`, `dev.rs` (screenshots, scripts, probes).
@@ -75,4 +78,6 @@ whose en-US message is the name — in one of the files the
 `sections_are_in_settings` test `include_str!`s: pages, keybinds,
 presence, storage, transfer, transition. That test is the checklist; it
 fails naming exactly what's missing. A `setting_row(ui, …)` inside a
-section doesn't count.
+section doesn't count. `sections()`' length rides in its own signature
+(`[…; N]`), so the new entry also bumps that `N` — a missed bump is the
+type error that names both numbers.
