@@ -5414,10 +5414,14 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
                 crate::autostart::set(app.launch_at_login);
             }
         });
-        divider(ui);
-        setting_row(ui, tr!("settings-collapse-sidebar"), Some("Show only icons in the sidebar, for narrow windows. The menu button at its top does the same."), |ui| {
-            toggle(ui, &mut app.sidebar_collapsed, tr!("settings-collapse-sidebar"));
-        });
+        // The dock folds itself on hover: the rail toggle belongs to the styles
+        // that take a width, so it stands down here with them.
+        if app.look().app.sidebar != crate::preset::SidebarStyle::Dock {
+            divider(ui);
+            setting_row(ui, tr!("settings-collapse-sidebar"), Some("Show only icons in the sidebar, for narrow windows. The menu button at its top does the same."), |ui| {
+                toggle(ui, &mut app.sidebar_collapsed, tr!("settings-collapse-sidebar"));
+            });
+        }
     });
 }
 

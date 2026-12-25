@@ -12,6 +12,7 @@ mod comments;
 mod connect;
 mod dev;
 mod dialogs;
+mod dock;
 pub(crate) mod glass;
 mod glyphs;
 mod hero;
@@ -3999,9 +4000,14 @@ impl eframe::App for App {
                         Some((inner, glass::Material::panel(accent, side_alpha.max(0.3), (theme::panel_radius().max(12)) as f32))),
                     )
                 }
+                // The dock draws itself as floating pills over the page: the panel
+                // is only the clearance the page keeps beside them.
+                SidebarStyle::Dock => (egui::Frame::new(), None),
             };
-            // As wide as it's drawn: the rail's width once collapsed.
-            let side_w = shell::SIDEBAR_W - (shell::SIDEBAR_W - shell::rail_w()) * shell::sidebar_collapse(self, &ctx);
+            let docked = app_style.sidebar == SidebarStyle::Dock;
+            // The dock floats over the page beside a rail's clearance; the other
+            // styles take the width they draw.
+            let side_w = if docked { shell::rail_w() } else { shell::SIDEBAR_W - (shell::SIDEBAR_W - shell::rail_w()) * shell::sidebar_collapse(self, &ctx) };
             // The sidebar first, so it runs the window's full height: the player floats
             // over the main section only, and the page content scrolls under it.
             egui::Panel::left("nav").resizable(false)
@@ -4012,7 +4018,9 @@ impl eframe::App for App {
                     if let Some((margin, m)) = &side_glass {
                         glass::frame_glass(ui, *margin, m);
                     }
-                    shell::sidebar(self, ui)
+                    if !docked {
+                        shell::sidebar(self, ui)
+                    }
                 });
             let section = ui.available_rect_before_wrap();
             let q = theme::anim_bool(&ctx, "queue-drawer", self.queue_open && !self.np_open, 0.25);
@@ -4068,6 +4076,11 @@ impl eframe::App for App {
                         shell::player_bar(self, ui, now, true, page);
                     });
                 });
+            // The dock, floating over the page beside the gutter it sits in — after
+            // the player, so its pills stand over the island's band if they meet.
+            if docked {
+                dock::show(self, &ctx);
+            }
         }
         // Settings, over the pages; the player bar below it stays in reach. Now playing
         // opening over it closes it.

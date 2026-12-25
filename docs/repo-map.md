@@ -9,8 +9,10 @@
   and the section checklist below), `storage.rs` (Settings › Storage),
   `dialogs.rs`, `widgets.rs`, `glass.rs` / `island_glass.rs` (the Liquid
   Glass surfaces, and the player island's own backdrop), `shell.rs`
-  (sidebar, top bar, player bar), `hero.rs` (Home's carousel),
-  `titlebar.rs`, `macos_menu.rs`, `dev.rs` (screenshots, scripts, probes).
+  (sidebar, top bar, player bar, queue drawer), `dock.rs` (the vertical
+  floating dock the `dock` sidebar style draws, with its pill physics),
+  `hero.rs` (Home's carousel), `titlebar.rs`, `macos_menu.rs`, `dev.rs`
+  (screenshots, scripts, probes).
 - `src/backend.rs` — the network side: a small tokio runtime, the `Req`/
   `Resp` channel the UI drains once per frame, and playback resolution.
   `src/ytm.rs` parses YouTube Music's pages, `src/ytmapi.rs` is its
