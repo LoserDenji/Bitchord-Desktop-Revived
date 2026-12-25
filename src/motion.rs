@@ -49,6 +49,14 @@ impl Motion {
         self.stop.store(true, Ordering::Relaxed);
     }
 
+    /// Whether [`Self::stop`] has been called: a stopped clip can still be alive
+    /// in the cache while its thread runs out (a fetch under way has no frame to
+    /// check yet), and a view taking one over would hold a decoder that never
+    /// frames again.
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
     /// Whether the clip's clock runs. Paused, the sleeve holds its last frame.
     pub fn set_playing(&self, on: bool) {
         self.playing.store(on, Ordering::Relaxed);
@@ -103,7 +111,10 @@ pub fn play(ctx: &egui::Context, master: &str, max_width: u32) -> Arc<Motion> {
     if let Ok(mut streams) = STREAMS.lock() {
         // Views come and go; without this their keys' dead Weaks pile up for the session.
         streams.retain(|_, w| w.strong_count() > 0);
-        if let Some(m) = streams.get(&key).and_then(Weak::upgrade) {
+        // a stopped clip can still be upgraded here while its thread runs out — a
+        // new view would take over a decoder that will never frame again, so it
+        // starts a fresh one over the stopped entry
+        if let Some(m) = streams.get(&key).and_then(Weak::upgrade).filter(|m| !m.is_stopped()) {
             return m;
         }
         let motion = Arc::new(Motion::new());
@@ -123,7 +134,9 @@ pub fn play_mp4(ctx: &egui::Context, url: &str, max_width: u32, blur: usize) -> 
     let key = format!("mp4:{max_width}:{blur}:{url}");
     if let Ok(mut streams) = STREAMS.lock() {
         streams.retain(|_, w| w.strong_count() > 0);
-        if let Some(m) = streams.get(&key).and_then(Weak::upgrade) {
+        // as in `play`: a stopped clip must not be handed to a new view while its
+        // thread runs out
+        if let Some(m) = streams.get(&key).and_then(Weak::upgrade).filter(|m| !m.is_stopped()) {
             return m;
         }
         let motion = Arc::new(Motion::new());
