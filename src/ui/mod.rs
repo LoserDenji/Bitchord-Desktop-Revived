@@ -23,6 +23,7 @@ mod keybinds;
 mod lists;
 pub(crate) mod lyric_prefs;
 mod lyrics_ask;
+mod marks;
 mod mini;
 mod notes;
 mod nowplaying;
