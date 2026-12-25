@@ -894,7 +894,7 @@ impl App {
         let song_of = if carried.is_none() && (at.is_zero() || as_song) { self.song_of_current(&track) } else { None };
         self.playing_as = carried.clone().map(|song| PlayingAs { generation: self.generation, listed: track.id.clone(), song });
         self.song_lookup = song_of.is_some().then_some(self.generation);
-        self.backend.request(Req::Play { video_id: track.id.clone(), generation: self.generation, at: from, report, song_of, song: carried, track: Some(track.clone()) });
+        self.backend.request(Req::Play { video_id: track.id.clone(), generation: self.generation, at: from, report, song_of, song: carried, track: Some(track.clone()), swap: swapping });
         if mixing {
             // The outgoing song keeps the art, lyrics and media info it still deserves.
         } else {

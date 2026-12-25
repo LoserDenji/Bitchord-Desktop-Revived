@@ -176,8 +176,11 @@ pub enum Req {
     /// the track, when it's a music video to play as its song version if one is found.
     /// `song`: the song version already playing for the music video `video_id` (picked up
     /// mid-song): played without a lookup, and the video if it won't. `track`: the song as
-    /// the UI lists it, for a hi-res source's search.
-    Play { video_id: String, generation: u64, at: std::time::Duration, report: bool, song_of: Option<Track>, song: Option<Track>, track: Option<Track> },
+    /// the UI lists it, for a hi-res source's search. `swap`: a same-song stream swap
+    /// (a quality revert) — the old copy is handed off to fade under this one, so the
+    /// decoder takes the needle from where it has got to, not from where the listener
+    /// asked.
+    Play { video_id: String, generation: u64, at: std::time::Duration, report: bool, song_of: Option<Track>, song: Option<Track>, track: Option<Track>, swap: bool },
     /// Resolve and download a track ahead of time so skipping to it is instant.
     Prefetch { video_id: String, song_of: Option<Track>, track: Option<Track> },
     /// Open and queue the next track's decoder ahead of the current song's end for gapless playback.
@@ -2659,7 +2662,7 @@ impl Backend {
                     let (title, path) = saved?;
                     Resp::PlaylistExported { title, path }
                 }
-                Req::Play { video_id, generation, at, report, song_of, song, track } => match self.start_playback(&video_id, song_of.as_ref(), song, track.as_ref(), generation, at, report).await {
+                Req::Play { video_id, generation, at, report, song_of, song, track, swap } => match self.start_playback(&video_id, song_of.as_ref(), song, track.as_ref(), generation, at, report, swap).await {
                     Ok(()) => return Ok(None),
                     Err(e) => {
                         log::warn!("play {video_id}: {e:#}");
@@ -3392,7 +3395,7 @@ impl Backend {
         Ok(())
     }
 
-    async fn start_playback(&self, listed: &str, song_of: Option<&Track>, carried: Option<Track>, track: Option<&Track>, generation: u64, at: std::time::Duration, report: bool) -> anyhow::Result<()> {
+    async fn start_playback(&self, listed: &str, song_of: Option<&Track>, carried: Option<Track>, track: Option<&Track>, generation: u64, at: std::time::Duration, report: bool, swap: bool) -> anyhow::Result<()> {
         let t0 = std::time::Instant::now();
         // A music video plays as its song when one is found in time (or goes on as the
         // one it was). From here on, everything (prefetch, replay, history) goes by what
@@ -3545,6 +3548,11 @@ impl Backend {
         self.rt.spawn(async move {
             let mut shared2 = shared;
             let mut source2 = stream_source;
+            // A same-song swap (a quality revert) keeps the old copy fading under
+            // this one while the stream resolves: take the needle from where that
+            // copy has got to now — the way an upgrade's handoff does — or the merge
+            // would crossfade two slightly different places in the song.
+            let at = if swap && audio.status.outgoing_playing() { audio.status.outgoing_position() } else { at };
             let mut decoded = playback_decoder(shared2.clone(), at).await;
             // The new decoder has taken over as a reader; dropping the staged reader is safe.
             drop(staged_reader);
@@ -3653,7 +3661,7 @@ impl Backend {
                     Some((this, listed, report)) => {
                         log::warn!("{listed}'s song won't start ({e}); playing the music video");
                         let _ = tx.send(Resp::PlayingAs { generation, listed: listed.clone(), song: None });
-                        this.request(Req::Play { video_id: listed, generation, at, report, song_of: None, song: None, track: None });
+                        this.request(Req::Play { video_id: listed, generation, at, report, song_of: None, song: None, track: None, swap: false });
                         wake();
                     }
                     None => {
@@ -4298,23 +4306,36 @@ impl Backend {
         // on the addons, the way any queued song resolves. YouTube can't serve a row
         // key, so that is where its road ends.
         if crate::hires::is_row_key(video_id) {
-            let remembered = if self.reverted.lock().unwrap().contains(video_id) {
+            // The row's own source already failed to decode on this play: re-opening
+            // it would loop forever, and there is nothing else a row key can try.
+            if failed.contains(&MusicSource::Addons) {
+                anyhow::bail!("the addon's copy of this song didn't decode");
+            }
+            let remembered = if self.reverted.lock().unwrap().contains(video_id) || !self.source_on(MusicSource::Addons) {
                 None
             } else {
                 self.addon_rows.lock().unwrap().get(video_id).cloned()
+                    // A link removed or switched off since the search is not asked:
+                    // Settings' promise, kept for a remembered row as for any other.
+                    .filter(|(client, _)| self.hires.read().unwrap().iter().any(|current| current.same_link(client)))
             };
             match remembered {
                 Some((client, row)) => {
                     let http = self.http();
-                    match client.open_row(&http, &row).await {
-                        Ok(Some(stream)) => {
+                    // Bounded like any playback ask: a rate-limited addon's quiet
+                    // wait outlives the HTTP timeout, and the metadata fallback
+                    // behind it must not wait the quiet out too.
+                    match tokio::time::timeout(HIRES_WAIT, client.open_row(&http, &row)).await {
+                        Ok(Ok(Some(stream))) => {
                             log::info!("{video_id}: {} audio from {}", stream.info.badge(), stream.info.source);
                             return Ok(Found::Url(Source::HiRes, Self::addon_stream(stream)));
                         }
-                        // A miss or a fault falls through to the metadata match: the
-                        // row's own stream is gone, but the song may still be there.
-                        Ok(None) => log::info!("{video_id}: the row's addon had no stream for it"),
-                        Err(e) => log::info!("{video_id}: the row's stream failed: {e:#}"),
+                        // A miss, a fault or the wait expiring falls through to the
+                        // metadata match: the row's own stream is gone, but the
+                        // song may still be there.
+                        Ok(Ok(None)) => log::info!("{video_id}: the row's addon had no stream for it"),
+                        Ok(Err(e)) => log::info!("{video_id}: the row's stream failed: {e:#}"),
+                        Err(_) => log::info!("{video_id}: the row's stream was too slow to wait for"),
                     }
                 }
                 None => log::info!("{video_id}: the row isn't one this session remembers"),
@@ -4581,15 +4602,27 @@ impl Backend {
     /// Every enabled addon's rows for a free-text query (the Addons search): each
     /// addon's rows in its own order and the addons in Settings' — a failing addon
     /// contributes nothing rather than failing the page, as BitChord-PC's fan-out
-    /// does. The rows are remembered by their keys so a play opens the exact copy.
+    /// does. The asks run together and each is bounded, so one rate-limited addon's
+    /// quiet wait can't hold the whole page hostage. The rows are remembered by
+    /// their keys so a play opens the exact copy.
     async fn search_addon_rows(&self, query: &str) -> Vec<Track> {
         let http = self.http();
         let sources = self.hires.read().unwrap().clone();
+        let searches: Vec<_> = sources.iter().map(|client| {
+            let (client, http, query) = (client.clone(), http.clone(), query.to_owned());
+            tokio::spawn(async move {
+                match tokio::time::timeout(HIRES_WAIT, client.search_rows(&http, &query)).await {
+                    Ok(Ok(rows)) => Some(rows.into_iter().map(|row| (client.clone(), row)).collect::<Vec<_>>()),
+                    Ok(Err(e)) => { log::info!("hi-res {}: search failed: {e:#}", client.host()); None }
+                    Err(_) => { log::info!("hi-res {}: search was too slow to wait for", client.host()); None }
+                }
+            })
+        }).collect();
         let mut found: Vec<(Arc<hires::Client>, hires::Row)> = Vec::new();
-        for client in &sources {
-            match client.search_rows(&http, query).await {
-                Ok(rows) => found.extend(rows.into_iter().map(|row| (client.clone(), row))),
-                Err(e) => log::info!("hi-res {}: search failed: {e:#}", client.host()),
+        // Awaited in Settings' order, so the page shows the addons in it.
+        for search in searches {
+            if let Ok(Some(rows)) = search.await {
+                found.extend(rows);
             }
         }
         let mut out = Vec::with_capacity(found.len());
