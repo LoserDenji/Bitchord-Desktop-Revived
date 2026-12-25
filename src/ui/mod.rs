@@ -562,6 +562,14 @@ impl MotionView {
 impl Drop for MotionView {
     fn drop(&mut self) {
         // Off screen: the decoder stops at its next frame instead of looping on.
+        // Two views can share one decoder — the sleeve's animated cover and the
+        // lyrics canvas ask for the same clip the same way now that neither is
+        // frosted — so it only stands down with its last view: the decode thread
+        // holds an Arc of its own, and anything above that count is another view
+        // still showing the clip.
+        if std::sync::Arc::strong_count(&self.motion) > 2 {
+            return;
+        }
         self.motion.stop();
     }
 }
