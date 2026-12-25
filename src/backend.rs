@@ -4627,12 +4627,14 @@ impl Backend {
         }
         let mut out = Vec::with_capacity(found.len());
         let mut remembered = self.addon_rows.lock().unwrap();
+        // A full map is cleared before this search's rows land, never after: the
+        // rows the page is about to show must be the ones just remembered.
+        if remembered.len() > 512 {
+            remembered.clear();
+        }
         for (client, row) in found {
             remembered.insert(row.key, (client, row.candidate));
             out.push(row.track);
-        }
-        if remembered.len() > 512 {
-            remembered.clear();
         }
         out
     }
