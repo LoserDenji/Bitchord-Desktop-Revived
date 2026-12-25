@@ -160,7 +160,10 @@ impl App {
                 self.queue_source = None;
                 self.queue_list = None;
                 self.play_for_radio(t.clone());
-                if !self.radio_pending {
+                // A radio seeds from a video id: an Addons search row's key isn't
+                // one, so the song plays and the queue is left to itself (the row
+                // menu keeps its radio out for the same reason).
+                if !self.radio_pending && !crate::hires::is_row_key(&t.id) {
                     self.radio_pending = true;
                     // the taste travels with the ask: the song itself plays whatever it
                     // is (the listener chose it), only what lines up around it is ruled on
