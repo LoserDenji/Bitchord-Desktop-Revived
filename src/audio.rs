@@ -4986,6 +4986,12 @@ fn run(
                 wake();
                 log::debug!("audio: crossfade done");
             }
+        } else {
+            // The outgoing clock dies with the last fading copy, however it went
+            // (reaped here, or cleared by a command arm): a stale sample would
+            // otherwise be read as a later same-song swap's needle, restarting
+            // the song at another song's position.
+            status.outgoing_playing.store(false, Ordering::Relaxed);
         }
         if current != 0 {
             let pos = song_pos(&song_ms);
