@@ -1055,7 +1055,9 @@ impl App {
         // — keeps its queue going, and the one here is its mirror, not one to grow.
         if self.autoplay && !self.radio_pending && !self.jam.follows() && self.steered().is_none() && self.queue.fill.is_none() && self.queue.at_end() {
             let banned = &self.listening.banned;
-            let radio_seed = |t: &&Track| !t.episode && !crate::local::is_local(&t.id);
+            // A radio seeds from a video id: a local file and an Addons search row
+            // (its key isn't one) have nothing to seed from.
+            let radio_seed = |t: &&Track| !t.episode && !crate::local::is_local(&t.id) && !crate::hires::is_row_key(&t.id);
             let seed = self
                 .queue
                 .tracks

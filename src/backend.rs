@@ -3552,8 +3552,19 @@ impl Backend {
             // this one while the stream resolves: take the needle from where that
             // copy has got to now — the way an upgrade's handoff does — or the merge
             // would crossfade two slightly different places in the song.
-            let at = if swap && audio.status.outgoing_playing() { audio.status.outgoing_position() } else { at };
+            let mut at = if swap && audio.status.outgoing_playing() { audio.status.outgoing_position() } else { at };
             let mut decoded = playback_decoder(shared2.clone(), at).await;
+            // The fading copy keeps playing through the decode, which can take
+            // seconds on a cold container: catch the replacement up to where it
+            // is now, unless it is barely behind (a seek costs a fresh buffer).
+            if swap && decoded.is_ok() && audio.status.outgoing_playing() {
+                let live = audio.status.outgoing_position();
+                if live.saturating_sub(at) > std::time::Duration::from_millis(250)
+                    && rodio::Source::try_seek(decoded.as_mut().unwrap(), live).is_ok()
+                {
+                    at = live;
+                }
+            }
             // The new decoder has taken over as a reader; dropping the staged reader is safe.
             drop(staged_reader);
             // Keep decode failures local to this playback attempt. A broken copy
