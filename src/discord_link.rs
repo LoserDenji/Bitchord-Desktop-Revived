@@ -238,6 +238,12 @@ fn heartbeat_frame(seq: u64) -> Value {
     json!({ "op": OP_HEARTBEAT, "d": if seq > 0 { Value::from(seq) } else { Value::Null } })
 }
 
+/// The presence that takes the card down: what a stopped song sends, and the
+/// gateway's goodbye before its socket closes.
+fn clear_presence() -> Value {
+    json!({ "activities": [], "afk": true, "since": 0, "status": "online" })
+}
+
 /// A dispatch that means the session is live: READY opens one, RESUMED brings the
 /// old one back after a reconnect. Missing RESUMED froze the card — every
 /// presence after the socket came back was stored but never sent.
@@ -250,6 +256,8 @@ fn live_event(payload: &Value) -> bool {
 enum Command {
     SetPresence(Value),
     ClearActivity,
+    /// Take the card down, close the socket cleanly, and stop: our own shutdown.
+    Close,
 }
 
 #[derive(Default)]
@@ -297,6 +305,8 @@ enum Ended {
     RetryNow,
     /// Anything else: back off and dial again.
     Backoff,
+    /// Our own shutdown: the card was cleared and the socket closed — don't dial again.
+    Done,
 }
 
 impl Gateway {
@@ -320,8 +330,17 @@ impl Gateway {
     }
 
     async fn close(&self) {
-        if let Some(handle) = self.handle.lock().await.take() {
-            handle.abort();
+        let handle = self.handle.lock().await.take();
+        // Clear the card, then close the socket cleanly. An aborted task drops
+        // the socket mid-sentence, and Discord keeps the zombie session's
+        // activity for minutes — fighting the local IPC card that takes over.
+        self.send(Command::Close);
+        if let Some(handle) = handle {
+            let abort = handle.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(4), handle).await.is_err() {
+                // Stuck connecting or asleep in a backoff, nothing went out: stop it.
+                abort.abort();
+            }
         }
         *self.shared.lock().await = Shared::default();
     }
@@ -388,6 +407,8 @@ impl Gateway {
             let mut hello_received = false;
             let mut reset_session = false;
             let mut ended = Ended::Backoff;
+            // Our own shutdown landed somewhere below: say goodbye and stop.
+            let mut goodbye = false;
             // Discord asks for the first heartbeat after a random fraction of the interval.
             let mut next_beat = tokio::time::Instant::now() + Duration::from_millis(1_000);
 
@@ -396,10 +417,13 @@ impl Gateway {
                     command = commands.recv() => {
                         let Some(command) = command else { break };
                         let presence = match command {
-                            Command::SetPresence(presence) => Some(presence),
-                            Command::ClearActivity => Some(json!({ "activities": [], "afk": true, "since": 0, "status": "online" })),
+                            Command::SetPresence(presence) => presence,
+                            Command::ClearActivity => clear_presence(),
+                            Command::Close => {
+                                goodbye = true;
+                                break;
+                            }
                         };
-                        let presence = presence.expect("both arms produce one");
                         let mut guard = shared.lock().await;
                         guard.last_presence = Some(presence.clone());
                         if guard.ready {
@@ -450,11 +474,25 @@ impl Gateway {
                                             // redacted card (Hide details) replaces a stale detailed one before
                                             // the cached payload is replayed onto the resumed session.
                                             while let Ok(cmd) = commands.try_recv() {
-                                                let presence = match cmd {
-                                                    Command::SetPresence(p) => p,
-                                                    Command::ClearActivity => json!({ "activities": [], "afk": true, "since": 0, "status": "online" }),
-                                                };
-                                                shared.lock().await.last_presence = Some(presence);
+                                                match cmd {
+                                                    Command::Close => {
+                                                        // Shutdown landed while the session opened: the
+                                                        // replay below never runs; the goodbye after
+                                                        // this loop does.
+                                                        shared.lock().await.ready = true;
+                                                        goodbye = true;
+                                                        break;
+                                                    }
+                                                    Command::SetPresence(p) => {
+                                                        shared.lock().await.last_presence = Some(p);
+                                                    }
+                                                    Command::ClearActivity => {
+                                                        shared.lock().await.last_presence = Some(clear_presence());
+                                                    }
+                                                }
+                                            }
+                                            if goodbye {
+                                                break;
                                             }
                                             let ev = payload.get("t").and_then(|t| t.as_str()).unwrap_or("");
                                             log::info!("discord gateway: {ev}");
@@ -544,7 +582,30 @@ impl Gateway {
                 }
             }
 
-            writer.abort();
+            if goodbye {
+                // Take the card down, then say goodbye on the wire. A dropped
+                // socket leaves a zombie session Discord keeps for minutes,
+                // whose activity keeps fighting the local IPC card that takes
+                // over — a closed one ends at once.
+                ended = Ended::Done;
+                let clear = clear_presence();
+                let mut guard = shared.lock().await;
+                guard.last_presence = Some(clear.clone());
+                if guard.ready {
+                    let _ = tx.send(Message::text(json!({ "op": OP_PRESENCE_UPDATE, "d": clear }).to_string()));
+                }
+                drop(guard);
+                let _ = tx.send(Message::Close(None));
+                // The goodbye has to reach the wire before the task goes: end
+                // the writer by closing its queue, then give it a moment.
+                drop(tx);
+                let abort = writer.abort_handle();
+                if tokio::time::timeout(Duration::from_secs(2), writer).await.is_err() {
+                    abort.abort();
+                }
+            } else {
+                writer.abort();
+            }
             {
                 let mut guard = shared.lock().await;
                 guard.ready = false;
@@ -559,6 +620,7 @@ impl Gateway {
                     report(("refused", Some(TOKEN_REFUSED_MSG.into())));
                     return;
                 }
+                Ended::Done => return,
                 Ended::RetryNow => continue,
                 Ended::Backoff => {
                     report(("connecting", None));
