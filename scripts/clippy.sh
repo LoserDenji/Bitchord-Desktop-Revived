@@ -14,9 +14,10 @@
 # The wrapper lives at a private, stable path inside the checkout's target/:
 # private, so another local user cannot plant a script where cargo would exec it;
 # stable, so the workspace crates' fingerprints (the wrapper's path is in them)
-# hold across runs and a warm recheck stays warm; rewritten before every run and
-# carried away by a cargo clean. It deliberately stays behind afterwards — two
-# gates in one checkout share it, and neither deletes it under the other's feet.
+# hold across runs and a warm recheck stays warm; carried away by a cargo clean.
+# It deliberately stays behind afterwards — two gates in one checkout share it,
+# neither deleting it under the other's feet — and is installed by rename, so a
+# gate already running never execs a half-written file while another rewrites it.
 #
 # Source scripts/env.sh first, then run with no arguments:
 #   . scripts/env.sh && scripts/clippy.sh
@@ -40,15 +41,19 @@ if ! mkdir -p "$repo/target"; then
   exit 1
 fi
 wrap="$repo/target/clippy-gate-wrap.sh"
+# written whole beside its place and renamed in: an in-place write would leave the
+# path empty or half-written for the length of the write, and a gate already
+# running under it would exec exactly that
 if ! {
   echo '#!/bin/bash'
   printf 'exec %q "$@" -D warnings\n' "$driver"
-} > "$wrap"; then
-  echo "scripts/clippy.sh: cannot write $wrap" >&2
+} > "$wrap.new"; then
+  echo "scripts/clippy.sh: cannot write $wrap.new" >&2
   exit 1
 fi
-if ! chmod +x "$wrap"; then
-  echo "scripts/clippy.sh: cannot mark $wrap executable" >&2
+if ! chmod +x "$wrap.new" || ! mv "$wrap.new" "$wrap"; then
+  echo "scripts/clippy.sh: cannot install $wrap" >&2
+  rm -f "$wrap.new"
   exit 1
 fi
 RUSTC_WORKSPACE_WRAPPER="$wrap" cargo check --locked --all-targets "$@"
