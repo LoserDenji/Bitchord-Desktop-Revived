@@ -482,7 +482,7 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
         let px = (art_side(cs, col_art) * ppp) as u32;
         // The canvas in the artwork's centred place, behind the panel: the sleeve's
         // fading remainder and the lyrics draw over it.
-        let canvas = if lyrics_showing { canvas_art(app, ui, col_art, &track, canvas_vis) } else { None };
+        let canvas = if lyrics_showing { canvas_art(app, ui, col_art, canvas_vis) } else { None };
         if art_vis > 0.001 {
             let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(content));
             cui.multiply_opacity(art_vis);
@@ -505,7 +505,7 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
         // One image size for the whole glide, the bigger of its two ends.
         let px = (art_side(cs, col_art).max(art_side(cs, col_panel)) * ppp) as u32;
         // The canvas in the artwork's column, under the sleeve's own pieces.
-        let canvas = if lyrics_showing { canvas_art(app, ui, col, &track, canvas_vis) } else { None };
+        let canvas = if lyrics_showing { canvas_art(app, ui, col, canvas_vis) } else { None };
         cover_column(app, ui, col, &track, &heard, no_lyrics, now, px, flight, canvas.is_some());
         if cs.side == Side::Right {
             Rect::from_min_max(content.min, pos2(col_panel.left() - 28.0, content.bottom()))
@@ -1651,8 +1651,12 @@ fn contain_rect(area: Rect, tex: Vec2) -> Rect {
 /// once its first frame is in, and its ask is gated by the setting and Reduce motion
 /// ([`App::lyrics_canvas`]). Some while one is showing, so the sleeve's still art
 /// stands down for it.
-fn canvas_art(app: &mut App, ui: &mut Ui, area: Rect, track: &crate::model::Track, vis: f32) -> Option<widgets::MotionSprite> {
-    let url = app.lyrics_canvas(track)?;
+fn canvas_art(app: &mut App, ui: &mut Ui, area: Rect, vis: f32) -> Option<widgets::MotionSprite> {
+    // The song the lyrics belong to: a handoff's first half still shows the outgoing
+    // song, and a song standing in for a listed music video keeps the video's own
+    // ask out of it (the sleeve beside it stays the listed one).
+    let Some(track) = app.shown().cloned() else { return None };
+    let Some(url) = app.lyrics_canvas(&track) else { return None };
     // the area's own width in pixels, not the quarter-size the frost decoded at:
     // the canvas wears no blur, so the decode keeps up with what it is shown at
     let max_width = (area.width() * ui.ctx().pixels_per_point()).round().max(1.0) as u32;
