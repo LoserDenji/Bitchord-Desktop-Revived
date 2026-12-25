@@ -161,8 +161,10 @@ the truth.
   `command not found`.
 - **The full test gate outlives a single command window.** Cold, it takes
   more than ten minutes; instead of retrying inline, run it detached and
-  poll — `nohup <cmd with the cd+env chain> > /tmp/test.log 2>&1 &`, then
-  `tail /tmp/test.log` between other work.
+  poll — `nohup sh -c 'cd <repo> && . scripts/env.sh && CARGO_PROFILE_TEST_DEBUG=false cargo test --locked -j1' > /tmp/test.log 2>&1 &`
+  — `nohup` runs a program, not a shell chain, so the `sh -c` is what
+  carries the cd/source/cargo sequence — then `tail /tmp/test.log` between
+  other work.
 - **Reading egui's own source is the way to answer its API questions.** The
   doc comments don't cover the internals a UI port needs (what
   `Popup::show` does on close, whether `Painter::add` multiplies the
