@@ -64,6 +64,16 @@ pub(super) fn choose_discord_route(
     DiscordRoute::Off
 }
 
+impl DiscordRoute {
+    /// Whether a card this route carries can wear a hosted animated GIF: only
+    /// the linked account's gateway registers one, while the IPC pipe shows the
+    /// fallback still — so the IPC card never starts the animated modes'
+    /// download/convert/upload pipeline for a picture it cannot show.
+    fn wears_animated(self) -> bool {
+        self == DiscordRoute::AccountGateway
+    }
+}
+
 pub(super) fn spawn_discord_ipc(backend: &backend::Backend) -> Option<crate::discord::Discord> {
     let wake = backend.clone();
     crate::discord::Discord::spawn(Some(Arc::new(move || wake.wake())))
@@ -169,6 +179,16 @@ mod connect_verdict_tests {
         // Builds without an IPC application id can still fall back to a saved token.
         assert_eq!(choose_discord_route(true, false, false, false, true), DiscordRoute::AccountGateway);
         assert_eq!(choose_discord_route(true, false, false, false, false), DiscordRoute::Off);
+    }
+
+    #[test]
+    fn only_the_gateway_card_wears_a_hosted_animated_gif() {
+        // The IPC pipe shows the fallback still, so the card it gets must not
+        // start the canvas pipeline behind the animated modes either.
+        assert!(!DiscordRoute::Off.wears_animated());
+        assert!(!DiscordRoute::WaitingForIpc.wears_animated());
+        assert!(!DiscordRoute::LocalIpc.wears_animated());
+        assert!(DiscordRoute::AccountGateway.wears_animated());
     }
 }
 
@@ -388,7 +408,7 @@ impl App {
         let prefs = self.discord_applied.as_ref().expect("settings were applied above");
         let presence = self.discord_presence().filter(|p| !p.paused || prefs.when_paused);
         let want = presence.map(|p| {
-            let artwork = self.discord_artwork.pictures(&self.backend, &p, prefs, self.playing_track(), false);
+            let artwork = self.discord_artwork.pictures(&self.backend, &p, prefs, self.playing_track(), false, route.wears_animated());
             crate::discord::Card::new(&p, prefs, artwork)
         });
         let same = match (&want, &self.discord_sent) {

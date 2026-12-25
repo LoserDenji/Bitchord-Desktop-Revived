@@ -607,8 +607,9 @@ fn example() -> Presence {
 fn preview(app: &App, ui: &mut Ui, prefs: &Prefs) {
     let (p, state) = shown(app);
     section_label(ui, tr!("settings-preview"), Some(state));
-    // Paused, the card is drawn as it would be kept up.
-    let artwork = app.discord_artwork.pictures(&app.backend, &p, prefs, app.playing_track(), true);
+    // Paused, the card is drawn as it would be kept up. The preview wears the
+    // linked account's card, the one place a hosted GIF shows.
+    let artwork = app.discord_artwork.pictures(&app.backend, &p, prefs, app.playing_track(), true, true);
     let card = Card::new(&p, prefs, artwork);
     let notes = notes(&p, &card, prefs);
     // The card shows on the linked Discord account's profile, so the preview wears

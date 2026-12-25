@@ -230,16 +230,20 @@ pub struct Artwork {
 
 impl Artwork {
     /// Generate previews locally. Only the playback path can send bytes to a file host.
-    pub fn pictures(&self, backend: &Backend, p: &Presence, prefs: &Prefs, track: Option<&Track>, preview: bool) -> [Option<Picture>; 2] {
+    /// `animated` says the card being built can wear a hosted GIF: the linked
+    /// account's gateway can, while the local IPC pipe shows the fallback still
+    /// — so a card that isn't going to the gateway never starts the animated
+    /// modes' download/encode/upload pipeline for a picture it cannot show.
+    pub fn pictures(&self, backend: &Backend, p: &Presence, prefs: &Prefs, track: Option<&Track>, preview: bool, animated: bool) -> [Option<Picture>; 2] {
         if prefs.hide_details || !prefs.art {
             return [None, None];
         }
-        let large = self.pick(backend, p, prefs, track, 0, preview);
-        let small = large.as_ref().and_then(|_| self.pick(backend, p, prefs, track, 1, preview));
+        let large = self.pick(backend, p, prefs, track, 0, preview, animated);
+        let small = large.as_ref().and_then(|_| self.pick(backend, p, prefs, track, 1, preview, animated));
         [large, small]
     }
 
-    fn pick(&self, backend: &Backend, p: &Presence, prefs: &Prefs, track: Option<&Track>, slot: usize, preview: bool) -> Option<Picture> {
+    fn pick(&self, backend: &Backend, p: &Presence, prefs: &Prefs, track: Option<&Track>, slot: usize, preview: bool, animated: bool) -> Option<Picture> {
         let options = &prefs.artwork;
         let img = &prefs.images[slot];
         // Only the playback path sends bytes to a host; previews stay local.
@@ -287,6 +291,9 @@ impl Artwork {
                     picture.rotation = Some(Rotation { source: source.unwrap_or_else(|| ICON.to_owned()), frames, length_ms: centis * 10 });
                     return Some(picture);
                 }
+                if !animated {
+                    return fallback;
+                }
                 let Some(source) = source else { return fallback };
                 self.generated(backend, Job::Spin(source, seconds, fps), host, false, track, fallback)
             }
@@ -298,6 +305,12 @@ impl Artwork {
             }
             Mode::Spotify | Mode::Apple | Mode::Either => {
                 if track.is_none() {
+                    return fallback;
+                }
+                // The IPC pipe shows the fallback still — only the linked account's
+                // gateway wears a hosted GIF — so a card going there never starts
+                // the canvas pipeline behind these modes.
+                if !animated {
                     return fallback;
                 }
                 let fps = choice(options.canvas_fps, CANVAS_FPS, 30);
