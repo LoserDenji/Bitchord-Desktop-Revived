@@ -481,8 +481,9 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
         // No cover column next to the panel: the artwork fades in from the left as the panel leaves.
         let px = (art_side(cs, col_art) * ppp) as u32;
         // The canvas in the artwork's centred place, behind the panel: the sleeve's
-        // fading remainder and the lyrics draw over it.
-        let canvas = if lyrics_showing { canvas_art(app, ui, col_art, canvas_vis) } else { None };
+        // fading remainder and the lyrics draw over it. The area sits still, so its
+        // own width is already the stable one.
+        let canvas = if lyrics_showing { canvas_art(app, ui, col_art, (col_art.width() * ppp) as u32, canvas_vis) } else { None };
         if art_vis > 0.001 {
             let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(content));
             cui.multiply_opacity(art_vis);
@@ -504,8 +505,11 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
         let col = Rect::from_min_max(col_art.min.lerp(col_panel.min, glide), col_art.max.lerp(col_panel.max, glide));
         // One image size for the whole glide, the bigger of its two ends.
         let px = (art_side(cs, col_art).max(art_side(cs, col_panel)) * ppp) as u32;
-        // The canvas in the artwork's column, under the sleeve's own pieces.
-        let canvas = if lyrics_showing { canvas_art(app, ui, col, canvas_vis) } else { None };
+        // The canvas in the artwork's column, under the sleeve's own pieces: its
+        // decode width rides the glide's bigger end too, so the sliding column
+        // doesn't restart the decoder mid-flight.
+        let canvas_px = (col_art.width().max(col_panel.width()) * ppp) as u32;
+        let canvas = if lyrics_showing { canvas_art(app, ui, col, canvas_px, canvas_vis) } else { None };
         cover_column(app, ui, col, &track, &heard, no_lyrics, now, px, flight, canvas.is_some());
         if cs.side == Side::Right {
             Rect::from_min_max(content.min, pos2(col_panel.left() - 28.0, content.bottom()))
@@ -1644,24 +1648,23 @@ fn contain_rect(area: Rect, tex: Vec2) -> Rect {
 /// read of BitChord-PC's CanvasBackdrop, whose frosted film behind the words the
 /// listener asked turned bad: the clip is the artwork, the artwork's area carried
 /// top to bottom, contain-fitted ([`contain_rect`]) so it is whole — never cropped,
-/// never stretched — and sharp, decoded at the area's own width with no frost and
-/// no dimming. The sleeve's info, seek and transport draw over it (see
-/// `cover_column`); the lyrics panel sits beside it, or over it on narrow layouts.
-/// The clip's clock follows the music (see `motion_sprite`), it fades in over 0.6 s
-/// once its first frame is in, and its ask is gated by the setting and Reduce motion
-/// ([`App::lyrics_canvas`]). Some while one is showing, so the sleeve's still art
-/// stands down for it.
-fn canvas_art(app: &mut App, ui: &mut Ui, area: Rect, vis: f32) -> Option<widgets::MotionSprite> {
+/// never stretched — and sharp, decoded at `px` with no frost and no dimming. The
+/// sleeve's info, seek and transport draw over it (see `cover_column`); the lyrics
+/// panel sits beside it, or over it on narrow layouts. The clip's clock follows
+/// the music (see `motion_sprite`), it fades in over 0.6 s once its first frame is
+/// in, and its ask is gated by the setting and Reduce motion ([`App::lyrics_canvas`]).
+/// `px` is the decode width, held for the artwork's whole glide — the bigger of the
+/// column's two ends, the way the sleeve's own image size is — because a decoder
+/// asked for a wider frame than the last one starts over and drops what it had.
+/// Some while one is showing, so the sleeve's still art stands down for it.
+fn canvas_art(app: &mut App, ui: &mut Ui, area: Rect, px: u32, vis: f32) -> Option<widgets::MotionSprite> {
     // The song the lyrics belong to: a handoff's first half still shows the outgoing
     // song, and a song standing in for a listed music video keeps the video's own
     // ask out of it (the sleeve beside it stays the listed one).
     let Some(track) = app.shown().cloned() else { return None };
     let Some(url) = app.lyrics_canvas(&track) else { return None };
-    // the area's own width in pixels, not the quarter-size the frost decoded at:
-    // the canvas wears no blur, so the decode keeps up with what it is shown at
-    let max_width = (area.width() * ui.ctx().pixels_per_point()).round().max(1.0) as u32;
     let key = format!("lyrics:{}", track.id);
-    let sprite = app.motion_sprite(ui.ctx(), &key, &url, max_width, 0)?;
+    let sprite = app.motion_sprite(ui.ctx(), &key, &url, px, 0)?;
     let now = ui.input(|i| i.time);
     // `transition-opacity duration-600`: the fade-in runs from the first frame this
     // clip has shown, per clip
