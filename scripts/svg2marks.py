@@ -5,7 +5,11 @@ Reads the eight service SVGs out of a Sonora checkout, flattens their path
 data (arcs included) into polylines in a letterboxed 0..1 square, and writes
 a marks.rs with the data plus the fixed rendering code carried below.
 
-Usage: svg2marks.py [sonora-checkout] [output.rs]
+Usage: svg2marks.py <sonora-checkout> <output.rs>
+
+The output is a named file rather than a default under /tmp: a predictable
+shared destination can be pointed elsewhere by another local user, and the
+regeneration would happily write through it.
 """
 
 import math
@@ -13,8 +17,9 @@ import os
 import re
 import sys
 
-SONORA = sys.argv[1] if len(sys.argv) > 1 else "/home/z/my-project/repos/sonora"
-OUT = sys.argv[2] if len(sys.argv) > 2 else "/tmp/marks.rs"
+if len(sys.argv) != 3:
+    sys.exit("usage: svg2marks.py <sonora-checkout> <output.rs>")
+SONORA, OUT = sys.argv[1], sys.argv[2]
 ICONS = os.path.join(SONORA, "assets", "icons", "common")
 
 # (file, const, display name, brand colour) in Sonora's own ProviderMark order,
