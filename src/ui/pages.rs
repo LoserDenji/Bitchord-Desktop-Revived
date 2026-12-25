@@ -1114,7 +1114,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         for (scope, label) in [(crate::ytm::Scope::Everywhere, "YT Music"), (crate::ytm::Scope::Library, "Library"), (crate::ytm::Scope::Uploads, "Uploads")] {
-            if widgets::chip(ui, label, app.search_scope == scope && !app.search_addons).clicked() && (app.search_scope != scope || app.search_addons) {
+            if widgets::chip(ui, label, app.search_scope == scope && !app.addons_scope()).clicked() && (app.search_scope != scope || app.addons_scope()) {
                 app.search_scope = scope;
                 app.search_addons = false;
                 app.search = None;
@@ -1124,7 +1124,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         }
         // No Addons chip while a transfer pick is armed: its rows play from their own
         // addons and can't stand in for the YouTube match the pick is for.
-        if !pick && app.has_addon_source() && widgets::chip(ui, tr!("nav-search-addons"), app.search_addons).clicked() && !app.search_addons {
+        if !pick && app.has_addon_source() && widgets::chip(ui, tr!("nav-search-addons"), app.addons_scope()).clicked() && !app.addons_scope() {
             app.search_addons = true;
             app.search = None;
             app.addon_search = None;
@@ -1140,7 +1140,7 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         }
         return;
     }
-    if app.search_addons && !pick {
+    if app.addons_scope() && !pick {
         search_addons(app, ui, q, now);
         return;
     }
@@ -1365,7 +1365,9 @@ fn search_again(app: &mut App, q: &str) {
     app.loading = true;
     app.load_failed = false;
     let req = app.search_request(q);
+    // Its request carries this load, so only its failure fails the page.
     let load = app.next_load();
+    app.page_load = load;
     app.backend.request_load(req, load);
 }
 
@@ -1378,7 +1380,6 @@ fn search_addons(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     let rows = Rows::new(app, now);
     let acts = &mut app.actions;
     let liked = &app.liked;
-    let drag = &mut app.row_drag;
     let Some(r) = &app.addon_search else { return };
     let tracks: Vec<&Track> = r.tracks.iter().filter(|t| rows.shows(t)).collect();
     if tracks.is_empty() {
@@ -1397,12 +1398,12 @@ fn search_addons(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     });
     ui.add_space(8.0);
     let g = arrive::group(ui, "search-addons");
-    let ids = egui::Id::unique(("search", "addons"));
     let dur_w = widgets::list_dur_w(tracks.iter().copied());
     let list: Vec<Track> = tracks.iter().map(|&t| t.clone()).collect();
     for (i, t) in tracks.into_iter().enumerate() {
         ui.push_id(i, |ui| {
-            row_drag::grip(ui, drag, ids, i, t);
+            // No drag: the catalog's drop targets (a playlist, Liked Music) have
+            // nothing to act on behind a row key, and the grip would say otherwise.
             // The album beside the artist, as every other song row shows it.
             let o = RowOpts { dur_w, ..rows.opts(liked, t, None, true) };
             let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
@@ -1411,7 +1412,6 @@ fn search_addons(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
             }
         });
     }
-    row_drag::carry(ui, drag, ids);
 }
 
 fn show_all_pill(ui: &mut Ui) -> bool {

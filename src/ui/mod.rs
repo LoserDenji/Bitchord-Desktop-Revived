@@ -2502,7 +2502,7 @@ impl App {
             Page::NewReleases if self.explore.is_none() => Some(Req::Explore(self.preferred_artist_ids())),
             Page::Mood(p) if self.mood.as_ref().is_none_or(|m| &m.params != p) => Some(Req::Mood(p.clone())),
             // The empty search is the page's landing state: nothing to ask for.
-            Page::Search(q) if !q.trim().is_empty() && (if self.search_addons && self.xfer.picking.is_none() {
+            Page::Search(q) if !q.trim().is_empty() && (if self.addons_scope() && self.xfer.picking.is_none() {
                 self.addon_search.as_ref().is_none_or(|s| &s.query != q)
             } else {
                 self.search.as_ref().is_none_or(|s| &s.query != q || s.scope != self.search_scope)
@@ -2591,7 +2591,7 @@ impl App {
     /// while a transfer pick is armed — its rows play from their own addons and can't
     /// stand in for a YouTube match.
     fn search_request(&mut self, q: &str) -> Req {
-        if self.search_addons && self.xfer.picking.is_none() {
+        if self.addons_scope() && self.xfer.picking.is_none() {
             let ask = self.next_search_ask();
             Req::SearchAddons { query: q.to_owned(), ask }
         } else {
@@ -2816,6 +2816,13 @@ impl App {
         self.addons_on && self.hires_sources.iter().enumerate().any(|(i, s)| {
             !s.trim().is_empty() && self.hires_enabled.get(i).copied().unwrap_or(true)
         })
+    }
+
+    /// Whether the Addons search scope can answer: chosen, and an addon still
+    /// enabled behind it — Settings can switch the source off under a search
+    /// that was already in it, and the page falls back to YouTube's answers.
+    fn addons_scope(&self) -> bool {
+        self.search_addons && self.has_addon_source()
     }
 
     /// The newest frame of a motion clip, started the first time it's seen. The decoders
