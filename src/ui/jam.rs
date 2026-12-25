@@ -19,7 +19,7 @@ use egui::{Align2, RichText, Sense, Ui, pos2, vec2};
 
 use super::pages::{divider, page_title, section_label, setting_row, settings_card, toggle};
 use super::widgets::{icon_at, pill};
-use super::{Action, App, Page};
+use super::{Action, App, Page, QualitySwap};
 use crate::audio::AudioCmd;
 use crate::jam::{Event, Ids, Jam, MAX_UPCOMING, Party, Playhead};
 use crate::model::Target;
@@ -183,7 +183,7 @@ pub fn rejoin(app: &mut App) -> bool {
     }
     if app.resume_at.is_some() {
         let report = std::mem::take(&mut app.resume_counts);
-        app.play_current_at(Duration::from_millis(head.ms), report);
+        app.play_current_at(Duration::from_millis(head.ms), report, QualitySwap::None);
     } else {
         app.audio.send(AudioCmd::SeekLive { pos: Duration::from_millis(head.ms), at: Instant::now() });
         app.audio.send(AudioCmd::Resume);
@@ -287,7 +287,7 @@ fn restore_stash(app: &mut App, stash: Stash) {
     app.queue.resumes(stash.tracks, stash.rows);
     app.queue.index = Some(stash.index);
     if stash.was_playing {
-        app.play_current_at(stash.position, true);
+        app.play_current_at(stash.position, true, QualitySwap::None);
     } else {
         app.generation += 1;
         app.audio.status.wanted_gen.store(app.generation, Ordering::Relaxed);
@@ -762,8 +762,8 @@ fn reconcile(app: &mut App, ctx: &egui::Context, party: &Party, head: Option<&Pl
             app.jam.fading = fading_out.then(|| Instant::now() + Duration::from_secs(app.transition.blend_secs() as u64));
             // The handoff flag stands in for the natural one the host's app raises when
             // its own song ends: the play below crossfades out of ours (see `start_current`).
-            let was = std::mem::replace(&mut app.handoff, fading_out.then(|| crate::audio::Blend { ms: app.transition.blend_secs() * 1000, automix: false }));
-            app.play_current_at(target + Duration::from_millis(app.jam.load_ms), report);
+            let was = std::mem::replace(&mut app.handoff, fading_out.then(|| crate::audio::Blend { ms: app.transition.blend_secs() * 1000, automix: false, merge: false }));
+            app.play_current_at(target + Duration::from_millis(app.jam.load_ms), report, QualitySwap::None);
             app.handoff = was;
             return;
         }

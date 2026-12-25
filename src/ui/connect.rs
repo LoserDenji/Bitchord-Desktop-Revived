@@ -10,7 +10,7 @@ use egui::{Color32, Pos2, Rect, RichText, Sense, Ui, pos2, vec2};
 
 use super::pages::{divider, settings_card, toggle};
 use super::widgets::pill;
-use super::{App, Repeat};
+use super::{App, QualitySwap, Repeat};
 use crate::connect::{
     ConnectAddon, ConnectControl, ConnectDevice, ConnectEvent, ConnectLoad, ConnectManager,
     ConnectQueue, ConnectState, ConnectTrack, PairingStatus, QUEUE_AHEAD, QUEUE_BEHIND, REPEAT_ALL,
@@ -662,7 +662,7 @@ fn apply_link_command(app: &mut App, cmd: LinkCommand) {
             app.queue_source = None;
             app.queue_list = None;
             app.queue.adopt(songs, safe_index, None);
-            app.play_current_at(start, true);
+            app.play_current_at(start, true, QualitySwap::None);
             app.toast(format!("Playing from {from}."));
         }
         LinkCommand::Next { songs, from } => {
@@ -1341,7 +1341,7 @@ fn adopt_prepared_load(
     let at = Duration::from_millis(position_ms.max(0) as u64);
     app.audio.status.set_position(at.as_millis() as u64);
     if playing {
-        app.play_current_at(at, true);
+        app.play_current_at(at, true, QualitySwap::None);
     } else {
         app.hold_paused_at(at, false);
     }
@@ -1457,7 +1457,7 @@ fn apply_control(app: &mut App, from: &str, ctrl: ConnectControl) {
                 app.drop_pending_play();
                 app.queue.index = Some(idx);
                 app.audio.status.set_position(0);
-                app.play_current_at(Duration::ZERO, true);
+                app.play_current_at(Duration::ZERO, true, QualitySwap::None);
             } else if let Some(want) = ctrl.id.as_deref().filter(|id| is_portable(id)) {
                 // Phone's sentWindow() diverged from our local queue (e.g. song picked from
                 // Home/Search): resolve metadata from the phone's latest Queue/State and play it.
@@ -1488,7 +1488,7 @@ fn apply_control(app: &mut App, from: &str, ctrl: ConnectControl) {
                 app.queue.tracks.insert(insert_at, track);
                 app.queue.index = Some(insert_at);
                 app.audio.status.set_position(0);
-                app.play_current_at(Duration::ZERO, true);
+                app.play_current_at(Duration::ZERO, true, QualitySwap::None);
                 log::info!(
                     "connect: jump fallback inserted portable track {} at idx={}",
                     want,

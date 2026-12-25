@@ -500,6 +500,15 @@ pub struct RecentSearch {
     pub round: bool,
 }
 
+/// The Addons search's answer: every enabled addon's rows for its query, each
+/// addon's in its own order and the addons in Settings' (BitChord-PC's
+/// `searchAddons`). The rows' ids are their queue keys — each opens the copy of
+/// the addon that returned it.
+pub struct AddonSearch {
+    pub query: String,
+    pub tracks: Vec<Track>,
+}
+
 /// A decoded animated cover, uploaded to a texture as frames arrive.
 pub struct MotionView {
     motion: std::sync::Arc<crate::motion::Motion>,
@@ -747,6 +756,13 @@ pub struct App {
     search: Option<SearchResults>,
     /// Where a search looks: all of YouTube Music, or just your library or your uploads.
     search_scope: crate::ytm::Scope,
+    /// The search looks at the addons instead (BitChord-PC's Addons scope): their rows,
+    /// each playable from the addon that returned it. A chip, not a `Scope`, because
+    /// the query goes to the addons' own servers, not YouTube Music's filters.
+    search_addons: bool,
+    /// The Addons scope's answer, each addon's rows in their order (BitChord-PC's
+    /// `searchAddons`).
+    addon_search: Option<AddonSearch>,
     /// The newest search request id (or lookup barrier); older answers are dropped.
     search_ask: u64,
     /// A search's Show all, and the search it was opened on: its full song or video list,
@@ -1844,6 +1860,8 @@ impl App {
             mood: None,
             search: None,
             search_scope: Default::default(),
+            search_addons: false,
+            addon_search: None,
             search_ask: 0,
             search_all: None,
             lists: Lists::default(),
@@ -2484,11 +2502,22 @@ impl App {
             Page::NewReleases if self.explore.is_none() => Some(Req::Explore(self.preferred_artist_ids())),
             Page::Mood(p) if self.mood.as_ref().is_none_or(|m| &m.params != p) => Some(Req::Mood(p.clone())),
             // The empty search is the page's landing state: nothing to ask for.
-            Page::Search(q) if !q.trim().is_empty() && self.search.as_ref().is_none_or(|s| &s.query != q || s.scope != self.search_scope) => match self.search_scope {
-                crate::ytm::Scope::Everywhere => Some(self.search_req(q)),
-                scope => {
-                    let ask = self.next_search_ask();
-                    Some(Req::SearchIn { query: q.clone(), scope, ask })
+            // The Addons scope asks the addons' own servers (BitChord-PC's `searchAddons`)
+            // instead of YouTube Music.
+            Page::Search(q) if !q.trim().is_empty() && (if self.search_addons {
+                self.addon_search.as_ref().is_none_or(|s| &s.query != q)
+            } else {
+                self.search.as_ref().is_none_or(|s| &s.query != q || s.scope != self.search_scope)
+            }) => if self.search_addons {
+                let ask = self.next_search_ask();
+                Some(Req::SearchAddons { query: q.clone(), ask })
+            } else {
+                match self.search_scope {
+                    crate::ytm::Scope::Everywhere => Some(self.search_req(q)),
+                    scope => {
+                        let ask = self.next_search_ask();
+                        Some(Req::SearchIn { query: q.clone(), scope, ask })
+                    }
                 }
             },
             Page::Album(id) | Page::Playlist(id) => {
@@ -2773,6 +2802,14 @@ impl App {
             })
             .collect::<Vec<_>>();
         self.backend.set_sources(&cfg);
+    }
+
+    /// Whether an addon can answer at all: the source on, and at least one enabled
+    /// link in the list. The Addons search's chip and the upgrade menu both read it.
+    pub(super) fn has_addon_source(&self) -> bool {
+        self.addons_on && self.hires_sources.iter().enumerate().any(|(i, s)| {
+            !s.trim().is_empty() && self.hires_enabled.get(i).copied().unwrap_or(true)
+        })
     }
 
     /// The newest frame of a motion clip, started the first time it's seen. The decoders
@@ -4512,6 +4549,21 @@ struct PlayingAs {
     generation: u64,
     listed: String,
     song: Track,
+}
+
+/// How a restart of the playing song swaps its stream for another copy of it
+/// (BitChord-PC's quality merge): the outgoing copy fades out under the incoming
+/// one, or — when the old stream already died — the replacement eases in.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum QualitySwap {
+    /// A fresh play: the previous stream stops as it always did.
+    #[default]
+    None,
+    /// Both copies live (a quality revert): the equal-power crossfade, 0.75 s.
+    Merge,
+    /// The stream died mid-song (a connectivity drop): the replacement eases in
+    /// over the merge, the old one being silent.
+    Recover,
 }
 
 /// The Song/Video switch's choice for the play of `listed`: the music video, or its song

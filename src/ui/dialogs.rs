@@ -8,7 +8,7 @@ use crate::backend::{CoverChange, Req};
 use crate::model::{Target, Track};
 use crate::theme;
 
-use super::{Action, App, BackupPrompt, Dialog, NewCover, Page, glass, notes, pages, widgets};
+use super::{Action, App, BackupPrompt, Dialog, NewCover, Page, QualitySwap, glass, notes, pages, widgets};
 
 /// State for the manual lyrics search and local file import dialog.
 pub(super) struct ManualLyrics {
@@ -563,7 +563,7 @@ impl App {
             self.backend.set_backup_stream(true);
             // The song waits where it stopped: reopen it there, now on the backup stream.
             if let Some(at) = self.resume_at {
-                self.play_current_at(at, false);
+                self.play_current_at(at, false, QualitySwap::None);
             }
         }
         if open {

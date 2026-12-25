@@ -11,7 +11,7 @@ use super::steer::steer_spot;
 use super::lists::{self, LIBRARY_SONGS, LIKED_MUSIC};
 use super::queue::{QueueFill, QueueList};
 use super::undo::Undo;
-use super::{Action, App, Dialog, LibTab, NpTab, Page, jam, keybinds, pages, palette, transfer};
+use super::{Action, App, Dialog, LibTab, NpTab, Page, QualitySwap, jam, keybinds, pages, palette, transfer};
 
 /// Whether playback is the whole loaded part of a playlist, and if it was reordered.
 fn playlist_fill_order(opened: &[Track], played: &[Track]) -> Option<bool> {
@@ -534,7 +534,9 @@ impl App {
                 if let Some(listed) = listed.filter(|l| l != &id) {
                     self.backend.revert_quality(&listed);
                 }
-                self.play_current_at(at, false);
+                // The playing copy fades out under YouTube's, the equal-power merge —
+                // a revert is the upgrade's mirror (BitChord-PC `swapRevertToYouTube`).
+                self.play_current_at(at, false, QualitySwap::Merge);
             }
             Action::UpgradeQuality => {
                 let listed = self.current_id().map(str::to_owned);
@@ -547,10 +549,7 @@ impl App {
                 // An upgrade can come from any music source that's on, not just the
                 // custom addon URLs: JioSaavn takes over in place the same way. The
                 // Addons row counts only when it's on and has at least one enabled link.
-                let addons_ready = self.addons_on && self.hires_sources.iter().enumerate().any(|(i, s)| {
-                    !s.trim().is_empty() && self.hires_enabled.get(i).copied().unwrap_or(true)
-                });
-                let any_upgrade_source = addons_ready || self.jiosaavn;
+                let any_upgrade_source = self.has_addon_source() || self.jiosaavn;
                 if !any_upgrade_source {
                     self.toast("No music source is set to upgrade from. Add one in Settings \u{203a} Music sources first.");
                 } else if self.audio.status.wanted_gen.load(std::sync::atomic::Ordering::Relaxed) == self.generation {
@@ -565,7 +564,7 @@ impl App {
                     self.backend.try_upgrade_active(self.generation, self.playing_track().cloned(), ask);
                 } else {
                     let at = self.audio.status.position();
-                    self.play_current_at(at, false);
+                    self.play_current_at(at, false, QualitySwap::Recover);
                 }
             }
         }

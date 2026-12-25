@@ -12,7 +12,7 @@ use crate::lyrics::Lyrics;
 use crate::model::Track;
 
 use super::queue::{Entry, QueueFill};
-use super::{App, MixFrom, PlayingAs, Repeat, Session, Sleep, StagedNext, VideoChoice, Watched, lyric_prefs, widgets};
+use super::{App, MixFrom, PlayingAs, QualitySwap, Repeat, Session, Sleep, StagedNext, VideoChoice, Watched, lyric_prefs, widgets};
 
 /// Where in the blend the two songs trade places: the outgoing one holds its level for
 /// the first 30% (see `audio::mix_handoff`) and the curves are mirrors, so the next song
@@ -321,7 +321,7 @@ impl App {
         self.playing_as = None;
         self.resume_as_song = false;
         if self.playing() || self.buffering {
-            self.play_current_at(at, false);
+            self.play_current_at(at, false, QualitySwap::None);
         } else {
             self.resume_at = Some(at);
         }
@@ -339,7 +339,7 @@ impl App {
         let at = shifted(self.audio.status.position(), found.offset_ms);
         self.playing_as = Some(PlayingAs { generation: self.generation, listed, song: found.video });
         if self.playing() || self.buffering {
-            self.start_current(at, false, true, false);
+            self.start_current(at, false, true, false, QualitySwap::None);
         } else {
             self.resume_at = Some(at);
         }
@@ -744,7 +744,9 @@ impl App {
         if self.recoveries < MAX_RECOVERIES {
             self.recoveries += 1;
             log::warn!("playback interrupted at {at:?} ({reason}); reopening (try {})", self.recoveries);
-            self.play_current_at(at, false);
+            // The replacement copy eases in over the quality merge: the old stream is
+            // already silent, so that is as far as a crossfade can go here.
+            self.play_current_at(at, false, QualitySwap::Recover);
             return;
         }
         log::warn!("playback interrupted at {at:?} ({reason}); giving up");
@@ -781,13 +783,13 @@ impl App {
         // A new play starts from the setting, not the switch's choice of before.
         self.video_choice = None;
         super::jam::hand_picked(self);
-        self.play_current_at(Duration::ZERO, true);
+        self.play_current_at(Duration::ZERO, true, QualitySwap::None);
     }
 
     /// Start the current track, opened directly at `at` so nothing plays from 0:00 first.
     /// `report`: a new play for the account's history (not picking up last session's song).
-    pub(super) fn play_current_at(&mut self, at: Duration, report: bool) {
-        self.start_current(at, report, false, false);
+    pub(super) fn play_current_at(&mut self, at: Duration, report: bool, swap: QualitySwap) {
+        self.start_current(at, report, false, false, swap);
     }
 
     /// Whether a video is what's on show for `t`: lyrics are timed to its song, so they
@@ -806,7 +808,7 @@ impl App {
         }
         let at = self.audio.status.position();
         if self.playing() || self.buffering {
-            self.start_current(at, false, true, false);
+            self.start_current(at, false, true, false, QualitySwap::None);
         } else {
             self.resume_at = Some(at);
             self.resume_as_song = true;
@@ -826,7 +828,7 @@ impl App {
         }
     }
 
-    fn start_current(&mut self, at: Duration, report: bool, as_song: bool, resume_held: bool) {
+    fn start_current(&mut self, at: Duration, report: bool, as_song: bool, resume_held: bool, swap: QualitySwap) {
         let as_song = std::mem::take(&mut self.resume_as_song) || as_song;
         let picked = std::mem::take(&mut self.picked) && std::env::var_os("YTM_SMOKE").is_none();
         self.note_where_left();
@@ -873,8 +875,18 @@ impl App {
         // and crossfades out of the old one when the room's fade asked for one (the
         // handoff flag `reconcile` sets for the play).
         let mid_song = self.jam.follows() && self.handoff.is_some();
-        let blend = !self.bit_perfect_active() && ((self.handoff.is_some() || self.transition.blend_skips) && from.is_zero() || mid_song);
-        self.audio.send(if blend { AudioCmd::Handoff { natural: self.handoff } } else { AudioCmd::Stop });
+        // A quality swap keeps the outgoing copy audible while the new one lands: a
+        // revert crossfades into its replacement on the equal-power merge (BitChord-PC's
+        // `swapRevertToYouTube`); a recovery — the old stream already dead — eases the
+        // replacement in instead, which the engine reads on the replacement's start.
+        let swapping = swap == QualitySwap::Merge;
+        let blend = !self.bit_perfect_active() && (swapping || ((self.handoff.is_some() || self.transition.blend_skips) && from.is_zero()) || mid_song);
+        self.audio.send(if blend { AudioCmd::Handoff { natural: if swapping {
+            Some(crate::audio::Blend { ms: crate::audio::QUALITY_XFADE_MS, automix: false, merge: true })
+        } else { self.handoff } } } else { AudioCmd::Stop });
+        if swap == QualitySwap::Recover && !self.bit_perfect_active() {
+            self.audio.status.ease_gen.store(self.generation, Ordering::Relaxed);
+        }
         self.audio.send(AudioCmd::Warm);
         self.buffering = true;
         self.seek_drag = None;
@@ -1676,7 +1688,7 @@ impl App {
             // Last session's song, already counted when it started then (unless it was
             // another device's).
             let report = std::mem::take(&mut self.resume_counts);
-            self.start_current(at, report, false, true);
+            self.start_current(at, report, false, true, QualitySwap::None);
             return true;
         }
         if !playing && self.sleep_blocked_generation == Some(self.generation) {

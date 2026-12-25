@@ -270,6 +270,10 @@ pub struct AudioStatus {
     pub wanted_gen: AtomicU64,
     /// Generation of the gapless next track currently staged by the UI (0 = none).
     pub staged_gen: AtomicU64,
+    /// The generation whose next start eases in over the quality merge: the stream
+    /// before it died mid-song (a connectivity drop), so there is nothing to fade
+    /// out under the replacement (0 = the next start is a fresh play).
+    pub ease_gen: AtomicU64,
     /// Generation the engine last started, set once its length is in.
     started_gen: AtomicU64,
     /// The length its stream gave, 0 when it gave none (`duration_ms` then keeps the UI's).
@@ -554,6 +558,11 @@ enum Ramp {
     MixIn { at: u32, len: u32 },
     /// Same `from` as `Out`: the song may still be easing in when it's mixed out.
     MixOut { from: f32, at: u32, len: u32 },
+    /// The quality merge's equal-power sin curve: the incoming copy of the same song
+    /// rises on it while the old one falls on `MergeOut`'s cos (BitChord-PC's
+    /// `equalPowerCrossfade` over `SOURCE_MERGE_DURATION_SEC`).
+    MergeIn { at: u32, len: u32 },
+    MergeOut { from: f32, at: u32, len: u32 },
 }
 
 /// A smoothstep from 0 to 1, slow at both ends.
@@ -571,6 +580,10 @@ impl Ramp {
             // powers sum to one: the level holds through the handoff instead of dipping.
             Ramp::MixIn { at, len } => mix_handoff(at as f32 / len as f32).sqrt(),
             Ramp::MixOut { from, at, len } => from * (1.0 - mix_handoff(at as f32 / len as f32)).sqrt(),
+            // BitChord-PC's quality-merge pair: cos and sin of the same quarter turn,
+            // so the two copies' powers sum to one at every step of the swap.
+            Ramp::MergeIn { at, len } => (at as f32 / len as f32 * std::f32::consts::FRAC_PI_2).sin(),
+            Ramp::MergeOut { from, at, len } => from * (at as f32 / len as f32 * std::f32::consts::FRAC_PI_2).cos(),
         }
     }
 }
@@ -582,6 +595,9 @@ fn mix_handoff(x: f32) -> f32 {
 }
 
 const AUTOMIX_FADE: u32 = 1 << 31;
+/// The quality merge's fade-out rides the same atomic as Automix's flag: a same-song
+/// copy swap rather than a song running into the next one.
+const MERGE_FADE: u32 = 1 << 30;
 const FX_MAX_FRAMES: usize = 48_000;
 
 struct MixFx {
@@ -884,6 +900,16 @@ impl<S: rodio::Source> Meter<S> {
     #[cfg(not(any(windows, target_os = "macos")))]
     fn with_stream(self, _: &Shared) -> Self { self }
 
+    /// The quality merge's sin curve for the fade-in, rather than the straight line:
+    /// the incoming half of BitChord-PC's equal-power pair. No-op without a plain
+    /// fade-in — Automix's own handoff curve keeps precedence when it asked first.
+    fn with_merge(mut self) -> Self {
+        if let Some(Ramp::In { at, len }) = self.ramp.take() {
+            self.ramp = Some(Ramp::MergeIn { at, len });
+        }
+        self
+    }
+
     fn with_norm(mut self, norm: Arc<AtomicU32>) -> Self {
         self.cur_norm = f32::from_bits(norm.load(Ordering::Relaxed));
         self.norm = norm;
@@ -949,15 +975,22 @@ impl<S: rodio::Source> Iterator for Meter<S> {
         if out != self.seen_out {
             self.seen_out = out;
             let from = self.ramp.map_or(1.0, Ramp::gain);
-            let len = self.samples(out & !AUTOMIX_FADE);
+            let len = self.samples(out & !(AUTOMIX_FADE | MERGE_FADE));
             self.mix = out & AUTOMIX_FADE != 0;
+            let merge = out & MERGE_FADE != 0;
             if self.mix && let Some(fx) = &mut self.fx {
                 fx.begin(self.analysis.get().copied().flatten().unwrap_or(0.0));
             }
             self.status.meter_ramping.store(true, Ordering::Relaxed);
-            self.ramp = Some(if self.mix { Ramp::MixOut { from, at: 0, len } } else { Ramp::Out { from, at: 0, len } });
+            self.ramp = Some(if merge {
+                Ramp::MergeOut { from, at: 0, len }
+            } else if self.mix {
+                Ramp::MixOut { from, at: 0, len }
+            } else {
+                Ramp::Out { from, at: 0, len }
+            });
         }
-        if let Some(Ramp::Out { at, len, .. } | Ramp::MixOut { at, len, .. }) = self.ramp
+        if let Some(Ramp::Out { at, len, .. } | Ramp::MixOut { at, len, .. } | Ramp::MergeOut { at, len, .. }) = self.ramp
             && at >= len
         {
             return None;
@@ -990,7 +1023,7 @@ impl<S: rodio::Source> Iterator for Meter<S> {
         if let Some(ramp) = &mut self.ramp {
             s *= ramp.gain();
             match ramp {
-                Ramp::In { at, len } | Ramp::MixIn { at, len } => {
+                Ramp::In { at, len } | Ramp::MixIn { at, len } | Ramp::MergeIn { at, len } => {
                     *at += 1;
                     if *at >= *len {
                         self.ramp = None;
@@ -999,7 +1032,7 @@ impl<S: rodio::Source> Iterator for Meter<S> {
                         }
                     }
                 }
-                Ramp::Out { at, .. } | Ramp::MixOut { at, .. } => *at += 1,
+                Ramp::Out { at, .. } | Ramp::MixOut { at, .. } | Ramp::MergeOut { at, .. } => *at += 1,
             }
         }
         let silenced = self.status.silenced.load(Ordering::Relaxed);
@@ -1401,6 +1434,9 @@ enum HandoffFade {
 pub struct Blend {
     pub ms: u32,
     pub automix: bool,
+    /// A same-song copy swap rather than a song running into the next one: the
+    /// equal-power merge pair instead of the straight-line fade.
+    pub merge: bool,
 }
 
 type SourceSlot<S> = Arc<std::sync::Mutex<Option<S>>>;
@@ -1505,11 +1541,14 @@ impl Fading {
     fn start(&mut self, now: Instant) -> Option<Blend> {
         self.expire_wait(now);
         let HandoffFade::Waiting { since, left, mut blend } = self.handoff.take()? else {
-            return Some(Blend { ms: QUICK_FADE_MS, automix: false });
+            return Some(Blend { ms: QUICK_FADE_MS, automix: false, merge: false });
         };
         let left = left.map(|left| left.saturating_sub(now.duration_since(since)));
         blend.ms = blend.ms.min(left.map_or(u32::MAX, |l| l.as_millis() as u32)).max(QUICK_FADE_MS);
-        self.out.store(blend.ms | if blend.automix { AUTOMIX_FADE } else { 0 }, Ordering::Relaxed);
+        let mut out = blend.ms;
+        if blend.automix { out |= AUTOMIX_FADE; }
+        if blend.merge { out |= MERGE_FADE; }
+        self.out.store(out, Ordering::Relaxed);
         Some(blend)
     }
 }
@@ -1525,6 +1564,11 @@ impl Drop for Fading {
 /// Fade-outs shorter than this would click: a crossfade cut short by another skip, or
 /// one too close to the end of the song.
 const QUICK_FADE_MS: u32 = 40;
+
+/// How long a quality swap crossfades its two copies of one song: BitChord-PC's
+/// `SOURCE_MERGE_DURATION_SEC` (0.75 s), read straight out of its merger. The old
+/// copy falls on cos while the new one rises on sin, both at the same needle.
+pub(crate) const QUALITY_XFADE_MS: u32 = 750;
 
 /// How long pausing fades out, and resuming fades back in, like foobar2000 and Spotify:
 /// short enough not to hold anything up, long enough not to sound cut off.
@@ -3837,13 +3881,24 @@ fn run(
                 });
                 let mut fade_in = 0;
                 let mut mix = false;
+                let mut merge = false;
                 let now = Instant::now();
                 for f in &mut fading {
                     if let Some(blend) = f.start(now) {
                         fade_in = blend.ms;
                         mix = blend.automix;
+                        merge = blend.merge;
                         log::debug!("audio: crossfade into generation {generation} over {fade_in} ms");
                     }
+                }
+                // A stream that died mid-song hands its place to a fresh copy (a
+                // connectivity drop): the old one is silent, so nothing fades out
+                // under the new one — it eases in over the quality merge instead.
+                // Bit-perfect stays dry, as it does for the upgrade's own crossfade.
+                if fade_in == 0 && !status.bit_perfect() && status.ease_gen.swap(0, Ordering::AcqRel) == generation {
+                    fade_in = QUALITY_XFADE_MS;
+                    merge = true;
+                    log::debug!("audio: easing generation {generation} in over {fade_in} ms");
                 }
                 fade_out = Arc::new(AtomicU32::new(0));
                 norm = Arc::new(AtomicU32::new(gain.to_bits()));
@@ -3856,7 +3911,11 @@ fn run(
                     status.active_norm.store(gain.to_bits(), Ordering::Relaxed);
                     status.meter_ramping.store(fade_in > 0, Ordering::Relaxed);
                 }
-                player.append(Meter::new(tempo(decoder, at, &song_ms), status.clone(), fade_in, fade_out.clone(), mix, s.tempo.clone()).with_stream(&s).with_norm(norm.clone()));
+                let mut meter = Meter::new(tempo(decoder, at, &song_ms), status.clone(), fade_in, fade_out.clone(), mix, s.tempo.clone());
+                if merge {
+                    meter = meter.with_merge();
+                }
+                player.append(meter.with_stream(&s).with_norm(norm.clone()));
                 status.note_pull_shared(&s);
                 player.play();
                 // 0 means the stream didn't say; keep the length the UI already knows.
@@ -4161,8 +4220,10 @@ fn run(
                 }
                 let can_xfade = !paused && !player.empty() && !status.bit_perfect() && !need_reopen;
                 if can_xfade {
-                    // The YouTube copy fades out under the hi-res one, like a short crossfade.
-                    fade_out.store(QUICK_FADE_MS, Ordering::Relaxed);
+                    // The copy playing fades out under the new one on the equal-power
+                    // pair, both at the same needle — BitChord-PC's 0.75 s merge, not
+                    // the 40 ms cover this used to be.
+                    fade_out.store(QUALITY_XFADE_MS | MERGE_FADE, Ordering::Relaxed);
                     let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
                     fading.push(Fading { player: old, song_ms: song_ms.clone(), shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), handoff: None, natural: false });
                     // The fading copy pulls too while the crossfade runs.
@@ -4187,7 +4248,7 @@ fn run(
                 sync_players_volume(&player, &fading, &status, &output, sleep_vol);
                 norm = Arc::new(AtomicU32::new(gain.to_bits()));
                 fade_out = Arc::new(AtomicU32::new(0));
-                let fade_in = if can_xfade { QUICK_FADE_MS } else { 0 };
+                let fade_in = if can_xfade { QUALITY_XFADE_MS } else { 0 };
                 if fading.is_empty() {
                     status.active_norm.store(gain.to_bits(), Ordering::Relaxed);
                 }
@@ -4195,7 +4256,7 @@ fn run(
                 let analysis = s.tempo.clone();
                 status.bpm.store(s.tempo.get().copied().flatten().unwrap_or(0.0).to_bits(), Ordering::Relaxed);
                 song_ms = Arc::new(AtomicU64::new(0));
-                player.append(Meter::new(tempo(decoder, at, &song_ms), status.clone(), fade_in, fade_out.clone(), false, analysis).with_stream(&s).with_norm(norm.clone()));
+                player.append(Meter::new(tempo(decoder, at, &song_ms), status.clone(), fade_in, fade_out.clone(), false, analysis).with_merge().with_stream(&s).with_norm(norm.clone()));
                 status.note_pull_shared(&s);
                 if !paused {
                     player.play();
@@ -4264,7 +4325,7 @@ fn run(
                 if !status.bit_perfect()
                     && let Some(blend) = natural.or_else(|| {
                     let ms = status.skip_fade_ms.load(Ordering::Relaxed);
-                    (ms > 0).then(|| Blend { ms, automix: status.automix.load(Ordering::Relaxed) })
+                    (ms > 0).then(|| Blend { ms, automix: status.automix.load(Ordering::Relaxed), merge: false })
                 })
                     && current != 0
                     && !player.is_paused()
@@ -4929,7 +4990,7 @@ fn run(
             // longer than the fade, nor while a pause fades out (it'd start the next one
             // playing). (The fade's in real time: more of the song when faster.)
             let automix = status.automix.load(Ordering::Relaxed);
-            let blend = Blend { ms: mix_ms(&status, length, automix), automix };
+            let blend = Blend { ms: mix_ms(&status, length, automix), automix, merge: false };
             let crossfade = Duration::from_millis(blend.ms as u64).mul_f32(status.speed());
             if !ending_sent
                 && !crossfade.is_zero()
@@ -5522,7 +5583,7 @@ mod tests {
         let mut fading = Fading {
             player: Player::connect_new(&output.mixer), song_ms: Default::default(), shared: None,
             norm: Default::default(), out: Default::default(), natural: true,
-            handoff: Some(HandoffFade::Waiting { since: now, left: None, blend: Blend { ms: mix_ms(&status, None, false), automix: false } }),
+            handoff: Some(HandoffFade::Waiting { since: now, left: None, blend: Blend { ms: mix_ms(&status, None, false), automix: false, merge: false } }),
         };
 
         status.crossfade_ms.store(0, Ordering::Relaxed);
@@ -5539,7 +5600,7 @@ mod tests {
         let mut fading = Fading {
             player: Player::connect_new(&output.mixer), song_ms: Default::default(), shared: None,
             norm: Default::default(), out: Default::default(), natural: false,
-            handoff: Some(HandoffFade::Waiting { since: now, left: None, blend: Blend { ms: 10_000, automix: false } }),
+            handoff: Some(HandoffFade::Waiting { since: now, left: None, blend: Blend { ms: 10_000, automix: false, merge: false } }),
         };
         let deadline = now + HANDOFF_WAIT;
         fading.expire_wait(deadline - Duration::from_millis(1));
@@ -5562,7 +5623,7 @@ mod tests {
         let mut fading = Fading {
             player: Player::connect_new(&output.mixer), song_ms: Default::default(), shared: None,
             norm: Default::default(), out: Default::default(), natural: false,
-            handoff: Some(HandoffFade::Waiting { since: now, left: None, blend: Blend { ms: 10_000, automix: true } }),
+            handoff: Some(HandoffFade::Waiting { since: now, left: None, blend: Blend { ms: 10_000, automix: true, merge: false } }),
         };
         fading.expire_wait(now + HANDOFF_WAIT - Duration::from_millis(1));
         assert_eq!(fading.out.load(Ordering::Relaxed), 0);
@@ -5574,7 +5635,7 @@ mod tests {
         let mut natural = Fading {
             player: Player::connect_new(&output.mixer), song_ms: Default::default(), shared: None,
             norm: Default::default(), out: Default::default(), natural: true,
-            handoff: Some(HandoffFade::Waiting { since: now, left: None, blend: Blend { ms: 10_000, automix: true } }),
+            handoff: Some(HandoffFade::Waiting { since: now, left: None, blend: Blend { ms: 10_000, automix: true, merge: false } }),
         };
         natural.expire_wait(now + HANDOFF_WAIT * 2);
         assert_eq!(natural.out.load(Ordering::Relaxed), 0);
@@ -5781,6 +5842,31 @@ mod tests {
         assert!((b[50] - 0.5).abs() < 1e-4);
         assert_eq!(incoming.next(), Some(1.0));
         assert_eq!(outgoing.next(), None);
+    }
+
+    #[test]
+    fn a_quality_merge_swaps_equal_power_over_three_quarters_of_a_second() {
+        use std::num::NonZero;
+        // BitChord-PC's quality merge: the new copy of the same song rises on sin
+        // while the old one falls on cos, quarter turn against quarter turn, so the
+        // pair's power holds without a step at either end.
+        let ones = || rodio::buffer::SamplesBuffer::new(NonZero::new(1).unwrap(), NonZero::new(1000).unwrap(), vec![1.0; 1000]);
+        let status = Arc::new(AudioStatus::default());
+        let out = Arc::new(AtomicU32::new(0));
+        let mut incoming = Meter::new(ones(), status.clone(), QUALITY_XFADE_MS, Arc::new(AtomicU32::new(0)), false, Default::default()).with_merge();
+        let mut outgoing = Meter::new(ones(), status, 0, out.clone(), false, Default::default());
+        assert_eq!(outgoing.next(), Some(1.0));
+        out.store(QUALITY_XFADE_MS | MERGE_FADE, Ordering::Relaxed);
+        let steps = incoming.samples(QUALITY_XFADE_MS) as usize;
+        let (a, b): (Vec<f32>, Vec<f32>) = (0..steps).map(|_| (incoming.next().unwrap(), outgoing.next().unwrap())).unzip();
+        assert!(a[0] < 1e-3, "sin starts from silence, not a step");
+        assert!(b[0] > 1.0 - 1e-3, "cos starts from full, not a step");
+        for (x, y) in a.iter().zip(&b) {
+            assert!((x * x + y * y - 1.0).abs() < 1e-4, "power holds: {x} {y}");
+        }
+        assert!((a[steps / 2] - 0.5_f32.sqrt()).abs() < 1e-3, "sin meets cos halfway");
+        assert_eq!(incoming.next(), Some(1.0));
+        assert_eq!(outgoing.next(), None, "the old copy ends with its ramp");
     }
 
     #[test]
