@@ -221,6 +221,36 @@ morph once that PR lands.
 
 ---
 
+## Porting from the Android app (TeamBitChord/BitChord)
+
+The phone app is a Kotlin/Compose project, not CSS and not a diff either:
+like BitChord-PC, a port re-creates the *look* in egui. Clone it shallow —
+`git clone --depth 1 https://github.com/TeamBitChord/BitChord.git` (~150 MB;
+delete it after reading, this disk is small). Where the pieces live:
+
+- `app/src/main/java/com/music/bitchord/ui/components/floatingtabbar/` —
+  the dock's engine: `FloatingTabBar.kt` (the inline/expanded fold, the
+  shared-element morph, the tab enter/exit fade+blur) and
+  `GlassSelectionPill.kt` (the selection pill's physics — travel, lift,
+  squash, glass-to-flat hand-off — every constant named and tuned in
+  liquid_glass_easy's terms).
+- `app/src/main/java/com/music/bitchord/ui/components/GlassNavBar.kt` —
+  how the app wires the dock: which tabs, the sizes, the standalone Search.
+- `sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/` — the player
+  side (the `PlayerDock` the expanded player's artwork flies to).
+
+Read the numbers straight out of the Kotlin (dp read as points, 1:1) and the
+spring constants verbatim; `PillMotion` in `src/ui/dock.rs` is the pattern for
+carrying their physics over. Commit messages read
+`port: <subject> (BitChord)`.
+
+Already ported: the dock, as the vertical sidebar (`src/ui/dock.rs`, the
+`dock` sidebar style) — the fold, the selection pill, the drag scrub and
+the covers; its divergences (hover instead of scroll, Home/Search always
+visible, pinned covers) are listed at the top of that file.
+
+---
+
 ## The fork's own behavior contracts
 
 Deliberate divergences a port or a cleanup must not quietly take out
