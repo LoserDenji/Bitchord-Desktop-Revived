@@ -1285,9 +1285,13 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     // The lyrics panel's canvas crossfades in as the artwork: the still — its disc
     // shapes, its shadow and glow with it — fades out as the clip arrives and stands
     // down entirely once the clip is the whole view; the info and transport draw over
-    // the clip instead of below the square either way.
-    if canvas < 0.999 {
-        ui.multiply_opacity(1.0 - canvas);
+    // the clip instead of below the square either way. The close flight's sleeve is
+    // above all of it — the pill's art travelling back rides over the chrome fade, not
+    // under a clip that already is the view.
+    if flying || canvas < 0.999 {
+        if !flying {
+            ui.multiply_opacity(1.0 - canvas);
+        }
         // Settings › Appearance: the sleeve's shadow and glow can be left out entirely,
         // and stand down while the sleeve flies rather than travelling before it.
         if !flying && app.cover_fx && cs.glow > 0.0 {
