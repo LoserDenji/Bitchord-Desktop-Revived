@@ -461,6 +461,12 @@ fn flat_samples(moov: &[u8], track: &Mp4Track) -> Option<Vec<Sample>> {
     let mut rule = 8;
     let mut time = 0i64;
     let mut samples = Vec::with_capacity(count);
+    // A malformed clip can point many chunks at the same in-file payload, so the
+    // sample count alone doesn't bound what materialises: the copies would be a
+    // multiple of the file before any of it is decoded. A real sleeve is a few MB;
+    // past this budget the clip is rejected as broken, not read into memory.
+    const FLAT_SAMPLES_MAX_BYTES: usize = 64 << 20;
+    let mut total = 0usize;
     for chunk in 1..=chunk_count {
         if be32(chunks, rule + 12) == Some(chunk as u32) {
             rule += 12;
@@ -475,6 +481,10 @@ fn flat_samples(moov: &[u8], track: &Mp4Track) -> Option<Vec<Sample>> {
             let pts = (time + i64::from(offset) - track.start) as f64 / f64::from(track.timescale.max(1));
             samples.push(Sample { at, size, pts });
             at = at.checked_add(size)?;
+            total = total.checked_add(size)?;
+            if total > FLAT_SAMPLES_MAX_BYTES {
+                return None;
+            }
             time += i64::from(*durations.get(i)?);
         }
     }
