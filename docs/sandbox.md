@@ -33,10 +33,15 @@ the truth.
   rustup on first use, after which
   `cargo clippy --locked --all-targets -- -D warnings` runs like a check.
 - `gh` into `~/.local/bin` (env.sh puts it on PATH). There is no GitHub
-  token in the sandbox: any gh command that needs auth won't run. For
-  read-only lookups use the public REST API (`curl`, unauthenticated,
-  60 requests/hour); pushes and hand-off go through git itself — work is
-  handed over as patches per the top of AGENTS.md, not through gh.
+  token in the sandbox **unless the user's message hands one over** — a
+  session asked to push a PR comes with one (the PR flow at the top of
+  AGENTS.md). With a token, auth gh with it (`gh auth login --with-token`)
+  and use it inline in push URLs; never save it into the repo, the
+  remote in `.git/config`, or a log line. Without one, any gh command
+  that needs auth won't run: read-only lookups use the public REST API
+  (`curl`, unauthenticated, 60 requests/hour); pushes and hand-off go
+  through git itself — work is handed over as patches per the top of
+  AGENTS.md, not through gh.
 - `~/gtk-local`: the GTK/webkit/ALSA prefix extracted from
   `apt-get download` debs, with the `.so` symlink fixes and the stub `.pc`
   files. Nothing is installed system-wide; sudo is never used.
