@@ -4531,7 +4531,8 @@ fn streaming_row(ui: &mut Ui, service: &super::marks::Service) {
     // Tidal's mark has no colour of its own, so it takes the foreground
     let rest = theme::with_alpha(theme::text_dim(), 0.45);
     let brand = service.brand.unwrap_or_else(theme::text);
-    super::marks::mark_at(ui, rect.left_top(), 24.0, service, theme::lerp_color(rest, brand, hover));
+    // the mark rides the row's centre, the half of its side above it
+    super::marks::mark_at(ui, pos2(rect.left(), rect.center().y - 12.0), 24.0, service, theme::lerp_color(rest, brand, hover));
     let name = widgets::galley(ui, service.name, theme::semibold(14.5), text, (w - 36.0 - 120.0).max(60.0));
     ui.painter().galley(pos2(rect.left() + 36.0, rect.center().y - name.size().y / 2.0), name, text);
     let soon_g = widgets::galley(ui, soon, theme::regular(12.5), text, 90.0);
