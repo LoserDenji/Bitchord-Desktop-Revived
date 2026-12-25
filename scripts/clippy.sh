@@ -41,19 +41,22 @@ if ! mkdir -p "$repo/target"; then
   exit 1
 fi
 wrap="$repo/target/clippy-gate-wrap.sh"
-# written whole beside its place and renamed in: an in-place write would leave the
-# path empty or half-written for the length of the write, and a gate already
-# running under it would exec exactly that
+# written whole beside its place under a name only this run owns, then renamed
+# in: an in-place write would leave the path empty or half-written for the length
+# of the write — and two gates running in one checkout would write the same
+# temporary over each other — while the rename keeps whatever a running gate
+# execs a complete file
+new="$wrap.new.$$"
 if ! {
   echo '#!/bin/bash'
   printf 'exec %q "$@" -D warnings\n' "$driver"
-} > "$wrap.new"; then
-  echo "scripts/clippy.sh: cannot write $wrap.new" >&2
+} > "$new"; then
+  echo "scripts/clippy.sh: cannot write $new" >&2
   exit 1
 fi
-if ! chmod +x "$wrap.new" || ! mv "$wrap.new" "$wrap"; then
+if ! chmod +x "$new" || ! mv "$new" "$wrap"; then
   echo "scripts/clippy.sh: cannot install $wrap" >&2
-  rm -f "$wrap.new"
+  rm -f "$new"
   exit 1
 fi
 RUSTC_WORKSPACE_WRAPPER="$wrap" cargo check --locked --all-targets "$@"
