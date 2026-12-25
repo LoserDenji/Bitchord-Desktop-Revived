@@ -1107,15 +1107,24 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         app.search_text = q.trim().to_owned();
     }
     super::shell::search_field(app, ui, ui.available_width().min(560.0));
-    // Where the search looks, as on the website: everywhere, or your own music.
+    // Where the search looks, as on the website: everywhere, or your own music. The
+    // addons beside those, when one can answer — their own scope (BitChord-PC's
+    // picker), because the query goes to their servers, not YouTube Music's filters.
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         for (scope, label) in [(crate::ytm::Scope::Everywhere, "YT Music"), (crate::ytm::Scope::Library, "Library"), (crate::ytm::Scope::Uploads, "Uploads")] {
-            if widgets::chip(ui, label, app.search_scope == scope).clicked() && app.search_scope != scope {
+            if widgets::chip(ui, label, app.search_scope == scope && !app.search_addons).clicked() && (app.search_scope != scope || app.search_addons) {
                 app.search_scope = scope;
+                app.search_addons = false;
                 app.search = None;
+                app.addon_search = None;
             }
+        }
+        if app.has_addon_source() && widgets::chip(ui, tr!("nav-search-addons"), app.search_addons).clicked() && !app.search_addons {
+            app.search_addons = true;
+            app.search = None;
+            app.addon_search = None;
         }
     });
     if q.trim().is_empty() {
@@ -1125,6 +1134,10 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         if !super::shell::suggestions_showing(app) {
             recent_searches(ui, app);
         }
+        return;
+    }
+    if app.search_addons {
+        search_addons(app, ui, q, pick, now);
         return;
     }
     if app.search.as_ref().is_none_or(|r| r.query != q) {
@@ -1332,6 +1345,62 @@ fn search_play(t: &Track, pick: bool, current: &widgets::PlayingSong) -> Action 
     } else {
         Action::Radio(t.clone())
     }
+}
+
+/// The Addons scope's rows (BitChord-PC's `AddonResults`): every enabled addon's
+/// answer, each addon's rows in their own order and the addons in Settings'. A row
+/// plays from the addon that returned it — its id is that copy's queue key — as a
+/// list in order, not a radio, which would have nothing to seed from a key that
+/// isn't a video id.
+fn search_addons(app: &mut App, ui: &mut Ui, q: &str, pick: bool, now: f64) {
+    if app.addon_search.as_ref().is_none_or(|s| s.query != q) {
+        ui.add_space(14.0);
+        placeholder(app, ui, now, 2, CARD);
+        return;
+    }
+    let rows = Rows::new(app, now);
+    let acts = &mut app.actions;
+    let liked = &app.liked;
+    let drag = &mut app.row_drag;
+    let Some(r) = &app.addon_search else { return };
+    let tracks: Vec<&Track> = r.tracks.iter().filter(|t| rows.shows(t)).collect();
+    if tracks.is_empty() {
+        ui.add_space(18.0);
+        ui.label(RichText::new(tr!("nav-no-results")).font(theme::bold(20.0)).color(theme::text()));
+        return;
+    }
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        if !pick {
+            // The pill's height from the start, so the heading is centred beside it.
+            ui.set_min_height(38.0);
+        }
+        ui.label(RichText::new(tr!("nav-songs")).font(theme::bold(24.0)));
+        if !pick && widgets::pill(ui, tr!("ui-play"), Some(icon::PLAY), true).clicked() {
+            acts.push(Action::PlayFound(tracks.iter().map(|&t| t.clone()).collect()));
+        }
+    });
+    ui.add_space(8.0);
+    let g = arrive::group(ui, "search-addons");
+    let ids = egui::Id::unique(("search", "addons"));
+    let dur_w = widgets::list_dur_w(tracks.iter().copied());
+    let list: Vec<Track> = tracks.iter().map(|&t| t.clone()).collect();
+    for (i, t) in tracks.into_iter().enumerate() {
+        ui.push_id(i, |ui| {
+            row_drag::grip(ui, drag, ids, i, t);
+            // The album beside the artist, as every other song row shows it.
+            let o = RowOpts { pick, dur_w, ..rows.opts(liked, t, None, true) };
+            let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
+            if widgets::row_activated(ui, &resp, pick) {
+                if pick {
+                    acts.push(Action::TransferPick(t.clone()));
+                } else {
+                    acts.push(Action::Play(list.clone(), i));
+                }
+            }
+        });
+    }
+    row_drag::carry(ui, drag, ids);
 }
 
 fn show_all_pill(ui: &mut Ui) -> bool {

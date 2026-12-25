@@ -11,7 +11,7 @@ use crate::link::Link;
 use crate::model::{Card, ShelfKind, Target, Track};
 use crate::ytm::{HomePage, Scope};
 
-use super::{Action, App, Dialog, HomeRows, HomeState, LibTab, MixFrom, Page, PlayingAs, Sleep, dev_var, shuffle};
+use super::{Action, AddonSearch, App, Dialog, HomeRows, HomeState, LibTab, MixFrom, Page, PlayingAs, Sleep, dev_var, shuffle};
 
 pub(super) fn timed_sleep_blocks_advance(
     generation: u64, sleep_blocked: Option<u64>, sleep: Option<Sleep>, now: std::time::Instant,
@@ -398,6 +398,12 @@ impl App {
             Resp::SearchIn(r) => {
                 if r.ask == self.search_ask {
                     self.search = Some(r);
+                    self.loading = false;
+                }
+            }
+            Resp::SearchAddons { ask, query, tracks } => {
+                if ask == self.search_ask {
+                    self.addon_search = Some(AddonSearch { query, tracks });
                     self.loading = false;
                 }
             }

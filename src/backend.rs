@@ -68,6 +68,10 @@ pub enum Req {
     SearchSignedOut { query: String, ask: u64 },
     /// A search of only your library or only your uploads.
     SearchIn { query: String, scope: ytm::Scope, ask: u64 },
+    /// The Addons search (BitChord-PC's `searchAddons`): every enabled addon's rows
+    /// for a free-text query, each addon's in its own order and the addons in
+    /// Settings'. `ask` matches the answer to the ask, as the other searches do.
+    SearchAddons { query: String, ask: u64 },
     /// The next page of a filtered search, by the token of the section it belongs to.
     SearchMore { query: String, scope: ytm::Scope, section: SearchSection, token: String },
     /// Suggestions for a query; `round` comes back with them, so stale ones can be dropped.
@@ -233,7 +237,7 @@ impl Req {
             Req::ArtistVideos(_) => "Finding live shows and videos",
             Req::Explore(_) => "Loading new",
             Req::Mood(_) => "Loading the category",
-            Req::Search { .. } | Req::SearchSignedOut { .. } | Req::SearchIn { .. } | Req::SearchMore { .. } => tr!("settings-search"),
+            Req::Search { .. } | Req::SearchSignedOut { .. } | Req::SearchIn { .. } | Req::SearchAddons { .. } | Req::SearchMore { .. } => tr!("settings-search"),
             Req::Suggest { .. } => "Suggest",
             Req::ForgetSearch(_) => "Removing the search",
             Req::Album { .. } | Req::SongAlbum(_) => "Loading album",
@@ -636,6 +640,9 @@ pub enum Resp {
     /// The animated cover found for a song (`None`: Apple has none); the UI hands the
     /// song to Spotify's canvas then.
     CanvasUrl { id: String, url: Option<String> },
+    /// The Addons search's answer: rows playable from the addon that returned each
+    /// (their queue keys), the failing addons left out rather than failing the page.
+    SearchAddons { ask: u64, query: String, tracks: Vec<Track> },
     /// Spotify's canvas for the playing song; `key` is what the UI asked it for.
     SpotifyCanvas { key: String, url: Option<String>, lyrics: bool, failed: bool },
     /// A signature for an artist, already whitened for the header.
@@ -1739,6 +1746,11 @@ pub struct Backend {
     disable_direct: Arc<std::sync::atomic::AtomicBool>,
     /// Songs the listener sent back to YouTube audio: no addon copy until they leave.
     reverted: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// The Addons search's rows this session, by their queue keys: a played row opens
+    /// the copy its own addon handed out, not a fresh metadata match (BitChord-PC's
+    /// `remember` cache). A full map is cleared, like `reverted` above — the rows are
+    /// only a shortcut, and the metadata path still finds any of them.
+    addon_rows: Arc<std::sync::Mutex<std::collections::HashMap<String, (Arc<hires::Client>, hires::Candidate)>>>,
     /// Song versions of music videos looked up this session (`None`: there's none), by
     /// video and whether the account has Premium (which gets YouTube's own pairs). One
     /// cell each, so a prefetch and the play of the same video share a lookup.
@@ -1806,7 +1818,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), #[cfg(windows)] windows: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), #[cfg(windows)] windows: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), addon_rows: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -2182,6 +2194,10 @@ impl Backend {
                 Req::Search { query, ask } => self.search(query, me, ask).await?,
                 Req::SearchSignedOut { query, ask } => self.search(query, false, ask).await?,
                 Req::SearchIn { query, scope, ask } => Resp::SearchIn(Self::search_in(ytm::search_in(api, &query, scope).await?, query, scope, ask)),
+                Req::SearchAddons { query, ask } => {
+                    let tracks = self.search_addon_rows(&query).await;
+                    Resp::SearchAddons { ask, query, tracks }
+                }
                 Req::SearchMore { query, scope, section, token } => {
                     let page = ytm::search_more(api, &token, me).await?;
                     Resp::SearchMore { query, scope, section, token, tracks: page.tracks, continuation: page.continuation }
@@ -4276,6 +4292,41 @@ impl Backend {
     /// `allow_hires`: the sources before YouTube are tried (playback only).
     /// `failed`: sources whose streams already failed to decode on this play.
     async fn resolve(&self, video_id: &str, best: bool, track: Option<&Track>, allow_hires: bool, prefetch: bool, failed: &[MusicSource], deferred_addons: &mut DeferredAddons) -> anyhow::Result<Found> {
+        // An Addons-search row plays its own addon's copy, the queue key pinning it
+        // (the listener picked that row, not a metadata match); one this session no
+        // longer knows — a restart, a removed link — falls back to a metadata match
+        // on the addons, the way any queued song resolves. YouTube can't serve a row
+        // key, so that is where its road ends.
+        if crate::hires::is_row_key(video_id) {
+            let remembered = if self.reverted.lock().unwrap().contains(video_id) {
+                None
+            } else {
+                self.addon_rows.lock().unwrap().get(video_id).cloned()
+            };
+            match remembered {
+                Some((client, row)) => {
+                    let http = self.http();
+                    match client.open_row(&http, &row).await {
+                        Ok(Some(stream)) => {
+                            log::info!("{video_id}: {} audio from {}", stream.info.badge(), stream.info.source);
+                            return Ok(Found::Url(Source::HiRes, Self::addon_stream(stream)));
+                        }
+                        // A miss or a fault falls through to the metadata match: the
+                        // row's own stream is gone, but the song may still be there.
+                        Ok(None) => log::info!("{video_id}: the row's addon had no stream for it"),
+                        Err(e) => log::info!("{video_id}: the row's stream failed: {e:#}"),
+                    }
+                }
+                None => log::info!("{video_id}: the row isn't one this session remembers"),
+            }
+            if let Some(track) = track.filter(|_| self.source_on(MusicSource::Addons)) {
+                let sources = self.hires.read().unwrap().clone();
+                if let Some(stream) = self.lookup_hires(&sources, track, hires::Lookup::Playback).await {
+                    return Ok(Found::Url(Source::HiRes, stream));
+                }
+            }
+            anyhow::bail!("the addon that served this song has nothing for it now");
+        }
         let youtube = best || self.source_on(MusicSource::Youtube);
         let reverted = self.reverted.lock().unwrap().contains(video_id);
         if allow_hires
@@ -4525,6 +4576,32 @@ impl Backend {
             selection: None,
             fallback: None,
         })
+    }
+
+    /// Every enabled addon's rows for a free-text query (the Addons search): each
+    /// addon's rows in its own order and the addons in Settings' — a failing addon
+    /// contributes nothing rather than failing the page, as BitChord-PC's fan-out
+    /// does. The rows are remembered by their keys so a play opens the exact copy.
+    async fn search_addon_rows(&self, query: &str) -> Vec<Track> {
+        let http = self.http();
+        let sources = self.hires.read().unwrap().clone();
+        let mut found: Vec<(Arc<hires::Client>, hires::Row)> = Vec::new();
+        for client in &sources {
+            match client.search_rows(&http, query).await {
+                Ok(rows) => found.extend(rows.into_iter().map(|row| (client.clone(), row))),
+                Err(e) => log::info!("hi-res {}: search failed: {e:#}", client.host()),
+            }
+        }
+        let mut out = Vec::with_capacity(found.len());
+        let mut remembered = self.addon_rows.lock().unwrap();
+        for (client, row) in found {
+            remembered.insert(row.key, (client, row.candidate));
+            out.push(row.track);
+        }
+        if remembered.len() > 512 {
+            remembered.clear();
+        }
+        out
     }
 
     /// The listener's addons, searched together. Atmos leads when the preference is on,
