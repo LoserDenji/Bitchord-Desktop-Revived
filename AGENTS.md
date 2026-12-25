@@ -50,9 +50,13 @@ scripts/bootstrap.sh   # once per session, ~3–5 min: Rust (+ clippy), gh, ~/gt
 
 Source `. scripts/env.sh` in **every** shell before building or testing, including
 one-off commands; the disk is wiped, so a fresh shell has no toolchain or
-`~/gtk-local`. The sandbox is the same every time — don't probe it (`which`,
-`ls` hunts, `pkg-config --exists`); `docs/sandbox.md` is the source of truth.
-Do not install extra packages by hand — if a dependency is missing,
+`~/gtk-local`. Each shell also starts **outside the repo** (the workspace root),
+so a build or test command is always the whole chain —
+`cd <repo> && . scripts/env.sh && cargo …` — and a bare `cargo …` fails with
+`command not found` (a toolchain that bootstrap just installed is not gone;
+the chain was skipped). The sandbox is the same every time — don't probe it
+(`which`, `ls` hunts, `pkg-config --exists`); `docs/sandbox.md` is the source
+of truth. Do not install extra packages by hand — if a dependency is missing,
 docs/sandbox.md is the source of truth. If you learn a new sandbox quirk or a
 faster recipe, add it to docs/sandbox.md in the same commit.
 

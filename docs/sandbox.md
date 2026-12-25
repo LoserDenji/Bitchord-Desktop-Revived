@@ -148,6 +148,21 @@ the truth.
   bootstrap ~3–5 min; cold `cargo test --no-run` on the order of ten
   minutes; `cargo check --tests` a couple of minutes after that. Never
   `cargo clean` to fix a slow build.
+- **Every shell starts outside the repo, with no `cargo` on PATH.** The
+  filesystem persists between shells; the working directory and PATH do not,
+  and `env.sh` only fixes PATH after it is sourced *from inside the repo*.
+  So a build or test command is always one chain —
+  `cd <repo> && . scripts/env.sh && cargo …` — and a `cargo: command not
+  found` in a shell that ran cargo fine before means the chain was skipped,
+  not that the toolchain vanished (a session has lost time re-bootstrapping
+  over exactly that). Backgrounding needs the same care: `cd` and `source`
+  inside the backgrounded command, or a runner script that does both —
+  a `nohup cargo … &` from the workspace root silently logs
+  `command not found`.
+- **The full test gate outlives a single command window.** Cold, it takes
+  more than ten minutes; instead of retrying inline, run it detached and
+  poll — `nohup <cmd with the cd+env chain> > /tmp/test.log 2>&1 &`, then
+  `tail /tmp/test.log` between other work.
 - **Reading egui's own source is the way to answer its API questions.** The
   doc comments don't cover the internals a UI port needs (what
   `Popup::show` does on close, whether `Painter::add` multiplies the
