@@ -11,6 +11,13 @@
 # passes its post-`--` flags, and the dependencies keep the fingerprints of a
 # plain `cargo check` — their tree is reused rather than rebuilt.
 #
+# The wrapper lives at a private, stable path inside the checkout's target/:
+# private, so another local user cannot plant a script where cargo would exec it;
+# stable, so the workspace crates' fingerprints (the wrapper's path is in them)
+# hold across runs and a warm recheck stays warm; rewritten before every run and
+# carried away by a cargo clean. It deliberately stays behind afterwards — two
+# gates in one checkout share it, and neither deletes it under the other's feet.
+#
 # Source scripts/env.sh first, then run with no arguments:
 #   . scripts/env.sh && scripts/clippy.sh
 set -u
@@ -23,15 +30,26 @@ if [ -z "$driver" ] || [ ! -x "$driver" ]; then
   echo "scripts/clippy.sh: clippy-driver not found — run scripts/bootstrap.sh first" >&2
   exit 1
 fi
-wrap=/tmp/clippy-gate-wrap.sh
-{
+repo=$(cd "$(dirname "$0")/.." && pwd) || exit 1
+if ! cd "$repo"; then
+  echo "scripts/clippy.sh: cannot enter $repo" >&2
+  exit 1
+fi
+# every failure below stops before cargo runs anything
+if ! mkdir -p target; then
+  echo "scripts/clippy.sh: cannot create $repo/target" >&2
+  exit 1
+fi
+wrap="$repo/target/clippy-gate-wrap.sh"
+if ! {
   echo '#!/bin/bash'
   printf 'exec %q "$@" -D warnings\n' "$driver"
-} > "$wrap"
-chmod +x "$wrap"
-# a fixed path, not mktemp: cargo hashes the wrapper path into the workspace
-# crates' fingerprints, and a fresh one each run would recheck them every time
+} > "$wrap"; then
+  echo "scripts/clippy.sh: cannot write $wrap" >&2
+  exit 1
+fi
+if ! chmod +x "$wrap"; then
+  echo "scripts/clippy.sh: cannot mark $wrap executable" >&2
+  exit 1
+fi
 RUSTC_WORKSPACE_WRAPPER="$wrap" cargo check --locked --all-targets "$@"
-rc=$?
-rm -f "$wrap"
-exit $rc
