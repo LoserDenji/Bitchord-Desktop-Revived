@@ -369,8 +369,11 @@ pub(super) struct Service {
 """
 
 FOOTER = r"""
-/// Every service the section lists, in Sonora's own page's order.
-pub(super) const SERVICES: &[Service] = &[
+/// Every service the section lists, in Sonora's own page's order. A `static`,
+/// not a `const`, so every read draws on the one table: `mark_at` keys its
+/// mask cache by where the row's `Service` sits in this very instance, and a
+/// `const` may be materialized anew at each of its uses.
+pub(super) static SERVICES: &[Service] = &[
 SERVICES_ROWS
 ];
 

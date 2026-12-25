@@ -106,8 +106,11 @@ const MARK_SOUNDCLOUD: &[&[Po]] = &[
     &[[0.032, 0.5153], [0.0406, 0.5534], [0.0414, 0.6015], [0.0306, 0.667], [0.0257, 0.6734], [0.0188, 0.6748], [0.0104, 0.6683], [0.0071, 0.6512], [0.0007, 0.6018], [0.0005, 0.5656], [0.0106, 0.5099], [0.016, 0.5056], [0.0232, 0.5051], [0.0292, 0.5088], [0.032, 0.5153]],
 ];
 
-/// Every service the section lists, in Sonora's own page's order.
-pub(super) const SERVICES: &[Service] = &[
+/// Every service the section lists, in Sonora's own page's order. A `static`,
+/// not a `const`, so every read draws on the one table: `mark_at` keys its
+/// mask cache by where the row's `Service` sits in this very instance, and a
+/// `const` may be materialized anew at each of its uses.
+pub(super) static SERVICES: &[Service] = &[
     Service { name: "Spotify", brand: Some(Color32::from_rgb(30, 215, 96)), mark: &MARK_SPOTIFY },  // spotify.svg: 4 shapes, 137 points
     Service { name: "Subsonic", brand: Some(Color32::from_rgb(255, 163, 26)), mark: &MARK_SUBSONIC },  // subsonic.svg: 37 shapes, 639 points
     Service { name: "Plex", brand: Some(Color32::from_rgb(229, 160, 13)), mark: &MARK_PLEX },  // plex.svg: 1 shapes, 7 points
