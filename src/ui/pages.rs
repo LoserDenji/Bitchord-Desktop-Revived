@@ -1140,6 +1140,14 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         }
         return;
     }
+    // The Addons scope fell back — its source was switched off in Settings while
+    // the page showed it: ask for the query's YouTube answer once, rather than
+    // sitting on the skeleton until the field is submitted again.
+    if app.search_addons && !app.has_addon_source() && !q.trim().is_empty() {
+        app.search_addons = false;
+        search_again(app, q);
+        return;
+    }
     if app.addons_scope() && !pick {
         search_addons(app, ui, q, now);
         return;
