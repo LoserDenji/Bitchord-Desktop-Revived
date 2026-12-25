@@ -564,11 +564,15 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 if !ui.is_rect_visible(rect) {
                     continue;
                 }
-                // A song held over this playlist, or let go on it.
+                // A song held over this playlist, or let go on it. An Addons search
+                // row is left out: its key isn't a video id, and the catalog's
+                // playlists and likes have nothing to act on behind it.
                 let takes = id.starts_with("PL") || id == LIKED_MUSIC;
                 let over = if takes { row_drag::target(ui, &mut app.row_drag, rect) } else { None };
                 if let Some(row_drag::Over::Dropped(t)) = &over {
-                    song_dropped = Some((id.clone(), t.clone()));
+                    if !crate::hires::is_row_key(&t.id) {
+                        song_dropped = Some((id.clone(), t.clone()));
+                    }
                 }
                 let is_dragged = dragging.as_deref() == Some(id.as_str());
                 let mut resp = named(resp, &c.title).on_hover_cursor(if is_dragged { egui::CursorIcon::Grabbing } else { egui::CursorIcon::PointingHand });

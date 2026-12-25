@@ -68,6 +68,10 @@ pub enum Req {
     SearchSignedOut { query: String, ask: u64 },
     /// A search of only your library or only your uploads.
     SearchIn { query: String, scope: ytm::Scope, ask: u64 },
+    /// The Addons search (BitChord-PC's `searchAddons`): every enabled addon's rows
+    /// for a free-text query, each addon's in its own order and the addons in
+    /// Settings'. `ask` matches the answer to the ask, as the other searches do.
+    SearchAddons { query: String, ask: u64 },
     /// The next page of a filtered search, by the token of the section it belongs to.
     SearchMore { query: String, scope: ytm::Scope, section: SearchSection, token: String },
     /// Suggestions for a query; `round` comes back with them, so stale ones can be dropped.
@@ -172,8 +176,11 @@ pub enum Req {
     /// the track, when it's a music video to play as its song version if one is found.
     /// `song`: the song version already playing for the music video `video_id` (picked up
     /// mid-song): played without a lookup, and the video if it won't. `track`: the song as
-    /// the UI lists it, for a hi-res source's search.
-    Play { video_id: String, generation: u64, at: std::time::Duration, report: bool, song_of: Option<Track>, song: Option<Track>, track: Option<Track> },
+    /// the UI lists it, for a hi-res source's search. `swap`: a same-song stream swap
+    /// (a quality revert) — the old copy is handed off to fade under this one, so the
+    /// decoder takes the needle from where it has got to, not from where the listener
+    /// asked.
+    Play { video_id: String, generation: u64, at: std::time::Duration, report: bool, song_of: Option<Track>, song: Option<Track>, track: Option<Track>, swap: bool },
     /// Resolve and download a track ahead of time so skipping to it is instant.
     Prefetch { video_id: String, song_of: Option<Track>, track: Option<Track> },
     /// Open and queue the next track's decoder ahead of the current song's end for gapless playback.
@@ -233,7 +240,7 @@ impl Req {
             Req::ArtistVideos(_) => "Finding live shows and videos",
             Req::Explore(_) => "Loading new",
             Req::Mood(_) => "Loading the category",
-            Req::Search { .. } | Req::SearchSignedOut { .. } | Req::SearchIn { .. } | Req::SearchMore { .. } => tr!("settings-search"),
+            Req::Search { .. } | Req::SearchSignedOut { .. } | Req::SearchIn { .. } | Req::SearchAddons { .. } | Req::SearchMore { .. } => tr!("settings-search"),
             Req::Suggest { .. } => "Suggest",
             Req::ForgetSearch(_) => "Removing the search",
             Req::Album { .. } | Req::SongAlbum(_) => "Loading album",
@@ -636,6 +643,9 @@ pub enum Resp {
     /// The animated cover found for a song (`None`: Apple has none); the UI hands the
     /// song to Spotify's canvas then.
     CanvasUrl { id: String, url: Option<String> },
+    /// The Addons search's answer: rows playable from the addon that returned each
+    /// (their queue keys), the failing addons left out rather than failing the page.
+    SearchAddons { ask: u64, query: String, tracks: Vec<Track> },
     /// Spotify's canvas for the playing song; `key` is what the UI asked it for.
     SpotifyCanvas { key: String, url: Option<String>, lyrics: bool, failed: bool },
     /// A signature for an artist, already whitened for the header.
@@ -1739,6 +1749,11 @@ pub struct Backend {
     disable_direct: Arc<std::sync::atomic::AtomicBool>,
     /// Songs the listener sent back to YouTube audio: no addon copy until they leave.
     reverted: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// The Addons search's rows this session, by their queue keys: a played row opens
+    /// the copy its own addon handed out, not a fresh metadata match (BitChord-PC's
+    /// `remember` cache). A full map is cleared, like `reverted` above — the rows are
+    /// only a shortcut, and the metadata path still finds any of them.
+    addon_rows: Arc<std::sync::Mutex<std::collections::HashMap<String, (Arc<hires::Client>, hires::Candidate)>>>,
     /// Song versions of music videos looked up this session (`None`: there's none), by
     /// video and whether the account has Premium (which gets YouTube's own pairs). One
     /// cell each, so a prefetch and the play of the same video share a lookup.
@@ -1806,7 +1821,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), #[cfg(windows)] windows: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), #[cfg(windows)] windows: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), addon_rows: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -2182,6 +2197,10 @@ impl Backend {
                 Req::Search { query, ask } => self.search(query, me, ask).await?,
                 Req::SearchSignedOut { query, ask } => self.search(query, false, ask).await?,
                 Req::SearchIn { query, scope, ask } => Resp::SearchIn(Self::search_in(ytm::search_in(api, &query, scope).await?, query, scope, ask)),
+                Req::SearchAddons { query, ask } => {
+                    let tracks = self.search_addon_rows(&query).await;
+                    Resp::SearchAddons { ask, query, tracks }
+                }
                 Req::SearchMore { query, scope, section, token } => {
                     let page = ytm::search_more(api, &token, me).await?;
                     Resp::SearchMore { query, scope, section, token, tracks: page.tracks, continuation: page.continuation }
@@ -2643,7 +2662,7 @@ impl Backend {
                     let (title, path) = saved?;
                     Resp::PlaylistExported { title, path }
                 }
-                Req::Play { video_id, generation, at, report, song_of, song, track } => match self.start_playback(&video_id, song_of.as_ref(), song, track.as_ref(), generation, at, report).await {
+                Req::Play { video_id, generation, at, report, song_of, song, track, swap } => match self.start_playback(&video_id, song_of.as_ref(), song, track.as_ref(), generation, at, report, swap).await {
                     Ok(()) => return Ok(None),
                     Err(e) => {
                         log::warn!("play {video_id}: {e:#}");
@@ -3376,7 +3395,7 @@ impl Backend {
         Ok(())
     }
 
-    async fn start_playback(&self, listed: &str, song_of: Option<&Track>, carried: Option<Track>, track: Option<&Track>, generation: u64, at: std::time::Duration, report: bool) -> anyhow::Result<()> {
+    async fn start_playback(&self, listed: &str, song_of: Option<&Track>, carried: Option<Track>, track: Option<&Track>, generation: u64, at: std::time::Duration, report: bool, swap: bool) -> anyhow::Result<()> {
         let t0 = std::time::Instant::now();
         // A music video plays as its song when one is found in time (or goes on as the
         // one it was). From here on, everything (prefetch, replay, history) goes by what
@@ -3529,7 +3548,23 @@ impl Backend {
         self.rt.spawn(async move {
             let mut shared2 = shared;
             let mut source2 = stream_source;
+            // A same-song swap (a quality revert) keeps the old copy fading under
+            // this one while the stream resolves: take the needle from where that
+            // copy has got to now — the way an upgrade's handoff does — or the merge
+            // would crossfade two slightly different places in the song.
+            let mut at = if swap && audio.status.outgoing_playing() { audio.status.outgoing_position() } else { at };
             let mut decoded = playback_decoder(shared2.clone(), at).await;
+            // The fading copy keeps playing through the decode, which can take
+            // seconds on a cold container: catch the replacement up to where it
+            // is now, unless it is barely behind (a seek costs a fresh buffer).
+            if swap && decoded.is_ok() && audio.status.outgoing_playing() {
+                let live = audio.status.outgoing_position();
+                if live.saturating_sub(at) > std::time::Duration::from_millis(250)
+                    && rodio::Source::try_seek(decoded.as_mut().unwrap(), live).is_ok()
+                {
+                    at = live;
+                }
+            }
             // The new decoder has taken over as a reader; dropping the staged reader is safe.
             drop(staged_reader);
             // Keep decode failures local to this playback attempt. A broken copy
@@ -3637,7 +3672,7 @@ impl Backend {
                     Some((this, listed, report)) => {
                         log::warn!("{listed}'s song won't start ({e}); playing the music video");
                         let _ = tx.send(Resp::PlayingAs { generation, listed: listed.clone(), song: None });
-                        this.request(Req::Play { video_id: listed, generation, at, report, song_of: None, song: None, track: None });
+                        this.request(Req::Play { video_id: listed, generation, at, report, song_of: None, song: None, track: None, swap: false });
                         wake();
                     }
                     None => {
@@ -4276,6 +4311,54 @@ impl Backend {
     /// `allow_hires`: the sources before YouTube are tried (playback only).
     /// `failed`: sources whose streams already failed to decode on this play.
     async fn resolve(&self, video_id: &str, best: bool, track: Option<&Track>, allow_hires: bool, prefetch: bool, failed: &[MusicSource], deferred_addons: &mut DeferredAddons) -> anyhow::Result<Found> {
+        // An Addons-search row plays its own addon's copy, the queue key pinning it
+        // (the listener picked that row, not a metadata match); one this session no
+        // longer knows — a restart, a removed link — falls back to a metadata match
+        // on the addons, the way any queued song resolves. YouTube can't serve a row
+        // key, so that is where its road ends.
+        if crate::hires::is_row_key(video_id) {
+            // The row's own source already failed to decode on this play: re-opening
+            // it would loop forever, and there is nothing else a row key can try.
+            if failed.contains(&MusicSource::Addons) {
+                anyhow::bail!("the addon's copy of this song didn't decode");
+            }
+            let remembered = if self.reverted.lock().unwrap().contains(video_id) || !self.source_on(MusicSource::Addons) {
+                None
+            } else {
+                self.addon_rows.lock().unwrap().get(video_id).cloned()
+                    // A link removed or switched off since the search is not asked:
+                    // Settings' promise, kept for a remembered row as for any other.
+                    .filter(|(client, _)| self.hires.read().unwrap().iter().any(|current| current.same_link(client)))
+            };
+            match remembered {
+                Some((client, row)) => {
+                    let http = self.http();
+                    // Bounded like any playback ask: a rate-limited addon's quiet
+                    // wait outlives the HTTP timeout, and the metadata fallback
+                    // behind it must not wait the quiet out too.
+                    match tokio::time::timeout(HIRES_WAIT, client.open_row(&http, &row)).await {
+                        Ok(Ok(Some(stream))) => {
+                            log::info!("{video_id}: {} audio from {}", stream.info.badge(), stream.info.source);
+                            return Ok(Found::Url(Source::HiRes, Self::addon_stream(stream)));
+                        }
+                        // A miss, a fault or the wait expiring falls through to the
+                        // metadata match: the row's own stream is gone, but the
+                        // song may still be there.
+                        Ok(Ok(None)) => log::info!("{video_id}: the row's addon had no stream for it"),
+                        Ok(Err(e)) => log::info!("{video_id}: the row's stream failed: {e:#}"),
+                        Err(_) => log::info!("{video_id}: the row's stream was too slow to wait for"),
+                    }
+                }
+                None => log::info!("{video_id}: the row isn't one this session remembers"),
+            }
+            if let Some(track) = track.filter(|_| self.source_on(MusicSource::Addons)) {
+                let sources = self.hires.read().unwrap().clone();
+                if let Some(stream) = self.lookup_hires(&sources, track, hires::Lookup::Playback).await {
+                    return Ok(Found::Url(Source::HiRes, stream));
+                }
+            }
+            anyhow::bail!("the addon that served this song has nothing for it now");
+        }
         let youtube = best || self.source_on(MusicSource::Youtube);
         let reverted = self.reverted.lock().unwrap().contains(video_id);
         if allow_hires
@@ -4525,6 +4608,46 @@ impl Backend {
             selection: None,
             fallback: None,
         })
+    }
+
+    /// Every enabled addon's rows for a free-text query (the Addons search): each
+    /// addon's rows in its own order and the addons in Settings' — a failing addon
+    /// contributes nothing rather than failing the page, as BitChord-PC's fan-out
+    /// does. The asks run together and each is bounded, so one rate-limited addon's
+    /// quiet wait can't hold the whole page hostage. The rows are remembered by
+    /// their keys so a play opens the exact copy.
+    async fn search_addon_rows(&self, query: &str) -> Vec<Track> {
+        let http = self.http();
+        let sources = self.hires.read().unwrap().clone();
+        let searches: Vec<_> = sources.iter().map(|client| {
+            let (client, http, query) = (client.clone(), http.clone(), query.to_owned());
+            tokio::spawn(async move {
+                match tokio::time::timeout(HIRES_WAIT, client.search_rows(&http, &query)).await {
+                    Ok(Ok(rows)) => Some(rows.into_iter().map(|row| (client.clone(), row)).collect::<Vec<_>>()),
+                    Ok(Err(e)) => { log::info!("hi-res {}: search failed: {e:#}", client.host()); None }
+                    Err(_) => { log::info!("hi-res {}: search was too slow to wait for", client.host()); None }
+                }
+            })
+        }).collect();
+        let mut found: Vec<(Arc<hires::Client>, hires::Row)> = Vec::new();
+        // Awaited in Settings' order, so the page shows the addons in it.
+        for search in searches {
+            if let Ok(Some(rows)) = search.await {
+                found.extend(rows);
+            }
+        }
+        let mut out = Vec::with_capacity(found.len());
+        let mut remembered = self.addon_rows.lock().unwrap();
+        // A full map is cleared before this search's rows land, never after: the
+        // rows the page is about to show must be the ones just remembered.
+        if remembered.len() > 512 {
+            remembered.clear();
+        }
+        for (client, row) in found {
+            remembered.insert(row.key, (client, row.candidate));
+            out.push(row.track);
+        }
+        out
     }
 
     /// The listener's addons, searched together. Atmos leads when the preference is on,

@@ -461,6 +461,12 @@ fn flat_samples(moov: &[u8], track: &Mp4Track) -> Option<Vec<Sample>> {
     let mut rule = 8;
     let mut time = 0i64;
     let mut samples = Vec::with_capacity(count);
+    // A malformed clip can point many chunks at the same in-file payload, so the
+    // sample count alone doesn't bound what materialises: the copies would be a
+    // multiple of the file before any of it is decoded. A real sleeve is a few MB;
+    // past this budget the clip is rejected as broken, not read into memory.
+    const FLAT_SAMPLES_MAX_BYTES: usize = 64 << 20;
+    let mut total = 0usize;
     for chunk in 1..=chunk_count {
         if be32(chunks, rule + 12) == Some(chunk as u32) {
             rule += 12;
@@ -475,6 +481,10 @@ fn flat_samples(moov: &[u8], track: &Mp4Track) -> Option<Vec<Sample>> {
             let pts = (time + i64::from(offset) - track.start) as f64 / f64::from(track.timescale.max(1));
             samples.push(Sample { at, size, pts });
             at = at.checked_add(size)?;
+            total = total.checked_add(size)?;
+            if total > FLAT_SAMPLES_MAX_BYTES {
+                return None;
+            }
             time += i64::from(*durations.get(i)?);
         }
     }
@@ -499,6 +509,20 @@ fn sample_runs(table: &[u8], count: usize) -> Option<Vec<i32>> {
 fn clip_samples(bytes: &[u8], moov: &[u8], track: &Mp4Track) -> Vec<Sample> {
     let fragments = parse_fragment(bytes, track);
     if fragments.is_empty() { flat_samples(moov, track).unwrap_or_default() } else { fragments }
+}
+
+/// Every frame of the clip, as the decoder takes it: a sleeve is short, and this is
+/// a few MB at most. Either index — Apple's fragmented clips, or the flat MP4s
+/// Spotify's canvas usually serves (only the Discord GIF encoder read those until
+/// now, so a canvas downloaded fine and never showed a frame).
+fn clip_frames(bytes: &[u8], moov: &[u8], track: &Mp4Track) -> Vec<(Vec<u8>, f64)> {
+    clip_samples(bytes, moov, track)
+        .into_iter()
+        .filter_map(|s| {
+            let data = annex_b(bytes.get(s.at..s.at + s.size)?, track.nal_len);
+            (!data.is_empty()).then_some((data, s.pts))
+        })
+        .collect()
 }
 
 /// Decode a single lap, selecting only the frames a bounded Discord GIF will keep.
@@ -604,19 +628,15 @@ fn scaled_rgba(yuv: &openh264::decoder::DecodedYUV, step: usize, colors: crate::
 /// music plays. Stops when the sleeve is dropped.
 fn decode(motion: &Arc<Motion>, path: &std::path::Path, ctx: &egui::Context, max_width: u32, blur: usize) {
     let Ok(bytes) = std::fs::read(path) else { return };
-    let Some(track) = find(&bytes, &["moov"]).and_then(parse_track) else {
+    let Some(moov) = find(&bytes, &["moov"]) else {
         log::info!("animated cover: the clip isn't H.264 in MP4");
         return;
     };
-    // Every frame of the clip, as the decoder takes it: a sleeve is short, and this is
-    // a few MB at most.
-    let samples: Vec<(Vec<u8>, f64)> = parse_fragment(&bytes, &track)
-        .into_iter()
-        .filter_map(|s| {
-            let data = annex_b(bytes.get(s.at..s.at + s.size)?, track.nal_len);
-            (!data.is_empty()).then_some((data, s.pts))
-        })
-        .collect();
+    let Some(track) = parse_track(moov) else {
+        log::info!("animated cover: the clip isn't H.264 in MP4");
+        return;
+    };
+    let samples = clip_frames(&bytes, moov, &track);
     if samples.is_empty() {
         log::info!("animated cover: no frames in the clip");
         return;
@@ -775,6 +795,21 @@ mod tests {
         }
         assert!((length - 4.0 * frame).abs() < 1e-9);
         assert_eq!(loop_times(&[]).0, Vec::<f64>::new());
+    }
+
+    #[test]
+    fn the_player_reads_flat_canvas_clips_too() {
+        // Spotify's canvas clips are usually flat MP4s, and the player's decode only
+        // walked fragments: the Discord GIF encoder read both fixtures, the lyrics
+        // backdrop just one — the canvas never showed. Both must come out here.
+        for clip in [include_bytes!("../tests/fixtures/discord-canvas.mp4").as_slice(),
+                     include_bytes!("../tests/fixtures/discord-canvas-fragmented.mp4").as_slice()] {
+            let moov = find(clip, &["moov"]).expect("the clip has an MP4 header");
+            let track = parse_track(moov).expect("the clip is H.264");
+            let frames = clip_frames(clip, moov, &track);
+            assert!(!frames.is_empty(), "the clip decodes through the player's path");
+            assert!(frames[0].1 >= 0.0 && frames[0].1 < 1.0, "the first frame is at the clip's start");
+        }
     }
 
     #[test]

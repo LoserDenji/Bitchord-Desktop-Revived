@@ -2090,10 +2090,7 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
         // The upgrade button shows whenever an upgrade could come from somewhere —
         // any of the configured music sources, not just the custom addon URLs, since
         // JioSaavn swaps a YouTube stream in place the same way (see `try_upgrade_hires`).
-        let addons_ready = app.addons_on && app.hires_sources.iter().enumerate().any(|(i, s)| {
-            !s.trim().is_empty() && app.hires_enabled.get(i).copied().unwrap_or(true)
-        });
-        let any_upgrade_source = addons_ready || app.jiosaavn;
+        let any_upgrade_source = app.has_addon_source() || app.jiosaavn;
         let song_format = app.playing_id().is_some_and(|id| !crate::local::is_local(id)
             && (app.audio_info.as_ref().is_some_and(|(_, i)| i.dolby())
                 || app.backend.song_choice(app.generation, id) != crate::backend::SongChoice::Follow));
@@ -2107,7 +2104,9 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
                     song_format_rows(ui, app);
                 });
             }
-            if hires_playing {
+            // An Addons search row has no YouTube original to go back to — its key
+            // isn't a video id — so there is nothing to revert to.
+            if hires_playing && app.playing_id().is_none_or(|id| !crate::hires::is_row_key(id)) {
                 if widgets::menu_action(ui, Some(icon::MUSIC), "Revert quality") {
                     app.actions.push(Action::RevertQuality);
                 }

@@ -342,6 +342,8 @@ pub(crate) struct Candidate {
     id: String,
     title: String,
     artist: String,
+    /// The album the row names, as BitChord-PC's `AddonTrack.album` does.
+    album: Option<String>,
     duration: Option<u32>,
     quality: String,
     format: String,
@@ -352,6 +354,32 @@ pub(crate) struct Candidate {
     /// The addon marks this row as a lossy rendition (a discovered pick does).
     lossy: bool,
     stream_url: Option<String>,
+    /// The row's own artwork, where it carries one (`artworkURL`, else
+    /// `albumArtworkURL` — the fields BitChord-PC reads in that order).
+    artwork: Option<String>,
+}
+
+/// One addon's answer to the Addons search: the row as the page shows it, the key
+/// the queue plays it by, and the candidate its stream opens — the row the listener
+/// picked, not a fresh metadata match.
+pub struct Row {
+    /// The queue key: opens this addon's copy of the row. Pinned to the link the way
+    /// BitChord-PC's `src:` keys pin to the config (the link, hashed — its path can
+    /// carry a token that has no business in a queue or a session file).
+    pub key: String,
+    /// The row as the page shows it: title, artist, album, length, artwork.
+    pub track: crate::model::Track,
+    /// The addon's own id and rendition hints, kept so a play opens the exact row.
+    pub(crate) candidate: Candidate,
+}
+
+/// The prefix of an Addons search row's queue key (BitChord-PC spells its own the
+/// same way); a YouTube video id never contains a colon.
+const ROW_KEY_PREFIX: &str = "src:";
+
+/// Whether a track id is an Addons search row's key rather than a video id.
+pub fn is_row_key(id: &str) -> bool {
+    id.starts_with(ROW_KEY_PREFIX)
 }
 
 /// A server's recent searches, remembering the order they arrived: a full cache sheds
@@ -458,6 +486,52 @@ impl Client {
 
     pub fn host(&self) -> String {
         host_of(&self.base)
+    }
+
+    /// The rows for a free-text query, in the addon's own order — the Addons search
+    /// (BitChord-PC's `searchAddons`): no matching, no ranking, the listener reads and
+    /// picks the rows themselves. An addon that needs the Android app's authentication
+    /// answers nothing (Settings' probe shows it the same way).
+    pub async fn search_rows(self: &Arc<Self>, http: &reqwest::Client, query: &str) -> anyhow::Result<Vec<Row>> {
+        let manifest = self.manifest(http).await?;
+        anyhow::ensure!(!manifest.auth, "{AUTH_DESKTOP_MSG}");
+        let found = self.search(http, &manifest, query, false, Lookup::Playback).await?;
+        Ok(found.into_iter().map(|candidate| {
+            let key = format!("{ROW_KEY_PREFIX}{}::{}", self.row_tag(), candidate.id);
+            // A row that names no artist carries none, rather than the addon's name:
+            // the track's fields are also what a metadata re-resolution matches by,
+            // and the addon's name would never match the song's own artist.
+            let track = crate::model::Track {
+                id: key.clone(),
+                title: candidate.title.clone(),
+                artists: (!candidate.artist.is_empty()).then(|| vec![crate::model::Link { name: candidate.artist.clone(), id: None }]).unwrap_or_default(),
+                album: candidate.album.clone().map(|name| crate::model::Link { name, id: None }),
+                duration: candidate.duration,
+                thumbs: candidate.artwork.clone().map(|url| vec![crate::model::Thumb { url, width: 0, height: 0 }]).unwrap_or_default(),
+                plays: None,
+                track_nr: None,
+                music_video: false,
+                video: false,
+                explicit: false,
+                episode: false,
+            };
+            Row { key, track, candidate }
+        }).collect())
+    }
+
+    /// Open the stream behind one search row — the exact copy the listener picked:
+    /// no re-matching, no race (BitChord-PC's `streamOf`). `Startup` is the lookup
+    /// that opens a manifest rendition for playback: a row has no YouTube copy to
+    /// defer behind, so its own rendition is needed the moment the row plays.
+    pub async fn open_row(self: &Arc<Self>, http: &reqwest::Client, row: &Candidate) -> anyhow::Result<Option<Stream>> {
+        self.open(http, row, false, Lookup::Startup).await
+    }
+
+    /// This link's tag in a row key: the base URL hashed, stable across sessions the
+    /// way Settings' links are.
+    fn row_tag(&self) -> String {
+        use sha1::{Digest, Sha1};
+        format!("{:x}", Sha1::digest(self.base.as_bytes()))
     }
 
     /// The rows that could be `track`, best first. `atmos` also asks the addon for its
@@ -1391,6 +1465,7 @@ fn candidate(v: &Value) -> Option<Candidate> {
         id: id.to_owned(),
         title: title.to_owned(),
         artist: v.get("artist").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
+        album: v.get("album").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
         duration: seconds(v.get("duration").unwrap_or(&Value::Null)),
         quality,
         format,
@@ -1399,6 +1474,7 @@ fn candidate(v: &Value) -> Option<Candidate> {
         stereo: advertises_stereo(v) && v.get("isAtmosOnly").and_then(Value::as_bool) != Some(true),
         lossy: v.get("lossy").and_then(Value::as_bool).unwrap_or(false),
         stream_url: v.get("streamURL").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+        artwork: ["artworkURL", "albumArtworkURL"].iter().find_map(|key| v.get(*key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)),
     })
 }
 
@@ -2273,6 +2349,55 @@ mod tests {
         assert!(stream.is_none(), "the rendition never answers");
         server.abort();
         media_server.abort();
+    }
+
+    /// The Addons search (BitChord-PC's `searchAddons`): the rows a free-text query
+    /// returns carry the album and artwork the addon stated, and the key of a row
+    /// opens exactly that row's stream — no metadata re-match in between.
+    #[tokio::test]
+    async fn the_addons_search_returns_rows_that_play_from_their_addon() {
+        let (base, server) = serve(move |path, origin| {
+            let flac = format!("{origin}/song.flac");
+            async move {
+                let body = match path.as_str() {
+                    "/manifest.json" => r#"{"id":"test","name":"One Source"}"#.to_owned(),
+                    "/search" => serde_json::json!({"tracks":[
+                        {"id":"a1","title":"Alpha","artist":"Ann","album":"First","artworkURL":"https://art/a.jpg","duration":181,"audioQuality":"HI_RES_LOSSLESS","format":"flac"},
+                        {"id":"a2","title":"Beta","artist":"","duration":222,"audioQuality":"LOSSLESS","format":"flac"}
+                    ]}).to_string(),
+                    "/stream/a1" => serde_json::json!({"url":flac,"format":"flac","size":96_000,"bitDepth":24}).to_string(),
+                    // The mint may look the URL up before handing it out.
+                    "/song.flac" => "z".repeat(4096),
+                    _ => panic!("unexpected addon request: {path}"),
+                };
+                (200, body)
+            }
+        }).await;
+        let client = Arc::new(Client::new(&base).unwrap());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let rows = client.search_rows(&http, "anything").await.unwrap();
+        assert_eq!(rows.len(), 2, "the addon's rows, in its own order");
+        let (first, second) = (&rows[0], &rows[1]);
+        // The row as the page shows it: the album, the artwork, the length.
+        assert_eq!(first.track.album.as_ref().map(|a| a.name.as_str()), Some("First"));
+        assert_eq!(first.track.thumbs.first().map(|t| t.url.as_str()), Some("https://art/a.jpg"));
+        assert_eq!(first.track.duration, Some(181));
+        // No artist on the row: it carries none, rather than the addon's name — the
+        // fields are what a metadata re-resolution matches by.
+        assert_eq!(second.track.artist_line(), "");
+        // The key opens this addon's copy of exactly this row.
+        assert!(is_row_key(&first.key), "the row's id is its key");
+        assert!(first.key.starts_with("src:"), "BitChord-PC's own prefix");
+        let stream = client.open_row(&http, &first.candidate).await.unwrap().expect("the row's stream");
+        assert_eq!(stream.url, format!("{base}/song.flac"));
+        assert!(stream.info.hires(), "the row's own rendition, not a re-match");
+        server.abort();
+    }
+
+    #[test]
+    fn a_video_id_is_never_a_row_key() {
+        assert!(!is_row_key("dQw4w9WgXcQ"));
+        assert!(!is_row_key(""));
     }
 
     /// A lossless row whose file answers only a handful of bytes (issue #84: a dead
@@ -3293,6 +3418,8 @@ mod tests {
             stereo: false,
             lossy: false,
             stream_url: None,
+            album: None,
+            artwork: None,
         };
         let pick = |title: &str| rank(vec![target(title)], "Call Me Maybe", "Carly Rae Jepsen", Some(202), false).len();
         assert_eq!(pick("Call Me Maybe"), 1);
@@ -3313,6 +3440,8 @@ mod tests {
             stereo: false,
             lossy: false,
             stream_url: None,
+            album: None,
+            artwork: None,
         };
         let pick = |title: &str| rank(vec![row(title)], "アイドル", "YOASOBI", Some(200), false).len();
         assert_eq!(pick("アイドル"), 1);
@@ -3389,6 +3518,8 @@ mod tests {
             stereo: false,
             lossy: false,
             stream_url: None,
+            album: None,
+            artwork: None,
         };
         score(&row, title, artist, None, false).is_some()
     }
@@ -3406,6 +3537,8 @@ mod tests {
             stereo: false,
             lossy: false,
             stream_url: None,
+            album: None,
+            artwork: None,
         };
         let pick = |artist: &str| rank(vec![row(artist)], "Call Me Maybe", "Carly Rae Jepsen", Some(202), false).len();
         assert_eq!(pick(""), 0);
@@ -3427,6 +3560,8 @@ mod tests {
             stereo: false,
             lossy: false,
             stream_url: None,
+            album: None,
+            artwork: None,
         };
         assert!(rank(vec![row("Guest")], "Song", "Primary, Guest", Some(200), false).is_empty());
         assert_eq!(rank(vec![row("Primary, Guest")], "Song", "Primary, Guest", Some(200), false).len(), 1);
@@ -3448,6 +3583,8 @@ mod tests {
             stereo: false,
             lossy: false,
             stream_url: None,
+            album: None,
+            artwork: None,
         };
         let pick = |secs: u32| rank(vec![row(secs)], "Call Me Maybe", "Carly Rae Jepsen", Some(202), false).len();
         assert_eq!(pick(200), 1);
@@ -3468,6 +3605,8 @@ mod tests {
             stereo: false,
             lossy: false,
             stream_url: None,
+            album: None,
+            artwork: None,
         };
         let rows = vec![row("plain", "Carly Rae Jepsen", false), row("atmos", "Carly Jepsen", true)];
         let ranked = rank(rows, "Call Me Maybe", "Carly Rae Jepsen", Some(202), true);
@@ -4064,6 +4203,8 @@ mod tests {
             stereo: false,
             lossy: false,
             stream_url: None,
+            album: None,
+            artwork: None,
         };
         let ranked = rank_policy(
             vec![row("atmos", true, ""), row("flac", false, "LOSSLESS"), row("hires", false, "HI_RES_LOSSLESS")],
@@ -4334,6 +4475,8 @@ mod tests {
             stereo: false,
             lossy: false,
             stream_url: None,
+            album: None,
+            artwork: None,
         };
         let ranked = rank(vec![make("cd", "LOSSLESS"), make("hr", "HI_RES_LOSSLESS")], "Song", "Artist", Some(200), false);
         assert_eq!(ranked[0].id, "hr");

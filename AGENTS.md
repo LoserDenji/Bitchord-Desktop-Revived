@@ -23,8 +23,14 @@ regularly. The fork's own features sit on top and must never be lost.
 
 **Commit as:** `LoserDenji <loserdenji@proton.me>`
 
-Work is handed over as patches: commit on top of the branch, then
-`git format-patch -1 <sha>` (applied on the receiving end with `git am`).
+Work lands as a **pull request** when the user hands a GitHub token
+(the message that starts the session, or the one that asks for the PR):
+push a branch, open the PR against `main`, and never push to `main`
+directly. Without a token, work is handed over as patches instead:
+commit on top of the branch, then `git format-patch -1 <sha>` (applied
+on the receiving end with `git am`). The token never goes into the
+repo, the remote URL or a log line — use it inline in the push/pull
+URL or as `git http.<url>.extraheader`, and never commit it.
 One logical change per commit; lowercase prefixes (`feat:`, `fix:`, `perf:`,
 `port:`, `docs:`). Ports read `port: <subject> (ytm-rs <short-sha>, #<PR>)`
 — see the recent log.
@@ -204,8 +210,10 @@ callers paint their own buttons), take the nearest read and say so in the
 commit.
 
 Already ported: the now-playing flight (`fullScreenTransition`), the quality
-wave and the Mixing ripple; the quality badge, the lyrics panel's Spotify
-canvas and the menu morph once those PRs land.
+wave and the Mixing ripple, the quality badge, the lyrics panel's Spotify
+canvas (and its player reads the flat MP4s Spotify usually serves), the
+quality-merge crossfade over 0.75 s, and the Addons search scope; the menu
+morph once that PR lands.
 
 ---
 
@@ -245,12 +253,18 @@ Deliberate divergences a port or a cleanup must not quietly take out
 
 ## Fixing PR review comments
 
-- **Commit and push first, then resolve threads.** Resolving review threads
-  without a visible commit looks like the comments were closed with no code
-  change. Make the fix, commit it, push it, then resolve the threads.
+- **Commit and push first.** CodeRabbit resolves its own threads once the
+  fix lands in a push — resolve nothing by hand before that; a thread
+  closed with no visible commit reads as if the comment was dismissed
+  with no code change. GitHub-side comments that CodeRabbit does not own
+  still need a reply-and-resolve after the fixing push.
 - **One logical change per commit.** Do not bundle unrelated fixes (for
   example a retry, a seek fix, a reopen fix and a lint allow) into one
   "resolve review" commit. Split by concern.
+- **Merge only when everything is green.** The PR merges after every
+  GitHub Actions check passes on the newest push and CodeRabbit's review
+  has no open findings — never while a check is still running or a
+  comment unanswered, and never by pushing to `main` instead.
 - **Do not weaken tests or lints to pass the gate.** Do not add crate-level
   `#![allow(warnings)]` / `#![allow(clippy::all)]` / `#![allow(deprecated)]`
   to hide pre-existing diagnostics, and do not make a test skip just to make

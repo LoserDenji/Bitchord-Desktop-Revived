@@ -1107,15 +1107,28 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         app.search_text = q.trim().to_owned();
     }
     super::shell::search_field(app, ui, ui.available_width().min(560.0));
-    // Where the search looks, as on the website: everywhere, or your own music.
+    // Where the search looks, as on the website: everywhere, or your own music. The
+    // addons beside those, when one can answer — their own scope (BitChord-PC's
+    // picker), because the query goes to their servers, not YouTube Music's filters.
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         for (scope, label) in [(crate::ytm::Scope::Everywhere, "YT Music"), (crate::ytm::Scope::Library, "Library"), (crate::ytm::Scope::Uploads, "Uploads")] {
-            if widgets::chip(ui, label, app.search_scope == scope).clicked() && app.search_scope != scope {
+            if widgets::chip(ui, label, app.search_scope == scope && !app.addons_scope()).clicked() && (app.search_scope != scope || app.addons_scope()) {
                 app.search_scope = scope;
+                app.search_addons = false;
                 app.search = None;
+                app.addon_search = None;
+                search_again(app, q);
             }
+        }
+        // No Addons chip while a transfer pick is armed: its rows play from their own
+        // addons and can't stand in for the YouTube match the pick is for.
+        if !pick && app.has_addon_source() && widgets::chip(ui, tr!("nav-search-addons"), app.addons_scope()).clicked() && !app.addons_scope() {
+            app.search_addons = true;
+            app.search = None;
+            app.addon_search = None;
+            search_again(app, q);
         }
     });
     if q.trim().is_empty() {
@@ -1125,6 +1138,18 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         if !super::shell::suggestions_showing(app) {
             recent_searches(ui, app);
         }
+        return;
+    }
+    // The Addons scope fell back — its source was switched off in Settings while
+    // the page showed it: ask for the query's YouTube answer once, rather than
+    // sitting on the skeleton until the field is submitted again.
+    if app.search_addons && !app.has_addon_source() && !q.trim().is_empty() {
+        app.search_addons = false;
+        search_again(app, q);
+        return;
+    }
+    if app.addons_scope() && !pick {
+        search_addons(app, ui, q, now);
         return;
     }
     if app.search.as_ref().is_none_or(|r| r.query != q) {
@@ -1331,6 +1356,69 @@ fn search_play(t: &Track, pick: bool, current: &widgets::PlayingSong) -> Action 
         Action::TogglePlay
     } else {
         Action::Radio(t.clone())
+    }
+}
+
+/// The Addons scope's rows (BitChord-PC's `AddonResults`): every enabled addon's
+/// answer, each addon's rows in their own order and the addons in Settings'. A row
+/// plays from the addon that returned it — its id is that copy's queue key — as a
+/// list in order, not a radio, which would have nothing to seed from a key that
+/// isn't a video id.
+/// Ask for `q` under the scope just chosen, at once: a chip click cleared the old
+/// answer, and nothing else would re-ask until the field is submitted again.
+fn search_again(app: &mut App, q: &str) {
+    if q.trim().is_empty() {
+        return;
+    }
+    app.loading = true;
+    app.load_failed = false;
+    let req = app.search_request(q);
+    // Its request carries this load, so only its failure fails the page.
+    let load = app.next_load();
+    app.page_load = load;
+    app.backend.request_load(req, load);
+}
+
+fn search_addons(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
+    if app.addon_search.as_ref().is_none_or(|s| s.query != q) {
+        ui.add_space(14.0);
+        placeholder(app, ui, now, 2, CARD);
+        return;
+    }
+    let rows = Rows::new(app, now);
+    let acts = &mut app.actions;
+    let liked = &app.liked;
+    let Some(r) = &app.addon_search else { return };
+    let tracks: Vec<&Track> = r.tracks.iter().filter(|t| rows.shows(t)).collect();
+    if tracks.is_empty() {
+        ui.add_space(18.0);
+        ui.label(RichText::new(tr!("nav-no-results")).font(theme::bold(20.0)).color(theme::text()));
+        return;
+    }
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        // The pill's height from the start, so the heading is centred beside it.
+        ui.set_min_height(38.0);
+        ui.label(RichText::new(tr!("nav-songs")).font(theme::bold(24.0)));
+        if widgets::pill(ui, tr!("ui-play"), Some(icon::PLAY), true).clicked() {
+            acts.push(Action::PlayFound(tracks.iter().map(|&t| t.clone()).collect()));
+        }
+    });
+    ui.add_space(8.0);
+    let g = arrive::group(ui, "search-addons");
+    let dur_w = widgets::list_dur_w(tracks.iter().copied());
+    let list: Vec<Track> = tracks.iter().map(|&t| t.clone()).collect();
+    for (i, t) in tracks.into_iter().enumerate() {
+        ui.push_id(i, |ui| {
+            // No drag: the catalog's drop targets (a playlist, Liked Music) have
+            // nothing to act on behind a row key, and the grip would say otherwise.
+            // The album beside the artist, as every other song row shows it.
+            let o = RowOpts { dur_w, ..rows.opts(liked, t, None, true) };
+            let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
+            if widgets::row_activated(ui, &resp, false) {
+                acts.push(Action::Play(list.clone(), i));
+            }
+        });
     }
 }
 
