@@ -1213,8 +1213,8 @@ pub struct App {
     /// Settings › Appearance: the covers Apple Music moves (where it has a clip for the
     /// song or its album) move here too, in Now playing and on artist pages.
     animated_covers: bool,
-    /// Settings › Connections: Spotify's canvas behind the lyrics panel, once signed
-    /// in to Spotify (BitChord-PC's CanvasToggle).
+    /// Settings › Connections: Spotify's canvas in the artwork's place on the lyrics
+    /// screen, once signed in to Spotify (BitChord-PC's CanvasToggle).
     spotify_canvas: bool,
     /// Settings › Appearance › Visual preset: which bundle set the visual settings, so
     /// the dropdown can say so until one of them is changed by hand.
@@ -2711,12 +2711,12 @@ impl App {
         None
     }
 
-    /// The lyrics panel's own song's Spotify canvas backdrop
-    /// (BitChord-PC's `useCanvas`): looked up only where it can be shown — the
-    /// Spotify setting on, no reduced motion — whatever Apple found for the sleeve,
-    /// and once per song, with a miss remembered for ten minutes and a broken ask
-    /// for one. The clip's URL once one is known; the panel hands it to
-    /// [`Self::motion_sprite`].
+    /// The lyrics screen's own song's Spotify canvas (BitChord-PC's `useCanvas`):
+    /// looked up only where it can be shown — the Spotify setting on, no reduced
+    /// motion — whatever Apple found for the sleeve, and once per song, with a
+    /// miss remembered for ten minutes and a broken ask for one. The clip's URL
+    /// once one is known; the panel hands it to [`Self::motion_sprite`], and
+    /// `nowplaying::canvas_art` draws it in the artwork's place.
     pub(super) fn lyrics_canvas(&mut self, track: &crate::model::Track) -> Option<String> {
         if !self.spotify_canvas || crate::theme::motion() <= 0.0 || track.id.is_empty() {
             return None;
