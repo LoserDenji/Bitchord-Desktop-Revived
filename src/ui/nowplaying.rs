@@ -483,11 +483,11 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
         // The canvas in the artwork's centred place, behind the panel: the sleeve's
         // fading remainder and the lyrics draw over it. The area sits still, so its
         // own width is already the stable one.
-        let canvas = if lyrics_showing { canvas_art(app, ui, col_art, (col_art.width() * ppp) as u32, canvas_vis) } else { None };
+        let canvas = if lyrics_showing { canvas_art(app, ui, col_art, (col_art.width() * ppp) as u32, canvas_vis) } else { 0.0 };
         if art_vis > 0.001 {
             let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(content));
             cui.multiply_opacity(art_vis);
-            cover_column(app, &mut cui, col_art.translate(vec2(-slide * (1.0 - art_vis), 0.0)), &track, &heard, no_lyrics, now, px, flight, canvas.is_some());
+            cover_column(app, &mut cui, col_art.translate(vec2(-slide * (1.0 - art_vis), 0.0)), &track, &heard, no_lyrics, now, px, flight, canvas);
         } else {
             // Hidden behind the lyrics: have it loaded for when they're turned off.
             widgets::preload_cover(ui.ctx(), &track.thumbs, px);
@@ -509,8 +509,8 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
         // decode width rides the glide's bigger end too, so the sliding column
         // doesn't restart the decoder mid-flight.
         let canvas_px = (col_art.width().max(col_panel.width()) * ppp) as u32;
-        let canvas = if lyrics_showing { canvas_art(app, ui, col, canvas_px, canvas_vis) } else { None };
-        cover_column(app, ui, col, &track, &heard, no_lyrics, now, px, flight, canvas.is_some());
+        let canvas = if lyrics_showing { canvas_art(app, ui, col, canvas_px, canvas_vis) } else { 0.0 };
+        cover_column(app, ui, col, &track, &heard, no_lyrics, now, px, flight, canvas);
         if cs.side == Side::Right {
             Rect::from_min_max(content.min, pos2(col_panel.left() - 28.0, content.bottom()))
         } else {
@@ -1256,10 +1256,10 @@ fn art_side(cs: &crate::preset::CoverStyle, col: Rect) -> f32 {
 /// transport — the order the reference keeps them in. `heard`: what's heard (the song
 /// version of the video on show, the outgoing song of a handoff), for its star and
 /// menus. `px`: the size to fetch the image at (fixed while the column glides).
-/// `canvas`: the lyrics panel's Spotify canvas has taken the artwork's place under
-/// this column's own pieces — the still, its disc shapes, shadow and glow stand down
-/// for it, and the info and transport draw over the clip.
-fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Track, heard: &crate::model::Track, no_lyrics: bool, now: f64, px: u32, flight: Option<Flight>, canvas: bool) {
+/// `canvas`: the opacity of the lyrics panel's Spotify canvas in the artwork's place
+/// under this column's own pieces — the still crossfades into it and stands down
+/// once the clip is the whole view, the info and transport drawing over the clip.
+fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Track, heard: &crate::model::Track, no_lyrics: bool, now: f64, px: u32, flight: Option<Flight>, canvas: f32) {
     use crate::preset::Shape;
     // A handoff's outgoing song is still what's heard: its seek is its own.
     let hold = app.mix_hold().map(|h| (h.total, h.mix, app.mix_hold_pos(h)));
@@ -1282,10 +1282,12 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     if flying {
         ui.set_opacity(1.0);
     }
-    // The lyrics panel's canvas is the artwork here already: the still — and its
-    // disc shapes, its shadow and glow — stand down while it is, the info and
-    // transport drawing over the clip instead of below the square.
-    if !canvas {
+    // The lyrics panel's canvas crossfades in as the artwork: the still — its disc
+    // shapes, its shadow and glow with it — fades out as the clip arrives and stands
+    // down entirely once the clip is the whole view; the info and transport draw over
+    // the clip instead of below the square either way.
+    if canvas < 0.999 {
+        ui.multiply_opacity(1.0 - canvas);
         // Settings › Appearance: the sleeve's shadow and glow can be left out entirely,
         // and stand down while the sleeve flies rather than travelling before it.
         if !flying && app.cover_fx && cs.glow > 0.0 {
@@ -1656,15 +1658,16 @@ fn contain_rect(area: Rect, tex: Vec2) -> Rect {
 /// `px` is the decode width, held for the artwork's whole glide — the bigger of the
 /// column's two ends, the way the sleeve's own image size is — because a decoder
 /// asked for a wider frame than the last one starts over and drops what it had.
-/// Some while one is showing, so the sleeve's still art stands down for it.
-fn canvas_art(app: &mut App, ui: &mut Ui, area: Rect, px: u32, vis: f32) -> Option<widgets::MotionSprite> {
+/// Returns the opacity the canvas is shown at, 0 while there is nothing to show,
+/// so the sleeve can crossfade its still into it.
+fn canvas_art(app: &mut App, ui: &mut Ui, area: Rect, px: u32, vis: f32) -> f32 {
     // The song the lyrics belong to: a handoff's first half still shows the outgoing
     // song, and a song standing in for a listed music video keeps the video's own
     // ask out of it (the sleeve beside it stays the listed one).
-    let Some(track) = app.shown().cloned() else { return None };
-    let Some(url) = app.lyrics_canvas(&track) else { return None };
+    let Some(track) = app.shown().cloned() else { return 0.0 };
+    let Some(url) = app.lyrics_canvas(&track) else { return 0.0 };
     let key = format!("lyrics:{}", track.id);
-    let sprite = app.motion_sprite(ui.ctx(), &key, &url, px, 0)?;
+    let Some(sprite) = app.motion_sprite(ui.ctx(), &key, &url, px, 0) else { return 0.0 };
     let now = ui.input(|i| i.time);
     // `transition-opacity duration-600`: the fade-in runs from the first frame this
     // clip has shown, per clip
@@ -1695,7 +1698,7 @@ fn canvas_art(app: &mut App, ui: &mut Ui, area: Rect, px: u32, vis: f32) -> Opti
         mesh.indices.extend([i0, i0 + 1, i0 + 2, i0, i0 + 2, i0 + 3]);
         ui.painter().add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
     }
-    Some(sprite)
+    a
 }
 
 fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool) {
