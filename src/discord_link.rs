@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 const GATEWAY: &str = "wss://gateway.discord.gg/?v=9&encoding=json";
 const API: &str = "https://discord.com/api/v9";
@@ -595,7 +597,9 @@ impl Gateway {
                     let _ = tx.send(Message::text(json!({ "op": OP_PRESENCE_UPDATE, "d": clear }).to_string()));
                 }
                 drop(guard);
-                let _ = tx.send(Message::Close(None));
+                // 1000 is the one code that ends the session: a codeless close
+                // leaves it resumable, and with it the lingering activity.
+                let _ = tx.send(Message::Close(Some(CloseFrame { code: CloseCode::Normal, reason: "".into() })));
                 // The goodbye has to reach the wire before the task goes: end
                 // the writer by closing its queue, then give it a moment.
                 drop(tx);
