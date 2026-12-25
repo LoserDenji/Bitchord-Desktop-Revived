@@ -149,6 +149,12 @@ pub fn play_mp4(ctx: &egui::Context, url: &str, max_width: u32, blur: usize) -> 
 }
 
 fn run(motion: Arc<Motion>, ctx: egui::Context, master: String, max_width: u32) {
+    // The view that asked for this clip can be gone by the time the worker wakes —
+    // superseded between spawn and start — and a retired clip doesn't download
+    // ahead of anything else.
+    if motion.is_stopped() {
+        return;
+    }
     let Some(path) = fetch(&master, max_width) else {
         log::info!("animated cover: no clip downloaded");
         return;
@@ -157,6 +163,12 @@ fn run(motion: Arc<Motion>, ctx: egui::Context, master: String, max_width: u32) 
 }
 
 fn run_mp4(motion: Arc<Motion>, ctx: egui::Context, url: String, max_width: u32, blur: usize) {
+    // As in `run`: a worker whose view was gone before it started doesn't queue a
+    // download for a clip nobody waits on — the shared mp4 queue is the Discord
+    // GIF encoder's too.
+    if motion.is_stopped() {
+        return;
+    }
     let Some(path) = fetch_mp4(&url) else {
         log::info!("canvas: clip didn't download");
         return;
@@ -248,6 +260,13 @@ pub(crate) async fn cache_mp4(http: &reqwest::Client, data_dir: &std::path::Path
 /// `max_width` out of the master playlist and hands over the clip's init segment and
 /// media segments, which together are one fragmented MP4.
 fn fetch(master: &str, max_width: u32) -> Option<PathBuf> {
+    // One HLS fetch at a time: a stopped decoder's replacement can start while the
+    // superseded one still fetches, and two fetches of one playlist would write and
+    // rename the same cache path over each other — the loser of that race returns
+    // with nothing and its view stays blank. Serialized, the replacement's write
+    // lands after the old one's, over a complete file.
+    static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = GUARD.lock().ok()?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
     rt.block_on(async {
         use sha1::{Digest, Sha1};
