@@ -217,6 +217,7 @@ def flatten(d):
                 subpaths.append(cur)
                 cur = []
             x, y = sx, sy
+            last_c2 = last_q = None
         elif C == "M":
             if cur:
                 subpaths.append(cur)
@@ -225,6 +226,7 @@ def flatten(d):
             x, y = (x + nx, y + ny) if rel else (nx, ny)
             cur.append((x, y))
             sx, sy = x, y
+            last_c2 = last_q = None
         elif C in "LHV":
             if C == "L":
                 nx, ny = num(), num()
@@ -236,6 +238,7 @@ def flatten(d):
                 ny = num()
                 y = y + ny if rel else ny
             cur.append((x, y))
+            last_c2 = last_q = None
         elif C in "CSQT":
             if C == "C":
                 x1, y1, x2, y2, x3, y3 = (num() for _ in range(6))
@@ -243,29 +246,34 @@ def flatten(d):
                     x1, x2, x3 = x1 + x, x2 + x, x3 + x
                     y1, y2, y3 = y1 + y, y2 + y, y3 + y
                 cubic((x, y), (x1, y1), (x2, y2), (x3, y3))
-                last_c2, x, y = (x2, y2), x3, y3
+                last_c2, last_q, x, y = (x2, y2), None, x3, y3
             elif C == "S":
                 x2, y2, x3, y3 = (num() for _ in range(4))
                 if rel:
                     x2, x3 = x2 + x, x3 + x
                     y2, y3 = y2 + y, y3 + y
+                # S reflects the last curve's second control only when that curve
+                # was itself a cubic (C or S); after anything else it is the
+                # current point
                 r = (2 * x - last_c2[0], 2 * y - last_c2[1]) if last_c2 else (x, y)
                 cubic((x, y), r, (x2, y2), (x3, y3))
-                last_c2, x, y = (x2, y2), x3, y3
+                last_c2, last_q, x, y = (x2, y2), None, x3, y3
             elif C == "Q":
                 x1, y1, x3, y3 = (num() for _ in range(4))
                 if rel:
                     x1, x3 = x1 + x, x3 + x
                     y1, y3 = y1 + y, y3 + y
                 quad((x, y), (x1, y1), (x3, y3))
-                last_q, x, y = (x1, y1), x3, y3
+                last_q, last_c2, x, y = (x1, y1), None, x3, y3
             else:  # T
                 x3, y3 = num(), num()
                 if rel:
                     x3, y3 = x3 + x, y3 + y
+                # T reflects the last control only when that curve was a quad
+                # (Q or T); after anything else it is the current point
                 r = (2 * x - last_q[0], 2 * y - last_q[1]) if last_q else (x, y)
                 quad((x, y), r, (x3, y3))
-                last_q, x, y = r, x3, y3
+                last_q, last_c2, x, y = r, None, x3, y3
         else:  # A
             rx, ry, rot, large, sweep = num(), num(), num(), num(), num()
             x3, y3 = num(), num()
@@ -274,6 +282,7 @@ def flatten(d):
             for p0, c1, c2, p3 in arc_to_cubics((x, y), (x3, y3), rx, ry, rot, large, sweep):
                 cubic(p0, c1, c2, p3)
             x, y = x3, y3
+            last_c2 = last_q = None
         # what an implicit repetition of the numbers that follow continues as:
         # M's pairs turn into linetos, and Z is never repeated
         prev = ("l" if rel else "L") if C == "M" else (C.lower() if rel else C)
@@ -458,7 +467,8 @@ def main():
                 m = re.match(r"\s*translate\(([\d.\s,+-]+)\)\s*$", tf.group(1))
                 assert m, f"{fname} carries a transform beyond translate: {tf.group(1)!r}"
                 parts = m.group(1).replace(",", " ").split()
-                dx, dy = float(parts[0]), float(parts[-1])
+                dx = float(parts[0])
+                dy = float(parts[1]) if len(parts) > 1 else 0.0
             subs.extend(letterbox([(x + dx, y + dy) for x, y in p], vx, vy, vw, vh) for p in flatten(d.group(1)))
         subs = [simplify(p) for p in subs]
         pts = sum(len(p) for p in subs)
