@@ -80,7 +80,7 @@ pub fn browse_moves(app: &App) -> bool {
     let mode = page_mode(look);
     // As `background` paints it: the art pass runs only over a page that wears it, and
     // never under "disable heavy blur".
-    if app.bg.is_none() || app.disable_blur || !app.page_wears_art() || !matches!(mode, BgMode::Kawarp | BgMode::CoverStatic | BgMode::CoverFullbleed) {
+    if app.bg.is_none() || app.disable_blur || art_pages_flat(app) || !matches!(mode, BgMode::Kawarp | BgMode::CoverStatic | BgMode::CoverFullbleed) {
         return false;
     }
     // As `background` moves it: the shader's clock, or the art swelling with the music

@@ -812,10 +812,16 @@ fn foot_notch(app: &mut App, ctx: &egui::Context) {
             titlebar::paint_foot_notch(ui.painter(), body, titlebar::notch_fill());
             // The buttons hang from the top notch's own 3 pt pad, mirrored to the foot.
             let y = screen.bottom() - 3.0 - titlebar::NOTCH_BUTTON.y;
-            let mut strip = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(
-                pos2(body.left() + titlebar::NOTCH_PAD_EDGE, y),
-                vec2(items, titlebar::NOTCH_BUTTON.y),
-            )));
+            let mut strip = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(Rect::from_min_size(
+                        pos2(body.left() + titlebar::NOTCH_PAD_EDGE, y),
+                        vec2(items, titlebar::NOTCH_BUTTON.y),
+                    ))
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            // Exactly `items` wide: the caller spaces its buttons itself.
+            strip.spacing_mut().item_spacing.x = 0.0;
             let open = app.settings_open || matches!(app.page, Page::Settings);
             if titlebar::notch_button(&mut strip, icon::SETTINGS, glyphs::LUCIDE_GLYPH, tr!("settings-title"), open).clicked() {
                 open_page(app, Page::Settings);
@@ -998,16 +1004,17 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
         let mut rows = Vec::with_capacity(items.len());
         let mut y = rect.top() + INSET;
         let mut covers_top = f32::INFINITY;
+        // Every item takes a slot, folded ones included: the pill's lattice
+        // walks the whole list whatever the fold is doing — what the pill
+        // shows is culled where the rows are drawn.
         for (i, it) in items.iter().enumerate() {
             let h = item_h(it, fold, &always, ordinal(i));
-            if h > 0.5 {
-                let is_cover = matches!(it, Item::Cover { .. });
-                if is_cover && covers_top.is_infinite() {
-                    covers_top = y;
-                }
-                let at = y - if is_cover { scroll } else { 0.0 };
-                rows.push((Rect::from_min_size(pos2(rect.left(), at), vec2(ROW, ROW)), i, h));
+            let is_cover = matches!(it, Item::Cover { .. });
+            if is_cover && covers_top.is_infinite() {
+                covers_top = y;
             }
+            let at = y - if is_cover { scroll } else { 0.0 };
+            rows.push((Rect::from_min_size(pos2(rect.left(), at), vec2(ROW, ROW)), i, h));
             y += h;
         }
         (rect, rows, covers_top)
@@ -1041,9 +1048,9 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
     // clear of the scroll.
     let rows: Vec<&(Rect, usize, f32)> = all_rows
         .iter()
-        .filter(|(r, i, _)| {
+        .filter(|(r, i, h)| {
             let inside = r.bottom() > pill_rect.top() && r.top() < pill_rect.bottom();
-            inside && (!matches!(&items[*i], Item::Cover { .. }) || r.bottom() > covers_top)
+            inside && *h > 0.5 && (!matches!(&items[*i], Item::Cover { .. }) || r.bottom() > covers_top)
         })
         .collect();
 
@@ -1061,8 +1068,12 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
             let hovered = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| pill_rect.contains(p));
             let want = if hovered { 1.0 } else { 0.0 };
             let fold_live = if speed <= 0.0 {
+                // Their reduce motion: every move lands at once. A move is a
+                // move all the same — the rows were built folded, so the frame
+                // that snapped them asks for the one that shows it.
+                let was = fold.pos;
                 fold.pos = want;
-                false
+                was != want
             } else {
                 fold.step(want, now, FOLD_STIFF, FOLD_DAMP)
             };
@@ -1085,7 +1096,11 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
                 if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
                     pill.drag_to(lattice_at(&centers, p.y));
                 }
-                if drag.drag_stopped() {
+                // The pointer may come up over a frame the dock isn't drawn in
+                // (now playing took it): end the drag where it stands instead
+                // of chasing a stop that never arrives.
+                let stopped = drag.drag_stopped() || !ui.input(|i| i.pointer.primary_down());
+                if stopped {
                     // The release lands on a row the pill can show: the
                     // lattice walks the whole list, but a cover scrolled out
                     // of the capped pill takes no drop.
@@ -1248,9 +1263,11 @@ fn cover_row(app: &mut App, ui: &mut Ui, it: &Item, rect: Rect, alpha: f32, hide
     let resp = named(resp, title).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(title.as_str());
     // Where this cover sits, for the frame-ahead drop pass (see [`drops`]): a
     // dragged song is let go over it after the page has drawn, and the page's
-    // own lists end a drag the moment the pointer lets go.
+    // own lists end a drag the moment the pointer lets go. Only the part the
+    // pill shows takes one — a cover straddling its edge keeps no claim on the
+    // space beyond it.
     ui.data_mut(|d| {
-        d.get_temp_mut_or_default::<Vec<(String, Rect)>>(egui::Id::unique("dock-covers")).push((id.clone(), rect));
+        d.get_temp_mut_or_default::<Vec<(String, Rect)>>(egui::Id::unique("dock-covers")).push((id.clone(), rect.intersect(ui.clip_rect())));
     });
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
     if h > 0.0 {
