@@ -35,9 +35,12 @@ the truth.
 - `gh` into `~/.local/bin` (env.sh puts it on PATH). There is no GitHub
   token in the sandbox **unless the user's message hands one over** — a
   session asked to push a PR comes with one (the PR flow at the top of
-  AGENTS.md). With a token, auth gh with it (`gh auth login --with-token`)
-  and use it inline in push URLs; never save it into the repo, the
-  remote in `.git/config`, or a log line. Without one, any gh command
+  AGENTS.md). With a token, pass it to gh as `GH_TOKEN` set in the same
+  command as the call (`GH_TOKEN=<token> gh pr …`) and use it inline in
+  push URLs; never save it into the repo, the remote in `.git/config`,
+  or a log line. Do not `gh auth login --with-token`: headless, it falls
+  into the device-code web flow and hangs the command (a session lost
+  several minutes to it). Without a token, any gh command
   that needs auth won't run: read-only lookups use the public REST API
   (`curl`, unauthenticated, 60 requests/hour); pushes and hand-off go
   through git itself — work is handed over as patches per the top of
@@ -104,7 +107,9 @@ the truth.
   — the two globs cover both build-dir layouts (cargo ≤1.8x's flat
   `openssl-sys-<hash>/out`, newer cargo's two-level `openssl-sys/<hash>/out`;
   the flat one alone matches nothing on the current toolchain); when several
-  `out`s exist, pick one that has `openssl-build/install/lib` — then
+  `out`s exist, pick one that has `openssl-build/install/lib` — both the dev
+  and the test profile leave their own once both have run, so pick the
+  freshest of those (the profile whose link just failed) — then
   `cargo clean -p openssl-sys` and rerun.
 - **The workspace filesystem is 9p.** File leases don't work on it, so the
   AppImage file-lease test can never pass here. That failure is the
@@ -152,6 +157,9 @@ the truth.
 - **Every shell starts outside the repo, with no `cargo` on PATH.** The
   filesystem persists between shells; the working directory and PATH do not,
   and `env.sh` only fixes PATH after it is sourced *from inside the repo*.
+  Neither do exports: a variable set in one command (`GH_TOKEN`, a toolchain
+  flag) is gone in the next, so anything a command needs is set on its own
+  command line.
   So a build or test command is always one chain —
   `cd <repo> && . scripts/env.sh && cargo …` — and a `cargo: command not
   found` in a shell that ran cargo fine before means the chain was skipped,
@@ -200,9 +208,14 @@ the truth.
   while the prefix is being built; once `~/gtk-local/.bootstrap-ready`
   exists a rerun skips the download wholesale, so the folder (~40 MB) is
   dead weight. A clippy pass and then a test pass leave about 5 GB of
-  `target/` behind (both profiles coexist there), on top of the toolchain
-  and `~/gtk-local`. Never free space by deleting `target/` mid-session:
-  the rebuild costs more time than the space it frees.
+  `target/` behind (both profiles coexist there; measured on the 10 GB
+  image: 3.5 GB of `build/`, 1.7 GB of `incremental/`), on top of the
+  toolchain and `~/gtk-local` — about 1.2 GB of disk left afterwards, so
+  clear those caches first or a third pass fills the disk. If it does run
+  out mid-session, `rm -rf target/debug/incremental` frees the 1.7 GB
+  without touching the dependency cache (only the workspace crates
+  recompile, non-incrementally). Never free space by deleting `target/`
+  mid-session: the rebuild costs more time than the space it frees.
 - Running the app for real (docs/headless.md) needs Xvfb, which isn't
   preinstalled either — fetch it the same way (apt-get download xvfb, its
   missing .so deps by `ldd`, into ~/gtk-local) or stick to
