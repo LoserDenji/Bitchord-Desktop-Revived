@@ -1158,7 +1158,13 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
                             glyphs::draw(ui, rect.center() + off, *size * scale, glyph, icon_fg);
                         });
                         if resp.clicked() {
-                            open_page(app, page.clone());
+                            // Search opens the overlay, flying out of the item's own
+                            // rect (Liner's, ported); the pages navigate as they did.
+                            if matches!(page, Page::Search(_)) {
+                                app.open_search(Some(rect), ui.input(|i| i.time));
+                            } else {
+                                open_page(app, page.clone());
+                            }
                         }
                     }
                     Item::Cover { .. } => {

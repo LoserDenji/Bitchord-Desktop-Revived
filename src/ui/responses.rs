@@ -406,6 +406,8 @@ impl App {
                 if r.ask == self.search_ask {
                     self.search = Some(r);
                     self.loading = false;
+                    // The search overlay's spinner stands down with the answer in.
+                    self.search_ui.answered();
                 }
             }
             Resp::SearchAddons { ask, query, tracks } => {
@@ -416,6 +418,9 @@ impl App {
                     self.expect_search_click(&query);
                     self.addon_search = Some(AddonSearch { query, tracks });
                     self.loading = false;
+                }
+                if ask == self.search_ask {
+                    self.search_ui.answered();
                 }
             }
             Resp::Search(r) => {
@@ -434,6 +439,7 @@ impl App {
                 self.expect_search_click(&r.query);
                 self.search = Some(r);
                 self.loading = false;
+                self.search_ui.answered();
             }
             Resp::SearchMore { query, scope, section, token, tracks, continuation } => {
                 self.more_search(query, scope, section, token, tracks, continuation);

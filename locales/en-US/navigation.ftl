@@ -52,3 +52,15 @@ nav-library-sign-in = Sign in to see your playlists, liked songs and history.
 nav-upload-music = Upload music
 nav-no-uploads = No uploads yet
 nav-open-folder = Open folder
+
+# The search overlay (Liner's, ported): the field's clear button.
+search-clear = Clear search
+# The history panel's empty state, under the bar.
+search-landing = Search for artists, songs, albums and playlists.
+# The history panel's header.
+search-recent = Recent searches
+search-clear-history = Clear
+# A history row's remove button.
+search-remove = Remove
+# The results' empty state, beside "No results".
+search-try-another = Try another search term.

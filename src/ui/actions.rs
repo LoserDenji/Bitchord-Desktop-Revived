@@ -776,6 +776,14 @@ impl App {
             keys.matches_once(Cmd::SwitchDevice, ctx),
         );
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        // The search overlay's Esc is its own (Liner's capture): it closes before the
+        // pages' Esc chain — a drag, full screen, the queue's picks, now playing — sees
+        // the press, and the press is consumed so nothing under it closes too.
+        if esc && self.search_ui_open() {
+            let keep_text = !self.search_text.trim().is_empty();
+            self.search_ui.close(keep_text);
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        }
         // Quits for real, with Close to tray on too: GNOME has no tray to quit from (#143).
         let quit = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Q));
         if quit {
@@ -839,14 +847,15 @@ impl App {
                     self.settings_page = false;
                 }
                 ctx.memory_mut(|m| m.request_focus(egui::Id::unique("settings-search")));
-            } else {
-                // From any page: the Search page opens, and its box takes the typing. (On
-                // the search page itself this just refocuses the box.)
-                if !matches!(self.page, Page::Search(_)) {
-                    let q = self.search_text.trim().to_owned();
-                    self.go(Page::Search(q));
-                }
+            } else if self.search_ui_open() {
+                // Already up: "/" finds its box again (Esc is what closes it).
                 self.search_refocus = true;
+            } else {
+                // From any page: the search overlay opens out of the sidebar's Search
+                // button (Liner's, ported) and its box takes the typing. The Search
+                // page stays for the results' full view — Show all lands there.
+                let now = ctx.input(|i| i.time);
+                self.open_search(None, now);
             }
         }
         if esc {

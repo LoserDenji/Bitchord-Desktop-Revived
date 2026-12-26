@@ -42,6 +42,7 @@ mod row_drag;
 mod saved;
 mod settings_file;
 mod seek_wheel;
+mod search;
 mod shell;
 mod sorts;
 mod steer;
@@ -1448,6 +1449,9 @@ pub struct App {
     settings_page: bool,
     /// The command palette (Ctrl+K).
     palette: palette::Palette,
+    /// The search overlay (Liner's, ported): the field that grows out of the sidebar's
+    /// Search button, with the history and live-results panel under it.
+    search_ui: search::Search,
     actions: Vec<Action>,
     dialog: Option<Dialog>,
     /// What the Add to playlist dialog's Done sent, until YouTube Music answers.
@@ -2223,6 +2227,7 @@ impl App {
             settings_tab: Default::default(),
             settings_page: false,
             palette: Default::default(),
+            search_ui: Default::default(),
             actions: Vec::new(),
             dialog: None,
             done_adds: Default::default(),
@@ -2603,6 +2608,22 @@ impl App {
     fn next_search_ask(&mut self) -> u64 {
         self.search_ask += 1;
         self.search_ask
+    }
+
+    /// Whether the search overlay is up (the sidebar's Search row stays selected while
+    /// it is, as the page it flies over may be any of them).
+    pub(super) fn search_ui_open(&self) -> bool {
+        self.search_ui.is_open()
+    }
+
+    /// Open the search overlay, flying out of `from` — the Search button the click (or
+    /// the "/" key) came from. The pages keep their place under it: theirs is a
+    /// palette over the app, not a page of its own.
+    pub(super) fn open_search(&mut self, from: Option<egui::Rect>, now: f64) {
+        if self.mini.busy() || self.dialog.is_some() {
+            return;
+        }
+        self.search_ui.open_at(from, now);
     }
 
     /// The request for a search of everything: the Spotify import's own query goes signed out.
@@ -4120,6 +4141,18 @@ impl eframe::App for App {
         }
         self.draw_dialog(&ctx);
         palette::show(self, &ctx);
+        // The search overlay, over the pages and under the suggestions (which stand down
+        // while it's up: the box has its own typing). The sidebar's width is the same
+        // one the panel pass works out, read here again for the bar's resting place.
+        {
+            use crate::preset::SidebarStyle;
+            let side_w = if app_style.sidebar == SidebarStyle::Dock {
+                shell::rail_w()
+            } else {
+                shell::SIDEBAR_W - (shell::SIDEBAR_W - shell::rail_w()) * shell::sidebar_collapse(self, &ctx)
+            };
+            search::show(self, &ctx, side_w);
+        }
         notes::card(self, &ctx);
         notes::dialog(self, &ctx);
         shell::suggestions(self, &ctx);
