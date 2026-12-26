@@ -4005,6 +4005,12 @@ impl eframe::App for App {
                 SidebarStyle::Dock => (egui::Frame::new(), None),
             };
             let docked = app_style.sidebar == SidebarStyle::Dock;
+            // The dock's covers take their song drops a frame ahead of the page's
+            // lists, which end a drag the moment the pointer lets go and draw
+            // before the dock does.
+            if docked {
+                dock::drops(self, ui);
+            }
             // The dock floats over the page beside a rail's clearance; the other
             // styles take the width they draw.
             let side_w = if docked { shell::rail_w() } else { shell::SIDEBAR_W - (shell::SIDEBAR_W - shell::rail_w()) * shell::sidebar_collapse(self, &ctx) };

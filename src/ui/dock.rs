@@ -84,12 +84,14 @@ impl Spring {
     const SETTLED: Self = Self { pos: 0.0, vel: 0.0, last: None };
 
     /// One frame towards `target`. Returns whether anything still has travel
-    /// in it, so the caller knows to ask for another.
+    /// in it, so the caller knows to ask for another. A long absence between
+    /// calls — a spring resting while nothing steps it — is clamped away, so
+    /// the next move doesn't pay the whole gap in one frame.
     fn step(&mut self, target: f32, now: f64, stiffness: f32, damping: f32) -> bool {
-        let dt = now - self.last.unwrap_or(now);
+        let dt = (now - self.last.unwrap_or(now)).clamp(0.0, 0.1);
         self.last = Some(now);
         let (mut x, mut v) = (f64::from(self.pos), f64::from(self.vel));
-        let mut t = dt.max(0.0);
+        let mut t = dt;
         while t > 0.0 {
             let h = if t > 1.0 / 240.0 { 1.0 / 240.0 } else { t };
             let accel = -f64::from(stiffness) * (x - f64::from(target)) - f64::from(damping) * v;
@@ -135,7 +137,7 @@ impl Squash {
     fn track(&mut self, x: f64, now: f64, dt: f64) -> f32 {
         self.history.push((x, now));
         let cutoff = now - Self::WINDOW;
-        self.history.retain(|&(at, _)| at >= cutoff);
+        self.history.retain(|&(_, at)| at >= cutoff);
         let raw = (self.acceleration() * f64::from(Self::SENSITIVITY)).clamp(f64::from(-Self::MAX), f64::from(Self::MAX)) as f32;
         let ease = (dt as f32 / Self::RESPONSE).clamp(0.0, 1.0);
         self.value += (raw - self.value) * ease;
@@ -362,7 +364,7 @@ impl PillMotion {
     /// the squash model samples the pill's travel in. Returns whether the
     /// motion still has anything left in it.
     fn tick(&mut self, now: f64, step: f32) -> bool {
-        let dt = (now - self.last.unwrap_or(now)).max(0.0);
+        let dt = (now - self.last.unwrap_or(now)).clamp(0.0, 0.1);
         self.last = Some(now);
 
         // 1) The travel.
@@ -577,17 +579,17 @@ fn active_cover(app: &App, pinned: &[String]) -> Option<(String, String, Vec<cra
         _ => return None,
     };
     match &app.page {
-        // A playlist: its card from the library, or the page's own copy while
-        // the library is still on its way.
+        // A playlist: its card from the library, or the page's own copy — also
+        // when there is no library at all (signed out, cache still on its way).
         Page::Playlist(_) => {
             let card = app
                 .library
                 .as_ref()
                 .map(|l| &l.playlists)
-                .or(app.sidebar_cache.as_ref())?
-                .iter()
-                .find(|c| matches!(&c.target, Target::Playlist(p) if p == &id))
-                .map(|c| (c.title.clone(), c.thumbs.clone()));
+                .or(app.sidebar_cache.as_ref())
+                .and_then(|playlists| {
+                    playlists.iter().find(|c| matches!(&c.target, Target::Playlist(p) if p == &id)).map(|c| (c.title.clone(), c.thumbs.clone()))
+                });
             let (title, thumbs) = card.or_else(|| app.lists.get(&id).map(|o| (o.c.title.clone(), o.c.thumbs.clone())))?;
             Some((id, title, thumbs, false))
         }
@@ -653,6 +655,10 @@ fn items(app: &App) -> Vec<Item> {
     let mut covers = Vec::new();
     if let Some(playlists) = lib {
         for id in &app.pinned {
+            // Hidden from the sidebar, hidden from the dock's covers too.
+            if app.hidden_playlists.contains(id) {
+                continue;
+            }
             if let Some(c) = playlists.iter().find(|c| matches!(&c.target, Target::Playlist(p) if p == id)) {
                 let selected = p == Page::Playlist(id.clone());
                 covers.push(Item::Cover { id: id.clone(), title: c.title.clone(), thumbs: c.thumbs.clone(), target: c.target.clone(), round: c.round, pinned: true, selected });
@@ -875,11 +881,32 @@ fn cards(app: &mut App, ctx: &egui::Context, bottom: f32) {
         });
 }
 
+/// The dock's covers as places a dragged song can land, taken a frame ahead of
+/// the page: the page's own lists end a drag the moment the pointer lets go,
+/// and they draw first, so the dock reads its drops here — from the rects its
+/// covers had the frame before — before the page can end one. Held ones stay
+/// for the cover's own pass to show.
+pub fn drops(app: &mut App, ui: &Ui) {
+    let Some(covers) = ui.ctx().data(|d| d.get_temp::<Vec<(String, Rect)>>(egui::Id::unique("dock-covers"))) else { return };
+    for (id, rect) in covers {
+        if let Some(row_drag::Over::Dropped(t)) = row_drag::target(ui, &mut app.row_drag, rect) {
+            if id.starts_with("PL") {
+                app.backend.request(crate::backend::Req::AddToPlaylist { playlist_id: id, tracks: vec![t], duplicates: crate::ytm::Duplicates::Ask, done: false });
+            } else if id == super::lists::LIKED_MUSIC {
+                app.actions.push(Action::Like(t, true));
+                app.toast(tr!("status-added-liked"));
+            }
+        }
+    }
+}
+
 /// The dock itself: one floating pill that folds to the always-visible three
 /// (Home, Search, the page being looked at) and unfolds on hover into every
 /// destination, with the covers docked beneath.
 fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
     let now = ctx.input(|i| i.time);
+    // The covers' drop places refill as they draw below (see [`drops`]).
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("dock-covers"), Vec::<(String, Rect)>::new()));
     let speed = theme::speed();
     let look = NavLook::of(app);
     let items = items(app);
@@ -894,11 +921,11 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
     }
     for (i, it) in items.iter().enumerate() {
         if matches!(it, Item::Update { .. }) || i + 1 == items.len() {
-            always.push(items[..i].iter().filter(|it| it.is_gap()).count());
+            always.push(items[..i].iter().filter(|it| !it.is_gap()).count());
         }
     }
     // An item's ordinal among the clickable ones (gaps don't count).
-    let ordinal = |i: usize| items[..i].iter().filter(|it| it.is_gap()).count();
+    let ordinal = |i: usize| items[..i].iter().filter(|it| !it.is_gap()).count();
 
     // The pill's motion. A page the dock doesn't dock leaves it where it was
     // and undrawn, as theirs is while the standalone's circle is the page.
@@ -923,9 +950,11 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
     let covers_scroll_id = egui::Id::unique("dock-covers-scroll");
     let mut scroll = if capped { ctx.data(|d| d.get_temp::<f32>(covers_scroll_id)).unwrap_or(0.0) } else { 0.0 };
 
-    // The rows at a fold and a scroll: every item's slot from the pill's top,
-    // the covers shifted up by the scroll.
-    let layout = |fold: f32, scroll: f32| -> (Rect, Vec<(Rect, usize, f32)>) {
+    // Every item's slot at a fold and a scroll — the unclipped lattice, laid
+    // out from the pill's top. What the pill actually shows is culled out of
+    // it below; the pill's own motion and the pointer's read the whole of it,
+    // so their positions agree wherever the scroll has taken the rows.
+    let walk = |fold: f32, scroll: f32| -> (Rect, Vec<(Rect, usize, f32)>, f32) {
         let content: f32 = items.iter().enumerate().map(|(i, it)| item_h(it, fold, &always, ordinal(i))).sum::<f32>() + 2.0 * INSET;
         let h = content.min(band);
         // The pill's left edge sits where it does in the gutter, folded and
@@ -934,30 +963,35 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
         let rect = Rect::from_min_size(pos2(left, top + (band - h) / 2.0), vec2(ROW, h));
         let mut rows = Vec::with_capacity(items.len());
         let mut y = rect.top() + INSET;
+        let mut covers_top = f32::INFINITY;
         for (i, it) in items.iter().enumerate() {
             let h = item_h(it, fold, &always, ordinal(i));
             if h > 0.5 {
-                let at = y - if matches!(it, Item::Cover { .. }) { scroll } else { 0.0 };
-                if at + ROW >= rect.top() && at <= rect.bottom() {
-                    rows.push((Rect::from_min_size(pos2(rect.left(), at), vec2(rect.width(), ROW)), i, h));
+                let is_cover = matches!(it, Item::Cover { .. });
+                if is_cover && covers_top.is_infinite() {
+                    covers_top = y;
                 }
+                let at = y - if is_cover { scroll } else { 0.0 };
+                rows.push((Rect::from_min_size(pos2(rect.left(), at), vec2(ROW, ROW)), i, h));
             }
             y += h;
         }
-        (rect, rows)
+        (rect, rows, covers_top)
     };
 
-    let (pill_rect, rows_at_rest) = layout(fold.pos, 0.0);
+    let pill_rect = walk(fold.pos, 0.0).0;
     if capped {
         // The wheel over the pill scrolls the covers, and the pill's own item
-        // is always scrolled into view.
+        // is always scrolled into view — read from the unscrolled lattice, so
+        // the clamp is against where the row is, not where the scroll has put
+        // it so far.
         if ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| pill_rect.contains(p)) {
             scroll += ctx.input(|i| i.smooth_scroll_delta.y);
         }
         let content = (open_h - band).max(0.0);
         if let Some(s) = selected {
             if matches!(items.iter().filter(|it| !it.is_gap()).nth(s), Some(Item::Cover { .. })) {
-                if let Some((r, _, _)) = rows_at_rest.iter().find(|(_, i, _)| ordinal(*i) == s) {
+                if let Some((r, ..)) = walk(fold.pos, 0.0).1.iter().find(|(_, i, _)| !items[*i].is_gap() && ordinal(*i) == s) {
                     // The centers a cover can sit at while still fully visible.
                     let hi = (r.center().y - pill_rect.top() - INSET - ROW / 2.0).min(content);
                     let lo = (r.center().y - pill_rect.bottom() + INSET + ROW / 2.0).max(0.0);
@@ -967,7 +1001,17 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
         }
         scroll = scroll.clamp(0.0, content);
     }
-    let (pill_rect, rows) = layout(fold.pos, scroll);
+    let (pill_rect, all_rows, covers_top) = walk(fold.pos, scroll);
+    // What the pill shows: the rows inside it, and the covers never above
+    // their own section — the pages, the badge and Settings keep their rows
+    // clear of the scroll.
+    let rows: Vec<&(Rect, usize, f32)> = all_rows
+        .iter()
+        .filter(|(r, i, _)| {
+            let inside = r.bottom() > pill_rect.top() && r.top() < pill_rect.bottom();
+            inside && (!matches!(&items[*i], Item::Cover { .. }) || r.bottom() > covers_top)
+        })
+        .collect();
 
     let canvas = pill_rect.expand(GROW + 2.0 * INSET);
     egui::Area::new(egui::Id::unique("dock"))
@@ -996,7 +1040,10 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
             // The drag: a press anywhere on the pill picks the selection up and
             // the pointer walks it between items, as theirs does along its row.
             let drag = ui.interact(pill_rect, egui::Id::unique("dock-drag"), Sense::click_and_drag());
-            let centers: Vec<f32> = rows.iter().filter(|(_, i, _)| !items[*i].is_gap()).map(|(r, _, _)| r.center().y).collect();
+            // The drag: the lattice the pointer walks the pill along is the
+            // unclipped one, so the pill's place and the drop agree wherever
+            // the scroll has taken the rows.
+            let centers: Vec<f32> = all_rows.iter().filter(|(_, i, _)| !items[*i].is_gap()).map(|(r, _, _)| r.center().y).collect();
             if selected.is_some() && !pill.dragging && drag.drag_started() {
                 pill.start_drag();
             }
@@ -1031,21 +1078,21 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
 
             let mut hide: Option<String> = None;
             let mut restart = false;
-            for (rect, i, h) in &rows {
-                let it = &items[*i];
-                if it.is_gap() || *h < 1.0 {
+            for &(rect, i, h) in rows {
+                let it = &items[i];
+                if it.is_gap() || h < 1.0 {
                     continue;
                 }
-                let ord = ordinal(*i);
+                let ord = ordinal(i);
                 let is_sel = selected == Some(ord);
                 let alpha = if always.contains(&ord) { 1.0 } else { enter };
                 match it {
                     Item::Nav { glyph, size, label, page, .. } => {
-                        let id = egui::Id::unique("dock-item").with(*i);
-                        let resp = ui.interact(*rect, id, Sense::click());
+                        let id = egui::Id::unique("dock-item").with(i);
+                        let resp = ui.interact(rect, id, Sense::click());
                         let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label.as_str());
                         let hov = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-                        let icon_fg = shell::nav_bg(ui, look, *rect, hov, 0.0);
+                        let icon_fg = shell::nav_bg(ui, look, rect, hov, 0.0);
                         // Their selected tab's glyph swells on its GlassSpring;
                         // one spring carries the move here.
                         let scale = if is_sel { SWELL + (1.0 - SWELL) * swell.pos } else { 1.0 };
@@ -1057,19 +1104,19 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
                         }
                     }
                     Item::Cover { .. } => {
-                        cover_row(app, ui, it, *rect, alpha, &mut hide);
+                        cover_row(app, ui, it, rect, alpha, &mut hide);
                     }
                     Item::Update { version, available } => {
                         // The sidebar's own update card, worn as a badge: the
                         // accent fill and the sparkles, its notes or its restart
                         // one click away.
                         let id = egui::Id::unique("dock-update");
-                        let resp = ui.interact(*rect, id, Sense::click());
+                        let resp = ui.interact(rect, id, Sense::click());
                         let title = if *available { tr!("window-update-available") } else { tr!("settings-restart-to-update") };
                         let resp = named(resp, title).on_hover_cursor(egui::CursorIcon::PointingHand);
                         let resp = resp.on_hover_text(if *available { format!("BitChord {version} is out") } else { format!("Restart to update to BitChord {version}") });
-                        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-                        ui.painter().rect_filled(*rect, 12.0, theme::with_alpha(look.accent, 0.22 + 0.12 * h));
+                        let hov = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+                        ui.painter().rect_filled(rect, 12.0, theme::with_alpha(look.accent, 0.22 + 0.12 * hov));
                         smear(ui, alpha, |ui, off| {
                             glyphs::draw(ui, rect.center() + off, glyphs::LUCIDE_GLYPH, glyphs::SPARKLES, theme::text());
                         });
@@ -1111,7 +1158,12 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
                 }
             }
 
-            let pill_live = if pill.dragging || !pill.flat { pill.tick(now, ROW) } else { false };
+            // While the pill rests its clock is cleared, so an idle stretch
+            // between moves never lands as one long frame of the next one.
+            let pill_live = if pill.dragging || !pill.flat { pill.tick(now, ROW) } else {
+                pill.last = None;
+                false
+            };
             if pill_live || fold_live || swell_live {
                 ui.ctx().request_repaint();
             }
@@ -1176,14 +1228,12 @@ fn cover_row(app: &mut App, ui: &mut Ui, it: &Item, rect: Rect, alpha: f32, hide
     let radius = if *round { COVER / 2.0 } else { theme::thumb_radius() };
     let resp = ui.interact(rect, egui::Id::unique("dock-cover").with(id), Sense::click());
     let resp = named(resp, title).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(title.as_str());
-    if let Some(row_drag::Over::Dropped(t)) = row_drag::target(ui, &mut app.row_drag, rect) {
-        if id.starts_with("PL") {
-            app.backend.request(crate::backend::Req::AddToPlaylist { playlist_id: id.clone(), tracks: vec![t], duplicates: crate::ytm::Duplicates::Ask, done: false });
-        } else if id == super::lists::LIKED_MUSIC {
-            app.actions.push(Action::Like(t, true));
-            app.toast(tr!("status-added-liked"));
-        }
-    }
+    // Where this cover sits, for the frame-ahead drop pass (see [`drops`]): a
+    // dragged song is let go over it after the page has drawn, and the page's
+    // own lists end a drag the moment the pointer lets go.
+    ui.data_mut(|d| {
+        d.get_temp_mut_or_default::<Vec<(String, Rect)>>(egui::Id::unique("dock-covers")).push((id.clone(), rect));
+    });
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
     if h > 0.0 {
         ui.painter().rect_filled(rect, 12.0, theme::glass(0.05 * h));
@@ -1200,7 +1250,11 @@ fn cover_row(app: &mut App, ui: &mut Ui, it: &Item, rect: Rect, alpha: f32, hide
         ui.painter().circle_filled(at, 8.0, theme::shade(0.8));
         widgets::icon_turned(ui, at, icon::PIN, 10.0, Color32::WHITE, shell::PIN_TILT);
     }
-    shell::playlist_row_menu(&resp, id, *pinned, &mut app.actions, hide);
+    // Only a playlist carries the sidebar's pin-and-hide menu: an album's or an
+    // artist's pin has no list to come back to, so there is nothing to pin.
+    if matches!(target, Target::Playlist(_)) {
+        shell::playlist_row_menu(&resp, id, *pinned, &mut app.actions, hide);
+    }
     // The first click opens it; a double click plays it too, as its menu does.
     let first = egui::Id::unique("dock-first-click");
     let already = ui.data(|d| d.get_temp::<Target>(first)).as_ref() == Some(target);
@@ -1277,7 +1331,7 @@ mod tests {
         ];
         // Search, Home, the page's own item (Library), the badge and Settings —
         // the ordinals the gaps don't count.
-        let ordinal = |i: usize| items[..i].iter().filter(|it| it.is_gap()).count();
+        let ordinal = |i: usize| items[..i].iter().filter(|it| !it.is_gap()).count();
         let always = [0usize, 1, 3, 4, 5];
         let h = |fold: f32| items.iter().enumerate().map(|(i, it)| item_h(it, fold, &always, ordinal(i))).sum::<f32>();
         // Folded: the always-visible set alone; the covers' gap collapses, the
