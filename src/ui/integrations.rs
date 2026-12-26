@@ -356,10 +356,12 @@ impl App {
         }
         if self.token_carries() {
             // The token route owns presence: take the desktop app's worker down
-            // entirely, its card cleared first so it doesn't linger on Discord
-            // after the pipe closes.
+            // entirely, with the same bounded shutdown the app exit takes — the
+            // card is cleared and the pipe closed before the gateway ever
+            // starts, and a stalled pipe can't hold the handover past
+            // `IPC_QUIT_TIMEOUT`.
             if let Some(d) = self.discord.take() {
-                d.set(None);
+                d.quit();
             }
         } else if self.discord.is_none() {
             self.discord = spawn_discord_ipc(&self.backend);
@@ -373,9 +375,35 @@ impl App {
             self.discord_link_token.is_some(),
             self.discord_link_preferred,
         );
+        if self.discord_route != route {
+            // Clear any card retained by the local IPC worker when leaving LocalIpc so
+            // it cannot republish a stale song if playback stops before IPC reconnects.
+            if self.discord_route == DiscordRoute::LocalIpc
+                && route != DiscordRoute::LocalIpc
+                && let Some(d) = &self.discord
+            {
+                d.set(None);
+            }
+            self.discord_route = route;
+            self.discord_sent = None;
+            self.discord_updates = Default::default();
+        }
         match route {
-            DiscordRoute::Off => return,
+            DiscordRoute::Off => {
+                // A build without an IPC application id never hands the route to
+                // the app's pipe, so a gateway left over from the token route
+                // comes down here — nothing else would take its socket down.
+                if let Some(link) = self.discord_link.take() {
+                    link.shutdown();
+                }
+                return;
+            }
             DiscordRoute::WaitingForIpc => {
+                // The token route handed over to the app: the gateway goes down
+                // now, not after the local probe finishes.
+                if let Some(link) = self.discord_link.take() {
+                    link.shutdown();
+                }
                 ctx.request_repaint_after(Duration::from_millis(50));
                 return;
             }
@@ -391,19 +419,6 @@ impl App {
                     self.discord_link = Some(Arc::new(crate::discord_link::Service::new(&self.backend)));
                 }
             }
-        }
-        if self.discord_route != route {
-            // Clear any card retained by the local IPC worker when leaving LocalIpc so
-            // it cannot republish a stale song if playback stops before IPC reconnects.
-            if self.discord_route == DiscordRoute::LocalIpc
-                && route != DiscordRoute::LocalIpc
-                && let Some(d) = &self.discord
-            {
-                d.set(None);
-            }
-            self.discord_route = route;
-            self.discord_sent = None;
-            self.discord_updates = Default::default();
         }
         let now = std::time::Instant::now();
         let prefs = &self.discord_prefs;
