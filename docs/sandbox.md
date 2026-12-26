@@ -212,9 +212,11 @@ the truth.
   image: 3.5 GB of `build/`, 1.7 GB of `incremental/`), on top of the
   toolchain and `~/gtk-local` — about 1.2 GB of disk left afterwards, so
   clear those caches first or a third pass fills the disk. If it does run
-  out mid-session, `rm -rf target/debug/incremental` frees the 1.7 GB
-  without touching the dependency cache (only the workspace crates
-  recompile, non-incrementally). Never free space by deleting `target/`
+  out mid-session, `rm -rf target/debug/incremental` frees the 1.7 GB once:
+  the dependency cache keeps its fingerprints, but incremental compilation
+  is still on in both profiles, so the next workspace rebuild grows the
+  cache right back — `CARGO_INCREMENTAL=0` on the later commands is what
+  keeps the space reclaimed. Never free space by deleting `target/`
   mid-session: the rebuild costs more time than the space it frees.
 - Running the app for real (docs/headless.md) needs Xvfb, which isn't
   preinstalled either — fetch it the same way (apt-get download xvfb, its
