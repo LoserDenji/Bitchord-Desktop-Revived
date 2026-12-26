@@ -247,21 +247,21 @@ pub fn page_line_color(app: &App, fy: f32) -> Color32 {
 
 /// How the theme draws nav items.
 #[derive(Clone, Copy)]
-struct NavLook {
-    style: crate::preset::NavStyle,
-    radius: f32,
-    accent: Color32,
+pub(crate) struct NavLook {
+    pub(crate) style: crate::preset::NavStyle,
+    pub(crate) radius: f32,
+    pub(crate) accent: Color32,
 }
 
 impl NavLook {
-    fn of(app: &App) -> Self {
+    pub(crate) fn of(app: &App) -> Self {
         Self { style: app.look().app.nav, radius: (app.look().chrome.radius * 0.6).clamp(4.0, 16.0), accent: app.accent_color() }
     }
 }
 
 /// A nav item's background in the theme's nav style; returns its icon colour.
 /// `h` and `s` are the hover and selected animations (0..1).
-fn nav_bg(ui: &Ui, look: NavLook, rect: Rect, h: f32, s: f32) -> Color32 {
+pub(crate) fn nav_bg(ui: &Ui, look: NavLook, rect: Rect, h: f32, s: f32) -> Color32 {
     use crate::preset::NavStyle;
     let (nav_r, accent) = (look.radius, look.accent);
     let icon_fg = theme::lerp_color(theme::text_dim(), theme::text(), (h + s).min(1.0));
@@ -285,7 +285,7 @@ fn nav_bg(ui: &Ui, look: NavLook, rect: Rect, h: f32, s: f32) -> Color32 {
 }
 
 /// A pinned playlist's pin leans over, like one stuck in a board.
-const PIN_TILT: f32 = 45.0;
+pub(crate) const PIN_TILT: f32 = 45.0;
 
 /// Where a sidebar playlist's cover play button answers: a square in the cover's middle,
 /// clear of its rim, so a click on the rest of the cover still opens the playlist (#633).
@@ -296,7 +296,7 @@ fn cover_play_rect(cover: Rect) -> Rect {
 
 /// A sidebar playlist row's right-click menu: pin or unpin it, or hide it from the
 /// sidebar. The cover's play button has it too, so a right-click there is the same.
-fn playlist_row_menu(resp: &egui::Response, id: &str, pinned: bool, actions: &mut Vec<Action>, hide: &mut Option<String>) {
+pub(crate) fn playlist_row_menu(resp: &egui::Response, id: &str, pinned: bool, actions: &mut Vec<Action>, hide: &mut Option<String>) {
     glass::popup(egui::Popup::context_menu(resp), |ui| {
         ui.set_min_width(190.0);
         if ui.button(if pinned { tr!("widget-unpin-playlist") } else { tr!("widget-pin-playlist") }).clicked() {
@@ -308,6 +308,32 @@ fn playlist_row_menu(resp: &egui::Response, id: &str, pinned: bool, actions: &mu
             ui.close();
         }
     });
+}
+
+/// The update's card, at the foot of the sidebar: a release that's out
+/// (its notes) or one that's downloaded (Restart). Returns whether Restart was
+/// pressed. `icon_x` is the icon column, `a` the labels' fade, `collapsed` swaps the
+/// labels for a tooltip.
+fn update_card(app: &mut App, ui: &mut Ui, icon_x: f32, a: f32, collapsed: bool, v: &str, available: bool) -> bool {
+    ui.add_space(6.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+    let title = if available { tr!("window-update-available") } else { tr!("settings-restart-to-update") };
+    let mut resp = named(resp, title).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if collapsed {
+        resp = resp.on_hover_text(if available { format!("BitChord {v} is out") } else { format!("Restart to update to BitChord {v}") });
+    }
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+    let accent = app.accent_color();
+    ui.painter().rect_filled(rect, theme::corner(12.0), theme::with_alpha(accent, 0.22 + 0.12 * h));
+    glyphs::draw(ui, pos2(rect.left() + icon_x, rect.center().y), glyphs::LUCIDE_GLYPH, glyphs::SPARKLES, theme::text());
+    if a > 0.0 {
+        ui.painter().text(pos2(rect.left() + 46.0, rect.top() + 17.0), Align2::LEFT_CENTER, title, theme::semibold(13.5), theme::with_alpha(theme::text(), a));
+        ui.painter().text(pos2(rect.left() + 46.0, rect.top() + 35.0), Align2::LEFT_CENTER, format!("BitChord {v}"), theme::regular(12.0), theme::with_alpha(theme::text(), 0.75 * a));
+    }
+    if resp.clicked() && available {
+        app.notes_dialog = Some(super::notes::NotesDialog { version: v.to_owned(), ready: true });
+    }
+    resp.clicked() && !available
 }
 
 /// Sidebar width expanded and collapsed to an icon rail (points).
@@ -694,24 +720,8 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             super::transfer::sidebar_card(app, ui, collapsed, a, icon_x);
         }
         if let Some(v) = &ready {
-            ui.add_space(6.0);
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
-            let title = if available { tr!("window-update-available") } else { tr!("settings-restart-to-update") };
-            let mut resp = named(resp, title).on_hover_cursor(egui::CursorIcon::PointingHand);
-            if collapsed {
-                resp = resp.on_hover_text(if available { format!("BitChord {v} is out") } else { format!("Restart to update to BitChord {v}") });
-            }
-            let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-            ui.painter().rect_filled(rect, theme::corner(12.0), theme::with_alpha(look.accent, 0.22 + 0.12 * h));
-            glyphs::draw(ui, pos2(rect.left() + icon_x, rect.center().y), LUCIDE, glyphs::SPARKLES, theme::text());
-            if a > 0.0 {
-                ui.painter().text(pos2(rect.left() + 46.0, rect.top() + 17.0), Align2::LEFT_CENTER, title, theme::semibold(13.5), theme::with_alpha(theme::text(), a));
-                ui.painter().text(pos2(rect.left() + 46.0, rect.top() + 35.0), Align2::LEFT_CENTER, format!("BitChord {v}"), theme::regular(12.0), theme::with_alpha(theme::text(), 0.75 * a));
-            }
-            if resp.clicked() && available {
-                app.notes_dialog = Some(super::notes::NotesDialog { version: v.clone(), ready: true });
-            } else {
-                restart = resp.clicked();
+            if update_card(app, ui, icon_x, a, collapsed, v, available) {
+                restart = true;
             }
         }
     });
@@ -2131,11 +2141,11 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
 
 /// The sidebar's logomark: the fork's three waves, white on transparent so the tint
 /// paints it (the app icon keeps its own colours under the same tint).
-const LOGOMARK: &[u8] = include_bytes!("../../assets/icon/logomark.png");
+pub(crate) const LOGOMARK: &[u8] = include_bytes!("../../assets/icon/logomark.png");
 
 /// An embedded logo fitted into `rect` and tinted, cached by `key`: the sidebar's
 /// logomark and the player bar's idle-sleeve app icon.
-fn app_logo(ui: &Ui, r: Rect, tint: Color32, key: &'static str, bytes: &'static [u8]) {
+pub(crate) fn app_logo(ui: &Ui, r: Rect, tint: Color32, key: &'static str, bytes: &'static [u8]) {
     let id = egui::Id::unique(key);
     let tex = match ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         Some(t) => t,

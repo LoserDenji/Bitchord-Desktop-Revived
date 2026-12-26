@@ -320,6 +320,10 @@ pub enum PageBg {
 #[serde(rename_all = "snake_case")]
 pub enum SidebarStyle {
     #[default]
+    /// BitChord's own dock, vertical: a floating pill that folds to Home, Search
+    /// and the page being looked at, unfolding on hover into every destination
+    /// with the pinned covers docked beneath.
+    Dock,
     Glass,
     Transparent,
     Solid,
@@ -374,7 +378,7 @@ impl Default for AppStyle {
             font: "inter".into(),
             page_bg: PageBg::Same,
             page_dim: None,
-            sidebar: SidebarStyle::Glass,
+            sidebar: SidebarStyle::Dock,
             sidebar_alpha: 0.28,
             bar_alpha: 0.55,
             bar_border: false,
