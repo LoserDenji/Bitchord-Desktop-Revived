@@ -2103,8 +2103,14 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     // The scroll's clip already spans the panel — its left is the sidebar's own edge,
     // so crossing a page gutter again would paint over the sidebar — and on the
     // right the content's gutter (the set_max_width in `page`) sits inside it. The
-    // title strip above is crossed.
-    let bleed = Rect::from_min_max(pos2(clip.left(), hero.top() - (clip.top() - screen.top())), pos2(clip.right(), hero.bottom()));
+    // title strip above is crossed. The dock's floating pill is no sidebar: like
+    // the home hero, the banner crosses its gutter to the window's own left edge,
+    // and the words keep the page's width.
+    let docked = app.look().app.sidebar == crate::preset::SidebarStyle::Dock;
+    let bleed = Rect::from_min_max(
+        pos2(if docked { screen.left() } else { clip.left() }, hero.top() - (clip.top() - screen.top())),
+        pos2(clip.right(), hero.bottom()),
+    );
     let outer = ui.clip_rect();
     ui.set_clip_rect(Rect::from_min_max(pos2(bleed.left(), screen.top()), pos2(bleed.right(), clip.bottom())));
     if let Some(t) = a.banner.iter().max_by_key(|t| t.width) {
@@ -2131,7 +2137,8 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let foot = super::shell::page_line_color(app, fy);
     super::shell::vgradient(ui.painter(), Rect::from_min_max(pos2(bleed.left(), bleed.bottom() - 72.0), pos2(bleed.right(), bleed.bottom())), theme::with_alpha(foot, 0.0), foot);
     super::shell::vgradient(ui.painter(), Rect::from_min_max(pos2(bleed.left(), bleed.bottom()), pos2(bleed.right(), bleed.bottom() + 110.0)), foot, theme::with_alpha(foot, 0.0));
-    let x = bleed.left() + PAGE_INSET as f32;
+    // The words keep the page's own width — only the image goes through.
+    let x = if docked { super::shell::rail_w() + PAGE_INSET as f32 } else { bleed.left() + PAGE_INSET as f32 };
     // The buttons ride the banner's foot, centred on the page and cut exactly in half
     // by its bottom edge — half over the art, half over the melt — which leaves the art
     // above them to the name. The website's play circle in the accent, with the shuffle
@@ -2142,7 +2149,8 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let side_r = 22.0;
     let cy = bleed.bottom();
     let gap = play_r + side_r + 12.0;
-    let cx = bleed.center().x;
+    // The buttons centre on the page, not on the banner: only the image crosses.
+    let cx = (if docked { super::shell::rail_w() } else { bleed.left() } + bleed.right()) / 2.0;
     // The transparent discs take their colour from the art they sit on; the glyphs stay
     // white on the dark pages, the theme's own ink on light ones.
     let ink = if theme::light() { theme::text() } else { Color32::WHITE };
@@ -4367,6 +4375,7 @@ fn settings_sources(app: &mut App, ui: &mut Ui) {
     });
     settings_provider_add(app, ui);
     settings_sources_lists(app, ui);
+    settings_streaming_services(ui);
 }
 
 /// One source's row: what it is and what turning it off means.
@@ -4491,6 +4500,51 @@ fn settings_sources_lists(app: &mut App, ui: &mut Ui) {
     settings_section(ui, "Bitchord addons", None, Some("Addon servers that serve hi-res copies of songs. A switched-off addon keeps its place in the list, but no song is looked up on it."), |ui| {
         bitchord_addons_editor(app, ui);
     });
+}
+
+/// Settings › Music sources › Streaming services: the other services a later release
+/// could play from, as Sonora's own settings list them. One row per service, its mark
+/// beside its name and a coming-soon at the right — Sonora's empty-card look carried
+/// on this app's section rows, since nothing signs in here yet and a card of its own
+/// would only say that louder. When one of them lands, its row takes the settings a
+/// source has and loses the coming-soon.
+fn settings_streaming_services(ui: &mut Ui) {
+    settings_section(ui, tr!("settings-streaming-services"), None, Some(tr!("settings-streaming-desc")), |ui| {
+        for (i, service) in super::marks::SERVICES.iter().enumerate() {
+            if i > 0 {
+                divider(ui);
+            }
+            streaming_row(ui, service);
+        }
+    });
+}
+
+/// One service's row: the mark, the name, and the coming-soon at the right. The mark
+/// rests faint the way Sonora keeps a service nothing signs in to, and both it and the
+/// name lift under the pointer — the mark toward the service's brand colour, over the
+/// 160 ms Sonora's own cards take. Nothing is clickable: there is no sign-in behind it
+/// until the service lands.
+fn streaming_row(ui: &mut Ui, service: &super::marks::Service) {
+    let soon = tr!("settings-streaming-coming-soon");
+    if !filter_show(ui, &format!("{} {soon}", service.name)) {
+        return;
+    }
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 58.0), Sense::hover());
+    let hover = theme::anim_bool(ui.ctx(), resp.id.with("hover"), resp.hovered(), 0.16);
+    // what a screen reader makes of the row: the service, and that it is coming
+    let said = format!("{}, {soon}", service.name);
+    let _ = resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &said));
+    let text = theme::lerp_color(theme::text_dim(), theme::text(), hover);
+    // Tidal's mark has no colour of its own, so it takes the foreground
+    let rest = theme::with_alpha(theme::text_dim(), 0.45);
+    let brand = service.brand.unwrap_or_else(theme::text);
+    // the mark rides the row's centre, the half of its side above it
+    super::marks::mark_at(ui, pos2(rect.left(), rect.center().y - 12.0), 24.0, service, theme::lerp_color(rest, brand, hover));
+    let name = widgets::galley(ui, service.name, theme::semibold(14.5), text, (w - 36.0 - 120.0).max(60.0));
+    ui.painter().galley(pos2(rect.left() + 36.0, rect.center().y - name.size().y / 2.0), name, text);
+    let soon_g = widgets::galley(ui, soon, theme::regular(12.5), text, 90.0);
+    ui.painter().galley(pos2(rect.right() - soon_g.size().x - 4.0, rect.center().y - soon_g.size().y / 2.0), soon_g, text);
 }
 
 /// The verdict line under a Test: green when the probe reached a working server, red
@@ -5414,10 +5468,14 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
                 crate::autostart::set(app.launch_at_login);
             }
         });
-        divider(ui);
-        setting_row(ui, tr!("settings-collapse-sidebar"), Some("Show only icons in the sidebar, for narrow windows. The menu button at its top does the same."), |ui| {
-            toggle(ui, &mut app.sidebar_collapsed, tr!("settings-collapse-sidebar"));
-        });
+        // The dock folds itself on hover: the rail toggle belongs to the styles
+        // that take a width, so it stands down here with them.
+        if app.look().app.sidebar != crate::preset::SidebarStyle::Dock {
+            divider(ui);
+            setting_row(ui, tr!("settings-collapse-sidebar"), Some("Show only icons in the sidebar, for narrow windows. The menu button at its top does the same."), |ui| {
+                toggle(ui, &mut app.sidebar_collapsed, tr!("settings-collapse-sidebar"));
+            });
+        }
     });
 }
 

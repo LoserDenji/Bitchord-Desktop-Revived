@@ -77,6 +77,17 @@ cargo build              # target/debug/bitchord — run it with env.sh sourced
 
 The clippy gate above is the CI lint contract: run it before handing work over.
 
+The gate cannot bite a plain warning, though. The bin carries pre-existing
+crate-level `#![allow(warnings)]` / `#![allow(clippy::all)]` (upstream debt,
+`src/main.rs`), and a source-level allow outranks the command-line `-D` — the
+gate passes even where rustc would warn. Exit 0 is still the hand-over
+contract, but it is not proof a diff is warning-free: read your own hunks for
+the warnings the allows swallow (unused imports, dead code, …). And to see
+the root crate lint at all after a cold pass, touch `src/main.rs` first — a
+module cfg'd out on this platform (say `src/native_windows/mod.rs` on Linux)
+invalidates nothing — the relint prints `Checking bitchord` and takes ~30 s
+on cached deps, while a `Finished` with nothing linted means exactly that.
+
 The hand-over gate is **clippy + the test line above — never a full
 `cargo build`**: `--all-targets` already type-checks the bin, the two
 profiles the gate leaves behind fill about 5 GB of `target/`, and the
@@ -219,6 +230,59 @@ wave and the Mixing ripple, the quality badge, the lyrics panel's Spotify
 canvas (and its player reads the flat MP4s Spotify usually serves), the
 quality-merge crossfade over 0.75 s, and the Addons search scope; the menu
 morph once that PR lands.
+
+---
+
+## Porting from the Android app (TeamBitChord/BitChord)
+
+The phone app is a Kotlin/Compose project, not CSS and not a diff either:
+like BitChord-PC, a port re-creates the *look* in egui. Clone it shallow —
+`git clone --depth 1 https://github.com/TeamBitChord/BitChord.git` (~150 MB;
+delete it after reading, this disk is small). Where the pieces live:
+
+- `app/src/main/java/com/music/bitchord/ui/components/floatingtabbar/` —
+  the dock's engine: `FloatingTabBar.kt` (the inline/expanded fold, the
+  shared-element morph, the tab enter/exit fade+blur) and
+  `GlassSelectionPill.kt` (the selection pill's physics — travel, lift,
+  squash, glass-to-flat hand-off — every constant named and tuned in
+  liquid_glass_easy's terms).
+- `app/src/main/java/com/music/bitchord/ui/components/GlassNavBar.kt` —
+  how the app wires the dock: which tabs, the sizes, the standalone Search.
+- `sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/` — the player
+  side (the `PlayerDock` the expanded player's artwork flies to).
+
+Read the numbers straight out of the Kotlin (dp read as points, 1:1) and the
+spring constants verbatim; `PillMotion` in `src/ui/dock.rs` is the pattern for
+carrying their physics over. Commit messages read
+`port: <subject> (BitChord)`.
+
+Already ported: the dock, as the vertical sidebar (`src/ui/dock.rs`, the
+`dock` sidebar style) — the fold (vertical only: it grows down its own
+line, never sideways, and no item carries a label), the selection pill,
+the drag scrub and the covers; the foot (the update's badge and Settings)
+keeps its rows whatever the fold is doing; the divergences (hover instead
+of scroll, Search/Home always visible with the page's own, pinned covers)
+are listed at the top of that file.
+---
+
+## Porting from Sonora
+
+[Sonora](https://github.com/sonorahq/sonora) is a GPUI Rust client, so a
+port means re-creating the look in egui, not applying a diff. Read it without
+paying for it in disk: clone shallow. Where the pieces live:
+
+- `crates/views/src/screens/settings/` — its settings screens; `accounts.rs`
+  is the streaming services page Settings › Music sources takes its layout
+  from.
+- `crates/views/src/shared/marks.rs` — the services' brand colours and which
+  icon file each mark draws.
+- `assets/icons/common/` — the icon files, with `LICENSE` naming what each
+  mark is and where it comes from (the brand marks are Simple Icons, CC0).
+
+The marks themselves are already flattened into `src/ui/marks.rs` by
+`scripts/svg2marks.py` (see `docs/repo-map.md`): adding one means pointing
+that script at a Sonora checkout and regenerating, never tracing an SVG by
+hand.
 
 ---
 

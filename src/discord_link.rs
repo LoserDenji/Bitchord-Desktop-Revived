@@ -1,11 +1,10 @@
-//! Discord Rich Presence fallback through the account gateway: used when no
-//! local Discord desktop app is answering over IPC, so the card still shows on
-//! the listener's profile when Discord desktop is closed.
+//! Discord Rich Presence through the account gateway — the one transport that
+//! can wear a hosted animated cover, on the listener's own profile.
 //!
-//! Local desktop IPC (`crate::discord`) is always preferred when available — it
-//! is Discord's official Rich Presence pipe and needs no token. This module only
-//! opens a gateway socket when a listener explicitly saves a fallback token in
-//! Settings › Discord and no local Discord desktop client is running.
+//! The toggle beside the token in Settings › Discord picks the transport: on,
+//! this module carries presence in place of the local Discord desktop app (its
+//! IPC worker stays stopped entirely); off, the desktop app's IPC pipe
+//! (`crate::discord`) carries it and no gateway socket is opened.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -685,7 +684,7 @@ impl Service {
         self.status.lock().unwrap().clone()
     }
 
-    /// Whether Discord refused the saved fallback token (`4004`).
+    /// Whether Discord refused the saved token (`4004`).
     pub fn is_refused(&self) -> bool {
         self.status.lock().unwrap().0 == "refused"
     }
