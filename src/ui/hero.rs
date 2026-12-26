@@ -1000,9 +1000,12 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, now: f64) {
     }
 
     // --- the dots (Mochy's: the lit one stretched, so the deck reads at a glance).
-    // They sit in the melt's full colour at the foot, where the artist page's own
-    // buttons take the theme's ink — white would drown on the light pages.
+    // They sit above the melt's reach, on the artwork itself, so the ink takes the
+    // theme's — white would drown on the light pages — and every dot carries a halo
+    // of the opposite dark, reading whatever cover stands behind it.
     let ink = if theme::light() { theme::text() } else { Color32::WHITE };
+    let halo = if theme::light() { Color32::WHITE } else { Color32::BLACK };
+    let back = theme::with_alpha(halo, (0.38 * shell).clamp(0.0, 1.0));
     for (_, rect, active, resp) in &dots {
         let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
         let a = (if *active { 0.94 } else { 0.36 + 0.3 * h } * shell).clamp(0.0, 1.0);
@@ -1011,8 +1014,10 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, now: f64) {
         // feathered ends double-cover one pixel — a bright seam at the caps; a circle
         // tessellates clean
         if rect.width() > rect.height() + 1.0 {
+            ui.painter().rect_filled(rect.expand(3.0), rect.height() / 2.0 + 3.0, back);
             ui.painter().rect_filled(*rect, rect.height() / 2.0, color);
         } else {
+            ui.painter().circle_filled(rect.center(), rect.height() / 2.0 + 3.0, back);
             ui.painter().circle_filled(rect.center(), rect.height() / 2.0, color);
         }
     }
