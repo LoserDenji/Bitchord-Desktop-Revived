@@ -68,6 +68,7 @@ faster recipe, add it to docs/sandbox.md in the same commit.
 cargo check              # type-check — fast, needs no .so files
 cargo check --tests      # also type-check the tests — the quick loop
 cargo clippy --locked --all-targets -- -D warnings   # the lint gate; clippy comes with bootstrap
+scripts/clippy.sh       # the same gate in this sandbox: cargo's own exec of clippy-driver is SIGKILLed here, so the gate rides a shell wrapper (docs/sandbox.md)
 cargo test --no-run      # compile tests — needs the .so files from bootstrap
 CARGO_PROFILE_TEST_DEBUG=false cargo test --locked -j1   # compile and run everything (without -j1 the sandbox OOM-kills the final crate's rustc's)
 cargo test module_name:: # one module's tests
@@ -273,6 +274,18 @@ Deliberate divergences a port or a cleanup must not quietly take out
   foot and floored at 160 pt, so easing out over the 100 ms sink would
   tower over the 56 pt minibar pill the sheet collapses into. The rest
   of the close animation is untouched.
+- **The lyrics screen's Spotify canvas is the artwork, not a frosted
+  film behind the words.** `nowplaying::canvas_art` draws it in the
+  artwork's own place — the sleeve column beside the lyrics, the
+  centred artwork area behind them on narrow layouts — carried top to
+  bottom, contain-fitted so the whole clip shows, aspect kept (never
+  cropped, never stretched), decoded at the area's own width with no
+  blur and no dimming, the sleeve's info, seek and transport layered
+  over it and the still art standing down for it. BitChord-PC's
+  `CanvasBackdrop` frosts its canvas behind the panel; a port of that
+  piece must not quietly bring the frost back — the
+  `the_canvas_fits_whole_and_keeps_its_shape` test in `nowplaying.rs`
+  is the checklist for the fit.
 
 ---
 

@@ -5613,8 +5613,8 @@ fn settings_connections(app: &mut App, ui: &mut Ui) {
             }
         }
 
-        // Spotify's canvas behind the lyrics panel — BitChord-PC's CanvasToggle,
-        // offered only once signed in to Spotify.
+        // Spotify's canvas in the artwork's place on the lyrics screen —
+        // BitChord-PC's CanvasToggle, offered only once signed in to Spotify.
         if app.transfer.spotify_session() {
             divider(ui);
             setting_row(ui, tr!("settings-canvas"), Some(tr!("settings-canvas-desc")), |ui| {

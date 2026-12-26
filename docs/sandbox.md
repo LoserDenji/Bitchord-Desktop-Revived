@@ -164,7 +164,13 @@ the truth.
   poll — `nohup sh -c 'cd <repo> && . scripts/env.sh && CARGO_PROFILE_TEST_DEBUG=false cargo test --locked -j1' > /tmp/test.log 2>&1 &`
   — `nohup` runs a program, not a shell chain, so the `sh -c` is what
   carries the cd/source/cargo sequence — then `tail /tmp/test.log` between
-  other work.
+  other work. One session's detached gate died silently instead — the
+  whole chain vanished mid-build with no error line, the log's last words
+  a plain `Compiling …` — while the foreground form survived every time:
+  one command window at a time, let it time out or finish, rerun and let
+  the fingerprints resume the build. If a detached gate goes quiet with no
+  error, switch to foreground windows; do not assume the build is still
+  running.
 - **Reading egui's own source is the way to answer its API questions.** The
   doc comments don't cover the internals a UI port needs (what
   `Popup::show` does on close, whether `Painter::add` multiplies the
@@ -172,6 +178,24 @@ the truth.
   downloads the crates' sources without building anything; they land in
   `~/.cargo/registry/src/*/egui-0.37.0` (and `emath`, `epaint` beside it),
   which a session can then read freely.
+- **`cargo clippy` itself dies before its first crate — the sandbox SIGKILLs
+  clippy-driver when cargo execs it directly.** The kill lands on cargo's very
+  first act with the driver, its `-vV` probe
+  (`error: process didn't exit successfully: …/clippy-driver …/rustc -vV
+  (signal: 9, SIGKILL: kill)`), and every crate after it would go the same way.
+  It is not OOM: `memory.events` is clean, the kernel log has no OOM lines,
+  memory is free, and the exact probe command runs fine from a shell — only
+  cargo's direct exec of the binary is killed. One shell layer between cargo
+  and the driver is left alone, and clippy's lints come through it unchanged
+  (`-D clippy::needless_return` implied by `-D warnings` — the flags ride
+  along). `scripts/clippy.sh` is the gate through that wrapper:
+  `cargo check --locked --all-targets` with `RUSTC_WORKSPACE_WRAPPER` set to a
+  `/bin/bash` script that execs the real driver with `-D warnings` appended.
+  The dependencies keep plain `cargo check` fingerprints — their tree is
+  reused instead of rebuilt — and the result is the same gate
+  `cargo clippy --locked --all-targets -- -D warnings` runs in CI. Do not
+  chase memory or rerun `cargo clippy` bare here; it dies the same way every
+  time.
 - **A `cargo test` without the `-j1` (and `CARGO_PROFILE_TEST_DEBUG=false`)
   is a timeout, not a hang** — the two big rustc's on the final crate fit
   the sandbox only one at a time. A `cargo check` between edits is

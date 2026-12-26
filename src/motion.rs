@@ -49,6 +49,14 @@ impl Motion {
         self.stop.store(true, Ordering::Relaxed);
     }
 
+    /// Whether [`Self::stop`] has been called: a stopped clip can still be alive
+    /// in the cache while its thread runs out (a fetch under way has no frame to
+    /// check yet), and a view taking one over would hold a decoder that never
+    /// frames again.
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
     /// Whether the clip's clock runs. Paused, the sleeve holds its last frame.
     pub fn set_playing(&self, on: bool) {
         self.playing.store(on, Ordering::Relaxed);
@@ -103,7 +111,10 @@ pub fn play(ctx: &egui::Context, master: &str, max_width: u32) -> Arc<Motion> {
     if let Ok(mut streams) = STREAMS.lock() {
         // Views come and go; without this their keys' dead Weaks pile up for the session.
         streams.retain(|_, w| w.strong_count() > 0);
-        if let Some(m) = streams.get(&key).and_then(Weak::upgrade) {
+        // a stopped clip can still be upgraded here while its thread runs out — a
+        // new view would take over a decoder that will never frame again, so it
+        // starts a fresh one over the stopped entry
+        if let Some(m) = streams.get(&key).and_then(Weak::upgrade).filter(|m| !m.is_stopped()) {
             return m;
         }
         let motion = Arc::new(Motion::new());
@@ -123,7 +134,9 @@ pub fn play_mp4(ctx: &egui::Context, url: &str, max_width: u32, blur: usize) -> 
     let key = format!("mp4:{max_width}:{blur}:{url}");
     if let Ok(mut streams) = STREAMS.lock() {
         streams.retain(|_, w| w.strong_count() > 0);
-        if let Some(m) = streams.get(&key).and_then(Weak::upgrade) {
+        // as in `play`: a stopped clip must not be handed to a new view while its
+        // thread runs out
+        if let Some(m) = streams.get(&key).and_then(Weak::upgrade).filter(|m| !m.is_stopped()) {
             return m;
         }
         let motion = Arc::new(Motion::new());
@@ -136,7 +149,13 @@ pub fn play_mp4(ctx: &egui::Context, url: &str, max_width: u32, blur: usize) -> 
 }
 
 fn run(motion: Arc<Motion>, ctx: egui::Context, master: String, max_width: u32) {
-    let Some(path) = fetch(&master, max_width) else {
+    // The view that asked for this clip can be gone by the time the worker wakes —
+    // superseded between spawn and start — and a retired clip doesn't download
+    // ahead of anything else.
+    if motion.is_stopped() {
+        return;
+    }
+    let Some(path) = fetch(&motion, &master, max_width) else {
         log::info!("animated cover: no clip downloaded");
         return;
     };
@@ -144,7 +163,13 @@ fn run(motion: Arc<Motion>, ctx: egui::Context, master: String, max_width: u32) 
 }
 
 fn run_mp4(motion: Arc<Motion>, ctx: egui::Context, url: String, max_width: u32, blur: usize) {
-    let Some(path) = fetch_mp4(&url) else {
+    // As in `run`: a worker whose view was gone before it started doesn't queue a
+    // download for a clip nobody waits on — the shared mp4 queue is the Discord
+    // GIF encoder's too.
+    if motion.is_stopped() {
+        return;
+    }
+    let Some(path) = fetch_mp4(&motion, &url) else {
         log::info!("canvas: clip didn't download");
         return;
     };
@@ -189,16 +214,22 @@ fn blur_axis(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize, vert
     }
 }
 
-fn fetch_mp4(url: &str) -> Option<PathBuf> {
+fn fetch_mp4(motion: &Motion, url: &str) -> Option<PathBuf> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
-    rt.block_on(cache_mp4(&crate::proxy::http(), &crate::data_dir(), url, usize::MAX)).ok()
+    rt.block_on(cache_mp4(&crate::proxy::http(), &crate::data_dir(), url, usize::MAX, Some(&motion.stop))).ok()
 }
 
 /// Share the source clip between the canvas player and the Discord GIF encoder.
-pub(crate) async fn cache_mp4(http: &reqwest::Client, data_dir: &std::path::Path, url: &str, limit: usize) -> anyhow::Result<PathBuf> {
+/// `stop`, the canvas worker's own flag, retires a fetch whose view was lost while
+/// it waited for the shared download lock — a retired clip doesn't take its turn
+/// ahead of the Discord job behind it. The GIF encoder passes none.
+pub(crate) async fn cache_mp4(http: &reqwest::Client, data_dir: &std::path::Path, url: &str, limit: usize, stop: Option<&AtomicBool>) -> anyhow::Result<PathBuf> {
     use sha1::{Digest, Sha1};
     static DOWNLOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _download = DOWNLOAD.lock().await;
+    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        anyhow::bail!("the clip's view retired while its fetch waited");
+    }
     let dir = data_dir.join("motion");
     std::fs::create_dir_all(&dir)?;
     let name = format!("{:x}", Sha1::digest(url.as_bytes()));
@@ -234,20 +265,37 @@ pub(crate) async fn cache_mp4(http: &reqwest::Client, data_dir: &std::path::Path
 /// download is ytm-rs's [`crate::canvas::load`]: it picks the H.264 rendition for
 /// `max_width` out of the master playlist and hands over the clip's init segment and
 /// media segments, which together are one fragmented MP4.
-fn fetch(master: &str, max_width: u32) -> Option<PathBuf> {
+fn fetch(motion: &Motion, master: &str, max_width: u32) -> Option<PathBuf> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
     rt.block_on(async {
         use sha1::{Digest, Sha1};
         let http = crate::proxy::http();
-        let clip = crate::canvas::load(&http, master, max_width).await.ok()?;
         let dir = crate::data_dir().join("motion");
         std::fs::create_dir_all(&dir).ok()?;
         // Per size: a wider view decodes a bigger rendition of the same playlist.
         let name = format!("{:x}", Sha1::digest(format!("{max_width}\u{1}{master}").as_bytes()));
         let path = dir.join(format!("{}.mp4", &name[..32]));
+        // One fetch at a time per cache key, and only per key: a stopped decoder's
+        // replacement can start while the superseded one still fetches, and two
+        // fetches of one playlist would write and rename the same cache path over
+        // each other — the loser of that race returns with nothing and its view
+        // stays blank — while a slow cover of one clip must not hold up another
+        // clip's first frame. The map holds a lock a clip, the session's worth.
+        static KEYS: LazyLock<Mutex<HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+        let key = {
+            let mut keys = KEYS.lock().ok()?;
+            keys.entry(name.clone()).or_default().clone()
+        };
+        let _fetching = key.lock().ok()?;
+        // The view can be gone by the time its clip's turn comes: a retired clip
+        // doesn't download ahead of the ones still on screen.
+        if motion.is_stopped() {
+            return None;
+        }
         if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1024 {
             return Some(path);
         }
+        let clip = crate::canvas::load(&http, master, max_width).await.ok()?;
         // Init segment first, then the media segments: together a complete fMP4 file.
         let mut bytes = clip.init.clone();
         for seg in &clip.segments {
