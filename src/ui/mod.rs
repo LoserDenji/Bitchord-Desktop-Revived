@@ -3933,7 +3933,7 @@ impl eframe::App for App {
         // full window keeps its corners.
         crate::fullscreen::set_rounded((layout == mini::Layout::Mini).then(|| (theme::thumb_radius() + 1.0) * ctx.pixels_per_point()));
         if layout != mini::Layout::Full {
-            shell::background(self, ui, screen, now, None);
+            shell::background(self, ui, screen, now, None, false);
             if layout == mini::Layout::Mini {
                 mini::strip(self, ui, now);
                 titlebar::resize_sides(&ctx);
@@ -3945,7 +3945,10 @@ impl eframe::App for App {
             dev_screenshot(&ctx, now);
             return;
         }
-        shell::background(self, ui, screen, now, covered.then_some(bar_strip));
+        // The dock rides the window's left edge only in the full layout — the
+        // mini strip shows none, and its art runs edge to edge.
+        let docked = self.look().app.sidebar == crate::preset::SidebarStyle::Dock;
+        shell::background(self, ui, screen, now, covered.then_some(bar_strip), docked);
         // Song menus everywhere (now playing's too) offer Hide or Unhide by it.
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("hidden-tracks"), Arc::clone(&self.hidden_tracks)));
         // The veil's fractions are consumed by page widgets. The snapshot is rebuilt only

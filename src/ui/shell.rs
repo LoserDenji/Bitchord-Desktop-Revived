@@ -80,7 +80,7 @@ pub fn browse_moves(app: &App) -> bool {
     let mode = page_mode(look);
     // As `background` paints it: the art pass runs only over a page that wears it, and
     // never under "disable heavy blur".
-    if app.bg.is_none() || app.disable_blur || art_pages_flat(app) || !matches!(mode, BgMode::Kawarp | BgMode::CoverStatic | BgMode::CoverFullbleed) {
+    if app.bg.is_none() || app.disable_blur || !app.page_wears_art() || !matches!(mode, BgMode::Kawarp | BgMode::CoverStatic | BgMode::CoverFullbleed) {
         return false;
     }
     // As `background` moves it: the shader's clock, or the art swelling with the music
@@ -95,14 +95,9 @@ pub fn base_color(app: &App) -> Color32 {
     app.look().solid()
 }
 
-/// Whether a page that wears art stands on the flat fill anyway: the dock's
-/// gutter has no panel to keep the art out, so there the art pages keep the
-/// idle flat too — the banner and the hero carry the art themselves.
-fn art_pages_flat(app: &App) -> bool {
-    !app.page_wears_art() || app.look().app.sidebar == crate::preset::SidebarStyle::Dock
-}
-
-pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Option<Rect>) {
+/// `docked`: the floating pill rides the window's left edge this frame (never
+/// in the mini strip) — its gutter is the one strip the art keeps out of.
+pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Option<Rect>, docked: bool) {
     use crate::preset::BgMode;
     let dt = (now - app.last_frame).clamp(0.0, 0.1);
     app.last_frame = now;
@@ -127,13 +122,27 @@ pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Opti
     // so the animated pass over them redraws the same picture every frame (and llvmpipe
     // with weak GPUs pays for it). Those pages stand on a flat fill instead; the panels
     // over it are told the same, so their frost has nothing to grab (glass.rs).
-    let flat = art && art_pages_flat(app);
+    let flat = art && !app.page_wears_art();
     glass::set_page_backdrop_flat(flat);
     let bg = app.bg.as_ref().filter(|_| art && !flat && !app.disable_blur);
+    // The dock's floating pill rides a gutter of its own at the window's left edge.
+    // The art keeps out of that strip — the flat fill stands there instead, the
+    // banner and the hero carrying the art through the gutter themselves — while
+    // the page keeps the backdrop that follows its art. Only while there is art:
+    // the base fill under a loading shader shows the same either side of it.
+    let gutter = (docked && bg.is_some())
+        .then(|| Rect::from_min_max(screen.left_top(), pos2(screen.left() + rail_w(), screen.bottom())));
+    let art_painter = match gutter {
+        Some(g) => {
+            painter.rect_filled(g, 0.0, if light { look.solid() } else { Color32::BLACK });
+            painter.with_clip_rect(Rect::from_min_max(pos2(g.right(), screen.top()), screen.right_bottom()))
+        }
+        None => painter.clone(),
+    };
     // The art is drawn opaque over all of it (alpha 1), and the flat branch fills the
     // whole screen itself: the base colour would never show under either.
     if bg.is_none() && !flat {
-        painter.rect_filled(screen, 0.0, base_color(app));
+        art_painter.rect_filled(screen, 0.0, base_color(app));
     }
     if let Some(bg) = bg {
         let blend = theme::ease_in_out(((now - app.art_changed) / 1.4) as f32);
@@ -144,7 +153,7 @@ pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Opti
         let level = if app.reactive_bg && app.playing() { app.audio.status.level() * b.reactive } else { 0.0 };
         let still = mode == BgMode::CoverStatic;
         bg.paint(
-            &painter,
+            &art_painter,
             screen,
             Params {
                 time: app.bg_time as f32,
@@ -201,7 +210,7 @@ pub fn page_line_color(app: &App, fy: f32) -> Color32 {
     let art = matches!(mode, BgMode::Kawarp | BgMode::CoverStatic | BgMode::CoverFullbleed);
     // The same flat fill [`background`] paints where no page wears art, so the melt
     // lands on the colour the page really shows.
-    let flat = art && art_pages_flat(app);
+    let flat = art && !app.page_wears_art();
     let mut c = if flat {
         if light { look.solid() } else { Color32::BLACK }
     } else if art
