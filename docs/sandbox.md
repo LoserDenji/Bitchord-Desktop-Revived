@@ -146,8 +146,9 @@ the truth.
   symlinks.
 - **Expected durations** (don't kill a command for being "slow"):
   bootstrap ~3–5 min; cold `cargo test --no-run` on the order of ten
-  minutes; `cargo check --tests` a couple of minutes after that. Never
-  `cargo clean` to fix a slow build.
+  minutes; a cold `cargo clippy --all-targets` is the same order — run it
+  detached with the recipe below too; `cargo check --tests` a couple of
+  minutes after that. Never `cargo clean` to fix a slow build.
 - **Every shell starts outside the repo, with no `cargo` on PATH.** The
   filesystem persists between shells; the working directory and PATH do not,
   and `env.sh` only fixes PATH after it is sourced *from inside the repo*.
@@ -164,7 +165,18 @@ the truth.
   poll — `nohup sh -c 'cd <repo> && . scripts/env.sh && CARGO_PROFILE_TEST_DEBUG=false cargo test --locked -j1' > /tmp/test.log 2>&1 &`
   — `nohup` runs a program, not a shell chain, so the `sh -c` is what
   carries the cd/source/cargo sequence — then `tail /tmp/test.log` between
-  other work.
+  other work. (An `&` at the end of a tool command backgrounds the whole
+  `cd && … && nohup …` chain, not just the `nohup`: the chain dies with the
+  command window, half-deleting whatever it was doing. Keep the `nohup sh
+  -c` as its own statement, after the synchronous parts have finished.)
+- **`target/debug/` comes without `deps/` and without `.fingerprint/` on
+  this toolchain (cargo 1.101).** A finished pass leaves only `build/` and
+  `incremental/` there, and unit freshness is tracked through
+  `~/.cargo/.global-cache` (a SQLite file) — the missing directories are
+  not a broken or half-pruned build. Trust the exit code, and prove the
+  root crate linted by touching `src/main.rs` and relinting (`Checking
+  bitchord`, ~30 s on cached deps; a module cfg'd out on this platform
+  invalidates nothing); never `cargo clean` over it.
 - **Reading egui's own source is the way to answer its API questions.** The
   doc comments don't cover the internals a UI port needs (what
   `Popup::show` does on close, whether `Painter::add` multiplies the

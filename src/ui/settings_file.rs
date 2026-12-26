@@ -47,7 +47,7 @@ pub const KEYS: &[&str] = &[
     "mini_all_spaces", "mini_lyrics", "mini_translation", "mini_lyrics_autohide", "mini_swipe_to_corner", "mini_transparent_lyrics", "mini_cover_bg",
     "mini_pill_extended", "mini_cover_blur", "mini_cover_opacity", "mini_pill_opacity",
     // Updates and Discord
-    "update_channel", "discord_enabled", "discord",
+    "update_channel", "discord_enabled", "discord_link_preferred", "discord",
 ];
 
 /// The preferences saved as a number. The rest are saved as 1 or 0, apart from
