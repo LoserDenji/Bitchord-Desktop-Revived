@@ -174,8 +174,9 @@ the truth.
   `incremental/` there, and unit freshness is tracked through
   `~/.cargo/.global-cache` (a SQLite file) — the missing directories are
   not a broken or half-pruned build. Trust the exit code, and prove the
-  root crate linted with a `touch` + relint (`Checking bitchord`, ~30 s on
-  cached deps); never `cargo clean` over it.
+  root crate linted by touching `src/main.rs` and relinting (`Checking
+  bitchord`, ~30 s on cached deps; a module cfg'd out on this platform
+  invalidates nothing); never `cargo clean` over it.
 - **Reading egui's own source is the way to answer its API questions.** The
   doc comments don't cover the internals a UI port needs (what
   `Popup::show` does on close, whether `Painter::add` multiplies the
