@@ -322,25 +322,32 @@ impl Session {
         answer["encryptedBlobId"].as_str().map(str::to_owned).ok_or_else(|| anyhow::anyhow!("YouTube Music didn't take the picture"))
     }
 
-    /// A resumable upload, started at `start` and then sent in one go. The finishing
-    /// response.
+    /// A resumable upload, started at `start` and then sent in one go, with the web
+    /// client's headers and the visitor ID on both requests: without them the picture
+    /// goes up unbound from the session, and setting it as the cover is refused with
+    /// HTTP 403. The finishing response.
     async fn resumable(&self, http: &reqwest::Client, start: &str, referer: &str, start_body: String, bytes: Vec<u8>, send_secs: u64) -> anyhow::Result<reqwest::Response> {
         const ORIGIN: &str = "https://music.youtube.com";
         let req = |url: &str| -> anyhow::Result<reqwest::RequestBuilder> {
-            let req = http
+            let mut req = http
                 .post(url)
                 .header("User-Agent", UA)
                 .header("Origin", ORIGIN)
                 .header("X-Origin", ORIGIN)
                 .header("Referer", referer)
-                .header("Content-Type", "application/x-www-form-urlencoded;charset=utf-8");
+                .header("X-YouTube-Client-Name", "67")
+                .header("X-YouTube-Client-Version", VERSION)
+                .header("Content-Type", "application/x-www-form-urlencoded;charset=utf-8")
+                .header("X-Goog-Upload-Protocol", "resumable")
+                .header("X-Goog-Upload-Header-Content-Length", bytes.len().to_string());
+            if let Some(v) = &self.visitor_data {
+                req = req.header("X-Goog-Visitor-Id", v);
+            }
             self.sign(req, ORIGIN)
         };
         // Said outright: an empty body goes without a length, which Google refuses (411).
         let start = req(start)?
             .header("X-Goog-Upload-Command", "start")
-            .header("X-Goog-Upload-Header-Content-Length", bytes.len().to_string())
-            .header("X-Goog-Upload-Protocol", "resumable")
             .header(reqwest::header::CONTENT_LENGTH, start_body.len())
             .body(start_body)
             .timeout(std::time::Duration::from_secs(20))
