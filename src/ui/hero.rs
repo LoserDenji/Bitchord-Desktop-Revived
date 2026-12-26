@@ -57,10 +57,13 @@ const DOTS_UP: f32 = 86.0;
 /// heading — the stage's add_space and the shelf header's own — so its melt
 /// starts where the row does, not a dead stretch of page above it.
 const ROW_GAP: f32 = 40.0;
-/// The melt's own stretch, over the heading's band — a fixed ramp, not the
-/// banner's proportional one: its dark sits on the text itself and the rows
-/// below come clear, none of the fade left hanging over them.
+/// The melt's own stretch, past the row's gap and over the heading's band — a
+/// fixed ramp, not the banner's proportional one. Its dark lands on the heading
+/// and the rows below come clear.
 const MELT: f32 = 28.0;
+/// The light stretch of the melt, reaching up into the stage's own foot: the
+/// blend that carries the art smoothly down to where the dark takes it.
+const LIGHT: f32 = 64.0;
 /// The rows' column, in from the stage's right edge (the fork's own, kept from the
 /// old hero's grid), and how far down the window buttons sit above it.
 const ROWS_X: f32 = 32.0;
@@ -1112,14 +1115,16 @@ fn paint_stage(
     }
 
     // the foot melts the artist banner's way: the page's own colour ramping the art
-    // away, not a black band washed over it — but tight, over the heading's own
-    // band, where the page's line is that same colour and the stage is clipped, so
-    // no wash below the edge: the dark of it sits on the text and the rows come
-    // clear. The ramps ride the scroll's fade with everything else — a foot left
-    // holding the page's colour hung at the window's top once the stage was gone.
-    let ramp = MELT;
+    // away, not a black band washed over it. The long light pass reaches up into
+    // the stage's own foot — the blend that carries the art smoothly down — and
+    // the tighten lands the dark on the row's heading, where the page's line is
+    // that same colour and the stage is clipped, so no wash below the edge: the
+    // words sit clear above the ramp, the rows come clear below it. The ramps ride
+    // the scroll's fade with everything else — a foot left holding the page's
+    // colour hung at the window's top once the stage was gone.
+    let ramp = ROW_GAP + MELT + LIGHT;
     super::shell::vgradient(ui.painter(), Rect::from_min_max(pos2(bleed.left(), bleed.bottom() - ramp), bleed.right_bottom()), theme::with_alpha(foot, 0.0), theme::with_alpha(foot, shell));
-    super::shell::vgradient(ui.painter(), Rect::from_min_max(pos2(bleed.left(), bleed.bottom() - 18.0), bleed.right_bottom()), theme::with_alpha(foot, 0.0), theme::with_alpha(foot, shell));
+    super::shell::vgradient(ui.painter(), Rect::from_min_max(pos2(bleed.left(), bleed.bottom() - (MELT + 16.0)), bleed.right_bottom()), theme::with_alpha(foot, 0.0), theme::with_alpha(foot, shell));
 }
 
 /// The scrim over the stage's art (Mochy's `paint_hero_scrim`): a flat dark and a
