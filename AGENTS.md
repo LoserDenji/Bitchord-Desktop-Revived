@@ -230,7 +230,9 @@ theirs at the call sites (their anchor button hides under its menu; egui
 callers paint their own buttons), take the nearest read and say so in the
 commit.
 
-Already ported: the now-playing flight (`fullScreenTransition`), the quality
+Already ported: the search overlay (Liner's, `src/ui/search.rs` — the morph out
+of the Search button, the history/results island, the source chips; no user
+search, that's Liner's own), the now-playing flight (`fullScreenTransition`), the quality
 wave and the Mixing ripple, the quality badge, the lyrics panel's Spotify
 canvas (and its player reads the flat MP4s Spotify usually serves), the
 quality-merge crossfade over 0.75 s, and the Addons search scope; the menu
