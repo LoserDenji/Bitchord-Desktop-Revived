@@ -76,6 +76,16 @@ cargo build              # target/debug/bitchord — run it with env.sh sourced
 
 The clippy gate above is the CI lint contract: run it before handing work over.
 
+The gate cannot bite a plain warning, though. The bin carries pre-existing
+crate-level `#![allow(warnings)]` / `#![allow(clippy::all)]` (upstream debt,
+`src/main.rs`), and a source-level allow outranks the command-line `-D` — the
+gate passes even where rustc would warn. Exit 0 is still the hand-over
+contract, but it is not proof a diff is warning-free: read your own hunks for
+the warnings the allows swallow (unused imports, dead code, …). And to see
+the root crate lint at all after a cold pass, touch a changed source file
+first — the relint prints `Checking bitchord` and takes ~30 s on cached deps,
+while a `Finished` with nothing linted means exactly that.
+
 The hand-over gate is **clippy + the test line above — never a full
 `cargo build`**: `--all-targets` already type-checks the bin, the two
 profiles the gate leaves behind fill about 5 GB of `target/`, and the
