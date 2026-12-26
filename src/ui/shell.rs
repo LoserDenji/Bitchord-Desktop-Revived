@@ -310,11 +310,11 @@ pub(crate) fn playlist_row_menu(resp: &egui::Response, id: &str, pinned: bool, a
     });
 }
 
-/// The update's card, at the foot of the sidebar or the dock's: a release that's out
+/// The update's card, at the foot of the sidebar: a release that's out
 /// (its notes) or one that's downloaded (Restart). Returns whether Restart was
 /// pressed. `icon_x` is the icon column, `a` the labels' fade, `collapsed` swaps the
 /// labels for a tooltip.
-pub(crate) fn update_card(app: &mut App, ui: &mut Ui, icon_x: f32, a: f32, collapsed: bool, v: &str, available: bool) -> bool {
+fn update_card(app: &mut App, ui: &mut Ui, icon_x: f32, a: f32, collapsed: bool, v: &str, available: bool) -> bool {
     ui.add_space(6.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
     let title = if available { tr!("window-update-available") } else { tr!("settings-restart-to-update") };
@@ -357,7 +357,7 @@ pub fn sidebar_collapse(app: &App, ctx: &egui::Context) -> f32 {
 /// line: right-aligned there when the sidebar is expanded, centred in the rail when it
 /// has collapsed (the logo has faded out by then). `enabled` dims a chevron whose
 /// direction has no pages to go to.
-pub(crate) fn history_button(ui: &mut Ui, rect: Rect, glyph: char, name: &str, enabled: bool) -> bool {
+fn history_button(ui: &mut Ui, rect: Rect, glyph: char, name: &str, enabled: bool) -> bool {
     let resp = ui.interact(rect, egui::Id::unique("sidebar-history").with(name), Sense::click());
     let resp = named(resp, name);
     let resp = if enabled { resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };

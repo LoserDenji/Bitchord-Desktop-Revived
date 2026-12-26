@@ -770,8 +770,13 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, now: f64) {
     // The stage washes out to the window's own edges — the scroll's clip already
     // spans the panel, its left is the sidebar's own edge, so crossing a page gutter
     // again would paint over the sidebar — and the title strip above is crossed.
+    // With the dock's floating pill for a sidebar there is no sidebar to paint
+    // over, only the pill's gutter: the picture crosses it to the window's left
+    // edge too, fitting both sides. The words stay in the page's own width —
+    // only the image goes through.
     let clip = ui.clip_rect();
-    let bleed = Rect::from_min_max(pos2(clip.left(), band.top() - (clip.top() - screen.top())), pos2(clip.right(), band.bottom()));
+    let left = if app.look().app.sidebar == crate::preset::SidebarStyle::Dock { screen.left() } else { clip.left() };
+    let bleed = Rect::from_min_max(pos2(left, band.top() - (clip.top() - screen.top())), pos2(clip.right(), band.bottom()));
     // How far the page has scrolled the hero away: the zoom, the veil, the dim and
     // the fade all ride it (Mochy's `p`).
     let p = ((clip.top() - band.top()) / height.max(1.0)).clamp(0.0, 1.0);

@@ -1,18 +1,22 @@
 //! BitChord's dock as the app's sidebar: the Android app's GlassNavBar — the
 //! FloatingTabBar it vendors, and the glass selection pill that travels between
 //! its tabs — stood on its side. The bar's line becomes the window's left
-//! edge: the tabs stack vertically in one floating pill that holds Home, Search
-//! and the page being looked at, and every other destination stays folded away
-//! until the pointer is over it, where the pill unfolds over the page and they
-//! come in as theirs do — fading in through a blur (the 12 pt radius their
-//! tab glyphs enter under, emulated here as a smear: egui cannot re-filter
-//! what it has painted) — while the selection pill lifts, squashes with its
-//! acceleration and sheds its glass into a flat fill on landing, on the exact
-//! springs liquid_glass_easy tuned for them (4.3.4).
+//! edge: the tabs stack vertically in one floating pill that holds Search,
+//! Home and the page being looked at, and every other destination stays
+//! folded away until the pointer is over it, where the pill unfolds down its
+//! own line — never sideways, and with no labels; a docked item is its glyph
+//! or its cover, and says itself in its tooltip — and the hidden items come
+//! in as theirs do, fading in through a blur (the 12 pt radius their tab
+//! glyphs enter under, emulated here as a smear: egui cannot re-filter what
+//! it has painted). At the foot, over the standalone's own clearance, the
+//! update's badge and Settings keep their rows whatever the fold is doing,
+//! while the selection pill lifts, squashes with its acceleration and sheds
+//! its glass into a flat fill on landing, on the exact springs
+//! liquid_glass_easy tuned for them (4.3.4).
 //!
 //! Said here rather than hidden in the code, the divergences their bar doesn't
 //! have: the fold is a hover, not a scroll (a desktop dock is pointed at, not
-//! scrolled over); the always-visible set is Home and Search beside the active
+//! scrolled over); the always-visible set is Search and Home beside the active
 //! page, where theirs is the selected tab alone with Search a circle of its
 //! own; and the pinned playlists join as covers, with the active artist's,
 //! album's or playlist's cover beside them when the page isn't already pinned
@@ -29,7 +33,7 @@ use super::glass;
 use super::glyphs;
 use super::row_drag;
 use super::titlebar;
-use super::widgets::{self, named, paint_cover, text_at};
+use super::widgets::{self, named, paint_cover};
 use super::{Action, App, LibTab, Page};
 use crate::model::Target;
 use crate::theme::{self, icon};
@@ -38,16 +42,14 @@ use super::shell::{self, NavLook};
 // ------------------------------------------------------------------ metrics
 
 /// One item's cell, the 48 dp row their bar carries its 28 dp glyph in (dp read
-/// as points, 1:1). The pill's folded width is the same: a cell stood on end.
+/// as points, 1:1). The pill's width is the same: a cell stood on end, folded
+/// and unfolded alike — the dock grows down its own line only, never sideways,
+/// and what an item is says its tooltip.
 const ROW: f32 = 48.0;
 /// The pill's content padding, their `tabBarContentPadding`.
 const INSET: f32 = 4.0;
-/// The pill folded: one cell wide, the icon column.
-const FOLDED_W: f32 = ROW;
-/// The pill unfolded, with the labels beside the icons.
-const OPEN_W: f32 = 168.0;
-/// Their `componentSpacing`: the clearance that sets Settings and the covers
-/// apart from the pages.
+/// Their `componentSpacing`: the clearance between the pages, the covers and
+/// the foot — the standalone's own.
 const GAP: f32 = 8.0;
 /// How far past the pill's sides the lifted selection pill stands — their
 /// `PILL_GROW_HEIGHT`.
@@ -517,7 +519,7 @@ fn lift_step((x, v): (f64, f64), target: f64, dt: f64, stiffness: f64, damping: 
 
 // ------------------------------------------------------------------ items
 
-/// One dock item: a page, or a playlist's cover.
+/// One dock item: a page, a playlist's cover, or the update's badge.
 enum Item {
     Nav {
         glyph: &'static [u8],
@@ -535,17 +537,29 @@ enum Item {
         pinned: bool,
         selected: bool,
     },
-    /// The standalone's clearance, a gap that folds with the rest.
-    Gap,
+    /// The release that's out or downloaded, always visible at the foot above
+    /// Settings — the sidebar's own update card, worn as a badge.
+    Update {
+        version: String,
+        available: bool,
+    },
+    /// The clearance between sections: the one before the covers folds with
+    /// them; the one before the foot is the standalone's own, always there.
+    Gap {
+        always: bool,
+    },
 }
 
 impl Item {
     fn is_gap(&self) -> bool {
-        matches!(self, Self::Gap)
+        matches!(self, Self::Gap { .. })
     }
 
     fn selected(&self) -> bool {
-        match self { Self::Nav { selected, .. } | Self::Cover { selected, .. } => *selected, Self::Gap => false }
+        match self {
+            Self::Nav { selected, .. } | Self::Cover { selected, .. } => *selected,
+            Self::Update { .. } | Self::Gap { .. } => false,
+        }
     }
 }
 
@@ -591,15 +605,15 @@ fn active_cover(app: &App, pinned: &[String]) -> Option<(String, String, Vec<cra
     }
 }
 
-/// The dock's items: the pages, Settings apart after them, then the pinned
-/// playlists' covers with the active page's own beside them — the standalone's
-/// clearance between each of the three.
+/// The dock's items: Search, then the pages, then the pinned playlists' covers
+/// with the active page's own beside them — and at the foot, over the
+/// standalone's own clearance, the update's badge and Settings, always visible.
 fn items(app: &App) -> Vec<Item> {
     let p = app.page.clone();
     let nav = |glyph: &'static [u8], size: f32, label: String, page: Page| Item::Nav { glyph, size, label, page, selected: false };
     let mut v = vec![
-        nav(glyphs::HOME, glyphs::APPLE_GLYPH, "Home".into(), Page::Home),
         nav(glyphs::SEARCH, glyphs::APPLE_GLYPH, "Search".into(), Page::Search(String::new())),
+        nav(glyphs::HOME, glyphs::APPLE_GLYPH, "Home".into(), Page::Home),
         nav(glyphs::EXPLORE, glyphs::APPLE_GLYPH, "New".into(), Page::New),
         nav(glyphs::LIBRARY, glyphs::APPLE_GLYPH, tr!("nav-library").to_owned(), Page::Library(LibTab::Playlists)),
         nav(glyphs::DOWNLOAD, glyphs::APPLE_GLYPH, "Downloads".into(), Page::Downloads),
@@ -622,7 +636,7 @@ fn items(app: &App) -> Vec<Item> {
             Target::Artist(id) => p == Page::Artist(id.clone()),
             Target::Song(_) => false,
         },
-        Item::Gap => false,
+        Item::Update { .. } | Item::Gap { .. } => false,
     };
     for it in &mut v {
         let sel = page_is(it);
@@ -633,19 +647,15 @@ fn items(app: &App) -> Vec<Item> {
     if !app.logged_in {
         v.push(nav(glyphs::PERSON_CIRCLE, glyphs::LUCIDE_GLYPH, tr!("nav-sign-in").to_owned(), Page::Settings));
     }
-    v.push(Item::Gap);
-    let mut settings = nav(glyphs::SETTINGS, glyphs::LUCIDE_GLYPH, tr!("settings-title").to_owned(), Page::Settings);
-    if let Item::Nav { selected, .. } = &mut settings {
-        *selected = app.settings_open || p == Page::Settings;
-    }
-    v.push(settings);
-    // The covers, newest pin first, as the sidebar's rows order them.
+    // The covers, newest pin first, as the sidebar's rows order them, with the
+    // active page's own beside them.
     let lib = app.library.as_ref().map(|l| &l.playlists).or(app.sidebar_cache.as_ref());
+    let mut covers = Vec::new();
     if let Some(playlists) = lib {
         for id in &app.pinned {
             if let Some(c) = playlists.iter().find(|c| matches!(&c.target, Target::Playlist(p) if p == id)) {
                 let selected = p == Page::Playlist(id.clone());
-                v.push(Item::Cover { id: id.clone(), title: c.title.clone(), thumbs: c.thumbs.clone(), target: c.target.clone(), round: c.round, pinned: true, selected });
+                covers.push(Item::Cover { id: id.clone(), title: c.title.clone(), thumbs: c.thumbs.clone(), target: c.target.clone(), round: c.round, pinned: true, selected });
             }
         }
     }
@@ -655,22 +665,39 @@ fn items(app: &App) -> Vec<Item> {
             Page::Playlist(_) => Target::Playlist(id.clone()),
             _ => Target::Artist(id.clone()),
         };
-        v.push(Item::Cover { id, title, thumbs, target, round, pinned: false, selected: true });
+        covers.push(Item::Cover { id, title, thumbs, target, round, pinned: false, selected: true });
     }
+    if !covers.is_empty() {
+        v.push(Item::Gap { always: false });
+        v.extend(covers);
+    }
+    // The foot: the standalone's own clearance, then the badge, then Settings.
+    v.push(Item::Gap { always: true });
+    let update = app.updater.as_ref().map(|u| u.state());
+    match &update {
+        Some(crate::update::State::Ready { version, .. } | crate::update::State::Available { version, .. }) => {
+            v.push(Item::Update { version: version.clone(), available: matches!(update, Some(crate::update::State::Available { .. })) });
+        }
+        _ => {}
+    }
+    let mut settings = nav(glyphs::SETTINGS, glyphs::LUCIDE_GLYPH, tr!("settings-title").to_owned(), Page::Settings);
+    if let Item::Nav { selected, .. } = &mut settings {
+        *selected = app.settings_open || p == Page::Settings;
+    }
+    v.push(settings);
     v
 }
 
 // ------------------------------------------------------------------ layout
 
 /// One item's height at a fold: the always-visible set keeps its row, the
-/// rest grows out of nothing as the pill unfolds.
+/// rest grows out of nothing as the pill unfolds. The foot's gap is the
+/// standalone's own clearance — it is always there, folded or not.
 fn item_h(it: &Item, fold: f32, always: &[usize], ordinal: usize) -> f32 {
-    if it.is_gap() {
-        GAP * fold
-    } else if always.contains(&ordinal) {
-        ROW
-    } else {
-        ROW * fold
+    match it {
+        Item::Gap { always } => GAP * if *always { 1.0 } else { fold },
+        _ if always.contains(&ordinal) => ROW,
+        _ => ROW * fold,
     }
 }
 
@@ -698,11 +725,6 @@ fn smear(ui: &mut Ui, alpha: f32, paint: impl Fn(&mut Ui, Vec2)) {
         paint(ui, off);
         ui.set_opacity(o);
     }
-}
-
-/// The pill's width at a fold: one cell folded, the labels' width open.
-fn dock_w(fold: f32) -> f32 {
-    FOLDED_W + (OPEN_W - FOLDED_W) * fold
 }
 
 /// Where a continuous position sits among the item centers.
@@ -754,85 +776,101 @@ fn lattice_snap(centers: &[f32], p: f32) -> usize {
 
 // ------------------------------------------------------------------ the dock
 
-/// One frame of the dock: the logo pill, the dock itself and the cards, each
-/// floating in the left gutter.
+/// One frame of the dock: the logo pill, the history in the notch, the dock
+/// itself and the transfer card, each floating in the left gutter.
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let screen = ctx.content_rect();
     // The band they float in: clear of the titlebar's row above, the player's
-    // band below.
+    // band below — and of the transfer card when it is in the foot.
+    let transferring = super::transfer::sidebar_visible(app, ctx.input(|i| i.time));
+    let bottom = screen.bottom() - shell::island_band() - if transferring { 80.0 } else { 0.0 };
     let top = f32::from(titlebar::top_margin(16, 32.0)) + titlebar::below_lights(ctx);
-    let bottom = screen.bottom() - shell::island_band();
-    chrome(app, ctx, top);
+    // The history notch hangs from the window's top left: the logo pill sits
+    // under it, and where there is none the pair floats beside the pill.
+    let notch = titlebar::notch_shown(ctx);
+    let pill = Rect::from_min_size(
+        pos2((shell::rail_w() - (ROW + 2.0 * INSET)) / 2.0, if notch { top.max(titlebar::notch_height() + 8.0) } else { top }),
+        vec2(ROW + 2.0 * INSET, INSET + 32.0 + INSET),
+    );
+    logo_pill(app, ctx, pill);
+    history(app, ctx, notch, pill);
     dock(app, ctx, top, bottom);
-    cards(app, ctx, bottom);
+    if transferring {
+        cards(app, ctx, screen.bottom() - shell::island_band());
+    }
 }
 
-/// The logo and the page history, in a pill of the dock's own width at the
-/// band's top — the chrome the dock itself doesn't carry.
-fn chrome(app: &mut App, ctx: &egui::Context, top: f32) {
-    let w = FOLDED_W + 2.0 * INSET;
-    let rect = Rect::from_min_size(pos2((shell::rail_w() - w) / 2.0, top), vec2(w, INSET + 32.0 + 8.0 + 22.0 + INSET));
+/// The fork's logomark, in a pill of the dock's own width at the band's top —
+/// part of the background's own glass rather than chrome to be clicked: every
+/// page wears it, and nothing answers it.
+fn logo_pill(app: &App, ctx: &egui::Context, rect: Rect) {
     egui::Area::new(egui::Id::unique("dock-chrome"))
         .order(egui::Order::Middle)
         .fixed_pos(rect.min)
         .show(ctx, |ui| {
             ui.allocate_ui(rect.size(), |ui| {
-                let m = glass::Material::panel(app.accent_color(), app.look().app.sidebar_alpha.max(0.3), w / 2.0);
+                let m = glass::Material::panel(app.accent_color(), app.look().app.sidebar_alpha.max(0.3), rect.width() / 2.0);
                 glass::paint(ui, rect, &m);
-                // The logo: Home when clicked, as the sidebar's own is.
-                let at = Rect::from_center_size(pos2(rect.center().x, rect.top() + INSET + 16.0), Vec2::splat(32.0));
-                let resp = ui.interact(at, egui::Id::unique("dock-logo"), Sense::click());
-                let resp = named(resp, tr!("settings-home")).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let at = Rect::from_center_size(rect.center(), Vec2::splat(32.0));
                 shell::app_logo(ui, at, theme::with_alpha(Color32::WHITE, 1.0), "bitchord-logomark", shell::LOGOMARK);
-                if resp.clicked() {
-                    app.actions.push(Action::Go(Page::Home));
-                }
-                // The chevron pair, on the line below it.
-                let (can_back, can_forward) = (app.np_open || !app.back.is_empty(), !app.forward.is_empty());
-                let y = at.bottom() + 8.0 + 11.0;
-                let back = Rect::from_center_size(pos2(rect.center().x - 13.0, y), Vec2::splat(22.0));
-                let fwd = Rect::from_center_size(pos2(rect.center().x + 13.0, y), Vec2::splat(22.0));
-                if shell::history_button(ui, back, icon::CHEVRON_LEFT, tr!("nav-back"), can_back) {
-                    app.nav_back(ui.ctx());
-                }
-                if shell::history_button(ui, fwd, icon::CHEVRON_RIGHT, tr!("nav-forward"), can_forward) {
-                    app.nav_forward();
-                }
             })
         });
 }
 
-/// The transfer and the update, as floating cards in the gutter's foot — the
-/// sidebar's own bottom rows, docked.
-fn cards(app: &mut App, ctx: &egui::Context, bottom: f32) {
-    let transferring = super::transfer::sidebar_visible(app, ctx.input(|i| i.time));
-    let update = app.updater.as_ref().map(|u| u.state());
-    let version = match &update {
-        Some(crate::update::State::Ready { version, .. } | crate::update::State::Available { version, .. }) => Some(version.clone()),
-        _ => None,
-    };
-    let available = matches!(update.as_ref(), Some(crate::update::State::Available { .. }));
-    if !transferring && version.is_none() {
+/// The page history, as the window buttons' own notch pair at the top left.
+/// Where there is no notch of the app's own — macOS, whose traffic lights hold
+/// that corner, or a system title bar — the pair floats there in the same
+/// shape, beside the lights when they are drawn and beside the pill otherwise.
+fn history(app: &mut App, ctx: &egui::Context, notch: bool, pill: Rect) {
+    // While now playing is up the left notch is its own (its close chevron).
+    if app.np_open {
         return;
     }
-    let (w, h) = (210.0, if transferring { 74.0 } else { 0.0 } + if version.is_some() { 74.0 } else { 0.0 });
-    let rect = Rect::from_min_size(pos2(10.0, (bottom - 12.0 - h).max(10.0)), vec2(w, h));
+    let (can_back, can_forward) = (app.np_open || !app.back.is_empty(), !app.forward.is_empty());
+    let w = 2.0 * titlebar::NOTCH_BUTTON.x;
+    let floating = titlebar::lights_rect(ctx).map_or_else(
+        || Rect::from_min_size(pos2(pill.right() + 10.0, pill.center().y - titlebar::NOTCH_BUTTON.y / 2.0), vec2(w, titlebar::NOTCH_BUTTON.y)),
+        |l| Rect::from_min_size(pos2(l.right() + 10.0, l.center().y - titlebar::NOTCH_BUTTON.y / 2.0), vec2(w, titlebar::NOTCH_BUTTON.y)),
+    );
+    let host = if notch { Rect::from_min_size(ctx.content_rect().left_top(), vec2(w, titlebar::NOTCH_BUTTON.y)) } else { floating };
+    egui::Area::new(egui::Id::unique("dock-history"))
+        .order(egui::Order::Middle)
+        .fixed_pos(host.min)
+        .show(ctx, |ui| {
+            if notch {
+                if let Some(mut n) = titlebar::notch_ui(ui, titlebar::Side::Start, w) {
+                    if titlebar::notch_button(&mut n, icon::CHEVRON_LEFT, 16.0, tr!("nav-back"), can_back).clicked() {
+                        app.nav_back(ui.ctx());
+                    }
+                    if titlebar::notch_button(&mut n, icon::CHEVRON_RIGHT, 16.0, tr!("nav-forward"), can_forward).clicked() {
+                        app.nav_forward();
+                    }
+                    return;
+                }
+            }
+            let mut strip = ui.new_child(egui::UiBuilder::new().max_rect(floating));
+            if titlebar::notch_button(&mut strip, icon::CHEVRON_LEFT, 16.0, tr!("nav-back"), can_back).clicked() {
+                app.nav_back(ui.ctx());
+            }
+            if titlebar::notch_button(&mut strip, icon::CHEVRON_RIGHT, 16.0, tr!("nav-forward"), can_forward).clicked() {
+                app.nav_forward();
+            }
+        });
+}
+
+/// The transfer, as a floating card in the gutter's foot. The update moved
+/// into the dock's own foot, above Settings; this is the transient one, and
+/// it stands on the band's own bottom, the dock kept clear of it above.
+fn cards(app: &mut App, ctx: &egui::Context, bottom: f32) {
+    let rect = Rect::from_min_size(pos2(10.0, (bottom - 12.0 - 70.0).max(10.0)), vec2(210.0, 70.0));
     egui::Area::new(egui::Id::unique("dock-cards"))
         .order(egui::Order::Middle)
         .fixed_pos(rect.min)
         .show(ctx, |ui| {
             ui.allocate_ui(rect.size(), |ui| {
-                glass::paint(ui, rect, &glass::Material::card(app.accent_color()));
                 let clip = ui.clip_rect();
                 ui.set_clip_rect(rect.intersect(clip));
-                if transferring {
-                    super::transfer::sidebar_card(app, ui, false, 1.0, 24.0);
-                }
-                if let Some(v) = version {
-                    if shell::update_card(app, ui, 24.0, 1.0, false, &v, available) {
-                        app.restart_to_update(ui.ctx());
-                    }
-                }
+                super::transfer::sidebar_card(app, ui, false, 1.0, 24.0);
             })
         });
 }
@@ -846,11 +884,18 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
     let look = NavLook::of(app);
     let items = items(app);
 
-    // The always-visible ordinals: Home, Search, and the item the page is.
+    // The always-visible ordinals: Search, Home, the item the page is, and the
+    // foot — the update's badge and Settings (the list's last item, by
+    // construction), whatever the fold is doing.
     let selected: Option<usize> = items.iter().filter(|it| !it.is_gap()).position(|it| it.selected());
     let mut always: Vec<usize> = vec![0, 1];
     if let Some(s) = selected {
         always.push(s);
+    }
+    for (i, it) in items.iter().enumerate() {
+        if matches!(it, Item::Update { .. }) || i + 1 == items.len() {
+            always.push(items[..i].iter().filter(|it| it.is_gap()).count());
+        }
     }
     // An item's ordinal among the clickable ones (gaps don't count).
     let ordinal = |i: usize| items[..i].iter().filter(|it| it.is_gap()).count();
@@ -883,10 +928,10 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
     let layout = |fold: f32, scroll: f32| -> (Rect, Vec<(Rect, usize, f32)>) {
         let content: f32 = items.iter().enumerate().map(|(i, it)| item_h(it, fold, &always, ordinal(i))).sum::<f32>() + 2.0 * INSET;
         let h = content.min(band);
-        // The pill's left edge sits where its folded self does in the gutter; the
-        // labels unfold it over the page from there, never left of the gutter.
-        let left = (shell::rail_w() - FOLDED_W) / 2.0;
-        let rect = Rect::from_min_size(pos2(left, top + (band - h) / 2.0), vec2(dock_w(fold), h));
+        // The pill's left edge sits where it does in the gutter, folded and
+        // unfolded alike: it grows down its own line only, never sideways.
+        let left = (shell::rail_w() - ROW) / 2.0;
+        let rect = Rect::from_min_size(pos2(left, top + (band - h) / 2.0), vec2(ROW, h));
         let mut rows = Vec::with_capacity(items.len());
         let mut y = rect.top() + INSET;
         for (i, it) in items.iter().enumerate() {
@@ -985,6 +1030,7 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
             let enter = enter_alpha(fold.pos);
 
             let mut hide: Option<String> = None;
+            let mut restart = false;
             for (rect, i, h) in &rows {
                 let it = &items[*i];
                 if it.is_gap() || *h < 1.0 {
@@ -997,8 +1043,7 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
                     Item::Nav { glyph, size, label, page, .. } => {
                         let id = egui::Id::unique("dock-item").with(*i);
                         let resp = ui.interact(*rect, id, Sense::click());
-                        let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let resp = if fold.pos < 0.5 { resp.on_hover_text(label.as_str()) } else { resp };
+                        let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label.as_str());
                         let hov = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
                         let icon_fg = shell::nav_bg(ui, look, *rect, hov, 0.0);
                         // Their selected tab's glyph swells on its GlassSpring;
@@ -1007,24 +1052,43 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
                         smear(ui, alpha, |ui, off| {
                             glyphs::draw(ui, rect.center() + off, *size * scale, glyph, icon_fg);
                         });
-                        if enter > 0.0 {
-                            let fg = theme::lerp_color(theme::text_dim(), theme::text(), hov.max(f32::from(is_sel)));
-                            let font = if is_sel { theme::semibold(15.0) } else { theme::regular(15.0) };
-                            let at = pos2(rect.left() + FOLDED_W + 10.0, rect.center().y);
-                            text_at(ui, at, label, font, theme::with_alpha(fg, enter), rect.width() - FOLDED_W - 22.0);
-                        }
                         if resp.clicked() {
                             open_page(app, page.clone());
                         }
                     }
                     Item::Cover { .. } => {
-                        cover_row(app, ui, it, *rect, alpha, enter, fold.pos, &mut hide);
+                        cover_row(app, ui, it, *rect, alpha, &mut hide);
                     }
-                    Item::Gap => {}
+                    Item::Update { version, available } => {
+                        // The sidebar's own update card, worn as a badge: the
+                        // accent fill and the sparkles, its notes or its restart
+                        // one click away.
+                        let id = egui::Id::unique("dock-update");
+                        let resp = ui.interact(*rect, id, Sense::click());
+                        let title = if *available { tr!("window-update-available") } else { tr!("settings-restart-to-update") };
+                        let resp = named(resp, title).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let resp = resp.on_hover_text(if *available { format!("BitChord {version} is out") } else { format!("Restart to update to BitChord {version}") });
+                        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+                        ui.painter().rect_filled(*rect, 12.0, theme::with_alpha(look.accent, 0.22 + 0.12 * h));
+                        smear(ui, alpha, |ui, off| {
+                            glyphs::draw(ui, rect.center() + off, glyphs::LUCIDE_GLYPH, glyphs::SPARKLES, theme::text());
+                        });
+                        if resp.clicked() {
+                            if *available {
+                                app.notes_dialog = Some(super::notes::NotesDialog { version: version.clone(), ready: true });
+                            } else {
+                                restart = true;
+                            }
+                        }
+                    }
+                    Item::Gap { .. } => {}
                 }
             }
             if let Some(id) = hide {
                 app.hidden_playlists.insert(id);
+            }
+            if restart {
+                app.restart_to_update(ui.ctx());
             }
             ui.set_clip_rect(clip);
 
@@ -1068,7 +1132,7 @@ fn open(app: &mut App, it: &Item) {
     match it {
         Item::Nav { page, .. } => open_page(app, page.clone()),
         Item::Cover { target, .. } => app.actions.push(Action::Open(target.clone())),
-        Item::Gap => {}
+        Item::Update { .. } | Item::Gap { .. } => {}
     }
 }
 
@@ -1103,16 +1167,15 @@ fn flat_pill(ui: &Ui, look: NavLook, rect: Rect, k: f32) {
     }
 }
 
-/// One cover row: the cover with its label, its pin badge, and the menu both
-/// of them open. A song dragged onto it goes into the playlist, as the
-/// sidebar's rows take one.
-fn cover_row(app: &mut App, ui: &mut Ui, it: &Item, rect: Rect, alpha: f32, enter: f32, fold: f32, hide: &mut Option<String>) {
+/// One cover row: the cover, its pin badge, and the menu both of them open.
+/// A song dragged onto it goes into the playlist, as the sidebar's rows take
+/// one.
+fn cover_row(app: &mut App, ui: &mut Ui, it: &Item, rect: Rect, alpha: f32, hide: &mut Option<String>) {
     let Item::Cover { id, title, thumbs, target, round, pinned, .. } = it else { return };
-    let img = Rect::from_center_size(pos2(rect.left() + FOLDED_W / 2.0, rect.center().y), Vec2::splat(COVER));
+    let img = Rect::from_center_size(pos2(rect.center().x, rect.center().y), Vec2::splat(COVER));
     let radius = if *round { COVER / 2.0 } else { theme::thumb_radius() };
     let resp = ui.interact(rect, egui::Id::unique("dock-cover").with(id), Sense::click());
-    let resp = named(resp, title).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let resp = if fold < 0.5 { resp.on_hover_text(title.as_str()) } else { resp };
+    let resp = named(resp, title).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(title.as_str());
     if let Some(row_drag::Over::Dropped(t)) = row_drag::target(ui, &mut app.row_drag, rect) {
         if id.starts_with("PL") {
             app.backend.request(crate::backend::Req::AddToPlaylist { playlist_id: id.clone(), tracks: vec![t], duplicates: crate::ytm::Duplicates::Ask, done: false });
@@ -1128,13 +1191,8 @@ fn cover_row(app: &mut App, ui: &mut Ui, it: &Item, rect: Rect, alpha: f32, ente
     smear(ui, alpha, |ui, off| {
         paint_cover(ui, img.translate(off), thumbs, radius, 1.0);
     });
-    if enter > 0.0 {
-        if let Target::Album(_) | Target::Playlist(_) = target {
-            widgets::download_veil(ui, img, radius, id);
-        }
-        let col = if widgets::active_state(ui, target).is_some() { app.accent_color() } else { theme::text() };
-        let at = pos2(img.right() + 10.0, rect.center().y);
-        text_at(ui, at, title, theme::semibold(13.5), theme::with_alpha(col, enter), rect.width() - FOLDED_W - 22.0);
+    if let Target::Album(_) | Target::Playlist(_) = target {
+        widgets::download_veil(ui, img, radius, id);
     }
     // Pinned: a badge on the cover's corner, as the sidebar's rows carry it.
     if *pinned {
@@ -1201,31 +1259,37 @@ mod tests {
         assert_eq!(p.position, 1.0);
     }
 
-    /// The fold's lattice keeps Home and Search where they are and slides the
+    /// The fold's lattice keeps Search and Home where they are, slides the
     /// selected item from the collapsed third row into its own place as the
-    /// pill unfolds — their inline pill, become the expanded bar.
+    /// pill unfolds, and never folds the foot away — their inline pill, become
+    /// the expanded bar, with their standalone's circle kept at its end.
     #[test]
-    fn the_fold_holds_home_and_search_and_slides_the_selection_into_place() {
+    fn the_fold_holds_search_and_home_and_the_foot_and_slides_the_selection_into_place() {
         let items = vec![
-            Item::Nav { glyph: glyphs::HOME, size: 24.0, label: "Home".into(), page: Page::Home, selected: false },
             Item::Nav { glyph: glyphs::SEARCH, size: 24.0, label: "Search".into(), page: Page::Search(String::new()), selected: false },
+            Item::Nav { glyph: glyphs::HOME, size: 24.0, label: "Home".into(), page: Page::Home, selected: false },
             Item::Nav { glyph: glyphs::EXPLORE, size: 24.0, label: "New".into(), page: Page::New, selected: false },
             Item::Nav { glyph: glyphs::LIBRARY, size: 24.0, label: "Library".into(), page: Page::Library(LibTab::Playlists), selected: true },
-            Item::Gap,
+            Item::Gap { always: false },
+            Item::Update { version: "4.0.1".into(), available: true },
+            Item::Gap { always: true },
             Item::Nav { glyph: glyphs::SETTINGS, size: 24.0, label: "Settings".into(), page: Page::Settings, selected: false },
         ];
-        let selected = 3;
-        let always = [0, 1, 3];
-        let h = |fold: f32| items.iter().enumerate().map(|(i, it)| item_h(it, fold, &always, i)).sum::<f32>();
-        // Folded: three rows — the always-visible set alone (gaps collapse).
-        assert_eq!(h(0.0), 3.0 * ROW);
-        // Open: everything, the gap included.
-        assert_eq!(h(1.0), 5.0 * ROW + GAP);
+        // Search, Home, the page's own item (Library), the badge and Settings —
+        // the ordinals the gaps don't count.
+        let ordinal = |i: usize| items[..i].iter().filter(|it| it.is_gap()).count();
+        let always = [0usize, 1, 3, 4, 5];
+        let h = |fold: f32| items.iter().enumerate().map(|(i, it)| item_h(it, fold, &always, ordinal(i))).sum::<f32>();
+        // Folded: the always-visible set alone; the covers' gap collapses, the
+        // foot's own does not.
+        assert_eq!(h(0.0), 5.0 * ROW + GAP);
+        // Open: everything.
+        assert_eq!(h(1.0), 6.0 * ROW + 2.0 * GAP);
         // The Library row slides from the third row to its own.
         let top = |fold: f32| INSET + item_h(&items[0], fold, &always, 0) + item_h(&items[1], fold, &always, 1) + item_h(&items[2], fold, &always, 2);
         assert_eq!(top(0.0), INSET + 2.0 * ROW);
         assert_eq!(top(1.0), INSET + 3.0 * ROW);
-        // Home and Search never move.
+        // Search and Home never move.
         assert_eq!(item_h(&items[0], 0.0, &always, 0), ROW);
         assert_eq!(item_h(&items[1], 1.0, &always, 1), ROW);
     }

@@ -245,9 +245,12 @@ carrying their physics over. Commit messages read
 `port: <subject> (BitChord)`.
 
 Already ported: the dock, as the vertical sidebar (`src/ui/dock.rs`, the
-`dock` sidebar style) — the fold, the selection pill, the drag scrub and
-the covers; its divergences (hover instead of scroll, Home/Search always
-visible, pinned covers) are listed at the top of that file.
+`dock` sidebar style) — the fold (vertical only: it grows down its own
+line, never sideways, and no item carries a label), the selection pill,
+the drag scrub and the covers; the foot (the update's badge and Settings)
+keeps its rows whatever the fold is doing; the divergences (hover instead
+of scroll, Search/Home always visible with the page's own, pinned covers)
+are listed at the top of that file.
 
 ---
 

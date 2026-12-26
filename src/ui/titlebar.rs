@@ -37,6 +37,12 @@ fn notch_curve() -> u8 {
 pub fn button_radius() -> f32 {
     theme::corner(7.0)
 }
+
+/// How far the notches hang from the window's top edge: what sits under one —
+/// the dock's logo pill under the history's — clears itself below this.
+pub fn notch_height() -> f32 {
+    NOTCH_H
+}
 /// Between the window buttons and what a page puts in the notch: a thin line.
 const NOTCH_SEP: f32 = 7.0;
 const BUTTONS_W: f32 = 3.0 * NOTCH_BUTTON.x + 2.0 * NOTCH_GAP;
