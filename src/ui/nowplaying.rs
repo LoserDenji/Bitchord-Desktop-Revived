@@ -452,16 +452,42 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
     let beside_cover = !narrow && cs.layout == Layout::LyricsOnly
         && app.np_bg.unwrap_or(look.background.mode) == crate::preset::BgMode::CoverFullbleed;
     let centered = lyrics_only && !beside_cover;
+    // The three panels' crossfade values, worked out once here: the lyrics one is read
+    // below, where the canvas takes the artwork's place before the panel loop draws
+    // over it.
+    let tabs = [(NpTab::Lyrics, "np-tab-lyrics"), (NpTab::UpNext, "np-tab-upnext"), (NpTab::Comments, "np-tab-comments")];
+    let tab_vis = tabs.map(|(tab, key)| {
+        let w = ui.ctx().animate_bool_with_time(egui::Id::unique(key), panel_tab == tab, 0.45 * theme::speed());
+        if w > 0.0 && w < 1.0 {
+            ui.ctx().request_repaint();
+        }
+        if panel_tab == tab {
+            theme::ease_out((w - 0.35) / 0.65)
+        } else {
+            let x = ((w - 0.45) / 0.55).clamp(0.0, 1.0);
+            x * x * (3.0 - 2.0 * x)
+        }
+    });
+    // The lyrics panel is on screen — under the same gate the loop below draws it —
+    // and its canvas is the artwork for as long.
+    let lyrics_showing = !no_lyrics && panel_vis > 0.001 && tab_vis[0] > 0.001;
+    // The canvas rides the panel's slide and the tab's crossfade: it leaves with the
+    // lyrics and comes back with them.
+    let canvas_vis = panel_vis * tab_vis[0];
     // Artwork alone: centered.
     let col_art = Rect::from_center_size(content.center(), vec2(content.width().min(content.height() * 0.9), content.height()));
     let slide = 72.0;
     let right = if lyrics_only {
         // No cover column next to the panel: the artwork fades in from the left as the panel leaves.
         let px = (art_side(cs, col_art) * ppp) as u32;
+        // The canvas in the artwork's centred place, behind the panel: the sleeve's
+        // fading remainder and the lyrics draw over it. The area sits still, so its
+        // own width is already the stable one.
+        let canvas = if lyrics_showing { canvas_art(app, ui, col_art, (col_art.width() * ppp) as u32, canvas_vis) } else { 0.0 };
         if art_vis > 0.001 {
             let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(content));
             cui.multiply_opacity(art_vis);
-            cover_column(app, &mut cui, col_art.translate(vec2(-slide * (1.0 - art_vis), 0.0)), &track, &heard, no_lyrics, now, px, flight);
+            cover_column(app, &mut cui, col_art.translate(vec2(-slide * (1.0 - art_vis), 0.0)), &track, &heard, no_lyrics, now, px, flight, canvas);
         } else {
             // Hidden behind the lyrics: have it loaded for when they're turned off.
             widgets::preload_cover(ui.ctx(), &track.thumbs, px);
@@ -479,7 +505,12 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
         let col = Rect::from_min_max(col_art.min.lerp(col_panel.min, glide), col_art.max.lerp(col_panel.max, glide));
         // One image size for the whole glide, the bigger of its two ends.
         let px = (art_side(cs, col_art).max(art_side(cs, col_panel)) * ppp) as u32;
-        cover_column(app, ui, col, &track, &heard, no_lyrics, now, px, flight);
+        // The canvas in the artwork's column, under the sleeve's own pieces: its
+        // decode width rides the glide's bigger end too, so the sliding column
+        // doesn't restart the decoder mid-flight.
+        let canvas_px = (col_art.width().max(col_panel.width()) * ppp) as u32;
+        let canvas = if lyrics_showing { canvas_art(app, ui, col, canvas_px, canvas_vis) } else { 0.0 };
+        cover_column(app, ui, col, &track, &heard, no_lyrics, now, px, flight, canvas);
         if cs.side == Side::Right {
             Rect::from_min_max(content.min, pos2(col_panel.left() - 28.0, content.bottom()))
         } else {
@@ -491,17 +522,8 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
         let rect = right.translate(vec2(toward * (1.0 - panel_vis), 0.0));
         // Switching between Lyrics and Up next: the old one fades out over the first 55%,
         // the new one fades in and rises into place from a third of the way.
-        for (tab, key) in [(NpTab::Lyrics, "np-tab-lyrics"), (NpTab::UpNext, "np-tab-upnext"), (NpTab::Comments, "np-tab-comments")] {
-            let w = ui.ctx().animate_bool_with_time(egui::Id::unique(key), panel_tab == tab, 0.45 * theme::speed());
-            if w > 0.0 && w < 1.0 {
-                ui.ctx().request_repaint();
-            }
-            let vis = if panel_tab == tab {
-                theme::ease_out((w - 0.35) / 0.65)
-            } else {
-                let x = ((w - 0.45) / 0.55).clamp(0.0, 1.0);
-                x * x * (3.0 - 2.0 * x)
-            };
+        for (i, (tab, _)) in tabs.into_iter().enumerate() {
+            let vis = tab_vis[i];
             if vis <= 0.001 || (tab == NpTab::Lyrics && no_lyrics) {
                 continue;
             }
@@ -1234,7 +1256,10 @@ fn art_side(cs: &crate::preset::CoverStyle, col: Rect) -> f32 {
 /// transport — the order the reference keeps them in. `heard`: what's heard (the song
 /// version of the video on show, the outgoing song of a handoff), for its star and
 /// menus. `px`: the size to fetch the image at (fixed while the column glides).
-fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Track, heard: &crate::model::Track, no_lyrics: bool, now: f64, px: u32, flight: Option<Flight>) {
+/// `canvas`: the opacity of the lyrics panel's Spotify canvas in the artwork's place
+/// under this column's own pieces — the still crossfades into it and stands down
+/// once the clip is the whole view, the info and transport drawing over the clip.
+fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Track, heard: &crate::model::Track, no_lyrics: bool, now: f64, px: u32, flight: Option<Flight>, canvas: f32) {
     use crate::preset::Shape;
     // A handoff's outgoing song is still what's heard: its seek is its own.
     let hold = app.mix_hold().map(|h| (h.total, h.mix, app.mix_hold_pos(h)));
@@ -1257,42 +1282,53 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     if flying {
         ui.set_opacity(1.0);
     }
-    // Settings › Appearance: the sleeve's shadow and glow can be left out entirely,
-    // and stand down while the sleeve flies rather than travelling before it.
-    if !flying && app.cover_fx && cs.glow > 0.0 {
-        let s = egui::epaint::Shadow { offset: [0, 16], blur: 90, spread: 6, color: theme::with_alpha(app.accent_color(), cs.glow.min(1.0) * 0.7) };
-        ui.painter().add(s.as_shape(art, cr));
-    }
-    if !flying && app.cover_fx && cs.shadow > 0.0 {
-        widgets::soft_shadow(ui, art, radius.min(255.0), 60.0, cs.shadow.min(1.0));
-    }
-    let tint = Color32::from_gray((cs.brightness.clamp(0.1, 1.0) * 255.0) as u8);
-    if round {
-        // Reduce motion (Settings › Appearance) stops the spin, not the shape.
-        if cs.shape == Shape::Record && playing(app) && !app.reduce_motion {
-            let dt = ui.input(|i| i.stable_dt).min(0.1) as f64;
-            app.record_angle = (app.record_angle + dt * std::f64::consts::TAU / cs.spin_secs.max(4.0) as f64) % std::f64::consts::TAU;
+    // The lyrics panel's canvas crossfades in as the artwork: the still — its disc
+    // shapes, its shadow and glow with it — fades out as the clip arrives and stands
+    // down entirely once the clip is the whole view; the info and transport draw over
+    // the clip instead of below the square either way. The close flight's sleeve is
+    // above all of it — the pill's art travelling back rides over the chrome fade, not
+    // under a clip that already is the view.
+    if flying || canvas < 0.999 {
+        if !flying {
+            ui.multiply_opacity(1.0 - canvas);
         }
-        let angle = if cs.shape == Shape::Record { app.record_angle as f32 } else { 0.0 };
-        widgets::paint_disc(ui, egui::Id::unique("np-art"), drawn.center(), drawn.width() / 2.0, track, angle, tint, px);
-        if cs.shape == Shape::Record {
-            // Vinyl: faint grooves and a spindle hole.
-            let p = ui.painter();
-            for i in 1..6 {
-                p.circle_stroke(drawn.center(), drawn.width() / 2.0 * (0.42 + i as f32 * 0.1), egui::Stroke::new(1.0, theme::shade(0.18)));
+        // Settings › Appearance: the sleeve's shadow and glow can be left out entirely,
+        // and stand down while the sleeve flies rather than travelling before it.
+        if !flying && app.cover_fx && cs.glow > 0.0 {
+            let s = egui::epaint::Shadow { offset: [0, 16], blur: 90, spread: 6, color: theme::with_alpha(app.accent_color(), cs.glow.min(1.0) * 0.7) };
+            ui.painter().add(s.as_shape(art, cr));
+        }
+        if !flying && app.cover_fx && cs.shadow > 0.0 {
+            widgets::soft_shadow(ui, art, radius.min(255.0), 60.0, cs.shadow.min(1.0));
+        }
+        let tint = Color32::from_gray((cs.brightness.clamp(0.1, 1.0) * 255.0) as u8);
+        if round {
+            // Reduce motion (Settings › Appearance) stops the spin, not the shape.
+            if cs.shape == Shape::Record && playing(app) && !app.reduce_motion {
+                let dt = ui.input(|i| i.stable_dt).min(0.1) as f64;
+                app.record_angle = (app.record_angle + dt * std::f64::consts::TAU / cs.spin_secs.max(4.0) as f64) % std::f64::consts::TAU;
             }
-            p.circle_filled(drawn.center(), drawn.width() * 0.09, theme::shade(0.35));
-            p.circle_filled(drawn.center(), drawn.width() * 0.022, Color32::from_rgb(10, 10, 12));
-        }
-    } else {
-        widgets::paint_song_cover_xfade_px(ui, egui::Id::unique("np-art"), drawn, track, drawn_radius, 1.0, px);
-        // The song's animated cover over the still until its first frame arrives:
-        // Apple's clip for its release, or Spotify's canvas where Apple has none.
-        if let Some(s) = app.animated_cover(ui.ctx(), track, px) {
-            widgets::paint_motion(ui, drawn, drawn_radius, &s);
-        }
-        if cs.brightness < 0.99 {
-            ui.painter().rect_filled(drawn, drawn_cr, theme::shade(1.0 - cs.brightness));
+            let angle = if cs.shape == Shape::Record { app.record_angle as f32 } else { 0.0 };
+            widgets::paint_disc(ui, egui::Id::unique("np-art"), drawn.center(), drawn.width() / 2.0, track, angle, tint, px);
+            if cs.shape == Shape::Record {
+                // Vinyl: faint grooves and a spindle hole.
+                let p = ui.painter();
+                for i in 1..6 {
+                    p.circle_stroke(drawn.center(), drawn.width() / 2.0 * (0.42 + i as f32 * 0.1), egui::Stroke::new(1.0, theme::shade(0.18)));
+                }
+                p.circle_filled(drawn.center(), drawn.width() * 0.09, theme::shade(0.35));
+                p.circle_filled(drawn.center(), drawn.width() * 0.022, Color32::from_rgb(10, 10, 12));
+            }
+        } else {
+            widgets::paint_song_cover_xfade_px(ui, egui::Id::unique("np-art"), drawn, track, drawn_radius, 1.0, px);
+            // The song's animated cover over the still until its first frame arrives:
+            // Apple's clip for its release, or Spotify's canvas where Apple has none.
+            if let Some(s) = app.animated_cover(ui.ctx(), track, px) {
+                widgets::paint_motion(ui, drawn, drawn_radius, &s);
+            }
+            if cs.brightness < 0.99 {
+                ui.painter().rect_filled(drawn, drawn_cr, theme::shade(1.0 - cs.brightness));
+            }
         }
     }
     ui.set_opacity(saved);
@@ -1599,23 +1635,43 @@ fn playing(app: &App) -> bool {
 
 // ------------------------------------------------------------------ lyrics
 
-/// The playing song's Spotify canvas behind the lyrics (BitChord-PC's
-/// CanvasBackdrop): a muted, looping clip, dimmed and frosted so the lines stay
-/// legible — a quarter-size decode blurred in its own pixels and scaled up
-/// four-fold, the way theirs keeps a blurred video cheap — with a 5% overscan so
-/// the soft edges stay out of view, fading in over 0.6 s once its first frame is
-/// in. The clip's clock follows the music (see `motion_sprite`), and its ask is
-/// gated by the setting and Reduce motion ([`App::lyrics_canvas`]).
-fn canvas_backdrop(app: &mut App, ui: &mut Ui, rect: Rect) {
-    // The song the lyrics belong to: a handoff's first half still shows the
-    // outgoing song, and the incoming clip must not paint behind its words.
-    let Some(track) = app.shown().cloned() else { return };
-    let Some(url) = app.lyrics_canvas(&track) else { return };
-    // the quarter-size decode, its blur 3 px wide in the frame's own pixels: about
-    // 12 px once scaled up four-fold
-    let max_width = (rect.width() / 4.0).round().max(64.0) as u32;
+/// The rect a clip contain-fits into `area`: the whole clip, aspect kept — never
+/// cropped, never stretched — centred, the area's height when the clip is the
+/// narrower of the two (empty sides), its width when it is wider (empty head and
+/// foot).
+fn contain_rect(area: Rect, tex: Vec2) -> Rect {
+    let (w, h) = (area.width().max(1.0), area.height().max(1.0));
+    let aspect = (tex.x / tex.y.max(1.0)).max(0.001);
+    if w / h > aspect {
+        Rect::from_center_size(area.center(), vec2(h * aspect, h))
+    } else {
+        Rect::from_center_size(area.center(), vec2(w, w / aspect))
+    }
+}
+
+/// The playing song's Spotify canvas in the artwork's own place while the lyrics
+/// panel is the view (`vis`, the panel's own slide and crossfade) — the fork's own
+/// read of BitChord-PC's CanvasBackdrop, whose frosted film behind the words the
+/// listener asked turned bad: the clip is the artwork, the artwork's area carried
+/// top to bottom, contain-fitted ([`contain_rect`]) so it is whole — never cropped,
+/// never stretched — and sharp, decoded at `px` with no frost and no dimming. The
+/// sleeve's info, seek and transport draw over it (see `cover_column`); the lyrics
+/// panel sits beside it, or over it on narrow layouts. The clip's clock follows
+/// the music (see `motion_sprite`), it fades in over 0.6 s once its first frame is
+/// in, and its ask is gated by the setting and Reduce motion ([`App::lyrics_canvas`]).
+/// `px` is the decode width, held for the artwork's whole glide — the bigger of the
+/// column's two ends, the way the sleeve's own image size is — because a decoder
+/// asked for a wider frame than the last one starts over and drops what it had.
+/// Returns the opacity the canvas is shown at, 0 while there is nothing to show,
+/// so the sleeve can crossfade its still into it.
+fn canvas_art(app: &mut App, ui: &mut Ui, area: Rect, px: u32, vis: f32) -> f32 {
+    // The song the lyrics belong to: a handoff's first half still shows the outgoing
+    // song, and a song standing in for a listed music video keeps the video's own
+    // ask out of it (the sleeve beside it stays the listed one).
+    let Some(track) = app.shown().cloned() else { return 0.0 };
+    let Some(url) = app.lyrics_canvas(&track) else { return 0.0 };
     let key = format!("lyrics:{}", track.id);
-    let Some(sprite) = app.motion_sprite(ui.ctx(), &key, &url, max_width, 3) else { return };
+    let Some(sprite) = app.motion_sprite(ui.ctx(), &key, &url, px, 0) else { return 0.0 };
     let now = ui.input(|i| i.time);
     // `transition-opacity duration-600`: the fade-in runs from the first frame this
     // clip has shown, per clip
@@ -1626,37 +1682,30 @@ fn canvas_backdrop(app: &mut App, ui: &mut Ui, rect: Rect) {
     if fade < 1.0 {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
     }
-    // the 5% overscan each side, clipped to the panel by the caller's own clip
-    let full = Rect::from_min_size(pos2(rect.left() - rect.width() * 0.05, rect.top() - rect.height() * 0.05), rect.size() * 1.10);
-    // object-cover: the clip fills the panel, cropping what runs past
-    let tex_aspect = sprite.size.x / sprite.size.y.max(1.0);
-    let rect_aspect = full.width() / full.height().max(1.0);
-    let uv = if rect_aspect > tex_aspect {
-        Rect::from_center_size(pos2(0.5, 0.5), vec2(1.0, tex_aspect / rect_aspect))
-    } else {
-        Rect::from_center_size(pos2(0.5, 0.5), vec2(rect_aspect / tex_aspect, 1.0))
-    };
-    // opacity-85 with a vertical mask to 0.85 at the foot, as their video wears it
-    let a = |y: f32| fade * 0.85 * (1.0 - 0.15 * y);
-    let v = |pos: Pos2, uv: Pos2, a: f32| egui::epaint::Vertex {
-        pos,
-        uv,
-        color: Color32::from_white_alpha((a * 255.0).round().clamp(0.0, 255.0) as u8),
-    };
-    // the clip's own texture, not the font atlas the default mesh samples
-    let mut mesh = egui::epaint::Mesh::with_texture(sprite.id);
-    let i0 = mesh.vertices.len() as u32;
-    mesh.vertices.push(v(full.min, uv.min, a(0.0)));
-    mesh.vertices.push(v(pos2(full.right(), full.top()), pos2(uv.right(), uv.top()), a(0.0)));
-    mesh.vertices.push(v(full.max, uv.max, a(1.0)));
-    mesh.vertices.push(v(pos2(full.left(), full.bottom()), pos2(uv.left(), uv.bottom()), a(1.0)));
-    mesh.indices.extend([i0, i0 + 1, i0 + 2, i0, i0 + 2, i0 + 3]);
-    ui.painter().add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
+    let a = (fade * vis).clamp(0.0, 1.0);
+    if a > 0.001 {
+        // object-contain: the whole clip centred in the artwork's area, its own
+        // shape kept — never cropped to fill, never stretched to
+        let rect = contain_rect(area, sprite.size);
+        // the clip's own texture, not the font atlas the default mesh samples
+        let mut mesh = egui::epaint::Mesh::with_texture(sprite.id);
+        let v = |pos: Pos2, uv: Pos2| egui::epaint::Vertex {
+            pos,
+            uv,
+            color: Color32::from_white_alpha((a * 255.0).round().clamp(0.0, 255.0) as u8),
+        };
+        let i0 = mesh.vertices.len() as u32;
+        mesh.vertices.push(v(rect.min, pos2(0.0, 0.0)));
+        mesh.vertices.push(v(pos2(rect.right(), rect.top()), pos2(1.0, 0.0)));
+        mesh.vertices.push(v(rect.max, pos2(1.0, 1.0)));
+        mesh.vertices.push(v(pos2(rect.left(), rect.bottom()), pos2(0.0, 1.0)));
+        mesh.indices.extend([i0, i0 + 1, i0 + 2, i0, i0 + 2, i0 + 3]);
+        ui.painter().add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
+    }
+    a
 }
 
 fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool) {
-    // The playing song's Spotify canvas first, behind whatever the panel shows.
-    canvas_backdrop(app, ui, rect);
     // Lent out for the frame rather than cloned (the drawing needs `app` mutably).
     let Some((id, set)) = app.lyrics.take() else {
         ui.add_space(rect.height() * 0.35);
@@ -4082,7 +4131,7 @@ fn lang_name(code: &str) -> std::borrow::Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{QualityBadge, bit_perfect, lyrics_panel_wanted, overwrite, quality_badge, stats_line};
+    use super::{QualityBadge, bit_perfect, contain_rect, lyrics_panel_wanted, overwrite, quality_badge, stats_line};
 
     /// A verified upgrade wins over every mark, and Bit-Perfect over the tiers; of
     /// those only the lossless ones and Atmos wear a glyph — a lossy stream keeps the
@@ -4178,6 +4227,36 @@ mod tests {
         // Switching away from a song with lyrics keeps the panel open while loading, then closes.
         assert!(lyrics_panel_wanted(None, true));
         assert!(!lyrics_panel_wanted(Some(false), true));
+    }
+
+    /// The lyrics screen's canvas contain-fits into the artwork's area: the whole
+    /// clip, its own shape — never cropped to fill, never stretched to — the area's
+    /// height when the clip is the narrower of the two (empty sides), its width when
+    /// it is wider (empty head and foot).
+    #[test]
+    fn the_canvas_fits_whole_and_keeps_its_shape() {
+        let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let fits = |tex: egui::Vec2, fills_height: bool| {
+            let r = contain_rect(area, tex);
+            // the clip's own aspect, kept
+            assert!((r.width() / r.height() - tex.x / tex.y).abs() < 1e-3, "{:?}", r);
+            // whole — inside the area, never cropped to cover it
+            assert!(r.left() >= area.left() && r.right() <= area.right() && r.top() >= area.top() && r.bottom() <= area.bottom(), "{:?}", r);
+            // centred, and the axis the clip is the narrower of filled
+            assert_eq!((r.left() - area.left()).abs(), (area.right() - r.right()).abs());
+            assert_eq!((r.top() - area.top()).abs(), (area.bottom() - r.bottom()).abs());
+            if fills_height {
+                assert_eq!(r.height(), 600.0);
+            } else {
+                assert_eq!(r.width(), 800.0);
+            }
+        };
+        // A portrait clip fills the height, empty space on the sides.
+        fits(egui::vec2(360.0, 640.0), true);
+        // A landscape clip is filled by width, empty space above and below.
+        fits(egui::vec2(1280.0, 720.0), false);
+        // A square clip in an area wider than square fills the height too.
+        fits(egui::vec2(640.0, 640.0), true);
     }
 
     #[test]
