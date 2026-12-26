@@ -38,8 +38,10 @@ the truth.
   AGENTS.md). With a token, pass it to gh as `GH_TOKEN` set in the same
   command as the call (`GH_TOKEN=<token> gh pr …`) and use it inline in
   push URLs; never save it into the repo, the remote in `.git/config`,
-  or a log line. Do not `gh auth login --with-token`: headless, it falls
-  into the device-code web flow and hangs the command (a session lost
+  or a log line. Do not `gh auth login --with-token` unless something truly
+  feeds its stdin: it reads the token from standard input, and headless
+  with nothing arriving it waits, then falls into the device-code web
+  flow — either way the command hangs (a session lost
   several minutes to it). Without a token, any gh command
   that needs auth won't run: read-only lookups use the public REST API
   (`curl`, unauthenticated, 60 requests/hour); pushes and hand-off go

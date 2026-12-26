@@ -32,8 +32,10 @@ on the receiving end with `git am`). The token never goes into the
 repo, the remote URL or a log line — use it inline in the push/pull
 URL or as `git http.<url>.extraheader`, and never commit it. `gh`
 takes the token as `GH_TOKEN` set in the same command as the call
-(tool shells don't share exports) — never `gh auth login --with-token`:
-headless, it falls into the device-code web flow and hangs.
+(tool shells don't share exports) — never `gh auth login --with-token`
+unless something truly feeds its stdin: it reads the token from
+standard input, and headless with nothing arriving it waits, then
+falls into the device-code web flow — either way the command hangs.
 One logical change per commit; lowercase prefixes (`feat:`, `fix:`, `perf:`,
 `port:`, `docs:`). Ports read `port: <subject> (ytm-rs <short-sha>, #<PR>)`
 — see the recent log.
