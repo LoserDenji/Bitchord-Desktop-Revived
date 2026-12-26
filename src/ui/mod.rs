@@ -583,20 +583,24 @@ pub struct App {
     /// How the card reads: one wording for both paths, the plain IPC card and the
     /// linked account's gateway one.
     discord_prefs: crate::discord::Prefs,
-    /// Fallback Discord account token (used only when no local Discord desktop app
-    /// is answering over IPC): its on-demand gateway service, the token (kept in the
-    /// vault), and who the account is, for the settings row.
+    /// The linked Discord account token: its on-demand gateway service, the token
+    /// (kept in the vault), and who the account is, for the settings row.
     discord_link: Option<Arc<crate::discord_link::Service>>,
     discord_link_token: Option<String>,
     discord_link_user: Option<crate::discord_link::User>,
-    /// Verifying a pasted fallback Discord token against `/users/@me`.
+    /// Whether the token carries Rich Presence in place of the Discord desktop
+    /// app (the toggle next to the token): on, the account gateway is the
+    /// transport and the desktop app's IPC worker stays stopped entirely; off,
+    /// the desktop app carries presence — a saved token never activates on its own.
+    discord_link_preferred: bool,
+    /// Verifying a pasted Discord account token against `/users/@me`.
     discord_link_busy: bool,
     /// Inline token paste field open in Settings › Discord.
     discord_show_token: bool,
     discord_token_draft: String,
-    /// Notice kept on the fallback token row after a token refusal or error.
+    /// Notice kept on the token row after a token refusal or error.
     discord_link_notice: Option<String>,
-    /// Active Rich Presence transport so switching IPC ↔ fallback gateway resets sent state.
+    /// Active Rich Presence transport, so switching the app ↔ token route resets sent state.
     discord_route: integrations::DiscordRoute,
     /// The Last.fm account scrobbles go to; a sign-in in progress and its outcome.
     lastfm_user: Option<String>,
@@ -1756,7 +1760,12 @@ impl App {
         let listening_scope = backend.listening_scope();
         let connect = connect::ConnectUi::new(&backend);
         let (pinned_a, pinned_b) = distinct_pins(pinned(get("pinned_a"), get("pinned_a_name")), pinned(get("pinned_b"), get("pinned_b_name")));
-        let discord = discord_enabled.then(|| integrations::spawn_discord_ipc(&backend)).flatten();
+        let discord_link_token = crate::vault::get("discord token", &data_dir).and_then(|b| String::from_utf8(b).ok());
+        let discord_link_preferred = get("discord_link_preferred").is_some_and(|v| v == "1");
+        // The token route carries presence from launch on: the desktop app's IPC
+        // worker is never brought up, not even to be taken down by the first sync.
+        let token_carries = discord_link_preferred && discord_link_token.is_some();
+        let discord = (discord_enabled && !token_carries).then(|| integrations::spawn_discord_ipc(&backend)).flatten();
         let mut app = Self {
             backend,
             audio,
@@ -1764,8 +1773,9 @@ impl App {
             media,
             discord,
             discord_link: None,
-            discord_link_token: crate::vault::get("discord token", &data_dir).and_then(|b| String::from_utf8(b).ok()),
+            discord_link_token,
             discord_link_user: get("discord_user").and_then(|s| serde_json::from_str(&s).ok()),
+            discord_link_preferred,
             discord_link_busy: false,
             discord_show_token: false,
             discord_token_draft: String::new(),
@@ -3615,8 +3625,9 @@ impl eframe::App for App {
         connect::tick(self, ctx);
         self.seek_wheel_rest(ctx, now);
         jam::dev_script(self, ctx, now);
-        // Fallback Discord token check landed: store the account; sync_discord will use
-        // it automatically whenever no local Discord desktop client is answering over IPC.
+        // Discord account token check landed: store the account. The toggle beside
+        // it decides the transport, so nothing starts on its own — sync_discord only
+        // opens the gateway while the token carries Rich Presence.
         if let Some(r) = self.take_discord_link_result() {
             match r {
                 integrations::LinkOutcome::Connected(token, user) => {
@@ -3629,18 +3640,16 @@ impl eframe::App for App {
                     self.discord_link_token = Some(token);
                     // An unanswered lookup links without details: don't keep an old account name.
                     self.discord_link_user = user;
+                    // The desktop app keeps carrying presence while the token's toggle
+                    // is off; preserve its sent-state so stopping playback still sends it a clear.
                     let ipc_active = self.discord_enabled && self.discord.as_ref().is_some_and(|d| d.is_connected());
-                    // Preserve active local IPC sent-state when only saving a standby fallback token
-                    // so stopping playback still sends a clear to the local Discord client.
                     if !ipc_active {
                         self.discord_sent = None;
                         self.discord_updates = Default::default();
                     }
-                    self.toast(match (&self.discord_link_user, ipc_active) {
-                        (Some(u), true) => format!("Fallback Discord account saved as {} (local IPC is active)", u.name),
-                        (None, true) => "Fallback Discord token saved (local IPC is active)".to_owned(),
-                        (Some(u), false) => format!("Discord connected as {}", u.name),
-                        (None, false) => "Discord connected".to_owned(),
+                    self.toast(match &self.discord_link_user {
+                        Some(u) => format!("Discord account saved as {}", u.name),
+                        None => "Discord account saved".to_owned(),
                     });
                 }
                 integrations::LinkOutcome::Failed(e) => {
@@ -4344,6 +4353,7 @@ impl App {
         storage.set_string("discord_enabled", b(self.discord_enabled));
         storage.set_string("discord", serde_json::to_string(&self.discord_prefs).unwrap_or_default());
         storage.set_string("discord_user", self.discord_link_user.as_ref().and_then(|u| serde_json::to_string(u).ok()).unwrap_or_default());
+        storage.set_string("discord_link_preferred", b(self.discord_link_preferred));
         if dev_var("YTM_APPEARANCE").is_none() {
             storage.set_string("appearance", self.appearance.key().to_owned());
         }

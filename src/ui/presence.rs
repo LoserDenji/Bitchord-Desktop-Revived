@@ -25,7 +25,7 @@ pub(super) fn settings(app: &mut App, ui: &mut Ui) {
     // Where `section_label` puts the heading, for Reset at its right end.
     let heading = Rect::from_min_size(ui.cursor().min + vec2(0.0, 30.0), vec2(ui.available_width(), 20.0));
     settings_section(ui, "Discord", None, None, |ui| {
-        setting_row(ui, "Rich Presence", Some("Show the song you're playing on your Discord profile. Link the account above to show it on your own profile, without the Discord app running."), |ui| {
+        setting_row(ui, "Rich Presence", Some("Show the song you're playing on your Discord profile. Link the account above and turn its toggle on to show it on your own profile, even while the Discord app is open."), |ui| {
             toggle(ui, &mut enabled, "Rich Presence");
         });
         reveal(ui, "discord-settings-top", shown, |ui| {
@@ -57,19 +57,22 @@ pub(super) fn settings(app: &mut App, ui: &mut Ui) {
 
 fn connection(app: &mut App, ui: &mut Ui) {
     let linked = app.discord_link_token.is_some();
+    let preferred = app.discord_link_preferred;
     let ipc_connected = app.discord_enabled && app.discord.as_ref().is_some_and(|d| d.is_connected());
     let status = app.discord_link.as_ref().map(|s| s.status()).unwrap_or(("off", None));
-    let fallback_active = app.discord_enabled && !ipc_connected && linked && status.0 == "ready";
+    let token_active = app.discord_enabled && linked && preferred && status.0 == "ready";
     let (mut refresh_ipc, mut toggle_token, mut disconnect) = (false, false, false);
     settings_section(ui, tr!("discord-connection"), None, None, |ui| {
         let (status_title, status_sub) = if !app.discord_enabled {
             (tr!("discord-status-off"), tr!("discord-status-off-detail"))
+        } else if token_active {
+            (tr!("discord-status-connected"), tr!("discord-status-token-detail"))
         } else if ipc_connected {
             (tr!("discord-status-connected"), tr!("discord-status-ipc-detail"))
-        } else if fallback_active {
-            (tr!("discord-status-connected"), tr!("discord-status-fallback-detail"))
         } else if app.discord.is_none() && !linked {
             (tr!("discord-status-not-connected"), tr!("discord-status-no-app-id"))
+        } else if linked && preferred {
+            (tr!("discord-status-not-connected"), tr!("discord-status-token-waiting"))
         } else {
             (tr!("discord-status-not-connected"), tr!("discord-status-not-connected-detail"))
         };
@@ -81,57 +84,63 @@ fn connection(app: &mut App, ui: &mut Ui) {
 
         divider(ui);
 
-        let can_set_token = !linked && !ipc_connected;
+        let can_set_token = !linked;
         if !can_set_token && app.discord_show_token {
             app.discord_show_token = false;
             app.discord_token_draft.clear();
         }
 
         let account_label = app.discord_link_user.as_ref().map(|u| u.name.as_str());
-        let fallback_detail = if app.discord_link_busy {
-            tr!("discord-fallback-checking").to_owned()
+        let token_detail = if app.discord_link_busy {
+            tr!("discord-token-checking").to_owned()
         } else if linked {
-            if ipc_connected {
+            if !app.discord_enabled {
                 match account_label {
-                    Some(name) => tr!("discord-fallback-standby-named", name = name),
-                    None => tr!("discord-fallback-standby").to_owned(),
+                    Some(name) => tr!("discord-token-saved-off-named", name = name),
+                    None => tr!("discord-token-saved-off").to_owned(),
                 }
-            } else if !app.discord_enabled {
-                match account_label {
-                    Some(name) => tr!("discord-fallback-disabled-named", name = name),
-                    None => tr!("discord-fallback-disabled").to_owned(),
+            } else if preferred {
+                if let Some(msg) = &status.1 {
+                    msg.clone()
+                } else {
+                    match status.0 {
+                        "ready" => match account_label {
+                            Some(name) => tr!("discord-token-active-named", name = name),
+                            None => tr!("discord-token-active").to_owned(),
+                        },
+                        "connecting" => tr!("discord-token-connecting").to_owned(),
+                        "error" | "refused" => tr!("discord-token-down").to_owned(),
+                        _ => match account_label {
+                            Some(name) => tr!("discord-token-saved-named", name = name),
+                            None => tr!("discord-token-saved").to_owned(),
+                        },
+                    }
                 }
-            } else if let Some(msg) = &status.1 {
-                msg.clone()
             } else {
-                match status.0 {
-                    "ready" => match account_label {
-                        Some(name) => tr!("discord-fallback-active-named", name = name),
-                        None => tr!("discord-fallback-active").to_owned(),
-                    },
-                    "connecting" => tr!("discord-fallback-connecting").to_owned(),
-                    "error" | "refused" => tr!("discord-fallback-down").to_owned(),
-                    _ => match account_label {
-                        Some(name) => tr!("discord-fallback-saved-named", name = name),
-                        None => tr!("discord-fallback-saved").to_owned(),
-                    },
+                match (account_label, ipc_connected) {
+                    (Some(name), true) => tr!("discord-token-app-carrying-named", name = name),
+                    (None, true) => tr!("discord-token-app-carrying").to_owned(),
+                    (Some(name), false) => tr!("discord-token-app-idle-named", name = name),
+                    (None, false) => tr!("discord-token-app-idle").to_owned(),
                 }
             }
-        } else if ipc_connected {
-            tr!("discord-fallback-not-needed").to_owned()
         } else if let Some(notice) = &app.discord_link_notice {
             notice.clone()
         } else {
-            tr!("discord-fallback-optional").to_owned()
+            tr!("discord-token-optional").to_owned()
         };
 
-        setting_row(ui, tr!("discord-fallback-title"), Some(&fallback_detail), |ui| {
+        setting_row(ui, tr!("discord-token-title"), Some(&token_detail), |ui| {
             if linked {
+                // The transport pick: on, the token carries Rich Presence and the
+                // desktop app's IPC worker is stopped entirely; off, the app does.
+                toggle(ui, &mut app.discord_link_preferred, tr!("discord-token-use"))
+                    .on_hover_text(tr!("discord-token-use"));
                 disconnect = widgets::pill(ui, tr!("settings-disconnect"), None, false).clicked();
             } else if app.discord_link_busy {
                 ui.spinner();
-            } else if can_set_token {
-                let label = if app.discord_show_token { tr!("ui-cancel") } else { tr!("discord-fallback-set-token") };
+            } else {
+                let label = if app.discord_show_token { tr!("ui-cancel") } else { tr!("discord-token-set") };
                 toggle_token = widgets::pill(ui, label, None, app.discord_show_token).clicked();
             }
         });
@@ -159,7 +168,7 @@ fn connection(app: &mut App, ui: &mut Ui) {
                         egui::TextEdit::singleline(&mut app.discord_token_draft)
                             .password(true)
                             .align(Align2::LEFT_CENTER)
-                            .hint_text(tr!("discord-fallback-hint")),
+                            .hint_text(tr!("discord-token-hint")),
                     );
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         submit = true;

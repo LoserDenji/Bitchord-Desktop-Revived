@@ -19,7 +19,7 @@ const TRAY_REREGISTER: Duration = Duration::from_secs(15);
 /// How many frames a show is re-asserted over, for shells that drop the first one.
 const SHOW_ASSERTS: u8 = 8;
 
-/// Outcome of verifying a pasted Discord fallback token against `/users/@me`.
+/// Outcome of verifying a pasted Discord account token against `/users/@me`.
 pub(super) enum LinkOutcome {
     Connected(String, Option<crate::discord_link::User>),
     Failed(String),
@@ -27,9 +27,10 @@ pub(super) enum LinkOutcome {
 
 /// Which Discord Rich Presence transport should carry playback right now.
 ///
-/// Local desktop IPC is always preferred when a local Discord client is
-/// answering; the linked account gateway only activates as a fallback when no
-/// local desktop client is available.
+/// The toggle beside the token picks the transport: on (with a token linked),
+/// the linked account's gateway carries presence and the local Discord app is
+/// not used at all; off, the local desktop IPC worker does — a saved token
+/// never activates as an automatic fallback.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum DiscordRoute {
     #[default]
@@ -43,20 +44,18 @@ pub(super) fn choose_discord_route(
     enabled: bool,
     has_ipc_worker: bool,
     ipc_probed: bool,
-    ipc_connected: bool,
     has_token: bool,
+    token_preferred: bool,
 ) -> DiscordRoute {
     if !enabled {
         return DiscordRoute::Off;
     }
+    // The token route is picked up front, before the local IPC probe could matter.
+    if token_preferred && has_token {
+        return DiscordRoute::AccountGateway;
+    }
     if has_ipc_worker && !ipc_probed {
         return DiscordRoute::WaitingForIpc;
-    }
-    if ipc_connected {
-        return DiscordRoute::LocalIpc;
-    }
-    if has_token {
-        return DiscordRoute::AccountGateway;
     }
     if has_ipc_worker {
         return DiscordRoute::LocalIpc;
@@ -165,19 +164,25 @@ mod connect_verdict_tests {
     }
 
     #[test]
-    fn discord_route_prefers_local_ipc_and_falls_back_to_token_when_ipc_is_absent() {
+    fn discord_route_follows_the_token_toggle_and_never_falls_back() {
         // Off disables both transports.
-        assert_eq!(choose_discord_route(false, true, true, true, true), DiscordRoute::Off);
-        // Wait for the quick initial local IPC probe before opening a token gateway.
-        assert_eq!(choose_discord_route(true, true, false, false, true), DiscordRoute::WaitingForIpc);
-        // Local IPC wins even when a fallback token is saved.
-        assert_eq!(choose_discord_route(true, true, true, true, true), DiscordRoute::LocalIpc);
-        // When local Discord desktop is closed, fall back to the saved account token.
-        assert_eq!(choose_discord_route(true, true, true, false, true), DiscordRoute::AccountGateway);
-        // Without a saved token, stay on the local IPC worker (will connect when Discord starts).
-        assert_eq!(choose_discord_route(true, true, true, false, false), DiscordRoute::LocalIpc);
-        // Builds without an IPC application id can still fall back to a saved token.
-        assert_eq!(choose_discord_route(true, false, false, false, true), DiscordRoute::AccountGateway);
+        assert_eq!(choose_discord_route(false, true, true, true, false), DiscordRoute::Off);
+        // Toggle on: the token carries presence even while the desktop app is
+        // connected — its worker is stopped, so the two cards never fight.
+        assert_eq!(choose_discord_route(true, true, true, true, true), DiscordRoute::AccountGateway);
+        // The token route is picked before the local IPC probe could matter.
+        assert_eq!(choose_discord_route(true, true, false, true, true), DiscordRoute::AccountGateway);
+        // Builds without an IPC application id can still carry presence over a token.
+        assert_eq!(choose_discord_route(true, false, false, true, true), DiscordRoute::AccountGateway);
+        // The toggle with no token linked can't route anywhere but the app.
+        assert_eq!(choose_discord_route(true, true, true, false, true), DiscordRoute::LocalIpc);
+        // Toggle off: the desktop app carries presence — a saved token never
+        // activates on its own, app running or not.
+        assert_eq!(choose_discord_route(true, true, true, true, false), DiscordRoute::LocalIpc);
+        assert_eq!(choose_discord_route(true, false, false, true, false), DiscordRoute::Off);
+        // Wait for the quick initial local IPC probe before driving the app's pipe.
+        assert_eq!(choose_discord_route(true, true, false, false, false), DiscordRoute::WaitingForIpc);
+        // Without a token and without an IPC application id there is nothing to carry.
         assert_eq!(choose_discord_route(true, false, false, false, false), DiscordRoute::Off);
     }
 
@@ -193,13 +198,19 @@ mod connect_verdict_tests {
 }
 
 impl App {
+    /// True while the linked account's token carries Rich Presence in place of
+    /// the Discord desktop app: the toggle next to the token is on and a token
+    /// is linked. While it holds, the desktop app's IPC worker stays stopped.
+    fn token_carries(&self) -> bool {
+        self.discord_link_preferred && self.discord_link_token.is_some()
+    }
+
     pub(super) fn set_discord_enabled(&mut self, enabled: bool) {
         self.discord_enabled = enabled;
         if enabled {
-            // Always bring up the local desktop IPC worker first; the account
-            // gateway is only started on demand by `sync_discord` if local IPC
-            // is unavailable and a fallback token is saved.
-            if self.discord.is_none() {
+            // The desktop app's IPC worker carries presence unless the token
+            // toggle took it over; while it did, the worker stays down.
+            if self.discord.is_none() && !self.token_carries() {
                 self.discord = spawn_discord_ipc(&self.backend);
             }
         } else {
@@ -333,8 +344,9 @@ impl App {
 
     /// Mirror playback into Discord. Cheap enough to run every frame: it only sends when
     /// the card would look different, as on a new song, play/pause, a seek or new settings.
-    /// Local Discord desktop IPC is always preferred; a saved account token only opens its
-    /// gateway as a fallback while no local Discord desktop client is answering.
+    /// The toggle beside the token picks the transport: on, the linked account's gateway
+    /// carries presence and the desktop app's IPC worker is stopped entirely; off, the
+    /// desktop app does — a saved token never activates on its own.
     pub(super) fn sync_discord(&mut self, ctx: &egui::Context) {
         if self.discord_link.as_ref().is_some_and(|l| l.is_refused()) {
             self.handle_discord_token_refused();
@@ -342,18 +354,24 @@ impl App {
         if !self.discord_enabled {
             return;
         }
-        if self.discord.is_none() {
+        if self.token_carries() {
+            // The token route owns presence: take the desktop app's worker down
+            // entirely, its card cleared first so it doesn't linger on Discord
+            // after the pipe closes.
+            if let Some(d) = self.discord.take() {
+                d.set(None);
+            }
+        } else if self.discord.is_none() {
             self.discord = spawn_discord_ipc(&self.backend);
         }
         let has_ipc_worker = self.discord.is_some();
         let ipc_probed = self.discord.as_ref().is_some_and(|d| d.has_probed());
-        let ipc_connected = self.discord.as_ref().is_some_and(|d| d.is_connected());
         let route = choose_discord_route(
             self.discord_enabled,
             has_ipc_worker,
             ipc_probed,
-            ipc_connected,
             self.discord_link_token.is_some(),
+            self.discord_link_preferred,
         );
         match route {
             DiscordRoute::Off => return,
@@ -362,8 +380,8 @@ impl App {
                 return;
             }
             DiscordRoute::LocalIpc => {
-                // Local desktop Discord is preferred: close any fallback gateway so we
-                // never keep an unnecessary user-token socket open alongside local IPC.
+                // The desktop app carries presence: close the account gateway so
+                // we never keep a user-token socket open alongside local IPC.
                 if let Some(link) = self.discord_link.take() {
                     link.shutdown();
                 }
@@ -446,8 +464,8 @@ impl App {
         }
     }
 
-    /// Save a fallback Discord account token: validates it against `/users/@me`
-    /// and files it in the OS vault only when Discord accepts it.
+    /// Save a Discord account token: validates it against `/users/@me` and
+    /// files it in the OS vault only when Discord accepts it.
     pub(super) fn link_discord_token(&mut self, raw: String) {
         if self.discord_link_busy {
             return;
@@ -483,14 +501,14 @@ impl App {
         });
     }
 
-    /// Outcome of the fallback token check, if one landed since last asked.
+    /// Outcome of the token check, if one landed since last asked.
     pub(super) fn take_discord_link_result(&mut self) -> Option<LinkOutcome> {
         let r = LINK_RESULT.lock().unwrap().take()?;
         self.discord_link_busy = false;
         Some(r)
     }
 
-    /// Remove the saved fallback account token and shut down any fallback gateway.
+    /// Remove the saved account token and shut down its gateway.
     pub(super) fn unlink_discord(&mut self) {
         if let Some(link) = self.discord_link.take() {
             link.shutdown();
@@ -501,8 +519,11 @@ impl App {
         self.discord_link_notice = None;
         self.discord_token_draft.clear();
         self.discord_show_token = false;
-        // Preserve active local IPC tracking when only removing a standby fallback token
-        // so stopping playback still sends a clear to the local Discord client.
+        // The token's toggle goes with the token: the desktop app carries
+        // presence again, never the other way round.
+        self.discord_link_preferred = false;
+        // Preserve active local IPC tracking when the desktop app still carries
+        // presence, so stopping playback still sends it a clear.
         let keeping_ipc = self.discord_route == DiscordRoute::LocalIpc
             && self.discord_enabled
             && self.discord.as_ref().is_some_and(|d| d.is_connected());
@@ -516,10 +537,11 @@ impl App {
         }
     }
 
-    /// Discord rejected the saved fallback token (`4004`): clear the dead token from
-    /// the vault, preserve the reason on the Settings row, and keep local IPC active.
+    /// Discord rejected the saved token (`4004`): clear the dead token from the
+    /// vault, preserve the reason on the Settings row, and let the desktop app
+    /// carry presence again.
     pub(super) fn handle_discord_token_refused(&mut self) {
-        log::warn!("discord link: fallback gateway refused token (4004); clearing saved token");
+        log::warn!("discord link: the account gateway refused the token (4004); clearing saved token");
         self.unlink_discord();
         self.discord_link_notice = Some(crate::discord_link::TOKEN_REFUSED_MSG.to_owned());
         self.toast(crate::discord_link::TOKEN_REFUSED_MSG);
