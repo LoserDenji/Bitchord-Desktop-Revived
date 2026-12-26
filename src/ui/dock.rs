@@ -8,11 +8,12 @@
 //! or its cover, and says itself in its tooltip — and the hidden items come
 //! in as theirs do, fading in through a blur (the 12 pt radius their tab
 //! glyphs enter under, emulated here as a smear: egui cannot re-filter what
-//! it has painted). At the foot, over the standalone's own clearance, the
-//! update's badge and Settings keep their rows whatever the fold is doing,
-//! while the selection pill lifts, squashes with its acceleration and sheds
-//! its glass into a flat fill on landing, on the exact springs
-//! liquid_glass_easy tuned for them (4.3.4).
+//! it has painted). Settings and the update's badge answer from the dock's
+//! own notch at the window's bottom left — the window buttons' notch at the
+//! top left, where the page history rides, mirrored — while the selection
+//! pill lifts, squashes with its acceleration and sheds its glass into a flat
+//! fill on landing, on the exact springs liquid_glass_easy tuned for them
+//! (4.3.4).
 //!
 //! Said here rather than hidden in the code, the divergences their bar doesn't
 //! have: the fold is a hover, not a scroll (a desktop dock is pointed at, not
@@ -25,7 +26,9 @@
 //! fill, a rim and a contact shadow, all shed on landing exactly as theirs
 //! are. Their cover's own play button (the sidebar's rows carry it, #633) is
 //! a double click here instead: a docked cover is a destination first, and a
-//! 36 pt cover has no middle clear of its rim to spare for it.
+//! 36 pt cover has no middle clear of its rim to spare for it. And the foot
+//! notch, like the history's, is the fork's own — their bar carries no
+//! settings of its own.
 
 use egui::{Color32, Rect, Sense, Ui, Vec2, pos2, vec2};
 
@@ -521,7 +524,8 @@ fn lift_step((x, v): (f64, f64), target: f64, dt: f64, stiffness: f64, damping: 
 
 // ------------------------------------------------------------------ items
 
-/// One dock item: a page, a playlist's cover, or the update's badge.
+/// One dock item: a page, or a playlist's cover. Settings and the update live
+/// in the foot notch, out of the pill.
 enum Item {
     Nav {
         glyph: &'static [u8],
@@ -539,29 +543,17 @@ enum Item {
         pinned: bool,
         selected: bool,
     },
-    /// The release that's out or downloaded, always visible at the foot above
-    /// Settings — the sidebar's own update card, worn as a badge.
-    Update {
-        version: String,
-        available: bool,
-    },
-    /// The clearance between sections: the one before the covers folds with
-    /// them; the one before the foot is the standalone's own, always there.
-    Gap {
-        always: bool,
-    },
+    /// The standalone's clearance before the covers, a gap that folds with them.
+    Gap,
 }
 
 impl Item {
     fn is_gap(&self) -> bool {
-        matches!(self, Self::Gap { .. })
+        matches!(self, Self::Gap)
     }
 
     fn selected(&self) -> bool {
-        match self {
-            Self::Nav { selected, .. } | Self::Cover { selected, .. } => *selected,
-            Self::Update { .. } | Self::Gap { .. } => false,
-        }
+        match self { Self::Nav { selected, .. } | Self::Cover { selected, .. } => *selected, Self::Gap => false }
     }
 }
 
@@ -608,8 +600,8 @@ fn active_cover(app: &App, pinned: &[String]) -> Option<(String, String, Vec<cra
 }
 
 /// The dock's items: Search, then the pages, then the pinned playlists' covers
-/// with the active page's own beside them — and at the foot, over the
-/// standalone's own clearance, the update's badge and Settings, always visible.
+/// with the active page's own beside them, over the standalone's clearance.
+/// Settings and the update answer from the foot notch instead.
 fn items(app: &App) -> Vec<Item> {
     let p = app.page.clone();
     let nav = |glyph: &'static [u8], size: f32, label: String, page: Page| Item::Nav { glyph, size, label, page, selected: false };
@@ -627,9 +619,8 @@ fn items(app: &App) -> Vec<Item> {
             Page::New => matches!(p, Page::New | Page::NewReleases | Page::Mood(_)),
             Page::Library(_) => matches!(p, Page::Library(_)),
             Page::Downloads => p == Page::Downloads,
-            // The Settings row's own, whether the sheet is open or the page is
-            // it; the sign-in row below opens Settings but is never the page.
-            Page::Settings => app.settings_open || p == Page::Settings,
+            // The sign-in row opens Settings but is never the page.
+            Page::Settings => false,
             _ => false,
         },
         Item::Cover { target, .. } => match target {
@@ -638,7 +629,7 @@ fn items(app: &App) -> Vec<Item> {
             Target::Artist(id) => p == Page::Artist(id.clone()),
             Target::Song(_) => false,
         },
-        Item::Update { .. } | Item::Gap { .. } => false,
+        Item::Gap => false,
     };
     for it in &mut v {
         let sel = page_is(it);
@@ -674,34 +665,19 @@ fn items(app: &App) -> Vec<Item> {
         covers.push(Item::Cover { id, title, thumbs, target, round, pinned: false, selected: true });
     }
     if !covers.is_empty() {
-        v.push(Item::Gap { always: false });
+        v.push(Item::Gap);
         v.extend(covers);
     }
-    // The foot: the standalone's own clearance, then the badge, then Settings.
-    v.push(Item::Gap { always: true });
-    let update = app.updater.as_ref().map(|u| u.state());
-    match &update {
-        Some(crate::update::State::Ready { version, .. } | crate::update::State::Available { version, .. }) => {
-            v.push(Item::Update { version: version.clone(), available: matches!(update, Some(crate::update::State::Available { .. })) });
-        }
-        _ => {}
-    }
-    let mut settings = nav(glyphs::SETTINGS, glyphs::LUCIDE_GLYPH, tr!("settings-title").to_owned(), Page::Settings);
-    if let Item::Nav { selected, .. } = &mut settings {
-        *selected = app.settings_open || p == Page::Settings;
-    }
-    v.push(settings);
     v
 }
 
 // ------------------------------------------------------------------ layout
 
 /// One item's height at a fold: the always-visible set keeps its row, the
-/// rest grows out of nothing as the pill unfolds. The foot's gap is the
-/// standalone's own clearance — it is always there, folded or not.
+/// rest grows out of nothing as the pill unfolds.
 fn item_h(it: &Item, fold: f32, always: &[usize], ordinal: usize) -> f32 {
     match it {
-        Item::Gap { always } => GAP * if *always { 1.0 } else { fold },
+        Item::Gap => GAP * fold,
         _ if always.contains(&ordinal) => ROW,
         _ => ROW * fold,
     }
@@ -782,14 +758,16 @@ fn lattice_snap(centers: &[f32], p: f32) -> usize {
 
 // ------------------------------------------------------------------ the dock
 
-/// One frame of the dock: the logo pill, the history in the notch, the dock
-/// itself and the transfer card, each floating in the left gutter.
+/// One frame of the dock: the logo pill, the history in the top notch, the
+/// foot notch, the dock itself and the transfer card, each floating in the
+/// left gutter.
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let screen = ctx.content_rect();
     // The band they float in: clear of the titlebar's row above, the player's
-    // band below — and of the transfer card when it is in the foot.
+    // band and the foot notch below — and of the transfer card when it is up.
     let transferring = super::transfer::sidebar_visible(app, ctx.input(|i| i.time));
-    let bottom = screen.bottom() - shell::island_band() - if transferring { 80.0 } else { 0.0 };
+    let foot = shell::island_band().max(titlebar::notch_height() + 12.0);
+    let bottom = screen.bottom() - foot - if transferring { 80.0 } else { 0.0 };
     let top = f32::from(titlebar::top_margin(16, 32.0)) + titlebar::below_lights(ctx);
     // The history notch hangs from the window's top left: the logo pill sits
     // under it, and where there is none the pair floats beside the pill.
@@ -800,10 +778,61 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     );
     logo_pill(app, ctx, pill);
     history(app, ctx, notch, pill);
+    foot_notch(app, ctx);
     dock(app, ctx, top, bottom);
     if transferring {
-        cards(app, ctx, screen.bottom() - shell::island_band());
+        cards(app, ctx, screen.bottom() - foot);
     }
+}
+
+/// Settings and the update, in the dock's own notch at the window's bottom
+/// left — the history's notch at the top left, mirrored: it hangs from the
+/// bottom edge, its buttons pointing up, Settings by the corner and the
+/// update's badge beside it when a release is out or downloaded.
+fn foot_notch(app: &mut App, ctx: &egui::Context) {
+    let screen = ctx.content_rect();
+    let update = app.updater.as_ref().map(|u| u.state());
+    let (version, available) = match &update {
+        Some(crate::update::State::Ready { version, .. } | crate::update::State::Available { version, .. }) => {
+            (Some(version.clone()), matches!(update, Some(crate::update::State::Available { .. })))
+        }
+        _ => (None, false),
+    };
+    let items = titlebar::NOTCH_BUTTON.x + if version.is_some() { titlebar::NOTCH_GAP + titlebar::NOTCH_BUTTON.x } else { 0.0 };
+    let w = titlebar::NOTCH_PAD_EDGE + items + titlebar::NOTCH_PAD_IN;
+    // On whole pixels: its straight edges stay sharp, and meet the curve without a seam.
+    let px = 1.0 / ctx.pixels_per_point();
+    let snap = |x: f32| (x / px).round() * px;
+    let body = Rect::from_min_max(pos2(screen.left(), snap(screen.bottom() - titlebar::notch_height())), pos2(snap(screen.left() + w), screen.bottom()));
+    egui::Area::new(egui::Id::unique("dock-foot"))
+        .order(egui::Order::Middle)
+        .fixed_pos(body.min)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(screen);
+            titlebar::paint_foot_notch(ui.painter(), body, titlebar::notch_fill());
+            // The buttons hang from the top notch's own 3 pt pad, mirrored to the foot.
+            let y = screen.bottom() - 3.0 - titlebar::NOTCH_BUTTON.y;
+            let mut strip = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(
+                pos2(body.left() + titlebar::NOTCH_PAD_EDGE, y),
+                vec2(items, titlebar::NOTCH_BUTTON.y),
+            )));
+            let open = app.settings_open || matches!(app.page, Page::Settings);
+            if titlebar::notch_button(&mut strip, icon::SETTINGS, glyphs::LUCIDE_GLYPH, tr!("settings-title"), open).clicked() {
+                open_page(app, Page::Settings);
+            }
+            if let Some(v) = version {
+                let title = if available { tr!("window-update-available") } else { tr!("settings-restart-to-update") };
+                let resp = titlebar::notch_button(&mut strip, icon::SPARKLES, glyphs::LUCIDE_GLYPH, title, available);
+                let resp = resp.on_hover_text(if available { format!("BitChord {v} is out") } else { format!("Restart to update to BitChord {v}") });
+                if resp.clicked() {
+                    if available {
+                        app.notes_dialog = Some(super::notes::NotesDialog { version: v, ready: true });
+                    } else {
+                        app.restart_to_update(ui.ctx());
+                    }
+                }
+            }
+        });
 }
 
 /// The fork's logomark, in a pill of the dock's own width at the band's top —
@@ -854,7 +883,9 @@ fn history(app: &mut App, ctx: &egui::Context, notch: bool, pill: Rect) {
                     return;
                 }
             }
-            let mut strip = ui.new_child(egui::UiBuilder::new().max_rect(floating));
+            let mut strip = ui.new_child(egui::UiBuilder::new().max_rect(floating).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            // Exactly `w` wide: the caller spaces its buttons itself.
+            strip.spacing_mut().item_spacing.x = 0.0;
             if titlebar::notch_button(&mut strip, icon::CHEVRON_LEFT, 16.0, tr!("nav-back"), can_back).clicked() {
                 app.nav_back(ui.ctx());
             }
@@ -864,9 +895,9 @@ fn history(app: &mut App, ctx: &egui::Context, notch: bool, pill: Rect) {
         });
 }
 
-/// The transfer, as a floating card in the gutter's foot. The update moved
-/// into the dock's own foot, above Settings; this is the transient one, and
-/// it stands on the band's own bottom, the dock kept clear of it above.
+/// The transfer, as a floating card in the gutter's foot. Settings and the
+/// update answer from the foot notch under it; this is the transient one, and
+/// it stands on the foot's own bottom, the dock kept clear of it above.
 fn cards(app: &mut App, ctx: &egui::Context, bottom: f32) {
     let rect = Rect::from_min_size(pos2(10.0, (bottom - 12.0 - 70.0).max(10.0)), vec2(210.0, 70.0));
     egui::Area::new(egui::Id::unique("dock-cards"))
@@ -889,10 +920,20 @@ fn cards(app: &mut App, ctx: &egui::Context, bottom: f32) {
 pub fn drops(app: &mut App, ui: &Ui) {
     let Some(covers) = ui.ctx().data(|d| d.get_temp::<Vec<(String, Rect)>>(egui::Id::unique("dock-covers"))) else { return };
     for (id, rect) in covers {
+        // Only a playlist or liked music takes a drop, as the sidebar's own
+        // rows; the rest let it fall through to the page.
+        if !(id.starts_with("PL") || id == super::lists::LIKED_MUSIC) {
+            continue;
+        }
         if let Some(row_drag::Over::Dropped(t)) = row_drag::target(ui, &mut app.row_drag, rect) {
+            // An Addons row's key isn't a video id: the catalog's playlists and
+            // likes have nothing to act on behind it.
+            if t.id.starts_with("src:") {
+                continue;
+            }
             if id.starts_with("PL") {
                 app.backend.request(crate::backend::Req::AddToPlaylist { playlist_id: id, tracks: vec![t], duplicates: crate::ytm::Duplicates::Ask, done: false });
-            } else if id == super::lists::LIKED_MUSIC {
+            } else {
                 app.actions.push(Action::Like(t, true));
                 app.toast(tr!("status-added-liked"));
             }
@@ -911,18 +952,11 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
     let look = NavLook::of(app);
     let items = items(app);
 
-    // The always-visible ordinals: Search, Home, the item the page is, and the
-    // foot — the update's badge and Settings (the list's last item, by
-    // construction), whatever the fold is doing.
+    // The always-visible ordinals: Search, Home and the item the page is.
     let selected: Option<usize> = items.iter().filter(|it| !it.is_gap()).position(|it| it.selected());
     let mut always: Vec<usize> = vec![0, 1];
     if let Some(s) = selected {
         always.push(s);
-    }
-    for (i, it) in items.iter().enumerate() {
-        if matches!(it, Item::Update { .. }) || i + 1 == items.len() {
-            always.push(items[..i].iter().filter(|it| !it.is_gap()).count());
-        }
     }
     // An item's ordinal among the clickable ones (gaps don't count).
     let ordinal = |i: usize| items[..i].iter().filter(|it| !it.is_gap()).count();
@@ -1052,11 +1086,21 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
                     pill.drag_to(lattice_at(&centers, p.y));
                 }
                 if drag.drag_stopped() {
-                    let landed = lattice_snap(&centers, pill.position);
-                    pill.release(landed);
-                    if Some(landed) != selected {
-                        if let Some(it) = items.iter().filter(|it| !it.is_gap()).nth(landed) {
-                            open(app, it);
+                    // The release lands on a row the pill can show: the
+                    // lattice walks the whole list, but a cover scrolled out
+                    // of the capped pill takes no drop.
+                    let at = lattice_y(&centers, pill.position);
+                    let landed = rows
+                        .iter()
+                        .filter(|(r, i, _)| !items[*i].is_gap())
+                        .min_by(|a, b| (a.0.center().y - at).abs().total_cmp(&(b.0.center().y - at).abs()))
+                        .map(|(_, i, _)| ordinal(*i));
+                    if let Some(landed) = landed {
+                        pill.release(landed);
+                        if Some(landed) != selected {
+                            if let Some(it) = items.iter().filter(|it| !it.is_gap()).nth(landed) {
+                                open(app, it);
+                            }
                         }
                     }
                 }
@@ -1077,7 +1121,6 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
             let enter = enter_alpha(fold.pos);
 
             let mut hide: Option<String> = None;
-            let mut restart = false;
             for &(rect, i, h) in rows {
                 let it = &items[i];
                 if it.is_gap() || h < 1.0 {
@@ -1106,36 +1149,11 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
                     Item::Cover { .. } => {
                         cover_row(app, ui, it, rect, alpha, &mut hide);
                     }
-                    Item::Update { version, available } => {
-                        // The sidebar's own update card, worn as a badge: the
-                        // accent fill and the sparkles, its notes or its restart
-                        // one click away.
-                        let id = egui::Id::unique("dock-update");
-                        let resp = ui.interact(rect, id, Sense::click());
-                        let title = if *available { tr!("window-update-available") } else { tr!("settings-restart-to-update") };
-                        let resp = named(resp, title).on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let resp = resp.on_hover_text(if *available { format!("BitChord {version} is out") } else { format!("Restart to update to BitChord {version}") });
-                        let hov = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-                        ui.painter().rect_filled(rect, 12.0, theme::with_alpha(look.accent, 0.22 + 0.12 * hov));
-                        smear(ui, alpha, |ui, off| {
-                            glyphs::draw(ui, rect.center() + off, glyphs::LUCIDE_GLYPH, glyphs::SPARKLES, theme::text());
-                        });
-                        if resp.clicked() {
-                            if *available {
-                                app.notes_dialog = Some(super::notes::NotesDialog { version: version.clone(), ready: true });
-                            } else {
-                                restart = true;
-                            }
-                        }
-                    }
-                    Item::Gap { .. } => {}
+                    Item::Gap => {}
                 }
             }
             if let Some(id) = hide {
                 app.hidden_playlists.insert(id);
-            }
-            if restart {
-                app.restart_to_update(ui.ctx());
             }
             ui.set_clip_rect(clip);
 
@@ -1184,7 +1202,7 @@ fn open(app: &mut App, it: &Item) {
     match it {
         Item::Nav { page, .. } => open_page(app, page.clone()),
         Item::Cover { target, .. } => app.actions.push(Action::Open(target.clone())),
-        Item::Update { .. } | Item::Gap { .. } => {}
+        Item::Gap => {}
     }
 }
 
@@ -1313,32 +1331,29 @@ mod tests {
         assert_eq!(p.position, 1.0);
     }
 
-    /// The fold's lattice keeps Search and Home where they are, slides the
+    /// The fold's lattice keeps Search and Home where they are and slides the
     /// selected item from the collapsed third row into its own place as the
-    /// pill unfolds, and never folds the foot away — their inline pill, become
-    /// the expanded bar, with their standalone's circle kept at its end.
+    /// pill unfolds — their inline pill, become the expanded bar. Settings and
+    /// the update are the foot notch's; the pill holds pages and covers only.
     #[test]
-    fn the_fold_holds_search_and_home_and_the_foot_and_slides_the_selection_into_place() {
+    fn the_fold_holds_search_and_home_and_slides_the_selection_into_place() {
         let items = vec![
             Item::Nav { glyph: glyphs::SEARCH, size: 24.0, label: "Search".into(), page: Page::Search(String::new()), selected: false },
             Item::Nav { glyph: glyphs::HOME, size: 24.0, label: "Home".into(), page: Page::Home, selected: false },
             Item::Nav { glyph: glyphs::EXPLORE, size: 24.0, label: "New".into(), page: Page::New, selected: false },
             Item::Nav { glyph: glyphs::LIBRARY, size: 24.0, label: "Library".into(), page: Page::Library(LibTab::Playlists), selected: true },
-            Item::Gap { always: false },
-            Item::Update { version: "4.0.1".into(), available: true },
-            Item::Gap { always: true },
+            Item::Gap,
             Item::Nav { glyph: glyphs::SETTINGS, size: 24.0, label: "Settings".into(), page: Page::Settings, selected: false },
         ];
-        // Search, Home, the page's own item (Library), the badge and Settings —
-        // the ordinals the gaps don't count.
+        // Search, Home and the page's own item (Library) — the ordinals the
+        // gaps don't count.
         let ordinal = |i: usize| items[..i].iter().filter(|it| !it.is_gap()).count();
-        let always = [0usize, 1, 3, 4, 5];
+        let always = [0usize, 1, 3];
         let h = |fold: f32| items.iter().enumerate().map(|(i, it)| item_h(it, fold, &always, ordinal(i))).sum::<f32>();
-        // Folded: the always-visible set alone; the covers' gap collapses, the
-        // foot's own does not.
-        assert_eq!(h(0.0), 5.0 * ROW + GAP);
+        // Folded: the always-visible set alone (the gap collapses with the rest).
+        assert_eq!(h(0.0), 3.0 * ROW);
         // Open: everything.
-        assert_eq!(h(1.0), 6.0 * ROW + 2.0 * GAP);
+        assert_eq!(h(1.0), 5.0 * ROW + GAP);
         // The Library row slides from the third row to its own.
         let top = |fold: f32| INSET + item_h(&items[0], fold, &always, 0) + item_h(&items[1], fold, &always, 1) + item_h(&items[2], fold, &always, 2);
         assert_eq!(top(0.0), INSET + 2.0 * ROW);

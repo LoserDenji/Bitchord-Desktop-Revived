@@ -22,11 +22,11 @@ const NOTCH_H: f32 = 32.0;
 /// of the notch's bottom edge too.
 pub const NOTCH_BUTTON: egui::Vec2 = vec2(30.0, 24.0);
 const NOTCH_TOP: f32 = 3.0;
-const NOTCH_GAP: f32 = 2.0;
+pub const NOTCH_GAP: f32 = 2.0;
 /// From the window's edge to the outermost button, and from the notch's curved side to
 /// its innermost one, which clears the curve.
-const NOTCH_PAD_EDGE: f32 = 3.0;
-const NOTCH_PAD_IN: f32 = 8.0;
+pub const NOTCH_PAD_EDGE: f32 = 3.0;
+pub const NOTCH_PAD_IN: f32 = 8.0;
 /// The curve where the notch meets the window's top edge, and its rounded bottom corner.
 const NOTCH_FLARE: f32 = 8.0;
 /// The notch's rounded bottom corner, as round as the theme's corners.
@@ -312,7 +312,7 @@ pub fn notch_button(ui: &mut Ui, glyph: char, size: f32, name: &str, on: bool) -
 }
 
 /// The notches: darker than what's behind them, in its colour; lighter on light pages.
-fn notch_fill() -> Color32 {
+pub fn notch_fill() -> Color32 {
     if theme::light() { theme::with_alpha(Color32::WHITE, 0.55) } else { theme::with_alpha(Color32::BLACK, 0.42) }
 }
 
@@ -330,6 +330,36 @@ fn paint_notch(painter: &egui::Painter, body: Rect, side: Side, fill: Color32) {
         Side::End => (body.left_top(), pos2(body.left() - NOTCH_FLARE, body.top() + NOTCH_FLARE), -std::f32::consts::FRAC_PI_2, 0.0),
         Side::Start => (body.right_top(), pos2(body.right() + NOTCH_FLARE, body.top() + NOTCH_FLARE), -std::f32::consts::FRAC_PI_2, -std::f32::consts::PI),
     };
+    let clear = theme::with_alpha(fill, 0.0);
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(k, fill);
+    const N: u32 = 12;
+    for i in 0..=N {
+        let a = from + (to - from) * i as f32 / N as f32;
+        let dir = vec2(a.cos(), a.sin());
+        mesh.colored_vertex(c + dir * (NOTCH_FLARE + px / 2.0), fill);
+        mesh.colored_vertex(c + dir * (NOTCH_FLARE - px / 2.0), clear);
+    }
+    for i in 0..N {
+        let (s0, t0, s1, t1) = (1 + 2 * i, 2 + 2 * i, 3 + 2 * i, 4 + 2 * i);
+        mesh.add_triangle(0, s0, s1);
+        mesh.add_triangle(s0, t0, s1);
+        mesh.add_triangle(t0, t1, s1);
+    }
+    painter.add(mesh);
+}
+
+/// The dock's foot notch at the window's bottom left, the top ones mirrored: `body`
+/// hangs from the bottom edge, its curve flaring along it, the rounded corner at its
+/// own top right. The dock paints and fills it itself.
+pub fn paint_foot_notch(painter: &egui::Painter, body: Rect, fill: Color32) {
+    painter.rect_filled(body, egui::CornerRadius { ne: notch_curve(), ..Default::default() }, fill);
+    // The Start notch's curve, flipped about the horizontal: the quarter circle between
+    // the body's right edge and the window's bottom, its arc softened over a pixel.
+    let px = 1.0 / painter.ctx().pixels_per_point();
+    let k = body.right_bottom();
+    let c = pos2(body.right() + NOTCH_FLARE, body.bottom() - NOTCH_FLARE);
+    let (from, to) = (std::f32::consts::FRAC_PI_2, std::f32::consts::PI);
     let clear = theme::with_alpha(fill, 0.0);
     let mut mesh = egui::Mesh::default();
     mesh.colored_vertex(k, fill);

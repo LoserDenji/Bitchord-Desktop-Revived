@@ -53,9 +53,13 @@ const PILL_INK: Color32 = Color32::from_rgb(0x2f, 0x2f, 0x2f);
 /// into the page over its lower stretch, the artist banner's own ramp.
 const WORDS_FOOT: f32 = 78.0;
 const DOTS_UP: f32 = 86.0;
-/// How much of the stage's height the foot's melt takes (the artist banner's own
-/// `melt_edges` foot), the tight second pass under it taking the last 72 px.
-const FOOT_RAMP: f32 = 0.55;
+/// The stage crosses the stretch between its own foot and the first row's
+/// heading — the stage's add_space and the shelf header's own — so its melt
+/// starts where the row does, not a dead stretch of page above it.
+const ROW_GAP: f32 = 40.0;
+/// The melt's own stretch, from the heading down over its top: a fixed ramp,
+/// not the banner's proportional one — this stage is taller than any banner.
+const MELT: f32 = 110.0;
 /// The rows' column, in from the stage's right edge (the fork's own, kept from the
 /// old hero's grid), and how far down the window buttons sit above it.
 const ROWS_X: f32 = 32.0;
@@ -776,7 +780,10 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, now: f64) {
     // only the image goes through.
     let clip = ui.clip_rect();
     let left = if app.look().app.sidebar == crate::preset::SidebarStyle::Dock { screen.left() } else { clip.left() };
-    let bleed = Rect::from_min_max(pos2(left, band.top() - (clip.top() - screen.top())), pos2(clip.right(), band.bottom()));
+    let bleed = Rect::from_min_max(
+        pos2(left, band.top() - (clip.top() - screen.top())),
+        pos2(clip.right(), band.bottom() + ROW_GAP + MELT),
+    );
     // How far the page has scrolled the hero away: the zoom, the veil, the dim and
     // the fade all ride it (Mochy's `p`).
     let p = ((clip.top() - band.top()) / height.max(1.0)).clamp(0.0, 1.0);
@@ -936,7 +943,7 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, now: f64) {
     // The foot is the pane's own edge: the scroll drifts the art a fifth of its
     // height down, and an open clip lets it show past the melt, out over the page —
     // the gacha's drum hung its lower slots over Recently played the same way.
-    ui.set_clip_rect(Rect::from_min_max(pos2(bleed.left(), screen.top()), pos2(bleed.right(), band.bottom())));
+    ui.set_clip_rect(Rect::from_min_max(pos2(bleed.left(), screen.top()), pos2(bleed.right(), bleed.bottom())));
     let accent = app.accent_color();
     paint_stage(ui, &app.hero.gacha, bleed, &cards, page, slide, zoom, ty, shell, veil, dim, foot, accent, now);
     if shell > 0.01 {
@@ -1111,7 +1118,7 @@ fn paint_stage(
     // melt lets the art go instead. The ramps ride the scroll's fade with everything
     // else — a foot left holding the page's colour hung at the window's top once the
     // stage was gone.
-    let ramp = bleed.height() * FOOT_RAMP;
+    let ramp = MELT;
     super::shell::vgradient(ui.painter(), Rect::from_min_max(pos2(bleed.left(), bleed.bottom() - ramp), bleed.right_bottom()), theme::with_alpha(foot, 0.0), theme::with_alpha(foot, shell));
     super::shell::vgradient(ui.painter(), Rect::from_min_max(pos2(bleed.left(), bleed.bottom() - 72.0), bleed.right_bottom()), theme::with_alpha(foot, 0.0), theme::with_alpha(foot, shell));
 }

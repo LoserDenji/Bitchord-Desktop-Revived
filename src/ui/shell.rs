@@ -95,6 +95,13 @@ pub fn base_color(app: &App) -> Color32 {
     app.look().solid()
 }
 
+/// Whether a page that wears art stands on the flat fill anyway: the dock's
+/// gutter has no panel to keep the art out, so there the art pages keep the
+/// idle flat too — the banner and the hero carry the art themselves.
+fn art_pages_flat(app: &App) -> bool {
+    !app.page_wears_art() || app.look().app.sidebar == crate::preset::SidebarStyle::Dock
+}
+
 pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Option<Rect>) {
     use crate::preset::BgMode;
     let dt = (now - app.last_frame).clamp(0.0, 0.1);
@@ -120,7 +127,7 @@ pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Opti
     // so the animated pass over them redraws the same picture every frame (and llvmpipe
     // with weak GPUs pays for it). Those pages stand on a flat fill instead; the panels
     // over it are told the same, so their frost has nothing to grab (glass.rs).
-    let flat = art && !app.page_wears_art();
+    let flat = art && art_pages_flat(app);
     glass::set_page_backdrop_flat(flat);
     let bg = app.bg.as_ref().filter(|_| art && !flat && !app.disable_blur);
     // The art is drawn opaque over all of it (alpha 1), and the flat branch fills the
@@ -194,7 +201,7 @@ pub fn page_line_color(app: &App, fy: f32) -> Color32 {
     let art = matches!(mode, BgMode::Kawarp | BgMode::CoverStatic | BgMode::CoverFullbleed);
     // The same flat fill [`background`] paints where no page wears art, so the melt
     // lands on the colour the page really shows.
-    let flat = art && !app.page_wears_art();
+    let flat = art && art_pages_flat(app);
     let mut c = if flat {
         if light { look.solid() } else { Color32::BLACK }
     } else if art

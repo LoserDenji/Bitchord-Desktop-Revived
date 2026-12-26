@@ -2103,8 +2103,14 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     // The scroll's clip already spans the panel — its left is the sidebar's own edge,
     // so crossing a page gutter again would paint over the sidebar — and on the
     // right the content's gutter (the set_max_width in `page`) sits inside it. The
-    // title strip above is crossed.
-    let bleed = Rect::from_min_max(pos2(clip.left(), hero.top() - (clip.top() - screen.top())), pos2(clip.right(), hero.bottom()));
+    // title strip above is crossed. The dock's floating pill is no sidebar: like
+    // the home hero, the banner crosses its gutter to the window's own left edge,
+    // and the words keep the page's width.
+    let docked = app.look().app.sidebar == crate::preset::SidebarStyle::Dock;
+    let bleed = Rect::from_min_max(
+        pos2(if docked { screen.left() } else { clip.left() }, hero.top() - (clip.top() - screen.top())),
+        pos2(clip.right(), hero.bottom()),
+    );
     let outer = ui.clip_rect();
     ui.set_clip_rect(Rect::from_min_max(pos2(bleed.left(), screen.top()), pos2(bleed.right(), clip.bottom())));
     if let Some(t) = a.banner.iter().max_by_key(|t| t.width) {
@@ -2131,7 +2137,8 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let foot = super::shell::page_line_color(app, fy);
     super::shell::vgradient(ui.painter(), Rect::from_min_max(pos2(bleed.left(), bleed.bottom() - 72.0), pos2(bleed.right(), bleed.bottom())), theme::with_alpha(foot, 0.0), foot);
     super::shell::vgradient(ui.painter(), Rect::from_min_max(pos2(bleed.left(), bleed.bottom()), pos2(bleed.right(), bleed.bottom() + 110.0)), foot, theme::with_alpha(foot, 0.0));
-    let x = bleed.left() + PAGE_INSET as f32;
+    // The words keep the page's own width — only the image goes through.
+    let x = if docked { super::shell::rail_w() + PAGE_INSET as f32 } else { bleed.left() + PAGE_INSET as f32 };
     // The buttons ride the banner's foot, centred on the page and cut exactly in half
     // by its bottom edge — half over the art, half over the melt — which leaves the art
     // above them to the name. The website's play circle in the accent, with the shuffle
@@ -2142,7 +2149,8 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let side_r = 22.0;
     let cy = bleed.bottom();
     let gap = play_r + side_r + 12.0;
-    let cx = bleed.center().x;
+    // The buttons centre on the page, not on the banner: only the image crosses.
+    let cx = (if docked { super::shell::rail_w() } else { bleed.left() } + bleed.right()) / 2.0;
     // The transparent discs take their colour from the art they sit on; the glyphs stay
     // white on the dark pages, the theme's own ink on light ones.
     let ink = if theme::light() { theme::text() } else { Color32::WHITE };
