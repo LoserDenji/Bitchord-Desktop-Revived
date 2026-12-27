@@ -917,10 +917,15 @@ impl App {
     /// A tray click with nothing to play, or with the setting off: the window shows
     /// when hidden, hides when shown — as the close-to-tray path hides it.
     fn toggle_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let wayland = is_wayland(frame);
         if self.hidden_to_tray || ctx.input(|i| i.viewport().minimized == Some(true)) {
-            self.bring_back(ctx, is_wayland(frame));
-        } else {
+            self.bring_back(ctx, wayland);
+        } else if wayland {
+            // Wayland ignores Visible(false): don't record a hidden state it can't enter.
+            self.bring_back(ctx, true);
+        } else if self.tray_visible() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.show_asserts = 0;
             self.hidden_to_tray = true;
         }
     }
@@ -988,6 +993,7 @@ impl App {
                 log::info!("closing to the tray");
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.show_asserts = 0;
                 self.hidden_to_tray = true;
             }
             // Without an icon there'd be no way back: the close runs as a quit.
@@ -1330,6 +1336,9 @@ impl App {
     /// un-minimizing and Focus, so there it can only ask for attention (see `tray_window`).
     pub(super) fn bring_back(&mut self, ctx: &egui::Context, wayland: bool) {
         if wayland {
+            if std::mem::take(&mut self.hidden_to_tray) {
+                log::info!("bringing the window back from the tray");
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
         } else {
             if std::mem::take(&mut self.hidden_to_tray) {
