@@ -636,7 +636,11 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     resp.widget_info(|| egui::WidgetInfo::slider(!locked, vol as f64, tr!("ui-volume")));
     if !locked {
         if let Some(p) = resp.interact_pointer_pos() && (resp.dragged() || resp.clicked()) {
-            super::shell::set_volume(app, ((capsule.bottom() - p.y) / capsule.height()).clamp(0.0, 1.0));
+            // The drag maps onto the resting capsule: while the impact stands the
+            // top is taller, and the stretch would read the held pointer lower
+            // than it is — and dip below the top-out, re-firing the bounce it
+            // rides, over and over.
+            super::shell::set_volume(app, ((rest.bottom() - p.y) / rest.height()).clamp(0.0, 1.0));
         }
         if resp.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
@@ -662,9 +666,11 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     }
     // The mute at the capsule's foot, the player bar's own trip. Its ink flips where
     // the fill has climbed past it — dark over a pale accent, the text ink otherwise —
-    // and reads over the empty capsule as the text ink does.
+    // and reads over the empty capsule as the text ink does. It takes the drag as
+    // well as the click: its hit sits inside the slider's, and a press that moves
+    // would otherwise hand the drag to the level under it.
     let m = Rect::from_center_size(pos2(capsule.center().x, capsule.bottom() - 15.0), Vec2::splat(26.0));
-    let mut mresp = ui.interact(m, egui::Id::unique("np-vol-mute"), if locked { Sense::hover() } else { Sense::click() });
+    let mut mresp = ui.interact(m, egui::Id::unique("np-vol-mute"), if locked { Sense::hover() } else { Sense::click_and_drag() });
     if !locked {
         mresp = mresp.on_hover_cursor(egui::CursorIcon::PointingHand);
     } else {
