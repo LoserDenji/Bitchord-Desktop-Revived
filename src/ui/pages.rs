@@ -2012,7 +2012,11 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let order: Option<Vec<usize>> = if needle.is_empty() {
         sort_order
     } else if let Some(sorted) = sort_order {
-        Some(sorted.into_iter().map(|r| filtered[r]).collect())
+        let mut on_show = vec![false; c.tracks.len()];
+        for &i in &filtered {
+            on_show[i] = true;
+        }
+        Some(sorted.into_iter().filter(|&r| on_show[r]).collect())
     } else {
         Some(filtered)
     };
