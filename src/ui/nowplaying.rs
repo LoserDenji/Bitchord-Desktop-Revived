@@ -562,6 +562,7 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
     glyphs::draw(ui, r.rect.center(), 18.0, if on { glyphs::LYRICS } else { glyphs::LYRICS_OFF }, if on { accent } else { ink(h) });
     if r.clicked() {
         app.np_tab = if on { NpTab::Art } else { NpTab::Lyrics };
+        app.queue_open = false;
     }
     let r = corner(ui, pos2(area.right() - 20.0, area.bottom() - 20.0), "queue", tr!("ui-up-next"));
     let h = theme::anim_bool(ui.ctx(), r.id.with("h"), r.hovered(), 0.15);
@@ -2106,15 +2107,18 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
         let lyrics = app.np_tab == NpTab::Lyrics;
         if widgets::menu_row(ui, if lyrics { "Hide lyrics" } else { "View lyrics" }, |ui, at, color| glyphs::draw(ui, at, 18.0, glyphs::LYRICS, color)) {
             app.np_tab = if lyrics { NpTab::Art } else { NpTab::Lyrics };
+            app.queue_open = false;
         }
         let queue = app.np_tab == NpTab::UpNext;
         if widgets::menu_row(ui, if queue { "Hide queue" } else { "View queue" }, |ui, at, color| glyphs::draw(ui, at, 18.0, glyphs::QUEUE, color)) {
             app.np_tab = if queue { NpTab::Art } else { NpTab::UpNext };
+            app.queue_open = !queue;
         }
         if app.show_comments {
             let tab = app.np_tab == NpTab::Comments;
             if widgets::menu_action(ui, Some(icon::USERS), if tab { "Hide comments" } else { "View comments" }) {
                 app.np_tab = if tab { NpTab::Art } else { NpTab::Comments };
+                app.queue_open = false;
             }
         }
         if widgets::menu_action(ui, Some(icon::RADIO), tr!("player-start-radio")) {
