@@ -369,9 +369,8 @@ impl Session {
 
     /// Whether the account has Premium, and which check said so: YouTube's top bar logo
     /// (YouTube Premium), or YouTube Music's account menu (YouTube Music Premium, which
-    /// the logo doesn't show). Either one saying so is enough. The logo's no stands when
-    /// the account menu can't be read, as it did before that check; an error only counts
-    /// when the logo's check failed and the menu didn't say yes.
+    /// the logo doesn't show). Either one saying so is enough. Both checks must settle
+    /// negatively for `None`: a failed check stays retryable rather than caching a no.
     pub async fn premium(&self, http: &reqwest::Client) -> anyhow::Result<Option<PremiumFrom>> {
         let (youtube, music) = tokio::join!(self.is_premium(http), self.has_music_premium(http));
         match (youtube, music) {
@@ -379,8 +378,8 @@ impl Session {
             (_, Ok(true)) => Ok(Some(PremiumFrom::Music)),
             (Ok(false), Ok(false)) => Ok(None),
             (Ok(false), Err(music)) => {
-                log::warn!("YouTube Music Premium check failed, taken as without it: {music:#}");
-                Ok(None)
+                log::warn!("YouTube Music Premium check failed: {music:#}");
+                Err(music)
             }
             (Err(e), Ok(false)) => Err(e),
             (Err(youtube), Err(music)) => {

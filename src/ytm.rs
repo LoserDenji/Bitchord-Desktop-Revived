@@ -2999,13 +2999,11 @@ fn grid_shelf(g: &Value, include_videos: bool) -> Option<Shelf> {
     let headline = g["header"]["sectionHeaderViewModel"]["headline"]["content"]
         .as_str()
         .filter(|t| !t.is_empty());
-    let title = headline
-        .unwrap_or(if speed_dial {
-            "Speed dial"
-        } else {
-            return None;
-        })
-        .to_owned();
+    let title = match headline {
+        Some(t) => t.to_owned(),
+        None if speed_dial => "Speed dial".to_owned(),
+        None => return None,
+    };
     let cards: Vec<Card> = arr(&g["contents"])
         .iter()
         .filter_map(|i| lockup_card(&i["lockupViewModel"]))

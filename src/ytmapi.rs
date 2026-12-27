@@ -475,17 +475,27 @@ impl Api {
                 Ok(v) if !v.is_empty() => w.visitor_data = v,
                 got => {
                     if refused {
-                        // None new: the refused one stays rather than none, and is returned.
-                        if let Some(s) = self.web.lock().await.as_mut().filter(|s| s.visitor_data.is_empty()) {
-                            s.visitor_data = old.clone();
-                        }
+                        // None new: keep a replacement another request installed meanwhile;
+                        // else the refused one stays rather than none, and is returned.
+                        let cached = {
+                            let mut slot = self.web.lock().await;
+                            match slot.as_mut() {
+                                Some(s) if !s.visitor_data.is_empty() => s.visitor_data.clone(),
+                                Some(s) => {
+                                    s.visitor_data = old.clone();
+                                    old.clone()
+                                }
+                                None => old.clone(),
+                            }
+                        };
                         if let Err(e) = got {
                             log::warn!("no new YouTube visitor ID, keeping the old one: {e:#}");
                         }
+                        w.visitor_data = cached;
                     } else {
                         got.map_err(|e| e.context("couldn't get a YouTube visitor ID"))?;
+                        w.visitor_data = old;
                     }
-                    w.visitor_data = old;
                 }
             }
         }
