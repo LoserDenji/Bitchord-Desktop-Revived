@@ -267,7 +267,11 @@ line, never sideways, and no item carries a label), the selection pill,
 the drag scrub and the covers; the foot (the update's badge and Settings)
 keeps its rows whatever the fold is doing; the divergences (hover instead
 of scroll, Search/Home always visible with the page's own, pinned covers)
-are listed at the top of that file.
+are listed at the top of that file; and the now-playing corner toggles'
+selection circle (`src/ui/nowplaying.rs`, `CornerPill` under the
+`corner_pill` shell) — the same `GlassPillMotion` on a two-segment trip,
+minus the drag and the glass-to-flat hand-off, for the circle wears its
+glass at rest.
 ---
 
 ## Porting from Sonora

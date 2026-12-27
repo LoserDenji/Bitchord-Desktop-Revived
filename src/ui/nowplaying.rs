@@ -545,32 +545,10 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
         }
     }
 
-    // Corner toggles, both bottom-right: up next in the corner, lyrics beside it. Each
-    // lights up while its panel is the one showing; clicking the lit one returns to the
-    // artwork alone — the same trip the ⋯ menu's rows and the L/Q keys make.
-    let accent = app.accent_color();
-    let ink = |h: f32| theme::lerp_color(theme::text_dim(), theme::text(), h);
-    let corner = |ui: &mut Ui, center: Pos2, key: &str, name: &str| -> egui::Response {
-        let r = Rect::from_center_size(center, Vec2::splat(34.0));
-        let resp = ui.interact(r, egui::Id::unique(("np-corner", key)), Sense::click());
-        named(resp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand)
-    };
-    let r = corner(ui, pos2(area.right() - 64.0, area.bottom() - 20.0), "lyrics", tr!("settings-lyrics"));
-    let h = theme::anim_bool(ui.ctx(), r.id.with("h"), r.hovered(), 0.15);
-    let on = app.np_tab == NpTab::Lyrics && !no_lyrics;
-    ui.painter().circle_filled(r.rect.center(), 17.0, theme::glass(0.09 + 0.07 * h));
-    glyphs::draw(ui, r.rect.center(), 18.0, if on { glyphs::LYRICS } else { glyphs::LYRICS_OFF }, if on { accent } else { ink(h) });
-    if r.clicked() {
-        app.np_tab = if on { NpTab::Art } else { NpTab::Lyrics };
-    }
-    let r = corner(ui, pos2(area.right() - 20.0, area.bottom() - 20.0), "queue", tr!("ui-up-next"));
-    let h = theme::anim_bool(ui.ctx(), r.id.with("h"), r.hovered(), 0.15);
-    let on = app.np_tab == NpTab::UpNext;
-    ui.painter().circle_filled(r.rect.center(), 17.0, theme::glass(0.09 + 0.07 * h));
-    glyphs::draw(ui, r.rect.center(), 18.0, glyphs::QUEUE, if on { accent } else { ink(h) });
-    if r.clicked() {
-        app.np_tab = if on { NpTab::Art } else { NpTab::UpNext };
-    }
+    // Corner toggles in one pill, bottom-right: lyrics and up next as its two segments,
+    // the liquid-glass circle riding whichever panel is showing. Clicking the lit one
+    // returns to the artwork alone — the same trip the ⋯ menu's rows and the L/Q keys make.
+    corner_pill(app, ui, now, area, no_lyrics);
 
     edge_volume(app, ui, full, content);
 }
@@ -793,6 +771,384 @@ fn volume_dial(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
             super::shell::toggle_mute(app, ui.ctx());
         }
     }
+}
+
+/// Now playing's corner toggles in one pill, bottom right: a transparent shell around
+/// the lyrics and up-next segments, with the liquid-glass circle riding whichever
+/// panel is showing — BitChord's GlassSelectionPill on the two-segment trip, the dock's
+/// pill motion carried over minus the drag, for a tap is the only way this one moves.
+/// Artwork alone leaves the two glyphs bare: the circle only shows while a panel does.
+fn corner_pill(app: &mut App, ui: &mut Ui, now: f64, area: Rect, no_lyrics: bool) {
+    let accent = app.accent_color();
+    let ink = |h: f32| theme::lerp_color(theme::text_dim(), theme::text(), h);
+    let lyrics_c = pos2(area.right() - 64.0, area.bottom() - 20.0);
+    let queue_c = pos2(area.right() - 20.0, area.bottom() - 20.0);
+    let seg = |ui: &mut Ui, center: Pos2, key: &str, name: &str| -> egui::Response {
+        let r = Rect::from_center_size(center, Vec2::splat(34.0));
+        let resp = ui.interact(r, egui::Id::unique(("np-corner", key)), Sense::click());
+        named(resp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand)
+    };
+    let lr = seg(ui, lyrics_c, "lyrics", tr!("settings-lyrics"));
+    if lr.clicked() {
+        let on = app.np_tab == NpTab::Lyrics && !no_lyrics;
+        app.np_tab = if on { NpTab::Art } else { NpTab::Lyrics };
+    }
+    let qr = seg(ui, queue_c, "queue", tr!("ui-up-next"));
+    if qr.clicked() {
+        // The player bar's own trip: in now playing the queue is Up next, and the
+        // ⋯ menu's row and the Q key turn it the same way.
+        app.toggle_queue();
+    }
+
+    // The two segments' shell: the transparent pill both hit areas stand in, carrying
+    // the weight the two circles it replaces held apart.
+    let shell = Rect::from_min_max(pos2(lyrics_c.x - 17.0, lyrics_c.y - 17.0), pos2(queue_c.x + 17.0, queue_c.y + 17.0));
+    ui.painter().rect_filled(shell, shell.height() / 2.0, theme::glass(0.09));
+    let lh = theme::anim_bool(ui.ctx(), lr.id.with("h"), lr.hovered(), 0.15);
+    let qh = theme::anim_bool(ui.ctx(), qr.id.with("h"), qr.hovered(), 0.15);
+    if lh > 0.0 {
+        ui.painter().circle_filled(lyrics_c, 17.0, theme::glass(0.07 * lh));
+    }
+    if qh > 0.0 {
+        ui.painter().circle_filled(queue_c, 17.0, theme::glass(0.07 * qh));
+    }
+
+    // The circle only shows while a panel does; the shell and the glyphs stay.
+    let active = match app.np_tab {
+        NpTab::Lyrics if !no_lyrics => Some(0),
+        NpTab::UpNext => Some(1),
+        _ => None,
+    };
+    let pill_id = egui::Id::unique("np-corner-pill");
+    let mut pill = ui.ctx().data(|d| d.get_temp::<CornerPill>(pill_id)).unwrap_or_default();
+    pill.retarget(active, theme::speed() <= 0.0);
+    let live = pill.tick(now, 44.0);
+    let presence = theme::anim_bool(ui.ctx(), pill_id.with("p"), active.is_some(), 0.15);
+    // The draw reads the circle where this frame left it; the state goes back first.
+    let (position, travel, across, deviation, material) = (pill.position, pill.lift_travel, pill.lift_across, pill.deviation, pill.material);
+    ui.ctx().data_mut(|d| d.insert_temp(pill_id, pill));
+    if live {
+        ui.ctx().request_repaint();
+    }
+    if presence > 0.001 {
+        // The glass circle under the glyphs, inside a child faded by the presence: the
+        // glass paint carries a fading surface's opacity to the blur grab, so the
+        // circle thins out where the artwork alone takes over. The rim and its contact
+        // shadow ride the lift, gone by the time the circle is back at rest, where the
+        // glass alone is what it lands as.
+        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(shell));
+        cui.multiply_opacity(presence);
+        let size = live_size(Vec2::splat(34.0), Vec2::splat(48.0), travel, across, deviation);
+        let at_c = pos2(lyrics_c.x + (queue_c.x - lyrics_c.x) * position, lyrics_c.y);
+        let at = Rect::from_center_size(at_c, size);
+        glass::paint(&cui, at, &glass::Material::card(accent).at_radius(at.height() / 2.0));
+        if material > 0.001 {
+            cui.painter().rect_stroke(at, at.height() / 2.0, egui::Stroke::new(1.5, theme::with_alpha(Color32::WHITE, 0.35 * material)), egui::StrokeKind::Inside);
+            cui.painter().rect_filled(at.translate(vec2(0.0, 2.0)), at.height() / 2.0, theme::with_alpha(Color32::BLACK, 0.12 * material));
+        }
+    }
+    let on_l = app.np_tab == NpTab::Lyrics && !no_lyrics;
+    let on_q = app.np_tab == NpTab::UpNext;
+    glyphs::draw(ui, lyrics_c, 18.0, if on_l { glyphs::LYRICS } else { glyphs::LYRICS_OFF }, if on_l { accent } else { ink(lh) });
+    glyphs::draw(ui, queue_c, 18.0, glyphs::QUEUE, if on_q { accent } else { ink(qh) });
+}
+
+/// The corner pill's selection-circle physics — BitChord's `GlassPillMotion` on the
+/// short two-segment trip, the dock's port stood back upright: a tap lifts the circle
+/// at once — it inflates past the shell on two under-damped springs, one per axis, so
+/// it overshoots its raised size and rebounds — and stays up for the whole trip. The
+/// travel is its own spring; only once the circle has landed (92% of the way there) is
+/// the lift released, so it deflates where it stands, dipping a little under its
+/// resting size and coming back. Along the way the drawn position is sampled every
+/// frame and differentiated twice: it stretches along the trip as it launches and
+/// squashes across it as it brakes. There is no drag and no hand-off: the circle wears
+/// its glass at rest too.
+///
+/// Positions are in segment ordinals: `0` is lyrics, `1` up next.
+#[derive(Clone, Default)]
+struct CornerPill {
+    /// Where the circle is drawn, in segment ordinals.
+    position: f32,
+    /// The width lift (along the trip here), `0` at rest, `1` raised; overshoots both.
+    lift_travel: f32,
+    /// The height lift (across the trip).
+    lift_across: f32,
+    /// How much of the lifted material — rim and shadow — is on, `0`..`1`.
+    material: f32,
+    /// Acceleration squash: the width scales by `1 + this`, the height by `1 - this` —
+    /// stretched along the trip, as theirs is along theirs.
+    deviation: f32,
+    /// The segment the circle rests on; `None` while artwork shows, where theirs hides
+    /// the pill rather than park it.
+    index: Option<usize>,
+    /// Their `reduceMotion`: every move lands at once, with no lift.
+    reduce: bool,
+
+    pos: f64,
+    vel: f64,
+    target: f64,
+    from: f64,
+    active: bool,
+    lifted: bool,
+    lift_a: (f64, f64),
+    lift_t: (f64, f64),
+    mat: (f64, f64),
+    sign: f64,
+    sign_eased: f64,
+    squash: CornerSquash,
+    last: Option<f64>,
+}
+
+impl CornerPill {
+    /// A segment was chosen: travel there, lifted. Arriving from artwork — there was
+    /// no circle to travel from, as theirs coming back from the hidden pill — it
+    /// appears where it belongs.
+    fn retarget(&mut self, next: Option<usize>, reduce: bool) {
+        self.reduce = reduce;
+        if self.index == next {
+            return;
+        }
+        let fresh = self.index.is_none();
+        self.index = next;
+        if reduce || fresh {
+            self.snap_to(next);
+        } else if let Some(n) = next {
+            self.animate_to(n);
+        } else {
+            self.snap_to(next);
+        }
+    }
+
+    /// Place the circle on `target` at rest, with no travel and no lift.
+    fn snap_to(&mut self, target: Option<usize>) {
+        self.active = false;
+        self.lifted = false;
+        self.lift_a = (0.0, 0.0);
+        self.lift_t = (0.0, 0.0);
+        self.mat = (0.0, 0.0);
+        self.sign = 0.0;
+        self.sign_eased = 0.0;
+        self.deviation = 0.0;
+        self.lift_travel = 0.0;
+        self.lift_across = 0.0;
+        self.material = 0.0;
+        self.squash.stop();
+        if let Some(t) = target {
+            self.pos = t as f64;
+            self.target = self.pos;
+            self.from = self.pos;
+            self.vel = 0.0;
+            self.position = t as f32;
+        }
+    }
+
+    /// A tap: travel there, lifted, retargeting from wherever the circle is — the
+    /// spring keeps its velocity.
+    fn animate_to(&mut self, next: usize) {
+        self.squash.start();
+        self.active = true;
+        self.lifted = !self.reduce;
+        self.from = self.pos;
+        self.target = next as f64;
+        self.sign = if (self.target - self.from).abs() < 1e-6 { 0.0 } else { (self.target - self.from).signum() };
+    }
+
+    /// One frame of everything. `step` is one segment's pitch in points, which the
+    /// squash model samples the trip in. Returns whether the motion still has
+    /// anything left in it.
+    fn tick(&mut self, now: f64, step: f32) -> bool {
+        let dt = (now - self.last.unwrap_or(now)).clamp(0.0, 0.1);
+        self.last = Some(now);
+
+        // 1) The travel.
+        let mut travel_settled = true;
+        if self.active {
+            let (x, v) = spring_step(self.pos, self.vel, self.target, dt, TRAVEL_STIFFNESS, TRAVEL_DAMPING);
+            self.pos = x;
+            self.vel = v;
+            travel_settled = (self.pos - self.target).abs() < 0.003 && self.vel.abs() < 0.05;
+            if travel_settled {
+                self.pos = self.target;
+                self.vel = 0.0;
+            }
+        }
+
+        // 2) The lift, held for the trip and released on landing.
+        if travel_settled || self.progress() >= HANDOVER_START {
+            self.lifted = false;
+        }
+        let lift = if self.lifted { 1.0 } else { 0.0 };
+        self.lift_t = lift_step(self.lift_t, lift, dt, LIFT_STIFFNESS, LIFT_ALONG);
+        self.lift_a = lift_step(self.lift_a, lift, dt, LIFT_STIFFNESS, LIFT_ACROSS);
+        self.mat = lift_step(self.mat, lift, dt, MATERIAL_STIFFNESS, MATERIAL_DAMPING);
+        let lift_settled = !self.lifted && self.lift_t.0 == 0.0 && self.lift_a.0 == 0.0 && self.mat.0 == 0.0;
+
+        // 3) The deflation outlives the spring that carried the circle there.
+        if self.active && travel_settled && lift_settled {
+            self.active = false;
+        }
+
+        // 4) Sample the circle where it is drawn this frame — only while it is in
+        //    motion: standing still there is nothing left to deform from, and the
+        //    sample is cleared so a settled circle settles flat.
+        if self.squash.tracking && !self.active {
+            self.squash.stop();
+            self.deviation = 0.0;
+        } else if step > 0.0 {
+            let mut d = self.squash.track(self.pos * f64::from(step), now, dt);
+            if self.sign_eased == 0.0 {
+                self.sign_eased = self.sign;
+            } else if self.sign_eased != self.sign {
+                self.sign_eased += (self.sign - self.sign_eased) * (1.0 - (-dt / SIGN_TAU).exp());
+                if (self.sign - self.sign_eased).abs() < 0.01 {
+                    self.sign_eased = self.sign;
+                }
+            }
+            // Keep the force's magnitude and take its sign from the direction of
+            // travel, so a trip deforms one way the whole way.
+            let key = self.sign_eased as f32;
+            if key != 0.0 {
+                d = d * (1.0 - key.abs()) - key * d.abs();
+            }
+            self.deviation = d;
+        }
+
+        let settled = !self.active && lift_settled && self.deviation.abs() < 0.0005;
+        if settled {
+            self.squash.stop();
+            self.deviation = 0.0;
+            self.sign = 0.0;
+            self.sign_eased = 0.0;
+        }
+        self.position = self.pos as f32;
+        self.lift_travel = self.lift_t.0 as f32;
+        self.lift_across = self.lift_a.0 as f32;
+        self.material = self.mat.0.clamp(0.0, 1.0) as f32;
+        !settled
+    }
+
+    fn progress(&self) -> f64 {
+        let span = (self.target - self.from).abs();
+        if span < 1e-6 {
+            return 1.0;
+        }
+        (1.0 - (self.target - self.pos).abs() / span).clamp(0.0, 1.0)
+    }
+}
+
+/// Acceleration to deformation: the circle's drawn position over a short window,
+/// differentiated twice and averaged, scaled and clamped, then eased so a single
+/// noisy frame cannot flick it — the dock's squash, the constants BitChord's own.
+#[derive(Clone, Default)]
+struct CornerSquash {
+    history: Vec<(f64, f64)>,
+    tracking: bool,
+    value: f32,
+}
+
+impl CornerSquash {
+    const WINDOW: f64 = 0.3;
+    const SENSITIVITY: f32 = 0.00007;
+    /// ±12%: the circle travels inside its shell, and more would climb out of it.
+    const MAX: f32 = 0.12;
+    const RESPONSE: f32 = 0.18;
+
+    fn start(&mut self) {
+        self.tracking = true;
+        self.history.clear();
+        self.value = 0.0;
+    }
+
+    fn stop(&mut self) {
+        self.tracking = false;
+        self.history.clear();
+        self.value = 0.0;
+    }
+
+    fn track(&mut self, x: f64, now: f64, dt: f64) -> f32 {
+        self.history.push((x, now));
+        let cutoff = now - Self::WINDOW;
+        self.history.retain(|&(_, at)| at >= cutoff);
+        let raw = (self.acceleration() * f64::from(Self::SENSITIVITY)).clamp(f64::from(-Self::MAX), f64::from(Self::MAX)) as f32;
+        let ease = (dt as f32 / Self::RESPONSE).clamp(0.0, 1.0);
+        self.value += (raw - self.value) * ease;
+        self.value
+    }
+
+    /// The average second derivative over the window.
+    fn acceleration(&self) -> f64 {
+        if self.history.len() < 3 {
+            return 0.0;
+        }
+        let v: Vec<(f64, f64)> = self
+            .history
+            .windows(2)
+            .filter_map(|w| {
+                let dt = w[1].1 - w[0].1;
+                (dt > 0.0).then(|| ((w[1].0 - w[0].0) / dt, (w[1].1 + w[0].1) / 2.0))
+            })
+            .collect();
+        if v.len() < 2 {
+            return 0.0;
+        }
+        let (mut total, mut count) = (0.0, 0.0);
+        for pair in v.windows(2) {
+            let dt = pair[1].1 - pair[0].1;
+            if dt > 0.0 {
+                total += (pair[1].0 - pair[0].0) / dt;
+                count += 1.0;
+            }
+        }
+        if count == 0.0 { 0.0 } else { total / count }
+    }
+}
+
+/// Their constants, read as points — the dock's own (`GlassPillMotion`'s): the travel
+/// spring (280, 31.4); the lift's two (250, the along-axis at ratio 0.6 and the
+/// across-axis at 0.7, so the trip overshoots a shade further); the material's
+/// critically damped and four times as stiff, so the rim is on long before the size
+/// settles; the release starts 92% of the way there; the squash sign's easing.
+const TRAVEL_STIFFNESS: f64 = 280.0;
+const TRAVEL_DAMPING: f64 = 31.4;
+const LIFT_STIFFNESS: f64 = 250.0;
+const LIFT_ALONG: f64 = 19.0;
+const LIFT_ACROSS: f64 = 22.1;
+const MATERIAL_STIFFNESS: f64 = 1000.0;
+const MATERIAL_DAMPING: f64 = 63.3;
+const HANDOVER_START: f64 = 0.92;
+const SIGN_TAU: f64 = 0.25;
+
+/// Semi-implicit Euler in 1/240 s substeps, so a long frame cannot blow it up.
+fn spring_step(x: f64, vel: f64, target: f64, dt: f64, stiffness: f64, damping: f64) -> (f64, f64) {
+    let mut t = dt;
+    let (mut px, mut pv) = (x, vel);
+    while t > 0.0 {
+        let step = if t > 1.0 / 240.0 { 1.0 / 240.0 } else { t };
+        let accel = -stiffness * (px - target) - damping * pv;
+        pv += accel * step;
+        px += pv * step;
+        t -= step;
+    }
+    (px, pv)
+}
+
+/// A spring step snapped to its target once it has nothing left to say.
+fn lift_step((x, v): (f64, f64), target: f64, dt: f64, stiffness: f64, damping: f64) -> (f64, f64) {
+    let (x, v) = spring_step(x, v, target, dt, stiffness, damping);
+    if (x - target).abs() < 0.0008 && v.abs() < 0.01 {
+        (target, 0.0)
+    } else {
+        (x, v)
+    }
+}
+
+/// The size the circle is drawn at this frame, between `rest` and `lifted`: the width
+/// rides the lift along the trip, the height across it, and the squash stretches the
+/// width while it squashes the height.
+fn live_size(rest: Vec2, lifted: Vec2, travel: f32, across: f32, deviation: f32) -> Vec2 {
+    let w = rest.x + (lifted.x - rest.x) * travel;
+    let h = rest.y + (lifted.y - rest.y) * across;
+    vec2(w * (1.0 + deviation), h * (1.0 - deviation))
 }
 
 /// What's heard while the sleeve shows `track`: a handoff's outgoing song stands in for
@@ -4131,7 +4487,36 @@ fn lang_name(code: &str) -> std::borrow::Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{QualityBadge, bit_perfect, contain_rect, lyrics_panel_wanted, overwrite, quality_badge, stats_line};
+    use super::{CornerPill, QualityBadge, bit_perfect, contain_rect, lyrics_panel_wanted, overwrite, quality_badge, stats_line};
+
+    /// The corner pill lands where it is sent, deflated: a tap travels, the lift and
+    /// its rim shed on landing, and the motion settles — while Reduce motion puts the
+    /// same trip down at once, with nothing left to ride.
+    #[test]
+    fn the_corner_pill_lands_where_it_is_sent() {
+        let mut pill = CornerPill::default();
+        pill.retarget(Some(0), false);
+        assert_eq!((pill.index, pill.position), (Some(0), 0.0));
+        pill.retarget(Some(1), false);
+        let live = (0..600).fold(false, |_, i| pill.tick(f64::from(i) / 120.0, 44.0));
+        assert!(!live, "the trip settles inside five seconds");
+        assert_eq!(pill.index, Some(1));
+        assert!((pill.position - 1.0).abs() < 0.003, "lands on the segment: {}", pill.position);
+        assert_eq!((pill.lift_travel, pill.lift_across, pill.material, pill.deviation), (0.0, 0.0, 0.0, 0.0));
+
+        // Artwork alone: the circle is out, and a fresh segment appears where it
+        // belongs rather than travelling from nowhere.
+        pill.retarget(None, false);
+        assert_eq!(pill.index, None);
+        pill.retarget(Some(0), false);
+        assert_eq!(pill.position, 0.0);
+
+        let mut pill = CornerPill::default();
+        pill.retarget(Some(1), true);
+        assert_eq!(pill.position, 1.0);
+        assert!(!pill.tick(0.0, 44.0), "reduce motion has nothing left to ride");
+        assert_eq!(pill.material, 0.0);
+    }
 
     /// A verified upgrade wins over every mark, and Bit-Perfect over the tiers; of
     /// those only the lossless ones and Atmos wear a glyph — a lossy stream keeps the
