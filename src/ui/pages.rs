@@ -5833,6 +5833,9 @@ fn network(app: &mut App, ui: &mut Ui) {
                 (Some(p), false) => {
                     setting_row(ui, tr!("settings-system-proxy"), Some(&format!("The environment sets {}.", proxy::redact(&p))), |_| {});
                 }
+                (None, false) if proxy::env_proxy_bypassed() => {
+                    setting_row(ui, tr!("settings-system-proxy"), Some("An environment proxy is set, but NO_PROXY=* bypasses it, so BitChord connects directly."), |_| {});
+                }
                 (None, false) => {
                     setting_row(ui, tr!("settings-system-proxy"), Some("No HTTPS_PROXY or ALL_PROXY is set, so BitChord connects directly."), |_| {});
                 }

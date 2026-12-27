@@ -555,6 +555,21 @@ pub fn env_proxy() -> Option<url::Url> {
         .and_then(|v| parse(&v).ok())
 }
 
+/// Whether an environment proxy is set but bypassed by `NO_PROXY=*`: the settings page
+/// reports this instead of claiming no proxy is set.
+pub fn env_proxy_bypassed() -> bool {
+    if matches!(active(), Setting::Off) {
+        return false;
+    }
+    let no_proxy = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")).unwrap_or_default();
+    if no_proxy.trim() != "*" {
+        return false;
+    }
+    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|k| std::env::var(k).ok().filter(|v| !v.is_empty()).is_some())
+}
+
 /// The proxy Windows is set to use (Settings › Network › Proxy › Manual), if on.
 /// Setup scripts (PAC) aren't read.
 pub fn system() -> Option<url::Url> {
