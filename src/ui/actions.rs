@@ -518,6 +518,9 @@ impl App {
             Action::OpenNowPlaying(open) => {
                 if self.current().is_some() {
                     self.np_open = open;
+                    if open {
+                        self.search_ui.close(true);
+                    }
                 }
             }
             Action::Mini(on) => {
@@ -775,14 +778,20 @@ impl App {
             keys.matches_once(Cmd::MiniPlayer, ctx),
             keys.matches_once(Cmd::SwitchDevice, ctx),
         );
-        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         // The search overlay's Esc is its own (Liner's capture): it closes before the
         // pages' Esc chain — a drag, full screen, the queue's picks, now playing — sees
-        // the press, and the press is consumed so nothing under it closes too.
-        if esc && self.search_ui_open() {
+        // the press, and the press is consumed so nothing under it closes too. A
+        // dialog above it takes the press first (theirs gives blocking overlays the
+        // Escape), and the palette's own keys are taken before these run.
+        let blocking = self.dialog.is_some() || ctx.memory(|m| m.top_modal_layer()).is_some();
+        if esc && self.search_ui_open() && !blocking {
             let keep_text = !self.search_text.trim().is_empty();
             self.search_ui.close(keep_text);
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            // The chain below reads the local flag, not the input again: the press is
+            // spent here, whatever sits under the overlay keeps its state.
+            esc = false;
         }
         // Quits for real, with Close to tray on too: GNOME has no tray to quit from (#143).
         let quit = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Q));
@@ -850,6 +859,7 @@ impl App {
             } else if self.search_ui_open() {
                 // Already up: "/" finds its box again (Esc is what closes it).
                 self.search_refocus = true;
+                self.search_select_all = true;
             } else {
                 // From any page: the search overlay opens out of the sidebar's Search
                 // button (Liner's, ported) and its box takes the typing. The Search
@@ -959,6 +969,8 @@ impl App {
     pub(super) fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         if !self.np_open {
             self.np_open = true;
+            // The fullscreen player is the whole view: the overlay stands down for it.
+            self.search_ui.close(true);
             self.set_fullscreen(ctx, true);
         } else if self.fullscreen {
             self.set_fullscreen(ctx, false);
