@@ -770,7 +770,9 @@ impl Impact {
 fn corner_pill(app: &mut App, ui: &mut Ui, now: f64, area: Rect, no_lyrics: bool) {
     let accent = app.accent_color();
     let ink = |h: f32| theme::lerp_color(theme::text_dim(), theme::text(), h);
-    let lyrics_c = pos2(area.right() - 64.0, area.bottom() - 20.0);
+    // The two segments ride as close as the resting circle allows — a breath of shell
+    // between them, no more: the pill is one capsule, not two circles held apart.
+    let lyrics_c = pos2(area.right() - 56.0, area.bottom() - 20.0);
     let queue_c = pos2(area.right() - 20.0, area.bottom() - 20.0);
     let seg = |ui: &mut Ui, center: Pos2, key: &str, name: &str| -> egui::Response {
         let r = Rect::from_center_size(center, Vec2::splat(34.0));
@@ -813,7 +815,7 @@ fn corner_pill(app: &mut App, ui: &mut Ui, now: f64, area: Rect, no_lyrics: bool
     let pill_id = egui::Id::unique("np-corner-pill");
     let mut pill = ui.ctx().data(|d| d.get_temp::<CornerPill>(pill_id)).unwrap_or_default();
     pill.retarget(active, theme::speed() <= 0.0);
-    let live = pill.tick(now, 44.0);
+    let live = pill.tick(now, 36.0);
     let presence = theme::anim_bool(ui.ctx(), pill_id.with("p"), active.is_some(), 0.15);
     // The draw reads the circle where this frame left it; the state goes back first.
     let (position, travel, across, deviation, material) = (pill.position, pill.lift_travel, pill.lift_across, pill.deviation, pill.material);
@@ -4494,7 +4496,7 @@ mod tests {
         pill.retarget(Some(0), false);
         assert_eq!((pill.index, pill.position), (Some(0), 0.0));
         pill.retarget(Some(1), false);
-        let live = (0..600).fold(false, |_, i| pill.tick(f64::from(i) / 120.0, 44.0));
+        let live = (0..600).fold(false, |_, i| pill.tick(f64::from(i) / 120.0, 36.0));
         assert!(!live, "the trip settles inside five seconds");
         assert_eq!(pill.index, Some(1));
         assert!((pill.position - 1.0).abs() < 0.003, "lands on the segment: {}", pill.position);
@@ -4510,17 +4512,17 @@ mod tests {
         let mut pill = CornerPill::default();
         pill.retarget(Some(1), true);
         assert_eq!(pill.position, 1.0);
-        assert!(!pill.tick(0.0, 44.0), "reduce motion has nothing left to ride");
+        assert!(!pill.tick(0.0, 36.0), "reduce motion has nothing left to ride");
         assert_eq!(pill.material, 0.0);
 
         // Reduce motion landing on an in-flight trip brings it down where it stands.
         let mut pill = CornerPill::default();
         pill.retarget(Some(0), false);
         pill.retarget(Some(1), false);
-        pill.tick(0.0, 44.0);
-        pill.tick(0.1, 44.0);
+        pill.tick(0.0, 36.0);
+        pill.tick(0.1, 36.0);
         pill.retarget(Some(1), true);
-        assert!(!pill.tick(0.2, 44.0), "the trip lands at once under reduce motion");
+        assert!(!pill.tick(0.2, 36.0), "the trip lands at once under reduce motion");
         assert_eq!((pill.position, pill.material, pill.deviation), (1.0, 0.0, 0.0));
     }
 
