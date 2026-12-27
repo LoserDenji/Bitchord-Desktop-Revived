@@ -690,13 +690,29 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
                 let g = arrive::group(ui, &id);
                 if s.speed_dial {
                     // The speed dial: the same cards in two rows, so a page shows twice
-                    // as many, paging whole columns so both rows fill together. Its History
-                    // opens Library › History; its ⋮ hides the section like any other shelf.
+                    // as many, paging whole columns so both rows fill together. Its Shuffle
+                    // plays the shelf's songs in random order, its History opens
+                    // Library › History; its ⋮ hides the section like any other shelf.
                     // On a page too wide for two rows to reach its edge the cards go in one
                     // row instead.
-                    let (l, r, _, history) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, &s.title, strap, thumb, Some(widgets::shelf_arrows(ui, &id, false)), false, Some(tr!("nav-history")), Some(&mut hide)));
-                    if history {
-                        app.actions.push(Action::Go(Page::Library(LibTab::History)));
+                    let buttons = [
+                        widgets::HeaderButton { glyph: Some(icon::SHUFFLE), ..widgets::HeaderButton::new(tr!("ui-shuffle")) },
+                        widgets::HeaderButton::new(tr!("nav-history")),
+                    ];
+                    // No songs on the shelf, no Shuffle either: only the songs play, none
+                    // of its artists, albums and playlists.
+                    let start = usize::from(!cards.iter().any(|c| matches!(c.target, Target::Song(_))));
+                    let (l, r, _, clicked) = arrive::item(ui, g, 0, 10.0, |ui| widgets::shelf_header_buttons(ui, &s.title, strap, thumb, Some(widgets::shelf_arrows(ui, &id, false)), false, &buttons[start..], Some(&mut hide)));
+                    match clicked.map(|i| i + start) {
+                        Some(0) => {
+                            let mut t = speed_dial_songs(&cards);
+                            super::shuffle(&mut t);
+                            if !t.is_empty() {
+                                app.actions.push(Action::Play(t, 0));
+                            }
+                        }
+                        Some(1) => app.actions.push(Action::Go(Page::Library(LibTab::History))),
+                        _ => {}
                     }
                     let nudge = r as i32 - l as i32;
                     let tile = feed_tile(ui, true);
@@ -818,6 +834,15 @@ fn draw_card_row(ui: &mut Ui, liked: &HashSet<String>, acts: &mut Vec<Action>, g
 /// a video among its cards. Otherwise it keeps its square columns.
 fn speed_dial_wide(cards: &[&Card], widescreen: bool, tile: f32) -> bool {
     cards.iter().any(|c| card_width(c, widescreen, tile) > tile)
+}
+
+/// The speed dial's songs — only the songs, none of its artists, albums and playlists —
+/// for its Shuffle to play in random order.
+fn speed_dial_songs(cards: &[&Card]) -> Vec<Track> {
+    cards.iter().filter_map(|c| match &c.target {
+        Target::Song(t) => Some(t.clone()),
+        _ => None,
+    }).collect()
 }
 
 /// The widescreen speed dial's columns, as `(width, card indices)`: two videos stacked in
@@ -2535,6 +2560,12 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             }
             let Some(h) = &app.history else { return };
             ui.horizontal(|ui| {
+                if !h.is_empty() && pill(ui, tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
+                    // The fork has no Shuffle action: its shuffle is the shuffled queue.
+                    let mut t = h.clone();
+                    super::shuffle(&mut t);
+                    app.actions.push(Action::Play(t, 0));
+                }
                 sort_pill(ui, &mut app.sorts, &app.page, false);
             });
             ui.add_space(10.0);
@@ -6820,10 +6851,18 @@ mod banner_tests {
 
 #[cfg(test)]
 mod speed_dial_tests {
-    use super::{CARD, Card, Target, Track, card_width, same_home_section, speed_dial_columns, speed_dial_rows, speed_dial_two_rows, speed_dial_wide};
+    use super::{CARD, Card, Target, Track, card_width, same_home_section, speed_dial_columns, speed_dial_rows, speed_dial_songs, speed_dial_two_rows, speed_dial_wide};
 
     fn item(video: bool) -> Card {
         Card { title: String::new(), subtitle: String::new(), thumbs: Vec::new(), target: Target::Song(Track { video, ..Default::default() }), round: false, links: Vec::new(), album: None }
+    }
+
+    /// Only the shelf's songs shuffle — none of its artists, albums and playlists.
+    #[test]
+    fn the_shuffles_songs_are_only_the_songs() {
+        let cards = [item(false), Card { title: String::new(), subtitle: String::new(), thumbs: Vec::new(), target: Target::Album(Default::default()), round: false, links: Vec::new(), album: None }];
+        let cards: Vec<&Card> = cards.iter().collect();
+        assert_eq!(speed_dial_songs(&cards).len(), 1);
     }
 
     fn shelf_width(columns: usize) -> f32 {
