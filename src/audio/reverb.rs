@@ -67,7 +67,7 @@ const ANEW: u32 = 0x80;
 impl ReverbParams {
     #[cfg(any(windows, target_os = "macos"))]
     pub fn enabled(&self) -> bool {
-        self.0.load(Ordering::Relaxed) & 0xff != 0
+        self.0.load(Ordering::Relaxed) & 0xff & !ANEW != 0
     }
 
     #[cfg(test)]
