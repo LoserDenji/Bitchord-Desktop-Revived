@@ -719,6 +719,12 @@ impl Impact {
 
     fn fire(&mut self) {
         self.target = 1.0;
+        // A re-fire on the way home keeps its rise: the old way down is not the
+        // crest, and leaving it would let the same frame's flip take the new
+        // impulse home before the spring could answer it.
+        if self.vel < 0.0 {
+            self.vel = 0.0;
+        }
     }
 
     /// One frame of the spring. The way home is flipped to once the stretch has
@@ -875,6 +881,11 @@ impl CornerPill {
     fn retarget(&mut self, next: Option<usize>, reduce: bool) {
         self.reduce = reduce;
         if self.index == next {
+            // Reduce motion turned on mid-trip: every transition lands at once, so
+            // an in-flight one comes down where it stands rather than riding on.
+            if reduce && (self.active || self.lifted) {
+                self.snap_to(next);
+            }
             return;
         }
         let fresh = self.index.is_none();
@@ -4485,10 +4496,22 @@ mod tests {
         assert_eq!(pill.position, 1.0);
         assert!(!pill.tick(0.0, 44.0), "reduce motion has nothing left to ride");
         assert_eq!(pill.material, 0.0);
+
+        // Reduce motion landing on an in-flight trip brings it down where it stands.
+        let mut pill = CornerPill::default();
+        pill.retarget(Some(0), false);
+        pill.retarget(Some(1), false);
+        pill.tick(0.0, 44.0);
+        pill.tick(0.1, 44.0);
+        pill.retarget(Some(1), true);
+        assert!(!pill.tick(0.2, 44.0), "the trip lands at once under reduce motion");
+        assert_eq!((pill.position, pill.material, pill.deviation), (1.0, 0.0, 0.0));
     }
 
     /// The volume impact stands up past its rest and comes home: the fire is one
-    /// impulse, the spring overshoots it, and the bounce settles flat.
+    /// impulse, the spring overshoots it, and the bounce settles flat. A second
+    /// crossing on the way home keeps its own rise — the same frame's flip does not
+    /// take the new impulse back.
     #[test]
     fn the_volume_impact_bounces_and_settles() {
         let mut imp = Impact::default();
@@ -4498,6 +4521,19 @@ mod tests {
         assert!(!imp.live(), "the bounce comes home");
         assert!(imp.value.abs() < 0.001, "settled flat: {}", imp.value);
         assert_eq!(imp.target, 0.0, "one impulse, never a hold");
+
+        // Mute lands while the first bounce is on its way home: the re-fire rises
+        // again, crests, and comes home the same way.
+        let mut imp = Impact::default();
+        imp.fire();
+        for i in 0..40 {
+            imp.tick(f64::from(i) / 120.0);
+        }
+        assert!(imp.vel < 0.0 && imp.target == 0.0, "mid-fall when mute lands");
+        imp.fire();
+        let second_peak = (0..600).fold(0.0_f32, |peak, i| peak.max(imp.tick((f64::from(i) + 40.0) / 120.0)));
+        assert!(second_peak > 1.0, "the second bounce overshoots its crest: {second_peak}");
+        assert!(!imp.live(), "and comes home");
     }
 
     /// A verified upgrade wins over every mark, and Bit-Perfect over the tiers; of
