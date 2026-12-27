@@ -44,9 +44,21 @@ struct NpOpen {
     t0: f64,
 }
 
+/// The edge volume's greeting, shared by the open flight and the bar: the flight
+/// retires it at the open, the bar reads it to present the capsule.
+fn greeted_id() -> egui::Id {
+    egui::Id::unique("np-vol-greeted")
+}
+
 pub(super) fn open_progress(ctx: &egui::Context, on: bool) -> f32 {
     let now = ctx.input(|i| i.time);
     let id = egui::Id::unique("np-open-spring");
+    // A fresh open presents the edge volume: the greeting retires at the transition,
+    // where every frame passes — a reduce-motion close skips the overlay outright,
+    // so a reset left to the bar would never run and the reopen would go ungreeted.
+    if on && !ctx.data(|d| d.get_temp::<NpOpen>(id).is_some_and(|a| a.on)) {
+        ctx.data_mut(|d| d.insert_temp(greeted_id(), false));
+    }
     // Reduce motion lands the flight at once.
     if theme::speed() <= 0.0 {
         let target = if on { 1.0 } else { 0.0 };
@@ -586,7 +598,7 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     const DWELL: f64 = 2.0;
     let until_id = egui::Id::unique("np-vol-until");
     let mut until = ui.ctx().data(|d| d.get_temp::<f64>(until_id)).unwrap_or(0.0);
-    let greet_id = egui::Id::unique("np-vol-greeted");
+    let greet_id = greeted_id();
     let mut greeted = ui.ctx().data(|d| d.get_temp::<bool>(greet_id)).unwrap_or(false);
     if !app.np_open {
         greeted = false;
