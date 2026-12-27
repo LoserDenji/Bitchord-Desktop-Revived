@@ -150,11 +150,10 @@ pub enum AudioCmd {
     /// song, a better copy of it. Sent by the backend once an addon answers after
     /// playback already started from YouTube. `seek` is the seek revision the decoder
     /// was positioned against: a seek that landed since rejects the handoff instead of
-    /// overriding it. `accepted` hears the engine's answer: `Some(order)` once the new
-    /// decoder is committed with a working output — `order` is the commit's identity in
-    /// the order the engine took it, so the backend publishes in that order — and
-    /// `None` when the output the new format needs wouldn't open, which leaves the
-    /// previous stream in place.
+    /// overriding it. `accepted` gets `Some(order)` once the new decoder is committed
+    /// to the mixer, even if CoreAudio is idle while paused. `order` lets the backend
+    /// publish upgrades in the order the engine took them. If a required output fails
+    /// to open, the reply is `None` and the previous stream stays in place.
     Upgrade { generation: u64, decoder: TrackDecoder, shared: Arc<Shared>, at: Duration, seekable: bool, seek: u64, accepted: Option<tokio::sync::oneshot::Sender<Option<u64>>>, revision: u64, mode: stream::UpgradeMode },
     Pause,
     Resume,
@@ -2101,6 +2100,26 @@ struct PullWatch {
 
 #[cfg(target_os = "macos")]
 impl PullWatch {
+    /// A silent CoreAudio stream can keep multipoint headphones on the Mac.
+    /// Leave a quick pause or a gap between songs on the same stream.
+    fn release_due(&self, deadline: &mut Option<Instant>, idle: bool, now: Instant) -> bool {
+        if !idle {
+            *deadline = None;
+            return false;
+        }
+        let at = deadline.get_or_insert(now + Duration::from_secs(1));
+        if now < *at {
+            return false;
+        }
+        // Closing inside a blocked mixer read could hang the command thread.
+        if self.progress.load(Ordering::Relaxed) % 2 == 1 {
+            *at = now + Duration::from_millis(100);
+            return false;
+        }
+        *deadline = None;
+        true
+    }
+
     fn stalled(&mut self, now: Instant) -> bool {
         let progress = self.progress.load(Ordering::Relaxed);
         // An odd count means the callback is still inside the mixer, e.g.
@@ -2573,6 +2592,15 @@ impl Output {
                 return None;
             }
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Only when replacing every player. Without a device pulling the mixer,
+    /// rodio would keep each discarded decoder and its download until Resume.
+    fn discard_idle_mixer(&mut self) {
+        use rodio::Source;
+        if let Some(source) = self.slot.lock().unwrap().as_mut() {
+            (self.mixer, *source) = rodio::mixer::mixer(source.channels(), source.sample_rate());
         }
     }
 
@@ -3895,12 +3923,16 @@ fn run(
     let mut leaving: Vec<(Player, Arc<Shared>)> = Vec::new();
     let tempo_block_pad = |rate: u32| Duration::from_millis(30).max(Duration::from_secs_f64(1024.0 / rate.max(8_000) as f64));
     'commands: loop {
+        // A second skip can leave the new player paused while the outgoing
+        // one finishes. Wake to reap it before letting go of CoreAudio.
+        let playing = (current != 0 || !fading.is_empty()) && !player.is_paused()
+            || (cfg!(target_os = "macos") && fading.iter().any(|f| !f.player.is_paused()));
         // Poll while playing so the position stays fresh and the end is noticed,
         // and while a native graph retires so its teardown is confirmed, and while a
         // hook preview fades; idle otherwise.
         let timeout = command_timeout(
             sleep_rise.is_some(),
-            (current != 0 || !fading.is_empty()) && !player.is_paused(),
+            playing,
             native_pending(&status),
             preview.is_some() || !leaving.is_empty(),
         );
@@ -3935,6 +3967,12 @@ fn run(
             dolby.reset_for(&status);
             status.receiver_override.store(false, Ordering::Release);
         }
+        // A better copy or a local device choice can wait for Resume to
+        // reopen CoreAudio, even when the song is held without a decoder.
+        let idle_without_output = cfg!(target_os = "macos") && !output.is_open() && !playing && !resume_after_seek
+            && preview.is_none() && leaving.is_empty();
+        let paused_local_seek = cfg!(target_os = "macos") && output.seeking && player.is_paused()
+            && output.remote.is_none() && output.connecting.is_none();
         match command {
             Ok(AudioCmd::Start { generation, decoder, shared: s, at }) => {
                 // Taken before looking whether the song's still wanted: the app moves on to
@@ -4198,7 +4236,10 @@ fn run(
                     || seek != seek_seq
                     || !shared.as_ref().is_some_and(|s| Arc::ptr_eq(s, &decoder_shared))
                 {
-                    output.seek_hold(false);
+                    // An older reply can't lift a newer seek's hold.
+                    if !paused_local_seek || seek == seek_seq {
+                        output.seek_hold(false);
+                    }
                     continue;
                 }
                 log::debug!("audio: seek to {at:?} via new decoder (seekable: {s})");
@@ -4259,6 +4300,9 @@ fn run(
                     player.append(Meter::new(tempo::Tempo::new(decoder, speed.clone(), at, song_ms.clone()), status.clone(), 0, fade_out.clone(), false, decoder_shared.tempo.clone()).with_stream(&decoder_shared).with_norm(norm.clone()));
                 } else {
                     output.set_track_format(track);
+                    if idle_without_output {
+                        output.discard_idle_mixer();
+                    }
                     put_in(&mut player, &output.mixer, &mut fading, &mut fade_out, &norm, &status, &old_song_ms, &decoder_shared, tempo::Tempo::new(decoder, speed.clone(), at, song_ms.clone()), heard);
                 }
                 if let Some(s) = shared.as_ref() {
@@ -4286,9 +4330,9 @@ fn run(
                     s.cancel();
                     continue;
                 }
-                // The backend positioned the decoder against this revision; a seek
-                // that landed since is the listener's, and is not overridden.
-                if seek != status.seek_revision.load(Ordering::Acquire) {
+                // With CoreAudio closed even a seekable file needs a worker.
+                // Replacing its source before the revision changes loses the seek.
+                if paused_local_seek || seek != status.seek_revision.load(Ordering::Acquire) {
                     log::debug!("audio: dropping upgrade generation {generation}: the listener seeked");
                     s.cancel();
                     continue;
@@ -4320,17 +4364,22 @@ fn run(
                 }
                 log::debug!("audio: upgrade generation {generation} to hi-res stream at {at:?}");
                 let track = TrackSpec::from_decoder(&s, &decoder);
-                if !output.is_open() {
-                    output.remote_retry = true;
-                }
                 let paused = player.is_paused();
                 natural_drain_until = None;
-                idle_release = None;
-                let need_reopen = !output.is_open()
-                    || output.default_changed()
-                    || (output.remote_target().is_none()
-                        && output.mode.is_exclusive()
-                        && !output.matches_exclusive_track(track));
+                // A background upgrade needn't restart CoreAudio or extend
+                // the grace period if it arrived just before release.
+                let need_reopen = if idle_without_output || (cfg!(target_os = "macos") && idle_release.is_some()) {
+                    false
+                } else {
+                    if !output.is_open() {
+                        output.remote_retry = true;
+                    }
+                    idle_release = None;
+                    !output.is_open() || output.default_changed()
+                        || (output.remote_target().is_none()
+                            && output.mode.is_exclusive()
+                            && !output.matches_exclusive_track(track))
+                };
                 // The output the new format needs is opened before anything is let go
                 // of. A refusal here leaves the previous stream untouched: the backend
                 // hears it as `None` and keeps its copy, instead of being told the
@@ -4392,6 +4441,9 @@ fn run(
                         status.note_pull_shared(s);
                     }
                 } else {
+                    if idle_without_output {
+                        output.discard_idle_mixer();
+                    }
                     clear(&mut player, &output);
                     fading.clear();
                     if let Some(old) = shared.take() {
@@ -4458,6 +4510,14 @@ fn run(
                 // The song fades out under it; one paused already stays so afterwards.
                 let paused_song = match preview.take() {
                     Some(p) => p.end(&mut leaving),
+                    // Play is waiting for a decoder. Let the preview resume it
+                    // when it ends, even if the seek lands under the hook.
+                    None if paused_local_seek && resume_after_seek => {
+                        resume_after_seek = false;
+                        status.hushed.store(true, Ordering::Relaxed);
+                        status.playing.store(false, Ordering::Relaxed);
+                        true
+                    }
                     None => current != 0 && !player.is_paused() && pause_at.is_none(),
                 };
                 if paused_song && pause_at.is_none() && !player.is_paused() {
@@ -4594,7 +4654,7 @@ fn run(
                 resume_after_seek = false;
                 held_position = None;
                 output.seek_hold(false);
-                if !status.bit_perfect() && matches!(cmd, AudioCmd::Handoff { .. }) {
+                if !idle_without_output && !status.bit_perfect() && matches!(cmd, AudioCmd::Handoff { .. }) {
                     // Skipping again mid-crossfade: everything playing goes, quickly enough
                     // to sound like a cut but without a click, and the next song comes in
                     // at full volume.
@@ -4622,6 +4682,9 @@ fn run(
                         if let Some(s) = &f.shared {
                             s.cancel();
                         }
+                    }
+                    if idle_without_output {
+                        output.discard_idle_mixer();
                     }
                     clear(&mut player, &output);
                     fading.clear();
@@ -4668,7 +4731,12 @@ fn run(
                             let was_bp = status.bit_perfect();
                             #[cfg(windows)]
                             dolby.reset_for(&status);
-                            output.open(tx.clone(), &status);
+                            if !output.open(tx.clone(), &status) && idle_without_output {
+                                // Stay paused so Play can retry from the same spot.
+                                let _ = events.send(AudioEvent::Error(tr!("audio-no-device").into()));
+                                wake();
+                                break 'seek;
+                            }
                             sync_players_volume(&player, &fading, &status, &output, sleep_vol);
                             if status.bit_perfect() != was_bp {
                                 sync_norm_gains(&status, shared.as_deref(), &norm, queued.as_ref(), &fading);
@@ -4692,7 +4760,13 @@ fn run(
                         pause_at = None;
                         status.playing.store(true, Ordering::Relaxed);
                         let Some(pos) = rewind else {
-                            resume_players(&mut output, &status, &player, &fading, sleep_vol);
+                            // Play can follow a paused seek before its decoder
+                            // arrives. Don't play the old position in between.
+                            if paused_local_seek {
+                                resume_after_seek = true;
+                            } else {
+                                resume_players(&mut output, &status, &player, &fading, sleep_vol);
+                            }
                             wake();
                             break 'seek;
                         };
@@ -4785,11 +4859,20 @@ fn run(
             // Failing here is `Start`'s to report. Wait for `Start` in Exclusive/ASIO so we
             // open the hardware clock once at the song's exact sample rate.
             Ok(AudioCmd::Warm) => {
+                // A new request comes after Stop or Handoff, with no current
+                // song. Give its decoder the usual time to arrive.
+                if idle_without_output && current != 0 {
+                    continue;
+                }
                 if !output.is_open() && !(output.mode.is_exclusive() && output.remote_target().is_none()) {
                     output.remote_retry = true;
                     #[cfg(windows)]
                     dolby.reset_for(&status);
                     output.open(tx.clone(), &status);
+                }
+                #[cfg(target_os = "macos")]
+                if current == 0 {
+                    idle_release = Some(Instant::now() + HANDOFF_WAIT);
                 }
             }
             Ok(AudioCmd::DeviceLost(generation)) => {
@@ -4831,9 +4914,13 @@ fn run(
                 wake();
                 // The device itself went away, not a hiccup on the same one: pause, as
                 // unplugging headphones does, rather than carry on out of the speakers.
-                if output.device != was && !player.is_paused() && (current != 0 || !fading.is_empty()) {
+                let resuming = paused_local_seek && resume_after_seek;
+                if output.device != was && (!player.is_paused() || resuming) && (current != 0 || !fading.is_empty()) {
                     log::info!("audio: output device gone, pausing");
                     clear_queued(&mut queued, &mut prepare_sent, false);
+                    if resuming {
+                        resume_after_seek = false;
+                    }
                     status.hushed.store(true, Ordering::Relaxed);
                     status.silence();
                     pause_at = None;
@@ -4866,7 +4953,9 @@ fn run(
                 if !output.is_open() || output.default_changed() {
                     idle_release = None;
                     natural_drain_until = None;
-                    if current == 0 && fading.is_empty() && output.mode.is_exclusive() && output.remote_target().is_none() {
+                    if (idle_without_output && !output.destination.is_remote())
+                        || (current == 0 && fading.is_empty() && output.mode.is_exclusive() && output.remote_target().is_none())
+                    {
                         output.close();
                         output.device = None;
                         status.remote_gone();
@@ -4923,7 +5012,7 @@ fn run(
                     wake();
                     continue 'commands;
                 }
-                if current == 0 && fading.is_empty() {
+                if (current == 0 && fading.is_empty()) || (idle_without_output && !output.destination.is_remote()) {
                     output.close();
                     output.device = None;
                     status.remote_gone();
@@ -5242,7 +5331,9 @@ fn run(
             // the song at another song's position.
             status.outgoing_playing.store(false, Ordering::Relaxed);
         }
-        if current != 0 {
+        // The old decoder can be in the crossfade window or even at EOF.
+        // It can't advance the queue while Play waits for the new position.
+        if current != 0 && !(paused_local_seek && resume_after_seek) {
             let pos = song_pos(&song_ms);
             let reported = if player.is_paused() { held_position.or(rewind).unwrap_or(pos) } else { pos };
             status.set_position(reported.as_millis() as u64);
@@ -5342,6 +5433,21 @@ fn run(
                 wake();
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            // The UI says paused before the fade ends. A hook can still be
+            // playing then, and a handoff can have only the outgoing player.
+            let idle = output.sink.is_some() && output.remote.is_none() && output.connecting.is_none()
+                && (current == 0 || player.is_paused()) && pause_at.is_none() && !resume_after_seek
+                && fading.iter().all(|f| f.player.is_paused()) && preview.is_none() && leaving.is_empty();
+            if output.pulls.release_due(&mut idle_release, idle, Instant::now()) {
+                // Bridge gives back the mixer with its players intact. The
+                // missing sink also retires AVPlayer below until Resume.
+                output.close();
+                output.device = None;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         if idle_release.is_some_and(|at| at <= Instant::now()) {
             if current == 0 && !fading.is_empty() {
                 let drain = status.latency().max(Duration::from_millis(250)).min(Duration::from_secs(2));
@@ -5951,6 +6057,143 @@ mod tests {
             watch.progress.store(2 * tick, Ordering::Relaxed);
             assert!(!watch.stalled(start + Duration::from_secs(30 + tick * 3)));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn coreaudio_needs_a_continuous_idle_period_before_release() {
+        let watch = PullWatch::default();
+        let mut deadline = None;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(!watch.release_due(&mut deadline, true, start));
+        assert!(!watch.release_due(&mut deadline, false, at(500)));
+        assert_eq!(deadline, None);
+        assert!(!watch.release_due(&mut deadline, true, at(800)));
+        assert!(!watch.release_due(&mut deadline, true, at(1000)));
+        assert!(watch.release_due(&mut deadline, true, at(1800)));
+        assert_eq!(deadline, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn coreaudio_release_waits_for_a_blocked_mixer_read() {
+        let watch = PullWatch::default();
+        let now = Instant::now();
+        let mut deadline = Some(now);
+        watch.progress.store(1, Ordering::Relaxed);
+        assert!(!watch.release_due(&mut deadline, true, now));
+        let retry = deadline.unwrap();
+        assert!(retry > now);
+        watch.progress.store(2, Ordering::Relaxed);
+        assert!(watch.release_due(&mut deadline, true, retry));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a real CoreAudio default output; plays silence"]
+    fn a_paused_song_lets_go_of_coreaudio_and_resumes_in_place() {
+        let (events, rx) = unbounded();
+        let audio = spawn(0.0, false, Destination::default(), events, || {});
+        let wait = |what: &str, ready: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(4);
+            while !ready() {
+                for event in rx.try_iter() {
+                    match event {
+                        AudioEvent::Error(e) => panic!("{what}: {e}"),
+                        AudioEvent::Ending { .. } | AudioEvent::Finished { .. } => panic!("{what}: advanced the queue"),
+                        _ => {}
+                    }
+                }
+                assert!(Instant::now() < until, "{what}: timed out at {:?}", audio.status.position());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let silence = |info| {
+            let format = stream::Format::Pcm { rate: 48_000, channels: 2 };
+            let shared = Shared::from_bytes_with_format(vec![0; 48_000 * 4 * 12], 12_000, None, format, info);
+            (stream::decoder(shared.clone(), true).unwrap(), shared)
+        };
+        let (mut decoder, shared) = silence(None);
+        let original = Arc::downgrade(&shared);
+        let at = Duration::from_millis(100);
+        rodio::Source::try_seek(&mut decoder, at).unwrap();
+        audio.status.wanted_gen.store(1, Ordering::Release);
+        audio.send(AudioCmd::Start { generation: 1, decoder, shared, at });
+        wait("start", &|| audio.active_output().sample_rate > 0 && audio.status.position() >= Duration::from_millis(300));
+        let before = audio.status.position();
+        audio.send(AudioCmd::Pause);
+        wait("release on pause", &|| audio.active_output().sample_rate == 0);
+        let paused = audio.status.position();
+        assert!(paused >= before && !audio.status.started(1));
+
+        // A hook can borrow the output while the song stays put.
+        let (decoder, shared) = silence(None);
+        let seq = audio.status.preview_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        audio.send(AudioCmd::Preview { seq, decoder, shared });
+        wait("preview", &|| audio.status.previewing.load(Ordering::Relaxed));
+        std::thread::sleep(Duration::from_millis(1300));
+        assert!(audio.active_output().sample_rate > 0);
+        audio.send(AudioCmd::EndPreview);
+        wait("release after preview", &|| audio.active_output().sample_rate == 0);
+        assert_eq!(audio.status.position(), paused);
+        assert!(!audio.status.started(1));
+
+        audio.send(AudioCmd::Resume);
+        wait("resume", &|| {
+            assert!(audio.status.position() >= paused);
+            audio.status.started(1) && audio.active_output().sample_rate > 0
+                && audio.status.position() > paused + Duration::from_millis(100)
+        });
+        assert!(audio.status.position() < paused + Duration::from_secs(1));
+
+        // An upgrade prepared before a paused seek mustn't replace the
+        // stream the seek worker is still reading.
+        audio.send(AudioCmd::Pause);
+        wait("second pause", &|| audio.active_output().sample_rate == 0);
+        let upgrade = |at, seek| {
+            let (mut decoder, shared) = silence(Some(crate::hires::Info {
+                source: "Test".into(), host: String::new(), codec: "PCM".into(), quality: "Lossless".into(),
+                bitrate_kbps: None, sample_rate: Some(48_000), bit_depth: Some(16), channels: Some(2),
+                atmos: false, size: 48_000 * 4 * 12, duration_ms: 12_000,
+            }));
+            rodio::Source::try_seek(&mut decoder, at).unwrap();
+            let (accepted, reply) = tokio::sync::oneshot::channel();
+            (AudioCmd::Upgrade {
+                generation: 1, decoder, shared, at, seekable: true, seek, accepted: Some(accepted),
+                revision: 0, mode: stream::UpgradeMode::Better,
+            }, reply)
+        };
+        let (old, stale) = upgrade(audio.status.position(), 0);
+        let target = Duration::from_secs(3);
+        audio.send(AudioCmd::Seek(target));
+        audio.send(old);
+        wait("seek before upgrade", &|| !stale.is_empty() || audio.status.seek_revision.load(Ordering::Acquire) == 1);
+        assert_eq!(audio.status.position(), target);
+        assert_eq!(audio.active_output().sample_rate, 0);
+
+        // A copy prepared at the new position can land without waking the device.
+        let (new, mut reply) = upgrade(target, 1);
+        audio.send(new);
+        wait("upgrade", &|| !reply.is_empty());
+        assert_eq!(reply.try_recv().unwrap(), Some(1));
+        wait("release the replaced song while idle", &|| original.upgrade().is_none());
+        assert_eq!(audio.active_output().sample_rate, 0);
+        audio.send(AudioCmd::SetDestination(Destination::default()));
+        audio.set_output_mode(OutputMode::Shared, None);
+        audio.send(AudioCmd::Warm);
+        audio.send(AudioCmd::Seek(Duration::from_secs(11)));
+        wait("paused seek", &|| audio.status.position() == Duration::from_secs(11));
+        assert_eq!(audio.active_output().sample_rate, 0);
+        // Play can arrive before the worker does. The old position is in
+        // the crossfade window, but the new one is well outside it.
+        audio.set_crossfade(2);
+        audio.send(AudioCmd::Seek(Duration::from_secs(4)));
+        audio.send(AudioCmd::Resume);
+        wait("resume after seek", &|| audio.status.started(1)
+            && audio.status.position() > Duration::from_secs(4) && audio.status.position() < Duration::from_secs(5));
+        audio.send(AudioCmd::Stop);
+        wait("release on stop", &|| audio.active_output().sample_rate == 0);
     }
 
     #[cfg(target_os = "macos")]
