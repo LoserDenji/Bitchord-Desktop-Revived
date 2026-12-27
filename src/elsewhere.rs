@@ -158,7 +158,7 @@ fn public(ip: IpAddr) -> bool {
             Some(v4) => public(IpAddr::V4(v4)),
             None => {
                 let first = v6.segments()[0];
-                !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80)
+                !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80 || first & 0xffc0 == 0xfec0)
             }
         },
     }
