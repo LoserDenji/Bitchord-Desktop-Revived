@@ -2345,7 +2345,10 @@ impl App {
         // Dev hook: YTM_NP_TAB=comments|upnext|art opens that panel.
         match std::env::var("YTM_NP_TAB").as_deref() {
             Ok("comments") => app.np_tab = NpTab::Comments,
-            Ok("upnext") => app.np_tab = NpTab::UpNext,
+            Ok("upnext") => {
+                app.np_tab = NpTab::UpNext;
+                app.queue_open = true;
+            }
             Ok("art") => app.np_tab = NpTab::Art,
             _ => {}
         }
@@ -3140,7 +3143,7 @@ impl App {
         // backdrop's when nothing adapts — the app as it stands with nothing playing.
         let c = self.worn_accent().unwrap_or(self.accent);
         // The accent fades with the background's crossfade instead of changing at once.
-        let c = if self.art_blend < 1.0 { theme::lerp_color(self.accent_from, c, self.art_blend) } else { c };
+        let c = if self.art_blend < 1.0 && !self.reduce_motion { theme::lerp_color(self.accent_from, c, self.art_blend) } else { c };
         let c = self.look().accent(c);
         if theme::light() {
             // A pale cover colour would barely show on light pages: deepen it.
@@ -3726,6 +3729,7 @@ impl eframe::App for App {
                 if now >= t {
                     ctx.data_mut(|d| d.insert_temp(id, done + 1));
                     self.np_tab = if self.np_tab == NpTab::Lyrics { NpTab::Art } else { NpTab::Lyrics };
+                    self.queue_open = false;
                 } else {
                     ctx.request_repaint_after(Duration::from_secs_f64(t - now));
                 }
@@ -3818,6 +3822,8 @@ impl eframe::App for App {
         // Windows or X11), and would otherwise draw the whole window, background and all,
         // for every frame the player asks for. The player's bookkeeping above is all in
         // `logic`; `ui` below returns before drawing anything while hidden.
+        self.sync_song_sound();
+        self.sync_tempo();
         if self.window_hidden {
             self.visualizer.hide();
             // In the tray, minimized or covered: nothing to draw, only the player
@@ -3829,8 +3835,6 @@ impl eframe::App for App {
             ctx.request_repaint_after(wait);
             return;
         }
-        self.sync_song_sound();
-        self.sync_tempo();
         self.sync_server_queue(refocused, now);
         self.tick_updates(ctx, now);
         let np = widgets::NowPlaying {

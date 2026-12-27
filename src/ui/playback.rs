@@ -1123,6 +1123,7 @@ impl App {
         let in_use = self.tempo_in_use();
         let tempo = self.sound().tempo.heard(in_use);
         tempo.put_in(&self.audio.status.speed_arc());
+        self.audio.sync_speed_pref();
         if self.sound_waits() {
             return;
         }
@@ -1263,6 +1264,7 @@ impl App {
         // The song playing may have changed since the last frame.
         self.sync_song_sound();
         let speed = std::sync::Arc::<crate::audio::tempo::Speed>::default();
+        speed.set_bypass(self.bit_perfect_active());
         self.staged_tempo(&track.id, None).put_in(&speed);
         let song_of = self.song_of(&track);
         let generation = self.alloc_generation();
