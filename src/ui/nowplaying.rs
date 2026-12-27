@@ -730,10 +730,17 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     let fill = Rect::from_min_max(pos2(capsule.left(), capsule.bottom() - capsule.height() * now), capsule.max);
     ui.painter().rect_filled(fill, capsule.width() / 2.0, fill_col);
     if vh > 0.0 && formed > 0.001 {
-        // How loud it stands, said beside the level only while the bar is being held.
-        let at = pos2(capsule.right() + 6.0, fill.top());
+        // How loud it stands, said while the bar is being held: above the capsule
+        // past half, sliding under its foot below — up from beneath the bar as the
+        // level climbs past half, back under as it falls. The foot is the clip: what
+        // stands below the bar is not for the listener to see.
+        let below = theme::anim_bool(ui.ctx(), "np-vol-label-below", now < 0.5, 0.2);
+        let y = egui::lerp(capsule.top() - 11.0..=capsule.bottom() + 13.0, below);
         let pct = if locked { "100% (Locked)".to_owned() } else { format!("{}%", (now * 100.0).round()) };
-        ui.painter().text(at, egui::Align2::LEFT_CENTER, pct, theme::semibold(11.5), theme::with_alpha(theme::text(), vh * formed));
+        let clip = Rect::from_min_max(pos2(capsule.left(), content.top()), pos2(capsule.right() + 80.0, capsule.bottom()));
+        ui.painter()
+            .with_clip_rect(clip)
+            .text(pos2(capsule.right() + 6.0, y), egui::Align2::LEFT_CENTER, pct, theme::semibold(11.5), theme::with_alpha(theme::text(), vh * formed));
     }
     // The mute at the capsule's foot, the player bar's own trip. Its ink flips where
     // the fill has climbed past it — dark over a pale accent, the text ink otherwise —
