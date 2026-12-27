@@ -925,11 +925,13 @@ fn corner_pill(app: &mut App, ui: &mut Ui, now: f64, area: Rect, no_lyrics: bool
         named(resp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand)
     };
     let lr = seg(ui, lyrics_c, "lyrics", tr!("settings-lyrics"));
-    if lr.clicked() {
+    if lr.clicked() && app.np_open {
         let on = app.np_tab == NpTab::Lyrics && !no_lyrics;
         app.np_tab = if on { NpTab::Art } else { NpTab::Lyrics };
         // The port's trip: lyrics over the queue puts the panel away, wherever the
-        // drawer stood.
+        // drawer stood. The guard keeps the closing sheet's clicks out, as the
+        // queue's own trip does — a click on the closing sheet must not choose the
+        // next open's tab or turn the drawer behind it.
         app.queue_open = false;
     }
     let qr = seg(ui, queue_c, "queue", tr!("ui-up-next"));
