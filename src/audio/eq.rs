@@ -259,6 +259,8 @@ pub struct EqParams {
     floor: AtomicU32,
     /// The long-glide level schedule, computed by `set` on the calling thread.
     levels: [AtomicU32; 9],
+    /// The preamp level the schedule starts from, so a stale schedule can be detected.
+    levels_from_pre: AtomicU32,
     /// The rate `target` was fitted at, so a device at another rate knows to fit again.
     fit_rate: AtomicU32,
     /// Bumped after the rest is written, for the device's thread to notice.
@@ -322,6 +324,7 @@ impl EqParams {
         for (a, l) in self.levels.iter().zip(&levels) {
             a.store(l.to_bits(), Ordering::Relaxed);
         }
+        self.levels_from_pre.store(from_pre.to_bits(), Ordering::Relaxed);
         self.fit_rate.store(rate as u32, Ordering::Relaxed);
         self.version.fetch_add(1, Ordering::Release);
     }
@@ -450,10 +453,14 @@ impl Eq {
         self.target = target;
         self.target_pre = target_pre;
         self.floor = floor;
-        if fitted {
+        if fitted && p.levels_from_pre.load(Ordering::Acquire) == self.from_pre.to_bits() {
             for k in 0..9 {
                 self.levels[k] = f32::from_bits(p.levels[k].load(Ordering::Relaxed));
             }
+        } else if fitted {
+            // Stale schedule: rebuild a simple one from the current state, without a
+            // headroom search in the device callback.
+            self.levels = std::array::from_fn(|k| lerp(self.from_pre, self.target_pre, k as f32 / 8.0));
         } else {
             self.levels = std::array::from_fn(|k| lerp(self.from_pre, self.target_pre, k as f32 / 8.0));
             if p.no_clip.load(Ordering::Relaxed) {

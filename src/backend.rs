@@ -3445,6 +3445,7 @@ impl Backend {
         drop_prefetch(&self.prefetched);
         self.ytdlp_runs.clear();
         *self.tv.lock().unwrap() = Default::default();
+        *self.tv_excluded.lock().unwrap() = None;
     }
 
     /// Whether `video_id` plays from a file on this computer: a saved download, or a copy
@@ -3648,6 +3649,7 @@ impl Backend {
         let t0 = std::time::Instant::now();
         // The prefetch of this song leaves yt-dlp's run for it to this play.
         self.prefetch_for.lock().unwrap().play(listed, generation);
+        *self.tv_excluded.lock().unwrap() = None;
         // Skipped past: a wait for its stream ends there.
         let skipped = || self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation;
         // A music video plays as its song when one is found in time (or goes on as the

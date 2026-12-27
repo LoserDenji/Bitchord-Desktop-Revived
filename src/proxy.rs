@@ -427,9 +427,14 @@ pub fn webview(b: wry::WebViewBuilder<'_>, unbound: bool) -> wry::WebViewBuilder
 
 /// For yt-dlp: `--proxy <url>`, or `--proxy ""` (direct) when the proxy is off.
 pub fn ytdlp_args() -> Vec<String> {
-    match (active(), active().resolve()) {
-        (_, Some(p)) => vec!["--proxy".into(), p.to_string()],
-        (Setting::Off, None) => vec!["--proxy".into(), String::new()],
+    match (active(), active().resolve(), circuit()) {
+        (_, Some(mut p), n) if n > 0 && p.scheme().starts_with("socks") && p.username().is_empty() => {
+            let _ = p.set_username(&format!("bitchord-{n}"));
+            let _ = p.set_password(Some("x"));
+            vec!["--proxy".into(), p.to_string()]
+        }
+        (_, Some(p), _) => vec!["--proxy".into(), p.to_string()],
+        (Setting::Off, None, _) => vec!["--proxy".into(), String::new()],
         _ => vec![],
     }
 }

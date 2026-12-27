@@ -982,9 +982,10 @@ fn hls_segment(rt: &tokio::runtime::Runtime, http: &RefCell<reqwest::Client>, us
         if crate::stream::is_forbidden(&e) {
             let Some((fresh_http, fresh)) = renewal.renew(rt, &urls[i]) else { return Err(e) };
             let Some(master) = fresh.hls.as_deref() else { return Err(e) };
+            let mut refreshed_height = None;
             let segments = match block_until_stopped(rt, &renewal.shared.stop, crate::innertube::hls_video(&fresh_http, master, &fresh.user_agent, fresh.height)) {
                 Some(Ok((segments, tall))) => {
-                    renewal.shared.height.store(tall, Ordering::Relaxed);
+                    refreshed_height = Some(tall);
                     segments
                 }
                 Some(Err(hls_e)) => return Err(e.context(format!("and HLS: {hls_e:#}"))),
@@ -993,6 +994,10 @@ fn hls_segment(rt: &tokio::runtime::Runtime, http: &RefCell<reqwest::Client>, us
             // What's decoded so far, and where each segment starts, are the first one's.
             if segments.len() != urls.len() {
                 return Err(e.context("and the HLS video changed segments"));
+            }
+            // Only an accepted refresh (matching segment count) updates the published height.
+            if let Some(tall) = refreshed_height {
+                renewal.shared.height.store(tall, Ordering::Relaxed);
             }
             *urls = segments.into_iter().map(|(_, url)| url).collect();
             *http.borrow_mut() = fresh_http;
