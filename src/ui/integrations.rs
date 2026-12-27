@@ -889,7 +889,8 @@ impl App {
     /// "Close to tray": × hides the window behind the tray icon; the icon brings it
     /// back or quits. eframe keeps running `logic` while the window is hidden.
     ///
-    /// On Linux the desktop may have no tray (`tray_visible`): × closes the app then.
+    /// On Linux the desktop may have no tray (`tray_visible`), or run native Wayland
+    /// where the window cannot be hidden: × closes the app then.
     ///
     /// The icon itself is always up (ForkChord's tray: Open, transport, Launch at
     /// login, Quit), from the first frame, so the transport buttons work with the
@@ -989,7 +990,7 @@ impl App {
                     self.started_at.elapsed().as_secs_f32()
                 );
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            } else if self.tray_visible() {
+            } else if self.tray_visible() && !is_wayland(frame) {
                 log::info!("closing to the tray");
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
