@@ -555,12 +555,13 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
 
 /// The volume along the view's left edge: the margin stays empty until the pointer
 /// comes into it — or the view opens, where the capsule stands for a spell so the
-/// edge is met before it is needed — then a capsule fades in, the level filling it
-/// from the foot in the accent the view wears, the mute at its foot, dragged or
-/// clicked like any slider, the wheel a nudge. Left alone it lingers two seconds.
-/// Topping out stands the top up past the capsule and bounces it home; muting lands
-/// the same bounce at the foot, where the level fell. The view keeps its breathing
-/// room; the edge only has to be asked.
+/// edge is met before it is needed — then a capsule grows in out of the edge as a
+/// tiny circle, the level filling it from the foot in the accent the view wears, the
+/// mute at its foot, dragged or clicked like any slider, the wheel a nudge. Left
+/// alone it lingers two seconds, then shrinks back into the edge. Topping out stands
+/// the top up past the capsule and bounces it home; muting lands the same bounce at
+/// the foot, where the level fell. The view keeps its breathing room; the edge only
+/// has to be asked.
 fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     let open_id = egui::Id::unique("np-vol-open");
     let was = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
@@ -667,15 +668,33 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     if live {
         ui.ctx().request_repaint();
     }
-    let reveal = theme::anim_bool(ui.ctx(), "np-vol-reveal", open, 0.15);
-    if reveal <= 0.001 {
+    // The capsule grows in out of the edge as a tiny circle — no fade — and shrinks
+    // back into it on the way out: the edge it lives on is where it spawns.
+    let spawn_id = egui::Id::unique("np-vol-spawn");
+    let mut grow = ui.ctx().data(|d| d.get_temp::<Spawn>(spawn_id)).unwrap_or_default();
+    let spawn = grow.tick(open, now, reduce);
+    let growing = grow.live(open);
+    ui.ctx().data_mut(|d| d.insert_temp(spawn_id, grow));
+    if growing {
+        ui.ctx().request_repaint();
+    }
+    if spawn <= 0.001 {
         return;
     }
-    // The capsule stands taller by the impact's stretch — the fired end is what
-    // moves: the top on a top-out, the foot on a mute, where the level fell.
+    // The contents arrive as the capsule forms, not before there is a capsule to
+    // wear them.
+    let formed = ((spawn - 0.55) / 0.4).clamp(0.0, 1.0);
+    // The morphed capsule: a dot on the edge growing into the resting one, its
+    // centre sliding off the edge as it does. The impact stands the fired end up
+    // past it — the top on a top-out, the foot on a mute.
+    const DOT: f32 = 5.0;
+    let morph = Rect::from_center_size(
+        pos2(egui::lerp(full.left() + 3.0..=rest.center().x, spawn), content.center().y),
+        vec2(egui::lerp(DOT..=rest.width(), spawn), egui::lerp(DOT..=rest.height(), spawn)),
+    );
     let rise = if at_foot { 0.0 } else { Impact::STRETCH * impact };
     let sink = if at_foot { Impact::STRETCH * impact } else { 0.0 };
-    let capsule = Rect::from_min_max(pos2(rest.left(), rest.top() - rise), pos2(rest.right(), rest.bottom() + sink));
+    let capsule = Rect::from_min_max(pos2(morph.left(), morph.top() - rise), pos2(morph.right(), morph.bottom() + sink));
     let mut resp = ui.interact(
         capsule.expand2(vec2(5.0, 0.0)),
         egui::Id::unique("np-vol"),
@@ -705,16 +724,16 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     // The capsule itself, over whatever cover the background carries; the level fills
     // it from the foot in the accent — the sleeve's colour the view wears — where the
     // old bar stood in white. A volume locked at 100 keeps its faint ink.
-    ui.painter().rect_filled(capsule, capsule.width() / 2.0, theme::shade(0.30 * reveal));
+    ui.painter().rect_filled(capsule, capsule.width() / 2.0, theme::shade(0.30));
     let now = super::shell::volume_now(app);
     let fill_col = if locked { theme::text_faint() } else { app.accent_color() };
     let fill = Rect::from_min_max(pos2(capsule.left(), capsule.bottom() - capsule.height() * now), capsule.max);
-    ui.painter().rect_filled(fill, capsule.width() / 2.0, theme::with_alpha(fill_col, reveal));
-    if vh > 0.0 {
+    ui.painter().rect_filled(fill, capsule.width() / 2.0, fill_col);
+    if vh > 0.0 && formed > 0.001 {
         // How loud it stands, said beside the level only while the bar is being held.
         let at = pos2(capsule.right() + 6.0, fill.top());
         let pct = if locked { "100% (Locked)".to_owned() } else { format!("{}%", (now * 100.0).round()) };
-        ui.painter().text(at, egui::Align2::LEFT_CENTER, pct, theme::semibold(11.5), theme::with_alpha(theme::text(), vh * reveal));
+        ui.painter().text(at, egui::Align2::LEFT_CENTER, pct, theme::semibold(11.5), theme::with_alpha(theme::text(), vh * formed));
     }
     // The mute at the capsule's foot, the player bar's own trip. Its ink flips where
     // the fill has climbed past it — dark over a pale accent, the text ink otherwise —
@@ -730,16 +749,16 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     }
     let mh = theme::anim_bool(ui.ctx(), mresp.id.with("h"), mresp.hovered(), 0.15);
     if mh > 0.0 && !locked {
-        ui.painter().circle_filled(m.center(), 15.0, theme::glass(0.09 * mh));
+        ui.painter().circle_filled(m.center(), 15.0, theme::glass(0.09 * mh * formed));
     }
     let on_fill = theme::on_fill(fill_col);
-    let empty_ink = theme::lerp_color(theme::text_dim(), theme::text(), mh.max(reveal));
+    let empty_ink = theme::lerp_color(theme::text_dim(), theme::text(), mh.max(formed));
     // How much of the mute the fill stands behind: the glyph is 15 pt, so from its
     // centre ±9 the fill's top edge walks it from bare to covered. Locked at 100 the
     // fill covers it whole, and its ink is whatever reads on the faint fill.
     let covered = ((m.center().y + 9.0 - fill.top()) / 18.0).clamp(0.0, 1.0);
     let mute_ink = theme::lerp_color(empty_ink, on_fill, covered);
-    glyphs::draw(ui, m.center(), 15.0, glyphs::VOLUME[glyphs::volume_step(now)], theme::with_alpha(mute_ink, reveal));
+    glyphs::draw(ui, m.center(), 15.0, glyphs::VOLUME[glyphs::volume_step(now)], theme::with_alpha(mute_ink, formed));
     if !locked && mresp.clicked() {
         super::shell::toggle_mute(app, ui.ctx());
     }
@@ -813,6 +832,41 @@ impl Impact {
     /// Whether the bounce still has anything left to draw.
     fn live(&self) -> bool {
         self.target > 0.0 || self.value.abs() > 0.001 || self.vel.abs() > 0.01
+    }
+}
+
+/// The capsule's growth in and out of the edge: stepped by hand, the way the impact
+/// is, because egui's animation manager plants a missing animation at its target —
+/// the very first frame the view calls the bar would snap the capsule in grown
+/// instead of growing it out of the dot.
+#[derive(Clone, Default)]
+struct Spawn {
+    value: f32,
+    last: Option<f64>,
+}
+
+impl Spawn {
+    /// The dot-to-capsule trip, there and back, in seconds.
+    const SECS: f32 = 0.22;
+
+    /// One frame of the ramp: a fixed rate, so neither end lingers. Reduce motion
+    /// lands at once, from either end, and never stalls.
+    fn tick(&mut self, on: bool, now: f64, reduce: bool) -> f32 {
+        let dt = (now - self.last.unwrap_or(now)).clamp(0.0, 0.1);
+        self.last = Some(now);
+        let target = if on { 1.0 } else { 0.0 };
+        let step = (dt / f64::from(Self::SECS)) as f32;
+        self.value = if reduce || (target - self.value).abs() <= step {
+            target
+        } else {
+            self.value + step * (target - self.value).signum()
+        };
+        self.value
+    }
+
+    /// Whether the ramp still has anywhere left to go.
+    fn live(&self, on: bool) -> bool {
+        self.value != if on { 1.0 } else { 0.0 }
     }
 }
 
@@ -4544,7 +4598,7 @@ fn lang_name(code: &str) -> std::borrow::Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CornerPill, Impact, QualityBadge, bit_perfect, contain_rect, lyrics_panel_wanted, overwrite, quality_badge, stats_line};
+    use super::{CornerPill, Impact, QualityBadge, Spawn, bit_perfect, contain_rect, lyrics_panel_wanted, overwrite, quality_badge, stats_line};
 
     /// The corner pill lands where it is sent, deflated: a tap travels, the lift and
     /// its rim shed on landing, and the motion settles — while Reduce motion puts the
@@ -4623,6 +4677,25 @@ mod tests {
         let peak = (0..600).fold(0.0_f32, |peak, i| peak.max(imp.tick(f64::from(i) / 120.0)));
         assert!(peak > 1.0, "the foot's bounce overshoots its crest: {peak}");
         assert!(!imp.live(), "and comes home");
+    }
+
+    /// The capsule's growth walks the ramp at its own rate and lands grown; the
+    /// shrink walks it back into the edge. Reduce motion lands either end at once,
+    /// and the first frame ever moves nothing — there is nothing to grow from yet.
+    #[test]
+    fn the_spawn_ramps_and_lands() {
+        let mut grow = Spawn::default();
+        assert_eq!(grow.tick(true, 0.0, false), 0.0, "the first frame holds the dot");
+        let grown = (1..120).fold(0.0_f32, |_, i| grow.tick(true, f64::from(i) / 120.0, false));
+        assert_eq!(grown, 1.0, "the growth lands inside its time");
+        assert!(!grow.live(true), "grown stands still");
+        let back = (0..120).fold(1.0_f32, |_, i| grow.tick(false, f64::from(i) / 120.0, false));
+        assert_eq!(back, 0.0, "the shrink lands inside its time");
+        assert!(!grow.live(false), "and stands still");
+
+        let mut grow = Spawn::default();
+        assert_eq!(grow.tick(true, 0.0, true), 1.0, "reduce motion grows at once");
+        assert_eq!(grow.tick(false, 0.0, true), 0.0, "and shrinks at once");
     }
 
     /// A verified upgrade wins over every mark, and Bit-Perfect over the tiers; of
