@@ -51,6 +51,11 @@ impl Speed {
         f32::from_bits(self.bits.load(Ordering::Relaxed))
     }
 
+    /// The chosen speed, without the bit-perfect bypass: the preference the engine keeps.
+    pub fn chosen(&self) -> f32 {
+        f32::from_bits(self.bits.load(Ordering::Relaxed))
+    }
+
     /// Faster or slower without sounding higher or lower; off, like a record.
     pub fn set_keep_pitch(&self, on: bool) {
         self.keep_pitch.store(on, Ordering::Relaxed);

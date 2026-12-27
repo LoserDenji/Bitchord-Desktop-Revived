@@ -200,6 +200,8 @@ pub enum AudioCmd {
     Preview { seq: u64, decoder: TrackDecoder, shared: Arc<Shared> },
     /// Stop the hook preview, and play the song it paused again.
     EndPreview,
+    /// Resume after a preview, unless a later listener command took precedence (`seq`).
+    ResumePreview { seq: u64 },
     /// Connecting to network speakers (`key`, called `name`) is done, on a thread of its
     /// own so the engine stays responsive meanwhile.
     /// `attempt` is `Output::connecting`'s, so an older one for the same speakers (picked,
@@ -1327,6 +1329,18 @@ impl AudioHandle {
             }
         }
         *self.status.speed.lock().unwrap() = speed;
+    }
+
+    /// Keep the Windows speed preference in step with a live tempo change.
+    pub fn sync_speed_pref(&self) {
+        #[cfg(windows)]
+        {
+            let rounded = (self.status.speed.lock().unwrap().chosen().clamp(tempo::MIN_SPEED, tempo::MAX_SPEED) * 1000.0).round() / 1000.0;
+            let bits = rounded.to_bits();
+            if self.status.speed_pref.swap(bits, Ordering::Relaxed) != bits && self.status.receiver_override.load(Ordering::Acquire) {
+                self.send(AudioCmd::Refresh);
+            }
+        }
     }
 
     /// Takes effect at once. The Windows native path (and its tests) still sets the
@@ -4473,18 +4487,22 @@ fn run(
                     // Unless paused (or played) meanwhile by the listener: `paused_song` is
                     // then off.
                     if p.end(&mut leaving) && !status.playing.load(Ordering::Relaxed) {
-                        let _ = tx.send(AudioCmd::Resume);
+                        // A listener command queued after this one (Pause) takes precedence.
+                        let seq = status.preview_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        let _ = tx.send(AudioCmd::ResumePreview { seq });
                     }
                     wake();
                 }
             }
             // Paused by the listener (or the sleep timer) during a preview: it stays paused after.
             Ok(AudioCmd::Pause | AudioCmd::SleepExpired(_)) if preview.as_ref().is_some_and(|p| p.paused_song) => {
+                status.preview_seq.fetch_add(1, Ordering::Relaxed);
                 if let Some(p) = &mut preview {
                     p.paused_song = false;
                 }
             }
             Ok(AudioCmd::Pause) if output.pauses() && !player.is_paused() => {
+                status.preview_seq.fetch_add(1, Ordering::Relaxed);
                 // It stops at once, at what it was playing, and keeps the rest; playing
                 // again picks up there. No fade: what it holds was sent before this.
                 log::debug!("audio: pause at {:?}, the speaker pausing itself", song_pos(&song_ms));
@@ -4503,6 +4521,7 @@ fn run(
                 wake();
             }
             Ok(AudioCmd::Pause | AudioCmd::SleepExpired(_)) => {
+                status.preview_seq.fetch_add(1, Ordering::Relaxed);
                 log::debug!("audio: pause at {:?}", song_pos(&song_ms));
                 // Cancel any unstarted or in-flight gapless track so pausing near the end
                 // can't start the next song; resuming re-stages it if still near the end.
@@ -4623,9 +4642,14 @@ fn run(
                 };
                 status.set_position(hold_ms);
             }
-            Ok(cmd @ (AudioCmd::Resume | AudioCmd::Seek(_) | AudioCmd::SeekLive { .. } | AudioCmd::SeekFailed { .. })) => 'seek: {
+            Ok(cmd @ (AudioCmd::Resume | AudioCmd::ResumePreview { .. } | AudioCmd::Seek(_) | AudioCmd::SeekLive { .. } | AudioCmd::SeekFailed { .. })) => 'seek: {
                 let (pos, live) = match cmd {
-                    AudioCmd::Resume => {
+                    AudioCmd::Resume | AudioCmd::ResumePreview { .. } => {
+                        if let AudioCmd::ResumePreview { seq } = &cmd
+                            && (*seq != status.preview_seq.load(Ordering::Relaxed) || status.hushed.load(Ordering::Relaxed))
+                        {
+                            continue 'commands;
+                        }
                         log::debug!("audio: resume (generation {current})");
                         status.preview_seq.fetch_add(1, Ordering::Relaxed);
                         if let Some(p) = preview.take() {
