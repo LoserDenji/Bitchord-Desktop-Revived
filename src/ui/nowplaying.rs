@@ -573,7 +573,8 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     // leave the level behind a closing bar.
     let strip = Rect::from_min_max(pos2(full.left() + 5.0, content.top()), pos2(full.left() + 38.0, content.bottom()));
     let h = (content.height() * 0.55).clamp(150.0, 320.0);
-    let rest = Rect::from_center_size(pos2(full.left() + 18.0, content.center().y), vec2(30.0, h));
+    // A little off the window's edge, so the resting capsule never kisses the frame.
+    let rest = Rect::from_center_size(pos2(full.left() + 22.0, content.center().y), vec2(30.0, h));
     let ground = rest.expand(6.0);
     let now = ui.input(|i| i.time);
 
