@@ -501,6 +501,13 @@ impl Eq {
         self.along = over > self.steps && schedule_ok;
         if self.along {
             (self.down, self.moving, self.steps) = (0, over, over);
+        } else if over > self.steps {
+            // Honor the requested crossfade duration even when the precomputed schedule is
+            // stale: stretch the filter glide so the whole transition spans at least `over`
+            // blocks, keeping the down/moving/settle structure (and leaving `over = 0` alone).
+            let extra = over - self.steps;
+            self.moving += extra;
+            self.steps = self.down + self.moving + SETTLE + steps(self.target_pre - self.floor);
         }
     }
 
