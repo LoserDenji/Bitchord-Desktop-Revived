@@ -832,7 +832,7 @@ fn corner_pill(app: &mut App, ui: &mut Ui, now: f64, area: Rect, no_lyrics: bool
         let size = live_size(Vec2::splat(34.0), Vec2::splat(48.0), travel, across, deviation);
         let at_c = pos2(lyrics_c.x + (queue_c.x - lyrics_c.x) * position, lyrics_c.y);
         let at = Rect::from_center_size(at_c, size);
-        glass::paint(&cui, at, &glass::Material::card(accent).at_radius(at.height() / 2.0));
+        glass::paint(&cui, at, &glass::Material::pill(accent, at.height() / 2.0));
         if material > 0.001 {
             cui.painter().rect_stroke(at, at.height() / 2.0, egui::Stroke::new(1.5, theme::with_alpha(Color32::WHITE, 0.35 * material)), egui::StrokeKind::Inside);
             cui.painter().rect_filled(at.translate(vec2(0.0, 2.0)), at.height() / 2.0, theme::with_alpha(Color32::BLACK, 0.12 * material));
