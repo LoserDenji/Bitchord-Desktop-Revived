@@ -429,6 +429,8 @@ mod desktop {
     const CLASSIC_ICON: &str = "bitchord";
     /// Marks a copy of the system's entry as ours, so Classic removes it again.
     const COPY: &str = "X-bitchord-Icon-Copy=true";
+    /// Remembers an AppImage launcher's icon before the app changed it, so Classic restores it.
+    const ORIGINAL: &str = "X-bitchord-Icon-Before=";
 
     /// How many entries were changed (0 or 1).
     pub fn sync(v: &Variant, data_dir: &Path) -> anyhow::Result<usize> {
@@ -440,12 +442,8 @@ mod desktop {
         let apps = data_home.join("applications");
         if crate::update::appimage() {
             let Some(image) = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_absolute()) else { return Ok(0) };
-            // Leave the integrated icon alone at launch if there is no custom choice.
-            if v.id == super::CLASSIC {
-                return Ok(0);
-            }
-            let icon = icon_png(v, data_dir)?;
-            let changed = sync_appimage_at(&icon, &apps, &image)?;
+            let icon = if v.id == super::CLASSIC { None } else { Some(icon_png(v, data_dir)?) };
+            let changed = sync_appimage_at(icon.as_deref(), &apps, &image)?;
             if changed > 0 {
                 update_mime_cache(&apps);
             }
@@ -482,13 +480,14 @@ mod desktop {
 
     /// An integrator can name the entry after the downloaded image. Match the
     /// outer image in Exec, since the binary runs from a temporary mount.
-    fn sync_appimage_at(icon: &Path, user_dir: &Path, image: &Path) -> std::io::Result<usize> {
+    /// `None` restores launchers the app changed before, leaving untouched ones alone.
+    fn sync_appimage_at(icon: Option<&Path>, user_dir: &Path, image: &Path) -> std::io::Result<usize> {
         let entries = match std::fs::read_dir(user_dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(err) => return Err(err),
         };
-        let icon = icon.to_string_lossy();
+        let target = icon.map(|p| p.to_string_lossy().into_owned());
         let mut changed = 0;
         for entry in entries.flatten() {
             let path = entry.path();
@@ -496,12 +495,25 @@ mod desktop {
                 continue;
             }
             let Ok(desktop) = std::fs::read_to_string(&path) else { continue };
-            if launches(&desktop, image) {
-                let updated = with_icon(&desktop, &icon, is_copy(&desktop));
-                if updated != desktop {
-                    write_entry(&path, &updated)?;
-                    changed += 1;
+            if !launches(&desktop, image) {
+                continue;
+            }
+            let updated = match &target {
+                Some(icon) => {
+                    let before = original_icon(&desktop)
+                        .or_else(|| main_group(&desktop).find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == "Icon").map(|(_, v)| v.trim().to_owned())))
+                        .filter(|v| v != icon)
+                        .unwrap_or_else(|| CLASSIC_ICON.to_owned());
+                    with_marked_icon(&desktop, icon, is_copy(&desktop), Some(&before))
                 }
+                None => match original_icon(&desktop) {
+                    Some(before) => with_marked_icon(&desktop, &before, is_copy(&desktop), None),
+                    None => continue,
+                },
+            };
+            if updated != desktop {
+                write_entry(&path, &updated)?;
+                changed += 1;
             }
         }
         Ok(changed)
@@ -560,6 +572,10 @@ mod desktop {
         line.split_once('=').is_some_and(|(k, _)| k.trim() == key)
     }
 
+    fn original_icon(desktop: &str) -> Option<String> {
+        main_group(desktop).find_map(|l| l.trim().strip_prefix(ORIGINAL)).filter(|v| !v.is_empty()).map(str::to_owned)
+    }
+
     /// Whether the entry's Exec runs `exe` (found on PATH when it's a bare name).
     fn launches(desktop: &str, exe: &Path) -> bool {
         let Some(exec) = main_group(desktop).find(|l| key_is(l, "Exec")).and_then(|l| l.split_once('=')).map(|(_, v)| v.trim()) else {
@@ -567,6 +583,7 @@ mod desktop {
         };
         let mut exec = exec;
         let Some(mut program) = exec_word(&mut exec) else { return false };
+        let mut search_path: Option<std::ffi::OsString> = None;
         if program == "env" || program == "/usr/bin/env" || program == "/bin/env" {
             loop {
                 let Some(word) = exec_word(&mut exec) else { return false };
@@ -574,13 +591,20 @@ mod desktop {
                     program = word;
                     break;
                 }
+                if let Some((name, value)) = word.split_once('=')
+                    && name == "PATH"
+                {
+                    search_path = Some(value.into());
+                }
             }
         }
         let path = Path::new(&program);
         let found = if path.is_absolute() || program.contains('/') {
             Some(path.to_owned())
         } else {
-            std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(path)).find(|p| p.is_file()))
+            search_path
+                .or_else(|| std::env::var_os("PATH"))
+                .and_then(|p| std::env::split_paths(&p).map(|d| d.join(path)).find(|p| p.is_file()))
         };
         let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
         found.is_some_and(|f| canon(&f) == canon(exe))
@@ -623,11 +647,18 @@ mod desktop {
 
     /// The entry with Icon= set to `icon` in its main group, marked as our copy or not.
     fn with_icon(desktop: &str, icon: &str, copy: bool) -> String {
+        with_marked_icon(desktop, icon, copy, None)
+    }
+
+    fn with_marked_icon(desktop: &str, icon: &str, copy: bool, before: Option<&str>) -> String {
         let has_icon = main_group(desktop).any(|l| key_is(l, "Icon"));
         let mut out: Vec<String> = Vec::new();
         let mut in_main = false;
         let place = |out: &mut Vec<String>| {
             out.push(format!("Icon={icon}"));
+            if let Some(before) = before {
+                out.push(format!("{ORIGINAL}{before}"));
+            }
             if copy {
                 out.push(COPY.to_owned());
             }
@@ -640,7 +671,7 @@ mod desktop {
                 if in_main && !has_icon {
                     place(&mut out);
                 }
-            } else if in_main && t == COPY {
+            } else if in_main && (t == COPY || t.starts_with(ORIGINAL)) {
                 // Placed again with the icon, if at all.
             } else if in_main && key_is(line, "Icon") {
                 place(&mut out);
@@ -786,18 +817,27 @@ mod desktop {
             std::os::unix::fs::symlink(&link_target, &linked).unwrap();
 
             let vinyl = Path::new("/d/icons/vinyl.png");
-            assert_eq!(sync_appimage_at(vinyl, &apps, &image).unwrap(), 1);
-            assert_eq!(std::fs::read_to_string(&launcher).unwrap(), original.replace("Icon=/d/extracted.png", "Icon=/d/icons/vinyl.png"));
+            assert_eq!(sync_appimage_at(Some(vinyl), &apps, &image).unwrap(), 1);
+            let changed = std::fs::read_to_string(&launcher).unwrap();
+            assert_eq!(icon_line(&changed), "Icon=/d/icons/vinyl.png");
+            assert_eq!(original_icon(&changed).as_deref(), Some("/d/extracted.png"));
             assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), entry(&other));
             assert_eq!(std::fs::read_to_string(&link_target).unwrap(), original);
-            assert_eq!(sync_appimage_at(vinyl, &apps, &image).unwrap(), 0);
+            assert_eq!(sync_appimage_at(Some(vinyl), &apps, &image).unwrap(), 0);
 
-            // Reintegrating can restore the packaged icon in the same entry.
-            std::fs::write(&launcher, &original).unwrap();
-            assert_eq!(sync_appimage_at(vinyl, &apps, &image).unwrap(), 1);
-            let classic = Path::new("/d/icons/classic.png");
-            assert_eq!(sync_appimage_at(classic, &apps, &image).unwrap(), 1);
-            assert_eq!(icon_line(&std::fs::read_to_string(&launcher).unwrap()), "Icon=/d/icons/classic.png");
+            // Classic restores the packaged icon in the same entry.
+            assert_eq!(sync_appimage_at(None, &apps, &image).unwrap(), 1);
+            assert_eq!(std::fs::read_to_string(&launcher).unwrap(), original);
+            // Integration icons the app never changed stay untouched.
+            assert_eq!(sync_appimage_at(None, &apps, &image).unwrap(), 0);
+
+            // Reintegrating can change the icon again, keeping the first original.
+            assert_eq!(sync_appimage_at(Some(vinyl), &apps, &image).unwrap(), 1);
+            let wave = Path::new("/d/icons/wave.png");
+            assert_eq!(sync_appimage_at(Some(wave), &apps, &image).unwrap(), 1);
+            let changed = std::fs::read_to_string(&launcher).unwrap();
+            assert_eq!(icon_line(&changed), "Icon=/d/icons/wave.png");
+            assert_eq!(original_icon(&changed).as_deref(), Some("/d/extracted.png"));
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }
