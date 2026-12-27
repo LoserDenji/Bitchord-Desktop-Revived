@@ -3536,7 +3536,14 @@ fn paint_instrumental(painter: &egui::Painter, cfg: &Cfg, b: &Block, xf: &Xf, t:
     // An upcoming or ended break still shows its row, dimmed like the words beside it
     // (upstream's dots never leave the view either): at rest, taking the line's blur.
     let (alpha, grow) = if alpha <= 0.001 || grow <= 0.001 {
-        if blur > 0.05 { (rest, GAP_REST_SCALE) } else { return }
+        if blur > 0.05 {
+            (rest, GAP_REST_SCALE)
+        } else if e <= 0.0 {
+            // Preserve the opening fade even when no resting beads are visible.
+            (swell, GAP_REST_SCALE + (1.0 - GAP_REST_SCALE) * swell)
+        } else {
+            return
+        }
     } else if e <= 0.0 && swell < 1.0 && blur > 0.05 {
         // Blend the resting beads into the opening animation instead of letting the
         // opacity drop to near zero as it starts.

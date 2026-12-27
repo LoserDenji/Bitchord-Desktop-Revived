@@ -3649,7 +3649,6 @@ impl Backend {
         let t0 = std::time::Instant::now();
         // The prefetch of this song leaves yt-dlp's run for it to this play.
         self.prefetch_for.lock().unwrap().play(listed, generation);
-        *self.tv_excluded.lock().unwrap() = None;
         // Skipped past: a wait for its stream ends there.
         let skipped = || self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation;
         // A music video plays as its song when one is found in time (or goes on as the
@@ -3680,6 +3679,14 @@ impl Backend {
             return Ok(());
         }
         let mut video_id = song.as_ref().map_or(listed, |s| s.id.as_str()).to_owned();
+        // Preserve a TV exclusion for the current song's retry: only clear it for a
+        // different song, and only now that this request owns playback.
+        {
+            let mut excl = self.tv_excluded.lock().unwrap();
+            if excl.as_deref() != Some(video_id.as_str()) {
+                *excl = None;
+            }
+        }
         // A reverted song must not replay its buffered hi-res copy: it re-resolves to YouTube.
         let reverted = self.reverted.lock().unwrap().contains(&video_id);
         // Skipped to while lined up for gapless (its prefetch went into that): play from it.

@@ -261,6 +261,8 @@ pub struct EqParams {
     levels: [AtomicU32; 9],
     /// The preamp level the schedule starts from, so a stale schedule can be detected.
     levels_from_pre: AtomicU32,
+    /// The filter gains the schedule starts from, so a stale schedule can be detected.
+    levels_from: [AtomicU32; 10],
     /// The rate `target` was fitted at, so a device at another rate knows to fit again.
     fit_rate: AtomicU32,
     /// Bumped after the rest is written, for the device's thread to notice.
@@ -325,6 +327,9 @@ impl EqParams {
             a.store(l.to_bits(), Ordering::Relaxed);
         }
         self.levels_from_pre.store(from_pre.to_bits(), Ordering::Relaxed);
+        for (a, g) in self.levels_from.iter().zip(&from) {
+            a.store(g.to_bits(), Ordering::Relaxed);
+        }
         self.fit_rate.store(rate as u32, Ordering::Relaxed);
         self.version.fetch_add(1, Ordering::Release);
     }
@@ -423,6 +428,12 @@ impl Eq {
         let p = &self.params;
         self.seen = p.version.load(Ordering::Acquire);
         let fitted = p.fit_rate.load(Ordering::Acquire) as f64 == self.rate;
+        // The precomputed level schedule is only usable when its starting filter and
+        // preamp state still match where the callback has got to; otherwise it would
+        // glide from a level that no longer matches.
+        let schedule_ok = fitted
+            && p.levels_from_pre.load(Ordering::Acquire) == self.pre.to_bits()
+            && (0..10).all(|i| p.levels_from[i].load(Ordering::Relaxed) == self.gains[i].to_bits());
         let (target, target_pre, floor) = if fitted {
             (
                 std::array::from_fn(|i| f32::from_bits(p.target[i].load(Ordering::Relaxed))),
@@ -453,13 +464,15 @@ impl Eq {
         self.target = target;
         self.target_pre = target_pre;
         self.floor = floor;
-        if fitted && p.levels_from_pre.load(Ordering::Acquire) == self.from_pre.to_bits() {
+        if schedule_ok {
             for k in 0..9 {
                 self.levels[k] = f32::from_bits(p.levels[k].load(Ordering::Relaxed));
             }
         } else if fitted {
             // Stale schedule: rebuild a simple one from the current state, without a
-            // headroom search in the device callback.
+            // headroom search in the device callback. Keep clipping protection by
+            // falling back to the staged transition (see `along` below) instead of
+            // using these levels directly.
             self.levels = std::array::from_fn(|k| lerp(self.from_pre, self.target_pre, k as f32 / 8.0));
         } else {
             self.levels = std::array::from_fn(|k| lerp(self.from_pre, self.target_pre, k as f32 / 8.0));
@@ -483,7 +496,9 @@ impl Eq {
         // From one song's to the next's, over their crossfade. Slow enough that nothing is
         // thrown past the curve, and making room first would dip the song fading out.
         let over = (p.over.load(Ordering::Relaxed) as f64 * BLOCKS_PER_SEC / 1000.0) as u32;
-        self.along = over > self.steps;
+        // Only glide the level along with the filters when the precomputed schedule is
+        // valid; a stale one falls back to the protected staged transition.
+        self.along = over > self.steps && schedule_ok;
         if self.along {
             (self.down, self.moving, self.steps) = (0, over, over);
         }

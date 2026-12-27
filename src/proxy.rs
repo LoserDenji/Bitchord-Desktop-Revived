@@ -86,7 +86,7 @@ pub fn active() -> &'static Setting {
 pub fn in_use() -> bool {
     match active() {
         Setting::Custom(_) => true,
-        Setting::System => system().is_some(),
+        Setting::System => system().is_some() || env_proxy().is_some(),
         Setting::Off => false,
     }
 }
@@ -427,7 +427,7 @@ pub fn webview(b: wry::WebViewBuilder<'_>, unbound: bool) -> wry::WebViewBuilder
 
 /// For yt-dlp: `--proxy <url>`, or `--proxy ""` (direct) when the proxy is off.
 pub fn ytdlp_args() -> Vec<String> {
-    match (active(), active().resolve(), circuit()) {
+    match (active(), active().resolve().or_else(env_proxy), circuit()) {
         (_, Some(mut p), n) if n > 0 && p.scheme().starts_with("socks") && p.username().is_empty() => {
             let _ = p.set_username(&format!("bitchord-{n}"));
             let _ = p.set_password(Some("x"));
@@ -539,9 +539,15 @@ fn percent(s: &str) -> String {
 }
 
 /// `HTTPS_PROXY`/`HTTP_PROXY`, which reqwest honours by itself; Listen together reads them here.
-fn env_proxy() -> Option<url::Url> {
+pub fn env_proxy() -> Option<url::Url> {
     if matches!(active(), Setting::Off) {
         return None;
+    }
+    // NO_PROXY="*" means everything goes direct.
+    if let Ok(v) = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")) {
+        if v.trim() == "*" {
+            return None;
+        }
     }
     ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
         .iter()
