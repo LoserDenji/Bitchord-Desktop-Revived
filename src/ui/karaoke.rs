@@ -1632,7 +1632,7 @@ impl View {
             // The pill belongs to its line: it fades out with the line's text.
             let fade = lerp(dim, 1.0, text_lit);
             if b.instrumental {
-                paint_instrumental(&painter, &cfg, b, &xf, t, line_w - cfg.size * 0.5, dim, blur);
+                paint_instrumental(&painter, &cfg, b, &xf, t, line_w - cfg.size * 0.5, dim * opacity, blur);
             } else {
                 // A line being sung comes in sharp over its blurred copy as that clears: the copy
                 // can't show words lit, and they'd all turn up at once when the blur ran out.
@@ -3501,7 +3501,7 @@ fn gap_times(start: f64, dur: f64) -> (f64, f64, f64) {
 
 /// An intermission: three beads that light one after another as the silence runs out,
 /// breathe once per bead, then puff out and vanish before the next line.
-fn paint_instrumental(painter: &egui::Painter, cfg: &Cfg, b: &Block, xf: &Xf, t: f64, content_w: f32, dim: f32, blur: f32) {
+fn paint_instrumental(painter: &egui::Painter, cfg: &Cfg, b: &Block, xf: &Xf, t: f64, content_w: f32, rest: f32, blur: f32) {
     let em = cfg.size;
     // The beads' proportions are the BitChord player's: 13 dp across with 5 dp between
     // them at a 34 sp lyric size.
@@ -3536,7 +3536,7 @@ fn paint_instrumental(painter: &egui::Painter, cfg: &Cfg, b: &Block, xf: &Xf, t:
     // An upcoming or ended break still shows its row, dimmed like the words beside it
     // (upstream's dots never leave the view either): at rest, taking the line's blur.
     let (alpha, grow) = if alpha <= 0.001 || grow <= 0.001 {
-        if blur > 0.05 { (dim, GAP_REST_SCALE) } else { return }
+        if blur > 0.05 { (rest, GAP_REST_SCALE) } else { return }
     } else {
         (alpha, grow)
     };

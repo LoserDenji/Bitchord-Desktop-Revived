@@ -1994,25 +1994,32 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         app.coll_search = None;
     }
     let needle = app.coll_search.as_ref().filter(|(fid, _)| fid == id).map(|(_, q)| q.trim().to_lowercase()).unwrap_or_default();
-    let filtered: Vec<Track> = if needle.is_empty() {
+    let filtered: Vec<usize> = if needle.is_empty() {
         Vec::new()
     } else {
         c.tracks
             .iter()
-            .filter(|t| {
+            .enumerate()
+            .filter(|(_, t)| {
                 t.title.to_lowercase().contains(&needle)
                     || t.artist_line().to_lowercase().contains(&needle)
                     || t.album.as_ref().is_some_and(|a| a.name.to_lowercase().contains(&needle))
             })
-            .cloned()
+            .map(|(i, _)| i)
             .collect()
     };
-    let shown: &[Track] = if needle.is_empty() { tracks } else { &filtered };
-    let order = super::sorts::list_id(&app.page).and_then(|l| app.sorts.order(&l, shown));
+    let sort_order = super::sorts::list_id(&app.page).and_then(|l| app.sorts.order(&l, tracks));
+    let order: Option<Vec<usize>> = if needle.is_empty() {
+        sort_order
+    } else if let Some(sorted) = sort_order {
+        Some(sorted.into_iter().map(|r| filtered[r]).collect())
+    } else {
+        Some(filtered)
+    };
     let number = |i: usize, t: &Track| is_album.then(|| t.track_nr.map_or(i + 1, |n| n as usize));
     let own = app.logged_in && c.owned && !is_album;
     let suggest = own && o.complete && !matches!(id, "LM" | "SE");
-    list(ui, &rows, &app.liked, shown, order.as_deref(), !is_album, number, ListCtx { sel: &mut app.selection, page: &app.page, own, album: is_album.then_some(c) }, &mut app.row_drag, egui::Id::unique(("list", id)), acts);
+    list(ui, &rows, &app.liked, tracks, order.as_deref(), !is_album, number, ListCtx { sel: &mut app.selection, page: &app.page, own, album: is_album.then_some(c) }, &mut app.row_drag, egui::Id::unique(("list", id)), acts);
     if more {
         widgets::skeleton_rows(ui, now, 3);
     }
@@ -3635,6 +3642,7 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
         setting_row(ui, tr!("settings-show-comments"), Some("A Comments tab in now playing, beside Up next and Lyrics: what people say about the song, Top or Newest, with replies. Signed in, you can comment, reply and like too."), |ui| {
             if toggle(ui, &mut app.show_comments, "Show comments").changed() && !app.show_comments && app.np_tab == super::NpTab::Comments {
                 app.np_tab = super::NpTab::Art;
+                app.queue_open = false;
             }
         });
         divider(ui);

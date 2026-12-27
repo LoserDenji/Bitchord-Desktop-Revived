@@ -923,6 +923,8 @@ impl App {
                     }),
                     Ok(LinkTo::Search(q)) => {
                         self.toast(tr!("link-search-instead"));
+                        self.search_scope = crate::ytm::Scope::Everywhere;
+                        self.search_addons = false;
                         self.apply(Action::Go(Page::Search(q)));
                     }
                     Ok(LinkTo::Transfer(id)) => super::transfer::open_playlist(self, &id),

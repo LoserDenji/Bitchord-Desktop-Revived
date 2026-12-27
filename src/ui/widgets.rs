@@ -2413,7 +2413,7 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
     if let Some(ax) = artist_x {
         // Its own column: the names still link, and it stops before the next column.
         let room = album_x.or(plays_x).unwrap_or(text_right) - ax - 10.0;
-        linked_text(ui, pos2(ax, cy - 8.0), &t.artist_line(), &t.artists, theme::regular(13.0), theme::with_alpha(theme::text_dim(), opacity), room, acts);
+        artist_text(ui, pos2(ax, cy - 8.0), &t.artist_line(), &t.artists, video_id, theme::regular(13.0), theme::with_alpha(theme::text_dim(), opacity), room, acts);
     }
     if let (Some(px), Some(p)) = (plays_x, &plays) {
         let dim = theme::with_alpha(theme::text_dim(), opacity);
