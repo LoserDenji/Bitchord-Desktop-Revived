@@ -182,7 +182,7 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
                     }
                 }
             } else if let Some(bg) = app.bg.as_ref().filter(|_| art && !app.disable_blur) {
-                let blend = theme::ease_in_out(((now - app.art_changed) / 1.4) as f32);
+                let blend = app.art_blend_at(now);
                 // Paused playback and a Solid page preset schedule no other frame for this
                 // fade, so it would stall at its first value until other input arrives.
                 if blend < 1.0 {
@@ -928,6 +928,9 @@ fn corner_pill(app: &mut App, ui: &mut Ui, now: f64, area: Rect, no_lyrics: bool
     if lr.clicked() {
         let on = app.np_tab == NpTab::Lyrics && !no_lyrics;
         app.np_tab = if on { NpTab::Art } else { NpTab::Lyrics };
+        // The port's trip: lyrics over the queue puts the panel away, wherever the
+        // drawer stood.
+        app.queue_open = false;
     }
     let qr = seg(ui, queue_c, "queue", tr!("ui-up-next"));
     if qr.clicked() && app.np_open {
@@ -1586,7 +1589,7 @@ fn video_fullscreen(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model
     }
     right.add_space(6.0);
     // What it plays at: a video may not come as sharp as asked.
-    let playing_at = app.video.as_ref().and_then(|(_, p)| p.as_ref()).map(crate::video::Player::height).filter(|&h| h > 0);
+    let playing_at = app.video.as_ref().and_then(|(_, p, _)| p.as_ref()).map(crate::video::Player::height).filter(|&h| h > 0);
     quality_button(app, &mut right, playing_at);
 }
 
@@ -1683,12 +1686,13 @@ fn paint_glow(app: &mut App, ui: &mut Ui, rect: Rect) {
 /// The video's latest frame in a texture. Keeps the player, and the glow's colours, in
 /// step with what's playing.
 pub(super) fn video_frame(app: &mut App, ctx: &egui::Context, track: &crate::model::Track) -> Option<egui::TextureHandle> {
-    if app.video.as_ref().is_none_or(|(id, _)| *id != track.id) {
-        app.video = Some((track.id.clone(), None));
+    if app.video.as_ref().is_none_or(|(id, ..)| *id != track.id) {
+        let wanted = std::sync::Arc::default();
         app.video_frame = None;
         app.video_content = None;
         app.glow = None;
-        app.backend.request(crate::backend::Req::VideoStream { video_id: track.id.clone(), max_height: app.video_quality });
+        app.backend.request(crate::backend::Req::VideoStream { video_id: track.id.clone(), max_height: app.video_quality, wanted: std::sync::Arc::downgrade(&wanted) });
+        app.video = Some((track.id.clone(), None, wanted));
     }
     // On its way at another quality: the last picture stays up meanwhile.
     let Some(player) = app.video.as_ref()?.1.as_ref() else { return app.video_frame.clone() };
@@ -1738,9 +1742,10 @@ pub(super) fn set_video_quality(app: &mut App, height: u32) {
         return;
     }
     app.video_quality = height;
-    if let Some((id, player)) = &mut app.video {
+    if let Some((id, player, wanted)) = &mut app.video {
         *player = None;
-        app.backend.request(crate::backend::Req::VideoStream { video_id: id.clone(), max_height: height });
+        *wanted = Default::default();
+        app.backend.request(crate::backend::Req::VideoStream { video_id: id.clone(), max_height: height, wanted: std::sync::Arc::downgrade(wanted) });
     }
 }
 
@@ -1966,7 +1971,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let on_sleeve = sresp.hovered() || sresp.dragged() || ui.rect_contains_pointer(col);
     let was_open = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
     // Asked every frame: it keeps track of when Alt went down.
-    let alt = super::shell::alt_alone(ui);
+    let alt = super::shell::alt_alone(ui.ctx());
     let open = heat.is_some() && on_sleeve && (was_open || alt);
     ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
     let heat_shown = if heat.is_some() { theme::anim_bool(ui.ctx(), "np-heat", open, 0.2) } else { 0.0 };
@@ -2602,15 +2607,18 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
         let lyrics = app.np_tab == NpTab::Lyrics;
         if widgets::menu_row(ui, if lyrics { "Hide lyrics" } else { "View lyrics" }, |ui, at, color| glyphs::draw(ui, at, 18.0, glyphs::LYRICS, color)) {
             app.np_tab = if lyrics { NpTab::Art } else { NpTab::Lyrics };
+            app.queue_open = false;
         }
         let queue = app.np_tab == NpTab::UpNext;
         if widgets::menu_row(ui, if queue { "Hide queue" } else { "View queue" }, |ui, at, color| glyphs::draw(ui, at, 18.0, glyphs::QUEUE, color)) {
             app.np_tab = if queue { NpTab::Art } else { NpTab::UpNext };
+            app.queue_open = !queue;
         }
         if app.show_comments {
             let tab = app.np_tab == NpTab::Comments;
             if widgets::menu_action(ui, Some(icon::USERS), if tab { "Hide comments" } else { "View comments" }) {
                 app.np_tab = if tab { NpTab::Art } else { NpTab::Comments };
+                app.queue_open = false;
             }
         }
         if widgets::menu_action(ui, Some(icon::RADIO), tr!("player-start-radio")) {

@@ -6,7 +6,7 @@ CI (ubuntu-24.04) installs:
 
 ```
 libgtk-3-dev libwebkit2gtk-4.1-dev libasound2-dev \
-libayatana-appindicator3-dev libdbus-1-dev pkg-config
+libdbus-1-dev pkg-config
 ```
 
 With sudo, that's all you need — OpenSSL is vendored (the `openssl` crate

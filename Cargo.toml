@@ -50,7 +50,7 @@ rodio = { version = "0.23.0", default-features = false, features = ["playback", 
 regex = "1"
 des = "0.8"
 ecb = { version = "0.1", features = ["alloc"] }
-rquickjs = "0.14.0"
+rquickjs = "0.15.0"
 roxmltree = "0.21.1"
 serde = { version = "1.0.229", features = ["derive"] }
 skrifa = "0.44.0"
@@ -91,14 +91,13 @@ sha1 = "0.10.7"
 sha2 = "0.10.9"
 hmac = "0.12.1"
 httpdate = "1.0.3"
-serde_json = "1.0.151"
+serde_json = "1.0.157"
 souvlaki = "0.8.3"
-tao = "0.37.1"
-tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
+tao = "0.37.2"
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
 wry = "0.57.0"
 rfd = "0.17.2"
-tray-icon = "0.26.1"
-url = "2.5.8"
+url = "2.5.9"
 # The opt-in renderer: Vulkan, Metal on macOS (renderer.rs).
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "metal"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "native-tls"] }
@@ -106,7 +105,7 @@ tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
 aes-gcm = "0.10"
 # Mochy Link (mochy_link/): the phone app's pairing is an ECDH key agreement,
 # P-256, the same curve the Android app's LinkAuth uses.
-p256 = { version = "0.13", default-features = false, features = ["ecdh"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdh"] }
 # Mochy Link: this computer's own LAN addresses, read off its network interfaces.
 if-addrs = "0.13"
 mp4ameta = "0.13.0"
@@ -125,7 +124,7 @@ unicode-segmentation = "1.13.3"
 [dev-dependencies]
 tempfile = "3.27.0"
 # Paused time: a stalled download's 20 s pass at once in tests.
-tokio = { version = "1.53.2", features = ["test-util"] }
+tokio = { version = "1.53.3", features = ["test-util"] }
 
 [[test]]
 name = "native_atmos"
@@ -136,6 +135,8 @@ harness = false
 tempfile = "3.27.0"
 # Windows Credential Manager, for the Google and Spotify sign-ins.
 keyring = { version = "3.6.3", features = ["windows-native"] }
+# The audio thread at the system's audio priority, so playback doesn't break up when the CPU is busy.
+cpal = { version = "0.18.2", features = ["realtime"] }
 windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation", "Media_Audio", "UI_Notifications", "Win32_Devices_FunctionDiscovery", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_MediaFoundation", "Win32_Media_Multimedia", "Win32_Security", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -143,8 +144,9 @@ linux-raw-sys = "0.12"
 tempfile = "3.27.0"
 # The Secret Service (GNOME Keyring, KWallet) for the sign-ins.
 keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust"] }
-# The tray icon needs GTK running on a thread of its own.
-gtk = "0.18"
+# The tray icon (tray.rs), over D-Bus. On async-io, as the other users of zbus 5 here are:
+# its default, tokio, would switch them too, and they would panic outside a tokio runtime.
+ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }
 # The desktop's light or dark style from the settings portal (theme.rs); souvlaki's
 # MPRIS uses it already.
 dbus = "0.9"
@@ -161,6 +163,10 @@ keyring = { version = "3.6.3", features = ["apple-native"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSButton", "NSControl", "NSEvent", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSScreen", "NSTrackingArea", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSAppleEventDescriptor", "NSAppleEventManager", "NSGeometry", "NSObjCRuntime", "NSObject", "NSProcessInfo", "NSString", "NSUserDefaults"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+# The tray icon on Windows and macOS.
+tray-icon = "0.26.1"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 # Recognize song: recording what plays (recognize/capture.rs). The version rodio plays

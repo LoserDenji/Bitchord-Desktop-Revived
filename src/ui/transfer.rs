@@ -2019,6 +2019,42 @@ fn synced_card(app: &mut App, ui: &mut Ui, row: &Row, collapsed: bool, fade: f32
     }
 }
 
+/// The transfer, with a pasted Spotify playlist's link filled in (the page looks it up).
+pub fn open_playlist(app: &mut App, id: &str) {
+    // A completed job would otherwise keep the new playlist from reaching setup.
+    // Process its completion first, so its summary, library refresh and batch
+    // progression are not lost when the job is dismissed.
+    let mut processed_completion = false;
+    {
+        let mut job = app.transfer.job.lock().unwrap();
+        if let Some(j) = &*job {
+            if j.phase == Phase::Done {
+                if app.xfer.seen != Some(Phase::Done) {
+                    if let Some(result) = CompletedTransfer::from_job(j) {
+                        app.xfer.completed.push(result);
+                    }
+                    app.xfer.seen = Some(Phase::Done);
+                    processed_completion = true;
+                }
+                *job = None;
+            }
+        }
+    }
+    if processed_completion {
+        app.request_library();
+        app.request_liked(true);
+        if !app.xfer.pending.is_empty()
+            && app.logged_in
+            && app.backend.api().epoch() == app.xfer.batch_epoch
+        {
+            start_next(app);
+        }
+    }
+    app.xfer.picked.clear();
+    app.xfer.link = format!("https://open.spotify.com/playlist/{id}");
+    app.go(Page::Transfer);
+}
+
 /// Once a frame: tell the user when the transfer needs them or finished.
 pub fn poll(app: &mut App, ctx: &egui::Context, now: f64) {
     if app.logged_in {

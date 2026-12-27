@@ -8,8 +8,9 @@
     <a href="https://github.com/LoserDenji/Bitchord-Desktop-Revived/releases"><img src="https://img.shields.io/github/downloads/LoserDenji/Bitchord-Desktop-Revived/total?style=flat-square&color=a855f7&labelColor=0d1117" alt="Downloads"></a>
     <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-333?style=flat-square&labelColor=0d1117" alt="Platforms">
     <a href="LICENSE"><img src="https://img.shields.io/github/license/LoserDenji/Bitchord-Desktop-Revived?style=flat-square&color=333&labelColor=0d1117" alt="License: GPL-3.0"></a>
-    <a href="https://discord.gg/bn2u89xUeH"><img src="https://img.shields.io/badge/Discord-Join%20Server-5865F2?style=flat-square&labelColor=0d1117&logo=discord&logoColor=white" alt="Discord"></a>
+<a href="https://discord.gg/bn2u89xUeH"><img src="https://img.shields.io/badge/Discord-Join%20Server-5865F2?style=flat-square&labelColor=0d1117&logo=discord&logoColor=white" alt="Discord"></a>
   </p>
+  
   join my very kool server : https://discord.gg/bn2u89xUeH
 
   <p>
@@ -28,15 +29,15 @@
 
 <table>
   <tr>
-    <td width="50%"><img src="https://private-user-images.githubusercontent.com/113845412/727868408-16b02cf5-984b-4b61-a2de-2eac61bdbfce.png?jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJnaXRodWIuY29tIiwiYXVkIjoicmF3LmdpdGh1YnVzZXJjb250ZW50LmNvbSIsImtleSI6ImtleTUiLCJleHAiOjE3OTYyOTA0OTksIm5iZiI6MTc5NjI5MDE5OSwicGF0aCI6Ii8xMTM4NDU0MTIvNzI3ODY4NDA4LTE2YjAyY2Y1LTk4NGItNGI2MS1hMmRlLTJlYWM2MWJkYmZjZS5wbmc_WC1BbXotQWxnb3JpdGhtPUFXUzQtSE1BQy1TSEEyNTYmWC1BbXotQ3JlZGVudGlhbD1BS0lBVkNPRFlMU0E1M1BRSzRaQSUyRjIwMjYxMjAzJTJGdXMtZWFzdC0xJTJGczMlMkZhd3M0X3JlcXVlc3QmWC1BbXotRGF0ZT0yMDI2MTIwM1QwOTI5NTlaJlgtQW16LUV4cGlyZXM9MzAwJlgtQW16LVNpZ25hdHVyZT1mMzJiN2NhZDg0ZjI4NjdhOWYxNjBlY2I3ZjhjYTdhNmNiNjVlODA2N2VkMTc5YjQzYzQ4NjJlZmFkY2FlMTA2JlgtQW16LVNpZ25lZEhlYWRlcnM9aG9zdCZyZXNwb25zZS1jb250ZW50LXR5cGU9aW1hZ2UlMkZwbmcifQ.dIRkAEl6Au3JMe1P0N8DK-3vArL5L-bUabGpjUuwMBs" alt="Full player with artwork, lyrics and controls"></td>
-    <td width="50%"><img src="https://private-user-images.githubusercontent.com/113845412/727868410-1c886aa4-fcf3-461f-ad8a-f2060cfbfc00.png?jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJnaXRodWIuY29tIiwiYXVkIjoicmF3LmdpdGh1YnVzZXJjb250ZW50LmNvbSIsImtleSI6ImtleTUiLCJleHAiOjE3OTYyOTA0OTksIm5iZiI6MTc5NjI5MDE5OSwicGF0aCI6Ii8xMTM4NDU0MTIvNzI3ODY4NDEwLTFjODg2YWE0LWZjZjMtNDYxZi1hZDhhLWYyMDYwY2ZiZmMwMC5wbmc_WC1BbXotQWxnb3JpdGhtPUFXUzQtSE1BQy1TSEEyNTYmWC1BbXotQ3JlZGVudGlhbD1BS0lBVkNPRFlMU0E1M1BRSzRaQSUyRjIwMjYxMjAzJTJGdXMtZWFzdC0xJTJGczMlMkZhd3M0X3JlcXVlc3QmWC1BbXotRGF0ZT0yMDI2MTIwM1QwOTI5NTlaJlgtQW16LUV4cGlyZXM9MzAwJlgtQW16LVNpZ25hdHVyZT1lMzJhODUwNDY3YjdmOTI3MTNkNjM1NjRmNDc1YmIyMTgxMjUzMzIzOGUzMDFiYjFhNGM1ODYwOTdiMWI3YjY2JlgtQW16LVNpZ25lZEhlYWRlcnM9aG9zdCZyZXNwb25zZS1jb250ZW50LXR5cGU9aW1hZ2UlMkZwbmcifQ.g5hsqoQ_9oAewgoj0cYs39ZHRQpmB3qL050zhAeSdS0" alt="Browse view with shelves and playback controls"></td>
+    <td width="50%"><img src="https://github.com/LoserDenji/Bitchord-Desktop-Revived/blob/main/docs/readme/Screenshot%202026-12-27%20223215.png?raw=true" alt="Full player with artwork, lyrics and controls"></td>
+    <td width="50%"><img src="https://github.com/LoserDenji/Bitchord-Desktop-Revived/blob/main/docs/readme/Screenshot%202026-12-27%20223015.png?raw=true" alt="Browse view with shelves and playback controls"></td>
   </tr>
   <tr>
     <td align="center"><b>Player</b> — artwork, lyrics, queue and playback in one view</td>
     <td align="center"><b>Browse</b> — your music, shelves and navigation</td>
   </tr>
   <tr>
-    <td colspan="2"><img src="https://private-user-images.githubusercontent.com/113845412/727868406-6b8be8fd-e6bc-4c5a-9bb1-bc6a4cc6f567.png?jwt=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJnaXRodWIuY29tIiwiYXVkIjoicmF3LmdpdGh1YnVzZXJjb250ZW50LmNvbSIsImtleSI6ImtleTUiLCJleHAiOjE3OTYyOTA0OTksIm5iZiI6MTc5NjI5MDE5OSwicGF0aCI6Ii8xMTM4NDU0MTIvNzI3ODY4NDA2LTZiOGJlOGZkLWU2YmMtNGM1YS05YmIxLWJjNmE0Y2M2ZjU2Ny5wbmc_WC1BbXotQWxnb3JpdGhtPUFXUzQtSE1BQy1TSEEyNTYmWC1BbXotQ3JlZGVudGlhbD1BS0lBVkNPRFlMU0E1M1BRSzRaQSUyRjIwMjYxMjAzJTJGdXMtZWFzdC0xJTJGczMlMkZhd3M0X3JlcXVlc3QmWC1BbXotRGF0ZT0yMDI2MTIwM1QwOTI5NTlaJlgtQW16LUV4cGlyZXM9MzAwJlgtQW16LVNpZ25hdHVyZT01NjdiM2E3OTU0YzQ4YzAzMjZmMDRhODY5ZDc4ZDUyZWZiZWZlOTg4ZmI0YWFjNDA2MWI0ZjY0MzM3YWViNTY2JlgtQW16LVNpZ25lZEhlYWRlcnM9aG9zdCZyZXNwb25zZS1jb250ZW50LXR5cGU9aW1hZ2UlMkZwbmcifQ.TolxKKJHnQCi3bYM90_C8MJxmfWeE8IM7PrFN875wp4" alt="BitChord interface and playback" width="100%"></td>
+    <td colspan="2"><img src="https://github.com/LoserDenji/Bitchord-Desktop-Revived/blob/main/docs/readme/Screenshot%202026-12-27%20222901.png?raw=true" alt="BitChord interface and playback" width="100%"></td>
   </tr>
   <tr>
     <td colspan="2" align="center"><b>Desktop experience</b> — native UI, fast playback, and quality controls</td>
