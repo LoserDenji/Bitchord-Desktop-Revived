@@ -622,8 +622,13 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     });
     if open {
         // The dwell's deadline needs a frame to land on even when nothing else
-        // repaints, or a still pointer would hold the capsule up long past it.
-        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((until - now).max(0.016)));
+        // repaints, or a still pointer would hold the capsule up long past it — and
+        // a paused window paints nothing on its own, so the awake bar also keeps a
+        // slow frame coming: the impact reads its crossings between consecutive
+        // frames, and a mute landing on a still bar would otherwise fall outside
+        // that window and lose its bounce.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(((until - now).min(0.05)).max(0.016)));
     }
     let locked = app.volume_locked();
     let vol = super::shell::volume_now(app);
