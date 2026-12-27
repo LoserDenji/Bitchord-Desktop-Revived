@@ -767,12 +767,15 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     // the fill has climbed past it — dark over a pale accent, the text ink otherwise —
     // and reads over the empty capsule as the text ink does. It takes the drag as
     // well as the click: its hit sits inside the slider's, and a press that moves
-    // would otherwise hand the drag to the level under it.
+    // would otherwise hand the drag to the level under it. And it answers only once
+    // the capsule has formed: while it grows or shrinks the glyph is not there to
+    // press, and a press at its foot belongs to the level under it.
     let m = Rect::from_center_size(pos2(capsule.center().x, capsule.bottom() - 15.0), Vec2::splat(26.0));
-    let mut mresp = ui.interact(m, egui::Id::unique("np-vol-mute"), if locked { Sense::hover() } else { Sense::click_and_drag() });
-    if !locked {
+    let mute_senses = !locked && formed >= 1.0;
+    let mut mresp = ui.interact(m, egui::Id::unique("np-vol-mute"), if mute_senses { Sense::click_and_drag() } else { Sense::hover() });
+    if mute_senses {
         mresp = mresp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    } else {
+    } else if locked {
         mresp = mresp.on_hover_text("Volume locked at 100%");
     }
     let mh = theme::anim_bool(ui.ctx(), mresp.id.with("h"), mresp.hovered(), 0.15);
@@ -787,7 +790,7 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     let covered = ((m.center().y + 9.0 - fill.top()) / 18.0).clamp(0.0, 1.0);
     let mute_ink = theme::lerp_color(empty_ink, on_fill, covered);
     glyphs::draw(ui, m.center(), 15.0, glyphs::VOLUME[glyphs::volume_step(now)], theme::with_alpha(mute_ink, formed));
-    if !locked && mresp.clicked() {
+    if mute_senses && mresp.clicked() {
         super::shell::toggle_mute(app, ui.ctx());
     }
 }
