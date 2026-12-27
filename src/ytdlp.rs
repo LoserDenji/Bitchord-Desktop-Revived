@@ -166,7 +166,17 @@ async fn wait_until_open<F: Future<Output = Option<u16>>>(until: Instant, cancel
         if left.is_zero() {
             return Ok(());
         }
-        let status = probe(left).await;
+        let probing = probe(left);
+        tokio::pin!(probing);
+        let status = loop {
+            if cancel() {
+                return Err(Cancelled);
+            }
+            tokio::select! {
+                status = &mut probing => break status,
+                _ = tokio::time::sleep(PROBE_EVERY) => {}
+            }
+        };
         // What's left after the probe, which may have taken most of it.
         let left = until.saturating_duration_since(Instant::now());
         match after_probe(status, left) {
@@ -1435,7 +1445,7 @@ done
         // A fresh Node, so none is downloaded.
         std::fs::create_dir(dir.0.join("node")).unwrap();
         std::fs::write(dir.0.join("node/node"), "").unwrap();
-        std::fs::write(dir.0.join("node/version"), "").unwrap();
+        std::fs::write(dir.0.join("node/version"), "v22.0.0").unwrap();
         let up: PathBuf = std::env::current_dir().unwrap().components().skip(1).map(|_| "..").collect();
         let relative = up.join(dir.0.strip_prefix("/").unwrap());
         assert!(relative.is_relative());
