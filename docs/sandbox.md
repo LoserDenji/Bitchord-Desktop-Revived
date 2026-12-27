@@ -249,7 +249,12 @@ the truth.
   is still on in both profiles, so the next workspace rebuild grows the
   cache right back — `CARGO_INCREMENTAL=0` on the later commands is what
   keeps the space reclaimed. Never free space by deleting `target/`
-  mid-session: the rebuild costs more time than the space it frees.
+  mid-session: the rebuild costs more time than the space it frees. When
+  the disk does fill, the test link can die before the OOM story even
+  starts — `collect2: fatal error: ld terminated with signal 7 [Bus
+  error]` is the linker's mmap failing on a full filesystem, not memory
+  and not a broken binary: free the incremental cache and rerun with
+  `CARGO_INCREMENTAL=0`.
 - Running the app for real (docs/headless.md) needs Xvfb, which isn't
   preinstalled either — fetch it the same way (apt-get download xvfb, its
   missing .so deps by `ldd`, into ~/gtk-local) or stick to
