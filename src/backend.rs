@@ -3680,10 +3680,12 @@ impl Backend {
         }
         let mut video_id = song.as_ref().map_or(listed, |s| s.id.as_str()).to_owned();
         // Preserve a TV exclusion for the current song's retry: only clear it for a
-        // different song, and only now that this request owns playback.
+        // different song, and only now that this request owns playback. An independent
+        // play (report = true) resets it even for the same song; a recovery retry
+        // (report = false) keeps it.
         {
             let mut excl = self.tv_excluded.lock().unwrap();
-            if excl.as_deref() != Some(video_id.as_str()) {
+            if report || excl.as_deref() != Some(video_id.as_str()) {
                 *excl = None;
             }
         }
