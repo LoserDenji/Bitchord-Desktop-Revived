@@ -774,6 +774,12 @@ fn corner_pill(app: &mut App, ui: &mut Ui, now: f64, area: Rect, no_lyrics: bool
     // between them, no more: the pill is one capsule, not two circles held apart.
     let lyrics_c = pos2(area.right() - 56.0, area.bottom() - 20.0);
     let queue_c = pos2(area.right() - 20.0, area.bottom() - 20.0);
+    // The pill's whole ground answers for itself: a click in the gap between the two
+    // segments lands on the pill, not the queue row or the lyric line behind it.
+    // Registered ahead of the segments, so they stay the top hit where they stand and
+    // the shell only speaks for the space between them.
+    let shell = Rect::from_min_max(pos2(lyrics_c.x - 17.0, lyrics_c.y - 17.0), pos2(queue_c.x + 17.0, queue_c.y + 17.0));
+    ui.interact(shell, egui::Id::unique("np-corner-shell"), Sense::click());
     let seg = |ui: &mut Ui, center: Pos2, key: &str, name: &str| -> egui::Response {
         let r = Rect::from_center_size(center, Vec2::splat(34.0));
         let resp = ui.interact(r, egui::Id::unique(("np-corner", key)), Sense::click());
@@ -795,7 +801,6 @@ fn corner_pill(app: &mut App, ui: &mut Ui, now: f64, area: Rect, no_lyrics: bool
 
     // The two segments' shell: the transparent pill both hit areas stand in, carrying
     // the weight the two circles it replaces held apart.
-    let shell = Rect::from_min_max(pos2(lyrics_c.x - 17.0, lyrics_c.y - 17.0), pos2(queue_c.x + 17.0, queue_c.y + 17.0));
     ui.painter().rect_filled(shell, shell.height() / 2.0, theme::glass(0.09));
     let lh = theme::anim_bool(ui.ctx(), lr.id.with("h"), lr.hovered(), 0.15);
     let qh = theme::anim_bool(ui.ctx(), qr.id.with("h"), qr.hovered(), 0.15);
