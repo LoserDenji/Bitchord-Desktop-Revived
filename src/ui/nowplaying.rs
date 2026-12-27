@@ -610,7 +610,11 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     if hover(strip) || held {
         until = now + DWELL;
     }
-    let open = hover(strip) || held || now < until;
+    // The view closing takes the bar with it: the closing frames stay asleep however
+    // the dwell or the pointer runs, so the capsule shrinks back into the edge while
+    // the sheet goes, and no closing frame records a baseline the reopen could fire
+    // a bounce from.
+    let open = app.np_open && (hover(strip) || held || now < until);
     ui.ctx().data_mut(|d| {
         d.insert_temp(open_id, open);
         d.insert_temp(until_id, until);
