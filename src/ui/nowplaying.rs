@@ -575,32 +575,50 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     let ground = rest.expand(6.0);
     let open = hover(strip) || (was && (hover(ground) || ui.input(|i| i.pointer.any_down())));
     ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
-    let reveal = theme::anim_bool(ui.ctx(), "np-vol-reveal", open, 0.15);
-    if reveal <= 0.001 {
-        return;
-    }
     let locked = app.volume_locked();
     let vol = super::shell::volume_now(app);
+    let now = ui.input(|i| i.time);
+    let reduce = theme::speed() <= 0.0;
 
-    // The impact: the level topping out or the mute landing fires it — one crossing,
-    // not a state, and only while the bar is awake to see it.
+    // The impact: the level topping out or the mute landing fires it — one crossing
+    // between consecutive frames that saw the bar, not a state. The baseline is taken
+    // every frame the bar is called, awake or not, and a gap longer than one resets
+    // it, so a change made out of sight — the view closed, the bar asleep, reduce
+    // motion's instant reveal — never fires it on the way back in.
     let imp_id = egui::Id::unique("np-vol-impact");
     let mut imp = ui.ctx().data(|d| d.get_temp::<Impact>(imp_id)).unwrap_or_default();
-    if open {
-        if let Some(prev) = imp.prev
-            && (prev < 0.995 && vol >= 0.995 || prev > 0.0 && vol <= 0.0)
-        {
+    if open && imp.seen.is_some_and(|seen| now - seen <= 0.1)
+        && let Some(prev) = imp.prev
+        && (prev < 0.995 && vol >= 0.995 || prev > 0.0 && vol <= 0.0)
+    {
+        if reduce {
+            // Every transition lands at once: the crossing is the level's, the
+            // capsule keeps its shape.
+            imp.value = 0.0;
+            imp.vel = 0.0;
+            imp.target = 0.0;
+        } else {
             imp.fire();
         }
-        imp.prev = Some(vol);
-    } else {
-        imp.prev = None;
     }
-    let impact = imp.tick(ui.input(|i| i.time));
+    imp.seen = Some(now);
+    imp.prev = if open { Some(vol) } else { None };
+    let impact = if reduce {
+        imp.value = 0.0;
+        imp.vel = 0.0;
+        imp.target = 0.0;
+        0.0
+    } else {
+        imp.tick(now)
+    };
     let live = imp.live();
     ui.ctx().data_mut(|d| d.insert_temp(imp_id, imp));
     if live {
         ui.ctx().request_repaint();
+    }
+    let reveal = theme::anim_bool(ui.ctx(), "np-vol-reveal", open, 0.15);
+    if reveal <= 0.001 {
+        return;
     }
 
     // The capsule stands taller by the impact's stretch, from its foot: the top is
@@ -656,19 +674,13 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     if mh > 0.0 && !locked {
         ui.painter().circle_filled(m.center(), 15.0, theme::glass(0.09 * mh));
     }
-    let on_fill = {
-        let luma = 0.299 * fill_col.r() as f32 + 0.587 * fill_col.g() as f32 + 0.114 * fill_col.b() as f32;
-        if luma > 150.0 { theme::shade(0.85) } else { theme::text() }
-    };
+    let on_fill = theme::on_fill(fill_col);
     let empty_ink = theme::lerp_color(theme::text_dim(), theme::text(), mh.max(reveal));
     // How much of the mute the fill stands behind: the glyph is 15 pt, so from its
-    // centre ±9 the fill's top edge walks it from bare to covered.
+    // centre ±9 the fill's top edge walks it from bare to covered. Locked at 100 the
+    // fill covers it whole, and its ink is whatever reads on the faint fill.
     let covered = ((m.center().y + 9.0 - fill.top()) / 18.0).clamp(0.0, 1.0);
-    let mute_ink = if locked {
-        theme::text_faint()
-    } else {
-        theme::lerp_color(empty_ink, on_fill, covered)
-    };
+    let mute_ink = theme::lerp_color(empty_ink, on_fill, covered);
     glyphs::draw(ui, m.center(), 15.0, glyphs::VOLUME[glyphs::volume_step(now)], theme::with_alpha(mute_ink, reveal));
     if !locked && mresp.clicked() {
         super::shell::toggle_mute(app, ui.ctx());
@@ -689,6 +701,10 @@ struct Impact {
     /// crossing; `None` while the bar sleeps, so a change out of sight never fires
     /// it on the way back in.
     prev: Option<f32>,
+    /// The last frame the bar was called, awake or not: a crossing only counts
+    /// between consecutive frames, so a gap — the view closed, the bar asleep —
+    /// starts the baseline over rather than firing on the return.
+    seen: Option<f64>,
     last: Option<f64>,
 }
 
