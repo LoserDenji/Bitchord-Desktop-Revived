@@ -3360,7 +3360,8 @@ impl Backend {
         // Looked up now, so the play doesn't wait for it.
         let song = self.song_version(&video_id, song_of.as_ref(), PREFETCH_SONG_WAIT).await;
         let meta = song.clone().or_else(|| song_of.clone()).or_else(|| track);
-        let video_id = song.map_or(video_id, |s| s.id);
+        let listed_id = video_id;
+        let video_id = song.map_or_else(|| listed_id.clone(), |s| s.id);
         // A saved download or a kept copy opens at once anyway: nothing of it is read into
         // memory for a Play that may not come.
         if restored.is_some() && self.on_disk(&video_id) {
@@ -3370,8 +3371,8 @@ impl Backend {
         if moot() {
             return Ok(());
         }
-        *self.prefetch_for.lock().unwrap() = PrefetchFor { listed: video_id.clone(), played: None };
-        let listed = video_id.clone();
+        *self.prefetch_for.lock().unwrap() = PrefetchFor { listed: listed_id.clone(), played: None };
+        let listed = listed_id;
         // The URL is looked up meanwhile, but the playing song finishes downloading
         // first: it gets the whole bandwidth.
         let playing = self.current.lock().unwrap().as_ref().map(|(_, s)| s.clone());
@@ -4945,7 +4946,7 @@ impl Backend {
                 // yt-dlp takes seconds, and so does the wait for a TV stream: a run for the
                 // same song, account and settings under way is waited for, and one done
                 // lately is reused while its URL lasts.
-                let key = RunKey { video_id: video_id.to_owned(), source, format, asking_as: self.asking_as(), revision: self.backup_stream_revision.load(Ordering::Relaxed), ytdlp: ytdlp::swapped() };
+                let key = RunKey { video_id: video_id.to_owned(), source, format, tv_opus: source == Source::Tv && opus, asking_as: self.asking_as(), revision: self.backup_stream_revision.load(Ordering::Relaxed), ytdlp: ytdlp::swapped() };
                 let (this, id) = (self.clone(), video_id.to_owned());
                 // A prefetch waits for it as long as it wants the run (`PREFETCH_WANT`).
                 let prefetch = PREFETCH_WANT.try_with(YtDlpWant::clone).ok();
@@ -7129,6 +7130,8 @@ struct RunKey {
     video_id: String,
     source: Source,
     format: ytdlp::Format,
+    /// The TV player's requested codec: Opus playback vs AAC downloads share `format`.
+    tv_opus: bool,
     /// `Backend::asking_as`: the account and channel, and the proxy's exit.
     asking_as: (u64, u32),
     /// The fork's stream-settings revision (`backup_stream_revision`): the quality, the
@@ -7858,7 +7861,7 @@ mod resolve_tests {
     }
 
     fn run_key(video_id: &str) -> RunKey {
-        RunKey { video_id: video_id.into(), source: Source::YtDlp, format: ytdlp::Format::File, asking_as: (1, 0), revision: 0, ytdlp: 0 }
+        RunKey { video_id: video_id.into(), source: Source::YtDlp, format: ytdlp::Format::File, tv_opus: false, asking_as: (1, 0), revision: 0, ytdlp: 0 }
     }
 
     #[test]
@@ -7919,6 +7922,7 @@ mod resolve_tests {
             RunKey { revision: 1, ..run_key("a") },
             RunKey { source: Source::SafariHls, ..run_key("a") },
             RunKey { source: Source::Tv, ..run_key("a") },
+            RunKey { source: Source::Tv, tv_opus: true, ..run_key("a") },
             RunKey { ytdlp: 1, ..run_key("a") },
             run_key("b"),
         ];
