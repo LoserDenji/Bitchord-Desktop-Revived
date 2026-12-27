@@ -13,7 +13,7 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use p256::elliptic_curve::sec1::ToSec1Point;
+use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::{PublicKey, SecretKey};
 use sha2::{Digest, Sha256};
 
@@ -70,7 +70,7 @@ impl KeyPair {
     }
 
     fn from_secret(secret: SecretKey) -> Self {
-        let point = secret.public_key().to_sec1_point(false);
+        let point = secret.public_key().to_encoded_point(false);
         let mut pub_bytes = [0u8; 65];
         pub_bytes.copy_from_slice(point.as_bytes());
         Self { secret, pub_bytes }

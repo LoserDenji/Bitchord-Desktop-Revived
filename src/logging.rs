@@ -75,9 +75,7 @@ fn setup(dir: &Path, kind: Kind) {
 
     let mut builder = env_logger::Builder::from_env(
         // A test build can be made more talkative: YTM_DEFAULT_LOG=warn,bitchord=debug cargo build.
-        // The Discord crate warns on every failed connect, and we retry every 15 s while Discord
-        // is closed, which would bury the rest of the log.
-        env_logger::Env::default().default_filter_or(option_env!("YTM_DEFAULT_LOG").unwrap_or("warn,bitchord=info,discord_rich_presence=error")),
+        env_logger::Env::default().default_filter_or(option_env!("YTM_DEFAULT_LOG").unwrap_or("warn,bitchord=info")),
     );
     match file {
         // Debug builds echo to the terminal as well (`cargo run` still talks); release

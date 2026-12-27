@@ -28,7 +28,6 @@ mod deeplink;
 mod destination;
 mod discord;
 mod discord_artwork;
-mod elsewhere;
 mod discord_link;
 mod dash;
 #[cfg(target_os = "macos")]
@@ -39,7 +38,6 @@ mod native_atmos;
 mod downloads;
 mod hires;
 mod heatmap;
-mod hook;
 mod images;
 mod jam;
 mod innertube;
@@ -77,7 +75,6 @@ mod transition;
 mod trim;
 mod tray;
 mod turnstile;
-mod tv;
 mod ui;
 mod update;
 mod vault;
@@ -603,7 +600,7 @@ fn settle_window_system() -> bool {
     if x11 {
         // SAFETY: nothing else is running yet (no thread has been started), so nothing
         // reads the environment while it changes. winit picks Wayland whenever
-        // WAYLAND_DISPLAY is set; GTK (the sign-in window) goes by GDK_BACKEND.
+        // WAYLAND_DISPLAY is set; GTK (the tray, the sign-in window) goes by GDK_BACKEND.
         unsafe {
             if let Some(d) = std::env::var_os("WAYLAND_DISPLAY") {
                 std::env::set_var("YTM_WAYLAND_DISPLAY", d);

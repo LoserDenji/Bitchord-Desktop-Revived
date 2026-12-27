@@ -451,20 +451,6 @@ impl Rtsp {
 
     /// Sends a request and waits for the answer, which has to be 200 OK.
     fn request(&mut self, method: &str, uri: Option<&str>, headers: &[(&str, String)], body: Option<(&str, &[u8])>) -> anyhow::Result<Response> {
-        let res = self.exchange(method, uri, headers, body)?;
-        log::debug!("airplay: {method} {} → {} {:?}", uri.unwrap_or(""), res.status, res.headers);
-        match res.status {
-            200 => Ok(res),
-            401 | 403 | 470 if self.cipher.is_some() || method == "POST" => bail!(Failure::PairingRefused),
-            401 | 403 | 470 => bail!(Failure::NeedsPairing),
-            453 => bail!(Failure::Busy),
-            s => bail!("{method} failed ({s})"),
-        }
-    }
-
-    /// Sends a request and returns its CSeq; the answer is left for `exchange` or the
-    /// feedback thread to read. The connection stays serialized by the caller's lock.
-    fn start_request(&mut self, method: &str, uri: Option<&str>, headers: &[(&str, String)], body: Option<(&str, &[u8])>) -> anyhow::Result<u32> {
         self.cseq += 1;
         // Apple TVs answer a sender that doesn't call itself "AirPlay/…" (or "iTunes/…") with 403.
         let mut req = format!(
@@ -494,22 +480,15 @@ impl Rtsp {
             let _ = self.tcp.shutdown(Shutdown::Both);
             return Err(e).with_context(|| method.to_owned());
         }
-        Ok(self.cseq)
-    }
-
-    /// Sends a request and waits for the answer, whatever it says: an error only when the
-    /// connection failed.
-    fn exchange(&mut self, method: &str, uri: Option<&str>, headers: &[(&str, String)], body: Option<(&str, &[u8])>) -> anyhow::Result<Response> {
-        let cseq = self.start_request(method, uri, headers, body)?;
         let deadline = Instant::now() + self.response_timeout;
         let mut discarded = false;
         let res = loop {
             match self.response(deadline) {
                 Ok(res) => match res.header("CSeq").and_then(|seq| seq.parse::<u32>().ok()) {
-                    Some(seq) if seq == cseq => break res,
-                    // A volume or feedback reply can arrive late. Consume its complete
-                    // reply before looking for the reply to this request.
-                    Some(seq) if seq < cseq => discarded = true,
+                    Some(seq) if seq == self.cseq => break res,
+                    // A volume request can time out without ending playback. Consume its
+                    // complete reply before looking for the reply to this request.
+                    Some(seq) if seq < self.cseq => discarded = true,
                     _ => {
                         let _ = self.tcp.shutdown(Shutdown::Both);
                         bail!("{method}: unexpected RTSP CSeq {:?}", res.header("CSeq"));
@@ -525,35 +504,13 @@ impl Rtsp {
                 }
             }
         };
-        Ok(res)
-    }
-
-    /// Sends the keepalive without waiting for its answer, so a slow reply never holds
-    /// the connection while audio is playing. `drain_replies` reads the answer later.
-    fn feedback(&mut self) -> anyhow::Result<()> {
-        self.start_request("POST", Some("/feedback"), &[("Content-Length", "0".into())], None).map(drop)
-    }
-
-    /// Reads any replies already waiting, up to `wait`, and returns the first status.
-    /// A timeout with nothing to read is not an error.
-    fn drain_replies(&mut self, wait: Duration) -> anyhow::Result<Option<u16>> {
-        let deadline = Instant::now() + wait;
-        let mut status = None;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok(status);
-            }
-            match self.response(Instant::now() + left) {
-                Ok(res) => {
-                    if status.is_none() {
-                        status = Some(res.status);
-                    }
-                    log::debug!("airplay: late reply {} {:?}", res.status, res.headers);
-                }
-                Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) => return Ok(status),
-                Err(e) => return Err(e),
-            }
+        log::debug!("airplay: {method} {} → {} {:?}", uri.unwrap_or(""), res.status, res.headers);
+        match res.status {
+            200 => Ok(res),
+            401 | 403 | 470 if self.cipher.is_some() || method == "POST" => bail!(Failure::PairingRefused),
+            401 | 403 | 470 => bail!(Failure::NeedsPairing),
+            453 => bail!(Failure::Busy),
+            s => bail!("{method} failed ({s})"),
         }
     }
 

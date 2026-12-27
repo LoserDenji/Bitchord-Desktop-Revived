@@ -889,9 +889,6 @@ impl App {
     /// "Close to tray": × hides the window behind the tray icon; the icon brings it
     /// back or quits. eframe keeps running `logic` while the window is hidden.
     ///
-    /// On Linux the desktop may have no tray (`tray_visible`), or run native Wayland
-    /// where the window cannot be hidden: × closes the app then.
-    ///
     /// The icon itself is always up (ForkChord's tray: Open, transport, Launch at
     /// login, Quit), from the first frame, so the transport buttons work with the
     /// window open too. The hidden window must still never become unreachable, so
@@ -903,7 +900,7 @@ impl App {
     /// instead of hiding.
     /// Settle one expired single tray click: toggle playback (accounting for any
     /// toggle this same pass already sent, which the audio thread hasn't applied
-    /// yet) or, with nothing queued, show or hide the window.
+    /// yet) or, with nothing queued, bring the window back.
     fn tray_single_click(&mut self, ctx: &egui::Context, frame: &eframe::Frame, assumed: &mut Option<bool>) {
         if self.queue.index.is_some() {
             let playing = assumed.unwrap_or_else(|| self.playing());
@@ -911,23 +908,7 @@ impl App {
                 *assumed = Some(!playing);
             }
         } else {
-            self.toggle_window(ctx, frame);
-        }
-    }
-
-    /// A tray click with nothing to play, or with the setting off: the window shows
-    /// when hidden, hides when shown — as the close-to-tray path hides it.
-    fn toggle_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let wayland = is_wayland(frame);
-        if self.hidden_to_tray || ctx.input(|i| i.viewport().minimized == Some(true)) {
-            self.bring_back(ctx, wayland);
-        } else if wayland {
-            // Wayland ignores Visible(false): don't record a hidden state it can't enter.
-            self.bring_back(ctx, true);
-        } else if self.tray_visible() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            self.show_asserts = 0;
-            self.hidden_to_tray = true;
+            self.bring_back(ctx, is_wayland(frame));
         }
     }
 
@@ -990,11 +971,10 @@ impl App {
                     self.started_at.elapsed().as_secs_f32()
                 );
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            } else if self.tray_visible() && !is_wayland(frame) {
+            } else if self.tray.is_some() {
                 log::info!("closing to the tray");
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                self.show_asserts = 0;
                 self.hidden_to_tray = true;
             }
             // Without an icon there'd be no way back: the close runs as a quit.
@@ -1002,7 +982,7 @@ impl App {
         // While the icon is up, re-register it now and then: Shell_NotifyIcon can
         // succeed and the icon still never show (the report behind this fix), and
         // a fresh registration is the only way to heal it. Windows only — macOS's
-        // menu bar item and the Linux icon don't vanish like this, and re-creating
+        // menu bar item and the GTK icon don't vanish like this, and re-creating
         // them would only flicker.
         #[cfg(windows)]
         if self.tray.is_some() && self.tray_registered_at.is_none_or(|t| t.elapsed() >= TRAY_REREGISTER) {
@@ -1026,21 +1006,18 @@ impl App {
         let mut assumed_playing: Option<bool> = None;
         for cmd in crate::tray::take() {
             match cmd {
-                crate::tray::Cmd::Click(at) if !self.tray_click_plays => {
+                crate::tray::Cmd::Click(_) if !self.tray_click_plays => {
                     self.tray_click = None;
-                    // A double-click shows or hides the window only once.
-                    if tray_click_toggles(&mut self.tray_toggled, at, crate::tray::double_click_time()) {
-                        self.toggle_window(ctx, frame);
-                    }
+                    self.bring_back(ctx, is_wayland(frame));
                 }
-                // Playing or pausing waits to see it isn't a double-click, which shows or
-                // hides the window. The stamps are the clicks' own, not this frame's, so a
+                // Playing or pausing waits to see it isn't a double-click, which shows
+                // the window. The stamps are the clicks' own, not this frame's, so a
                 // delayed frame draining two clicks 600 ms apart doesn't fuse them.
                 crate::tray::Cmd::Click(at) => {
                     let interval = crate::tray::double_click_time();
                     if let Some(prev) = self.tray_click.take() {
                         if at.saturating_duration_since(prev) < interval {
-                            self.toggle_window(ctx, frame);
+                            self.bring_back(ctx, is_wayland(frame));
                             continue;
                         }
                         // The pending click expired at its own stamp: settle it as
@@ -1085,11 +1062,6 @@ impl App {
             self.tray_click = None;
             self.tray_single_click(ctx, frame, &mut assumed_playing);
         }
-    }
-
-    /// Whether a tray icon is there to bring a hidden window back.
-    pub(super) fn tray_visible(&self) -> bool {
-        self.tray.as_ref().is_some_and(|t| t.visible())
     }
 
     /// macOS: the red button and ⌘W hide the window and the music plays on, as Mac apps
@@ -1337,9 +1309,6 @@ impl App {
     /// un-minimizing and Focus, so there it can only ask for attention (see `tray_window`).
     pub(super) fn bring_back(&mut self, ctx: &egui::Context, wayland: bool) {
         if wayland {
-            if std::mem::take(&mut self.hidden_to_tray) {
-                log::info!("bringing the window back from the tray");
-            }
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
         } else {
             if std::mem::take(&mut self.hidden_to_tray) {
@@ -1590,16 +1559,6 @@ fn tray_click_due(ctx: &egui::Context, at: std::time::Instant, wait: std::time::
     left.is_zero()
 }
 
-/// Whether a tray click at `now` shows or hides the window: not within `wait` (the
-/// double-click time) of the `last` one that did, so a double-click does it only once.
-fn tray_click_toggles(last: &mut Option<std::time::Instant>, now: std::time::Instant, wait: std::time::Duration) -> bool {
-    if last.is_some_and(|at| now.saturating_duration_since(at) <= wait) {
-        return false;
-    }
-    *last = Some(now);
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1639,17 +1598,5 @@ mod tests {
         let (at, wait) = (std::time::Instant::now(), std::time::Duration::from_secs(60));
         let asked = asked_after_tray_wake(|ctx, n| assert!(n == usize::MAX || !tray_click_due(ctx, at, wait)));
         assert!(asked.iter().any(|d| !d.is_zero() && *d <= wait), "asked: {asked:?}");
-    }
-
-    #[test]
-    fn a_tray_double_click_toggles_the_window_once() {
-        let (start, wait) = (std::time::Instant::now(), std::time::Duration::from_millis(500));
-        let mut last = None;
-        let mut click = |ms| tray_click_toggles(&mut last, start + std::time::Duration::from_millis(ms), wait);
-        assert!(click(0));
-        assert!(!click(300));
-        // Counted from the click that toggled, not the ignored one.
-        assert!(click(600));
-        assert!(!click(700));
     }
 }
