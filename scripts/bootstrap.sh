@@ -21,7 +21,7 @@ if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
 fi
 . "$HOME/.cargo/env" 2>/dev/null || export PATH="$HOME/.cargo/bin:$PATH"
 [ -x "$HOME/.cargo/bin/cargo" ] || fail "cargo missing after rustup install"
-# a pinned toolchain (rust-toolchain.toml) is fetched by rustup on first use
+# no rust-toolchain.toml pin in the repo: rustup's default stable is what CI runs
 rustup component add clippy >/dev/null 2>&1 || fail "clippy component install failed"
 [ -x "$HOME/.cargo/bin/cargo-clippy" ] || fail "clippy missing after install"
 
