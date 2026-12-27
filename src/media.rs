@@ -77,6 +77,8 @@ pub struct Media {
     direct: Direct,
     /// What was last sent, so the per-frame sync only reports changes.
     sent: Option<Sent>,
+    /// How many positions went out while playing (macOS), for `anew`.
+    sends: u32,
     /// The MPRIS widget's clock, which ordinary position refreshes don't reset.
     seek_anchor: Option<Sent>,
     /// New metadata went out, which the position has to follow.
@@ -114,6 +116,7 @@ impl Media {
             wake,
             direct,
             sent: None,
+            sends: 0,
             seek_anchor: None,
             resend: false,
             playing: None,
@@ -264,6 +267,12 @@ impl Media {
 
     fn send(&mut self, playing: bool, pos: Duration, now: Instant) {
         self.resend = false;
+        let pos = if cfg!(target_os = "macos") && playing {
+            self.sends = self.sends.wrapping_add(1);
+            anew(pos, self.sends)
+        } else {
+            pos
+        };
         let sent = Sent { playing, pos, at: now };
         self.sent = Some(sent);
         if MPRIS {
@@ -398,6 +407,14 @@ impl Sent {
     }
 }
 
+/// `pos`, or up to 60 ms after it, so that no two of four in a row (`nth`) are the same.
+/// macOS drops a position it has already (10 ms apart is still the same), and with it the
+/// time it was taken: a song sent back to its start would count on from where it was. It
+/// can also miss one that comes right after another, so differing from the last isn't enough.
+fn anew(pos: Duration, nth: u32) -> Duration {
+    pos + Duration::from_millis(20) * (nth % 4)
+}
+
 /// The position to send, if the OS needs telling. `resend`: new metadata went out.
 fn due(sent: Option<&Sent>, resend: bool, playing: bool, loading: bool, pos: Duration, now: Instant) -> Option<Duration> {
     // Until the song plays, the OS keeps the position `start` gave it.
@@ -457,6 +474,16 @@ mod tests {
 
     fn s(secs: u64) -> Duration {
         Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn a_song_sent_back_to_its_start_is_new_to_macos_each_time() {
+        for nth in 0..8 {
+            // Also with up to two in between that macOS missed.
+            for later in nth + 1..nth + 4 {
+                assert!(anew(s(0), nth).abs_diff(anew(s(0), later)) >= Duration::from_millis(20), "{nth} and {later}");
+            }
+        }
     }
 
     #[test]

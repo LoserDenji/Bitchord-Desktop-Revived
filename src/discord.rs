@@ -61,6 +61,20 @@ pub const ICON_SOURCE: &str = "https://raw.githubusercontent.com/kushagrasinghx/
 pub const ICON_BYTES: &[u8] = include_bytes!("../assets/icon/discord.png");
 
 const RETRY: Duration = Duration::from_secs(15);
+/// Discord takes this many updates per `WINDOW` and drops the rest without an error: the
+/// last of many would be lost, and an older song or time stay on the card.
+const MAX_SENDS: usize = 5;
+/// Discord's 20 s, and one more for its clock starting later than ours.
+const WINDOW: Duration = Duration::from_secs(21);
+
+/// How long until Discord takes another update, `sent` being when the last ones went out,
+/// oldest first and at most `MAX_SENDS` of them.
+fn wait_to_send(sent: &std::collections::VecDeque<Instant>, now: Instant) -> Duration {
+    match sent.front() {
+        Some(&first) if sent.len() >= MAX_SENDS => WINDOW.saturating_sub(now.saturating_duration_since(first)),
+        _ => Duration::ZERO,
+    }
+}
 
 /// What a line of the card shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -771,6 +785,7 @@ fn run(
     let mut want: Option<Card> = None;
     let mut dirty = false;
     let mut next_try = Instant::now();
+    let mut sent = std::collections::VecDeque::with_capacity(MAX_SENDS);
 
     // Probe immediately on launch (bounded) so IPC-first routing knows right away
     // whether a local Discord desktop client is answering before falling back.
@@ -785,7 +800,9 @@ fn run(
     notify();
 
     loop {
-        match rx.recv_timeout(RETRY) {
+        // Newer states still come in while one waits its turn: the last goes out.
+        let wait = wait_to_send(&sent, Instant::now());
+        match rx.recv_timeout(if dirty && !wait.is_zero() { wait } else { RETRY }) {
             Ok(Msg::Set(p)) => {
                 // Let a burst (skip, skip, seek) settle, then send only the last state,
                 // while retaining any Refresh (`Probe`) that arrived during the window.
@@ -841,7 +858,7 @@ fn run(
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        if !dirty {
+        if !dirty || !wait_to_send(&sent, Instant::now()).is_zero() {
             continue;
         }
         if client.is_none() {
@@ -863,6 +880,11 @@ fn run(
             Some(card) => c.set_activity(activity(card, false)),
             None => c.clear_activity(),
         };
+        // Discord's rate limit, once this update has gone out: it only counts sends.
+        if sent.len() == MAX_SENDS {
+            sent.pop_front();
+        }
+        sent.push_back(Instant::now());
         // Read Discord's reply: it reports rejected payloads there, and leaving
         // replies unread would fill the pipe over a long session.
         let mut res = res.and_then(|()| c.recv());
@@ -959,6 +981,18 @@ pub(crate) fn field(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn a_burst_goes_out_at_once_then_waits_for_discord() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut sent: VecDeque<_> = (0..4).map(at).collect();
+        assert_eq!(wait_to_send(&sent, at(4)), Duration::ZERO);
+        sent.push_back(at(4));
+        assert_eq!(wait_to_send(&sent, at(5)), WINDOW - Duration::from_secs(5));
+        assert_eq!(wait_to_send(&sent, start + WINDOW), Duration::ZERO);
+    }
 
     fn song() -> Presence {
         Presence {
