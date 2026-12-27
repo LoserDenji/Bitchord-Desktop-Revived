@@ -1291,7 +1291,7 @@ pub struct App {
     /// Custom-lyrics saves and resets per song, so a late answer doesn't undo a newer one.
     lyric_edits: lyrics_ask::LyricEdits,
     /// Romanization/translation for one source's lines: (video ID, source key, language, extras).
-    lyrics_extras: Option<Arc<(String, String, String, crate::translate::Extras)>>,
+    lyrics_extras: Option<std::sync::Arc<LyricsExtras>>,
     /// The lyrics' decoration key with the identity it was hashed at (see `synced`).
     decorations_key: Option<(u64, u64)>,
     /// Which extras are in hand or not needed for the shown lyrics, so each is requested once.
@@ -1656,6 +1656,17 @@ pub(super) struct MixFrom {
     /// The player has handed the screen to the next song. The mix keeps running after
     /// that, with this song's tail under it, so the "Mixing" caption stays until its end.
     pub(super) released: bool,
+}
+
+/// Romanization/translation for one source's lines: which song and source they're for,
+/// the language asked for and the one actually used (the fallback, when the lyrics
+/// turned out to already be in the asked-for one), and the extras themselves.
+pub(super) struct LyricsExtras {
+    pub(super) video_id: String,
+    pub(super) source: String,
+    pub(super) asked_target: String,
+    pub(super) target: String,
+    pub(super) extras: crate::translate::Extras,
 }
 
 impl App {

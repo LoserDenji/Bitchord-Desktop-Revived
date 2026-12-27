@@ -10,6 +10,8 @@ use crate::lyrics::{Line, Lyrics, LyricsSet, Provider, SyncKind};
 pub struct Prefs {
     pub order: Vec<(Provider, bool)>,
     pub target: String,
+    /// Used when the lyrics are already in `target`.
+    pub fallback_target: Option<String>,
     pub skip_translation: BTreeSet<&'static str>,
     pub global_offset: f32,
     pub word_trim: f32,
@@ -100,6 +102,7 @@ impl Prefs {
         Self {
             order,
             target: get("lyric_lang").filter(|l| !l.is_empty()).unwrap_or_else(|| "en".into()),
+            fallback_target: get("lyric_fallback_lang").filter(|l| !l.is_empty()),
             skip_translation: source_languages().map(|(base, _)| base).filter(|base| skipped.contains(base)).collect(),
             global_offset: num("lyric_offset"),
             word_trim: num("lyric_trim_word"),
@@ -123,6 +126,7 @@ impl Prefs {
         let order: Vec<String> = self.order.iter().map(|(p, on)| if *on { p.key().to_owned() } else { format!("d_{}", p.key()) }).collect();
         storage.set_string("lyric_providers", order.join(","));
         storage.set_string("lyric_lang", self.target.clone());
+        storage.set_string("lyric_fallback_lang", self.fallback_target.clone().unwrap_or_default());
         storage.set_string("lyric_skip_languages", self.skip_translation.iter().copied().collect::<Vec<_>>().join(","));
         storage.set_string("lyric_offset", format!("{:.1}", self.global_offset));
         storage.set_string("lyric_trim_word", format!("{:.1}", self.word_trim));
@@ -144,6 +148,27 @@ impl Prefs {
             let base = base_language(tag);
             self.skip_translation.iter().any(|code| code.eq_ignore_ascii_case(base))
         })
+    }
+
+    /// Translation language for lyrics in `language`: uses `fallback_target` when the source
+    /// identifies the same base language as `target`, otherwise `target`.
+    pub fn target_for(&self, language: Option<&str>) -> &str {
+        if let (Some(fallback), Some(tag)) = (self.fallback_target.as_deref(), language)
+            && base_language(tag).eq_ignore_ascii_case(base_language(&self.target))
+            && !base_language(fallback).eq_ignore_ascii_case(base_language(&self.target))
+        {
+            return fallback;
+        }
+        &self.target
+    }
+
+    /// The other of the two languages, to try when the source omitted or misreported its
+    /// language and the lyrics turn out to already be in `target_for(language)`. `None`
+    /// without a fallback language picked.
+    pub fn fallback_for(&self, language: Option<&str>) -> Option<&str> {
+        let target = self.target_for(language);
+        let fallback = self.fallback_target.as_deref().filter(|fb| !fb.is_empty())?;
+        [fallback, self.target.as_str()].into_iter().find(|l| !base_language(l).eq_ignore_ascii_case(base_language(target)))
     }
 
     /// Sources that have lyrics for this song, in the listener's order (switched-off ones
@@ -272,6 +297,47 @@ mod tests {
             self.0.remove(key);
         }
         fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn fallback_target_switches_only_when_lyrics_match_primary_and_survives_restart() {
+        let mut p = Prefs::load(&|_| None);
+        assert_eq!(p.fallback_target, None);
+        p.target = "tr".into();
+        assert_eq!(p.target_for(Some("tr")), "tr");
+
+        p.fallback_target = Some("en".into());
+        assert_eq!(p.target_for(Some("tr")), "en");
+        // Tagged Turkish but found to be English already: Turkish after all.
+        assert_eq!(p.fallback_for(Some("tr")), Some("tr"));
+        assert_eq!(p.target_for(Some("TR-TR")), "en");
+        assert_eq!(p.target_for(Some("en")), "tr");
+        assert_eq!(p.fallback_for(Some("en")), Some("en"));
+        assert_eq!(p.target_for(Some("ja")), "tr");
+        assert_eq!(p.target_for(None), "tr");
+        assert_eq!(p.fallback_for(None), Some("en"));
+
+        let mut storage = Strings::default();
+        p.save(&mut storage);
+        let back = Prefs::load(&|k| storage.0.get(k).cloned());
+        assert_eq!(back.fallback_target.as_deref(), Some("en"));
+        assert_eq!(back.target_for(Some("tr")), "en");
+
+        // Same base language between primary and fallback keeps the primary target.
+        p.target = "en".into();
+        p.fallback_target = Some("en-US".into());
+        assert_eq!(p.target_for(Some("en-GB")), "en");
+
+        // Older YouTube code for Hebrew matches `he`.
+        p.target = "he".into();
+        p.fallback_target = Some("en".into());
+        assert_eq!(p.target_for(Some("iw-IL")), "en");
+
+        // Clearing fallback saves and restores as None.
+        p.fallback_target = None;
+        p.save(&mut storage);
+        let cleared = Prefs::load(&|k| storage.0.get(k).cloned());
+        assert_eq!(cleared.fallback_target, None);
     }
 
     #[test]

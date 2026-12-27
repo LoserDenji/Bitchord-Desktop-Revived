@@ -4973,6 +4973,47 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
             });
         });
         divider(ui);
+        setting_row(ui, tr!("settings-translate-fallback"), Some(tr!("settings-translate-fallback-desc")), |ui| {
+            // The fork's own language list, with a None row at its top: the fork has no
+            // upstream language_picker, and its Translate-into picker is the pattern.
+            let none = tr!("settings-translate-fallback-none");
+            let picked = app.lyric_prefs.fallback_target.as_deref();
+            let current = match picked {
+                None => none.to_owned(),
+                Some(c) => super::lyric_prefs::LANGUAGES.iter().find(|(k, _)| *k == c)
+                    .map_or_else(|| c.to_owned(), |(k, _)| crate::i18n::content_language_name(k)),
+            };
+            let btn = dropdown_button(ui, &current, 200.0, tr!("settings-translate-fallback"));
+            let just_opened = btn.clicked();
+            glass::popup(egui::Popup::menu(&btn), |ui| {
+                ui.set_width(200.0);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    ui.add_space(4.0);
+                    let row = option_row(ui, &none, app.lyric_prefs.fallback_target.is_none());
+                    if app.lyric_prefs.fallback_target.is_none() && just_opened {
+                        row.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if row.clicked() {
+                        app.lyric_prefs.fallback_target = None;
+                        ui.close();
+                    }
+                    for (code, _) in super::lyric_prefs::LANGUAGES {
+                        let on = app.lyric_prefs.fallback_target.as_deref() == Some(*code);
+                        let row = option_row(ui, &crate::i18n::content_language_name(code), on);
+                        if on && just_opened {
+                            row.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        if row.clicked() {
+                            app.lyric_prefs.fallback_target = Some((*code).to_owned());
+                            ui.close();
+                        }
+                    }
+                    ui.add_space(4.0);
+                });
+            });
+        });
+        divider(ui);
         let label = tr!("settings-skip-translation");
         setting_row(ui, label, Some(tr!("settings-skip-translation-desc")), |ui| {
             translation_exceptions(ui, label, &mut app.lyric_prefs);

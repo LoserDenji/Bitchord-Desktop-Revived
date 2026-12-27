@@ -1810,11 +1810,16 @@ pub(super) fn decorations<'a>(
     show_roman: bool,
     show_trans: bool,
     target: &'a str,
-    extras: Option<&'a (String, String, String, crate::translate::Extras)>,
+    extras: Option<&'a super::LyricsExtras>,
     id: &str,
     lyrics: &'a Lyrics,
 ) -> (Vec<Option<karaoke::Roman<'a>>>, Vec<Option<&'a str>>) {
-    let extras = matching_extras(extras, id, lyrics, target);
+    // The answer may have resolved to the fallback language: translate into the one
+    // it actually used, so its lines aren't compared against the wrong target.
+    let (target, extras) = match matching_extras(extras, id, lyrics, target) {
+        Some((resolved, e)) => (resolved, Some(e)),
+        None => (target, None),
+    };
     let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
     let roman = lyrics
         .lines
@@ -1838,12 +1843,12 @@ pub(super) fn decorations<'a>(
 }
 
 fn matching_extras<'a>(
-    extras: Option<&'a (String, String, String, crate::translate::Extras)>,
+    extras: Option<&'a super::LyricsExtras>,
     id: &str,
     lyrics: &Lyrics,
     target: &str,
-) -> Option<&'a crate::translate::Extras> {
-    extras.filter(|(v, s, t, _)| v == id && s == lyrics.provider.key() && t == target).map(|(_, _, _, e)| e)
+) -> Option<(&'a str, &'a crate::translate::Extras)> {
+    extras.filter(|e| e.video_id == id && e.source == lyrics.provider.key() && e.asked_target == target).map(|e| (e.target.as_str(), &e.extras))
 }
 
 fn roman_for<'a>(line: &'a crate::lyrics::Line, extras: Option<&'a crate::translate::Extras>, i: usize) -> Option<karaoke::Roman<'a>> {
@@ -1919,7 +1924,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     let (roman, trans) = decorations(
         app.show_roman,
         translate,
-        &app.lyric_prefs.target,
+        app.lyric_prefs.target_for(lyrics.language.as_deref()),
         app.lyrics_extras.as_deref(),
         id,
         lyrics,
@@ -1939,7 +1944,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
         // skip list changes what's decorated while the setting stands still.
         translate.hash(&mut h);
         app.roman_only.hash(&mut h);
-        app.lyric_prefs.target.hash(&mut h);
+        app.lyric_prefs.target_for(lyrics.language.as_deref()).hash(&mut h);
         app.lyrics_extras
             .as_ref()
             .map(std::sync::Arc::as_ptr)
@@ -2023,7 +2028,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
 }
 
 fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics) {
-    let extras = matching_extras(app.lyrics_extras.as_deref(), id, lyrics, &app.lyric_prefs.target);
+    let extras = matching_extras(app.lyrics_extras.as_deref(), id, lyrics, app.lyric_prefs.target_for(lyrics.language.as_deref())).map(|(_, e)| e);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     let mut copied = None;
     egui::ScrollArea::vertical().id_salt("plain-lyrics").auto_shrink(false).show(&mut child, |ui| {
@@ -2311,7 +2316,14 @@ fn lyric_options(app: &mut App, ui: &mut Ui) {
                 }
                 ui.add_space(4.0);
             });
-            let tip = format!("Translation · {}", lang_name(&app.lyric_prefs.target));
+            // The language actually used: the fallback, when the answer resolved to it.
+            let asked = app.lyric_prefs.target_for(set.get(shown).and_then(|l| l.language.as_deref()));
+            let effective = app
+                .lyrics_extras
+                .as_deref()
+                .filter(|e| e.video_id == id && e.source == shown.key() && e.asked_target == asked)
+                .map_or(asked, |e| e.target.as_str());
+            let tip = format!("Translation · {}", lang_name(effective));
             switch_row(ui, &tip, &mut app.show_trans);
             switch_row(ui, tr!("settings-romanization"), &mut app.show_roman);
             // This song's timing for the shown source: ‹ +0.0s ›

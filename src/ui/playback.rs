@@ -70,8 +70,8 @@ fn needs_extras(lyrics: &Lyrics, target: &str, romanize: bool, translate: bool) 
 /// each is asked for once.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ExtrasAsked {
-    /// Video ID, source key and target language.
-    lyrics: (String, String, String),
+    /// Video ID, source key, requested target language, and optional fallback language.
+    lyrics: (String, String, String, Option<String>),
     roman: bool,
     translate: bool,
 }
@@ -80,7 +80,7 @@ pub(super) struct ExtrasAsked {
 /// `None`: what's settled already covers them. Otherwise what's settled after this check,
 /// and whether to send a request; `needs` says whether any line is missing one. A request
 /// always brings romanization, and its answer replaces the extras in hand.
-fn plan_extras(asked: Option<&ExtrasAsked>, lyrics: (String, String, String), roman: bool, translate: bool, needs: impl FnOnce() -> bool) -> Option<(ExtrasAsked, bool)> {
+fn plan_extras(asked: Option<&ExtrasAsked>, lyrics: (String, String, String, Option<String>), roman: bool, translate: bool, needs: impl FnOnce() -> bool) -> Option<(ExtrasAsked, bool)> {
     let kept = asked.filter(|a| a.lyrics == lyrics);
     // Translations in hand while they're off are just not shown.
     if kept.is_some_and(|a| (a.roman || !roman) && (a.translate || !translate)) {
@@ -168,9 +168,10 @@ impl App {
         }
         let Some(l) = self.lyric_choice() else { return };
         let Some((id, _)) = &self.lyrics else { return };
-        let target = self.lyric_prefs.target.clone();
+        let target = self.lyric_prefs.target_for(l.language.as_deref()).to_owned();
         let translate = self.show_trans && !self.lyric_prefs.skips_translation(l.language.as_deref());
-        let lyrics = (id.clone(), l.provider.key().to_owned(), target.clone());
+        let fallback_target = self.lyric_prefs.fallback_for(l.language.as_deref()).map(str::to_owned);
+        let lyrics = (id.clone(), l.provider.key().to_owned(), target.clone(), fallback_target.clone());
         let Some((asked, send)) = plan_extras(self.extras_asked.as_ref(), lyrics, self.show_roman, translate, || needs_extras(l, &target, self.show_roman, translate)) else {
             return;
         };
@@ -181,6 +182,7 @@ impl App {
             lines: l.lines.iter().map(|x| if x.instrumental { String::new() } else { x.text.clone() }).collect(),
             lang: l.language.clone(),
             target,
+            fallback_target,
             translate,
             generation,
         });
@@ -2039,7 +2041,7 @@ mod tests {
             lines: vec![Line { text: "\u{671d}".into(), ..Default::default() }],
             sync: Sync::Line, provider: Provider::BLyricsSynced, language: Some("ja".into()), songwriters: vec![], unison: None,
         };
-        let key = |id: &str| (id.to_owned(), "blyrics".to_owned(), "en".to_owned());
+        let key = |id: &str| (id.to_owned(), "blyrics".to_owned(), "en".to_owned(), None);
         let frame = |asked: &mut Option<ExtrasAsked>, id: &str, roman: bool, translate: bool| {
             let (settled, sent) = plan_extras(asked.as_ref(), key(id), roman, translate, || needs_extras(&lyrics, "en", roman, translate))?;
             *asked = Some(settled);
@@ -2070,6 +2072,12 @@ mod tests {
 
         // Other lyrics are checked afresh.
         assert_eq!(frame(&mut asked, "b", true, true), Some(true));
+
+        // Changing the fallback language asks again even for the same lyrics and target.
+        let with_fb = ("b".to_owned(), "blyrics".to_owned(), "en".to_owned(), Some("de".to_owned()));
+        let (settled, sent) = plan_extras(asked.as_ref(), with_fb.clone(), true, true, || true).unwrap();
+        assert!(sent);
+        assert!(plan_extras(Some(&settled), with_fb, true, true, || true).is_none());
 
         // With nothing missing (romanization shipped), romanization on asks nothing either.
         let mut shipped = lyrics.clone();
