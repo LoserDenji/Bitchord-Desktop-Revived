@@ -289,10 +289,15 @@ impl App {
     }
 
     /// A search's results are on screen: the first result clicked becomes what
-    /// "Recently Searched" remembers, not the words that were typed.
+    /// "Recently Searched" remembers, not the words that were typed. The overlay's
+    /// own answers arm it too — from any page it flew over.
     pub(super) fn expect_search_click(&mut self, query: &str) {
         if matches!(&self.page, Page::Search(q) if q == query) {
             self.search_pending = true;
+        }
+        if self.search_ui.is_open() && self.search_text.trim() == query {
+            self.search_pending = true;
+            self.overlay_click = true;
         }
     }
 
@@ -337,19 +342,38 @@ impl App {
         }
     }
 
-    /// Record the thing the search's first click opened, once.
+    /// Record what a search's result click opened. The page's own searches and the
+    /// overlay's both land here — the overlay's from any page it flew over — and
+    /// every click records (theirs does), not only the first after a search.
     pub(super) fn remember_search_click(&mut self, a: &Action) {
-        if !self.search_pending || !matches!(self.page, Page::Search(_)) {
+        let on_page = matches!(self.page, Page::Search(_));
+        if !self.search_pending || (!on_page && !self.overlay_click) {
             return;
         }
-        let Some(entry) = self.search_click_entry(a) else { return };
+        let Some(entry) = self.overlay_search_click_entry(a).or_else(|| self.search_click_entry(a)) else { return };
         self.search_pending = false;
-        // One entry per thing; a bare query left by an older version goes with it.
+        self.overlay_click = false;
+        // One entry per thing; a plain query row goes with it.
         self.recent_searches.retain(|s| {
             s.target.as_ref() != entry.target.as_ref() && !(s.target.is_none() && s.query.eq_ignore_ascii_case(&entry.query))
         });
         self.recent_searches.insert(0, entry);
-        self.recent_searches.truncate(8);
+        self.recent_searches.truncate(super::RECENT_SEARCHES_MAX);
+    }
+
+    /// The overlay's own answer as a click entry: `search_click_entry` reads the
+    /// page's stored results, so the overlay's copy stands in for them here.
+    fn overlay_search_click_entry(&self, a: &Action) -> Option<super::RecentSearch> {
+        if !self.overlay_click {
+            return None;
+        }
+        let base = self.search_click_entry(a)?;
+        let query = if self.addons_scope() {
+            self.search_ui.overlay_addons.as_ref().map(|s| s.query.clone())?
+        } else {
+            self.search_ui.overlay_search.as_ref().map(|r| r.query.clone())?
+        };
+        Some(super::RecentSearch { query, ..base })
     }
 
     fn on_resp(&mut self, ctx: &egui::Context, r: Resp, now: f64) {
@@ -403,7 +427,13 @@ impl App {
                 }
             }
             Resp::SearchIn(r) => {
-                if r.ask == self.search_ask {
+                if r.ask == self.search_ask && self.search_ui.is_open() {
+                    // The overlay asked: its answer is its own, kept apart from the
+                    // page's stored one so the page's route keeps its results (and a
+                    // reply landing after the close is dropped, not swapped in).
+                    self.search_ui.overlay_search = Some(std::sync::Arc::new(r));
+                    self.search_ui.answered();
+                } else if r.ask == self.search_ask {
                     self.search = Some(r);
                     self.loading = false;
                 }
@@ -412,10 +442,16 @@ impl App {
                 // The ask alone can accept an answer for a query the page has since
                 // left for a cached earlier one: the query on the page decides too,
                 // so the rows shown are never swapped out from under the listener.
+                // The overlay asks from any page: its answer is its own there.
                 if ask == self.search_ask && matches!(&self.page, Page::Search(q) if q == &query) {
                     self.expect_search_click(&query);
-                    self.addon_search = Some(AddonSearch { query, tracks });
+                    self.addon_search = Some(AddonSearch { query: query.clone(), tracks: tracks.clone() });
                     self.loading = false;
+                } else if ask == self.search_ask && self.search_ui.is_open() {
+                    self.search_ui.overlay_addons = Some(AddonSearch { query, tracks });
+                }
+                if ask == self.search_ask {
+                    self.search_ui.answered();
                 }
             }
             Resp::Search(r) => {
@@ -431,9 +467,15 @@ impl App {
                         self.play_list(r.tracks.clone(), 0);
                     }
                 }
-                self.expect_search_click(&r.query);
-                self.search = Some(r);
-                self.loading = false;
+                if self.search_ui.is_open() {
+                    // The overlay's own answer, apart from the page's (see SearchIn).
+                    self.search_ui.overlay_search = Some(std::sync::Arc::new(r));
+                    self.search_ui.answered();
+                } else {
+                    self.expect_search_click(&r.query);
+                    self.search = Some(r);
+                    self.loading = false;
+                }
             }
             Resp::SearchMore { query, scope, section, token, tracks, continuation } => {
                 self.more_search(query, scope, section, token, tracks, continuation);
@@ -1212,9 +1254,22 @@ impl App {
                 }
             }
             Resp::LoggedIn(v) => self.on_logged_in(v, now),
-            Resp::Error(e) => self.on_error(e, None),
+            Resp::Error(e) => {
+                // A failed ask leaves the overlay's spinner standing forever: it
+                // stands down here, its panel showing the query's empty state. Only
+                // a search that was actually waiting — not any error in the app.
+                if self.search_ui.waiting {
+                    self.search_ui.failed();
+                }
+                self.on_error(e, None)
+            }
             Resp::LoadFailed { load, failed } => match *failed {
-                Resp::Error(e) => self.on_error(e, Some(load)),
+                Resp::Error(e) => {
+                    if self.search_ui.waiting {
+                        self.search_ui.failed();
+                    }
+                    self.on_error(e, Some(load))
+                }
                 other => self.on_resp(ctx, other, now),
             },
         }

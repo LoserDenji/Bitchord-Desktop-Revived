@@ -448,7 +448,29 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let p = app.page.clone();
     const APPLE: f32 = glyphs::APPLE_GLYPH;
     const LUCIDE: f32 = glyphs::LUCIDE_GLYPH;
-    nav(ui, glyphs::SEARCH, APPLE, "Search", Page::Search(String::new()), matches!(p, Page::Search(_)), &mut go_to);
+    // Search opens the overlay (Liner's, ported), flying out of this row's own rect:
+    // the row's rect is passed to it as the flight's origin, where the other rows
+    // navigate as they did.
+    {
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+        let mut resp = named(resp, "Search").on_hover_cursor(egui::CursorIcon::PointingHand);
+        if collapsed {
+            resp = resp.on_hover_text("Search");
+        }
+        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+        let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), matches!(p, Page::Search(_)) || app.search_ui_open(), 0.2);
+        let icon_fg = nav_bg(ui, look, rect, h, s);
+        glyphs::draw(ui, pos2(rect.left() + icon_x, rect.center().y), APPLE, glyphs::SEARCH, icon_fg);
+        if a > 0.0 {
+            let fg = theme::lerp_color(theme::text_dim(), theme::text(), (h + s).min(1.0));
+            let held = matches!(p, Page::Search(_)) || app.search_ui_open();
+            let font = if held { theme::semibold(15.0) } else { theme::regular(15.0) };
+            ui.painter().text(pos2(rect.left() + 48.0, rect.center().y), Align2::LEFT_CENTER, "Search", font, theme::with_alpha(fg, a));
+        }
+        if resp.clicked() {
+            app.open_search(Some(rect), ui.input(|i| i.time));
+        }
+    }
     nav(ui, glyphs::HOME, APPLE, "Home", Page::Home, p == Page::Home, &mut go_to);
     nav(ui, glyphs::EXPLORE, APPLE, "New", Page::New, matches!(p, Page::New | Page::NewReleases | Page::Mood(_)), &mut go_to);
     nav(ui, glyphs::LIBRARY, APPLE, tr!("nav-library"), Page::Library(LibTab::Playlists), matches!(p, Page::Library(_)), &mut go_to);
@@ -1001,7 +1023,9 @@ pub fn search_field(app: &mut App, ui: &mut Ui, width: f32) {
 /// it is — the dropdown shows the same searches, and both at once read as stray rows
 /// hanging out of the panel.
 pub fn suggestions_showing(app: &App) -> bool {
-    (app.search_focused || app.forget_held) && suggesting_any(app) && !app.np_open
+    // The search overlay's own box holds the typing while it's up: the dropdown stands
+    // down, or both would show the same searches under the bar.
+    (app.search_focused || app.forget_held) && suggesting_any(app) && !app.np_open && !app.search_ui_open()
 }
 
 /// Search suggestions dropdown under the search box.

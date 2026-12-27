@@ -263,3 +263,7 @@ inside the repo: the repo is the one place that survives.
 Anything new about this sandbox (a missing package, a new workaround, a
 timing) goes into this file in the same commit. The next session starts
 from zero and only the repo survives.
+
+- **The openssl ZSTD fix's glob can miss the built tree.** `ls -d target/debug/build/openssl-sys*/out` matches nothing on the current toolchain (the crate dir is `build/openssl-sys/<hash>/out`, and after a `cargo clean -p openssl-sys` even that is gone until the next build regenerates it). The reliable recipe: rerun the test compile once (the vendored OpenSSL builds into `target/debug/build/openssl-sys/<hash>/out/openssl-build/install/lib/`), then
+  `vend=$(find target/debug/build/openssl-sys/*/out/openssl-build -maxdepth 4 -name "libcrypto.a" | head -1); cp "$(dirname "$vend")"/lib{crypto,ssl}.a ~/gtk-local/usr/lib/x86_64-linux-gnu/ && cargo clean -p openssl-sys`
+  and rerun. A session has lost several minutes hunting `build/openssl/` (the `openssl` crate, no `-sys`) — the archives only ever live under `openssl-sys`.

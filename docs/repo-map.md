@@ -4,7 +4,9 @@
   (the `dev_var()` helper they all read is `src/ui/dev.rs`).
 - `src/ui/pages.rs` — the pages, and the Settings sheet: `SettingsTab`'s
   13 tabs in 4 groups, its `groups()` and every section.
-- `src/ui/` — `nowplaying.rs` (the big overlay), `mini.rs` (the mini
+- `src/ui/` — `search.rs` (the search overlay, Liner's ported: the field that morphs
+  out of the sidebar's Search button, the history and live-results island under it,
+  the source-filter chip row), `nowplaying.rs` (the big overlay), `mini.rs` (the mini
   player), `karaoke.rs` (synced lyrics), `palette.rs` (the command palette
   and the section checklist below), `storage.rs` (Settings › Storage),
   `marks.rs` (the streaming services' marks in Settings › Music sources,
