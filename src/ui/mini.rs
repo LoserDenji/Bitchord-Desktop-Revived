@@ -535,6 +535,10 @@ enum Step {
     /// Waiting for the window to reach its new size (None: to be maximized) before the
     /// new layout shows.
     Settle(Option<Vec2>),
+    /// macOS: the pill's decorations are back; size the full window once its title bar is
+    /// under the content again.
+    #[cfg(target_os = "macos")]
+    Restore,
 }
 
 struct Switch {
@@ -1285,6 +1289,12 @@ impl Mini {
                 (down || waited > 0.5).then_some(Step::Resize)
             }
             Step::Resize => Some(self.resize(ctx, to_mini)),
+            #[cfg(target_os = "macos")]
+            Step::Restore => {
+                titlebar::set_mini(false);
+                let now_place = Place::current(ctx);
+                Some(self.restore_full(ctx, now_place, frame(ctx)))
+            }
             Step::Rescale(target) => (scale.is_some_and(|s| (s - target.scale).abs() < 0.01) || waited > 0.6).then(|| {
                 self.limits(ctx, to_mini);
                 let size = go_size(target, ctx.zoom_factor(), to_mini);
@@ -1459,26 +1469,37 @@ impl Mini {
             self.up_next_lift = None;
             self.card = false;
             set_level(ctx, false);
-            // Kept until the window has settled: a save meanwhile still writes it.
-            match self.full {
-                Some((p, max)) if self.visible(p, frame, 0.0) => self.go(ctx, p, max, false),
-                // Its monitor is gone: its size, in the middle of the strip's monitor.
-                full => {
-                    let zoom = ctx.zoom_factor();
-                    let size = full.map_or(Vec2::from(crate::DEFAULT_SIZE), |(p, _)| p.size_at(zoom));
-                    let max = full.is_some_and(|(_, max)| max);
-                    match ((self.screens.work_area)(), now_place) {
-                        (Some(area), Some(here)) => {
-                            // Its new place is the one to save (and restore down to).
-                            let target = centered(area, size, frame, here.scale, zoom);
-                            self.full = Some((target, max));
-                            self.go(ctx, target, max, false)
-                        }
-                        _ => {
-                            self.limits(ctx, false);
-                            ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
-                            Step::Settle(Some(size))
-                        }
+            #[cfg(target_os = "macos")]
+            if pill_now() {
+                // Wait a frame: the decorations the pill took off have to be back, with the
+                // title bar under the content, before the window is sized and maximized.
+                return Step::Restore;
+            }
+            self.restore_full(ctx, now_place, full_frame)
+        }
+    }
+
+    /// The full window's place to go back to, after the strip (or pill) has gone.
+    fn restore_full(&mut self, ctx: &egui::Context, now_place: Option<Place>, frame: Vec2) -> Step {
+        // Kept until the window has settled: a save meanwhile still writes it.
+        match self.full {
+            Some((p, max)) if self.visible(p, frame, 0.0) => self.go(ctx, p, max, false),
+            // Its monitor is gone: its size, in the middle of the strip's monitor.
+            full => {
+                let zoom = ctx.zoom_factor();
+                let size = full.map_or(Vec2::from(crate::DEFAULT_SIZE), |(p, _)| p.size_at(zoom));
+                let max = full.is_some_and(|(_, max)| max);
+                match ((self.screens.work_area)(), now_place) {
+                    (Some(area), Some(here)) => {
+                        // Its new place is the one to save (and restore down to).
+                        let target = centered(area, size, frame, here.scale, zoom);
+                        self.full = Some((target, max));
+                        self.go(ctx, target, max, false)
+                    }
+                    _ => {
+                        self.limits(ctx, false);
+                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+                        Step::Settle(Some(size))
                     }
                 }
             }
@@ -1568,7 +1589,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     let pad = 12.0;
     let art = Rect::from_min_size(r.min + Vec2::splat(pad), Vec2::splat(r.height() - 2.0 * pad - 4.0));
     match &track {
-        Some(t) => widgets::paint_song_cover(ui, art, t, theme::thumb_radius() + 1.0),
+        Some(t) => widgets::paint_song_cover_xfade(ui, egui::Id::unique("mini-strip"), art, t, theme::thumb_radius() + 1.0, 1.0),
         None => {
             ui.painter().rect_filled(art, theme::thumb_radius() + 1.0, theme::glass(0.08));
             icon_at(ui, art.center(), icon::MUSIC, 28.0, theme::text_faint());
@@ -2084,7 +2105,7 @@ fn pill_row(app: &mut App, ui: &mut Ui, rect: Rect, reveal: f32, toast: Option<S
     }
     let art = Rect::from_center_size(c, Vec2::splat(32.0));
     match &track {
-        Some(t) => widgets::paint_song_cover(ui, art, t, 16.0),
+        Some(t) => widgets::paint_song_cover_xfade(ui, egui::Id::unique("mini-pill"), art, t, 16.0, 1.0),
         None => {
             ui.painter().rect_filled(art, 16.0, theme::glass(0.08));
             icon_at(ui, c, icon::MUSIC, 15.0, theme::text_faint());
@@ -2720,7 +2741,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
     // The cover, title, artists, album and the like.
     let art = Rect::from_min_size(pos2(l, top + 60.0), Vec2::splat(68.0));
     match &track {
-        Some(t) => widgets::paint_song_cover(ui, art, t, theme::thumb_radius() + 4.0),
+        Some(t) => widgets::paint_song_cover_xfade(ui, egui::Id::unique("mini-card"), art, t, theme::thumb_radius() + 4.0, 1.0),
         None => {
             ui.painter().rect_filled(art, theme::thumb_radius() + 4.0, theme::glass(0.08));
             icon_at(ui, art.center(), icon::MUSIC, 26.0, theme::text_faint());
@@ -3143,7 +3164,7 @@ pub fn video_pip(app: &mut App, ui: &mut Ui, now: f64) {
             let fit = vec2(16.0, 9.0) * (r.width() / 16.0).min(r.height() / 9.0);
             super::nowplaying::video_placeholder(ui, Rect::from_center_size(r.center(), fit), v, 0.0);
         }
-        (None, None, Some(t)) => widgets::paint_song_cover(ui, Rect::from_center_size(r.center(), Vec2::splat(r.height() - 24.0)), t, theme::thumb_radius() + 2.0),
+        (None, None, Some(t)) => widgets::paint_song_cover_xfade(ui, egui::Id::unique("mini-pip"), Rect::from_center_size(r.center(), Vec2::splat(r.height() - 24.0)), t, theme::thumb_radius() + 2.0, 1.0),
         (None, None, None) => icon_at(ui, r.center(), icon::MUSIC, 32.0, theme::text_faint()),
     }
 

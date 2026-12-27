@@ -41,10 +41,8 @@ install -Dm644 "$root/LICENSE" "$pkg/usr/share/licenses/bitchord/LICENSE"
 install -Dm644 "$root/linux/LICENSE-openssl.txt" "$pkg/usr/share/licenses/bitchord/LICENSE-openssl.txt"
 
 # rpmbuild finds the libraries it links by their file names, which every rpm distribution
-# provides under those names. The tray's appindicator is loaded at run time, so it's
-# added by hand, Ayatana's or the older one; the Suggests has dnf and zypper pick
-# Ayatana's when neither is there yet. The window's libraries (Wayland's, X11's keyboard
-# one, EGL) are loaded at run time too: GTK brings most of them, but not
+# provides under those names. The window's libraries (Wayland's, X11's keyboard
+# one, EGL) are loaded at run time: GTK brings most of them, but not
 # libxkbcommon-x11, without which the app can't open on X11. desktop-file-utils builds
 # the MIME cache that `bitchord://` links are found through. WebKitGTK plays sound through
 # GStreamer's good plugins, without which sign-in freezes at Google's captcha (#625);
@@ -66,8 +64,6 @@ Release: 1
 Summary: Native BitChord music client
 License: GPL-3.0-only
 URL: https://github.com/LoserDenji/Bitchord-Desktop-Revived
-Requires: (libayatana-appindicator3.so.1()(64bit) or libappindicator3.so.1()(64bit))
-Suggests: libayatana-appindicator3.so.1()(64bit)
 Requires: libxkbcommon.so.0()(64bit) libxkbcommon-x11.so.0()(64bit) libwayland-client.so.0()(64bit) libwayland-egl.so.1()(64bit) libEGL.so.1()(64bit)
 Requires: (gstreamer1-plugins-good%{_isa} or gstreamer-plugins-good%{_isa})
 Requires: desktop-file-utils

@@ -13,6 +13,14 @@ use super::queue::{QueueFill, QueueList};
 use super::undo::Undo;
 use super::{Action, App, Dialog, LibTab, NpTab, Page, QualitySwap, jam, keybinds, pages, palette, transfer};
 
+/// Home's songs come without a length, which Up next would leave blank. It's taken from
+/// the downloads, the queue, or a recently opened album or playlist, with no extra requests.
+fn known_length(app: &App, t: &mut Track) {
+    if t.duration.is_none() {
+        t.duration = crate::downloads::duration(&t.id).or_else(|| app.queue.duration(&t.id)).or_else(|| app.lists.duration(&t.id));
+    }
+}
+
 /// Whether playback is the whole loaded part of a playlist, and if it was reordered.
 fn playlist_fill_order(opened: &[Track], played: &[Track]) -> Option<bool> {
     if opened.len() != played.len() {
@@ -199,6 +207,8 @@ impl App {
                     }
                     return;
                 }
+                let mut t = t;
+                known_length(self, &mut t);
                 let start = self.queue.play_next(t);
                 self.toast(tr!("status-playing-next"));
                 if start {
@@ -216,6 +226,8 @@ impl App {
                     }
                     return;
                 }
+                let mut t = t;
+                known_length(self, &mut t);
                 let start = self.queue.enqueue(t);
                 self.toast(tr!("status-added-queue"));
                 if start {
@@ -305,6 +317,8 @@ impl App {
             }
             Action::Undo => self.undo(),
             Action::QueueInsert { gap, track } => {
+                let mut track = track;
+                known_length(self, &mut track);
                 self.queue.insert_at(gap, track);
                 self.toast(tr!("status-added-queue"));
                 self.prefetch_next();
@@ -317,9 +331,8 @@ impl App {
             Action::ViewQueue => {
                 if self.np_open {
                     self.np_tab = NpTab::UpNext;
-                } else {
-                    self.queue_open = true;
                 }
+                self.queue_open = true;
             }
             // Settings › Music videos › Show music videos: the default for new plays, not
             // the switch's choice for this one.
@@ -517,7 +530,7 @@ impl App {
             }
             Action::OpenNowPlaying(open) => {
                 if self.current().is_some() {
-                    self.np_open = open;
+                    self.set_np_open(open);
                 }
             }
             Action::Mini(on) => {
@@ -596,7 +609,13 @@ impl App {
     /// song's Play next and Add to queue do.
     pub(super) fn queue_tracks(&mut self, tracks: Vec<Track>, next: bool) {
         let hidden = self.hide_explicit;
-        let tracks: Vec<Track> = tracks.into_iter().filter(|t| !(hidden && t.explicit)).collect();
+        let mut tracks: Vec<Track> = tracks.into_iter().filter(|t| !(hidden && t.explicit)).collect();
+        let durations = self.lists.durations();
+        for t in &mut tracks {
+            if t.duration.is_none() {
+                t.duration = crate::downloads::duration(&t.id).or_else(|| self.queue.duration(&t.id)).or_else(|| durations.get(t.id.as_str()).copied());
+            }
+        }
         if tracks.is_empty() {
             return;
         }
@@ -614,6 +633,7 @@ impl App {
     }
 
     fn open_link(&mut self, link: Link, queue: bool) {
+        let Some(link) = ask_song_artist(self.link_pending.as_ref(), link, &mut self.link_asks) else { return };
         let known = self.link_preview.take().filter(|(l, _)| *l == link).and_then(|(_, song)| song.ok());
         if crate::link::parse(&self.search_text).is_some() {
             self.reset_search();
@@ -636,7 +656,13 @@ impl App {
                 }
                 self.drop_pending_play();
             }
-            (Link::Resolve(_), _) => {}
+            (Link::Resolve(_) | Link::SongArtist { .. }, _) => {}
+            (Link::SpotifyPlaylist(id), _) => return transfer::open_playlist(self, id),
+            // Reading the other service and searching takes a few seconds.
+            (Link::Elsewhere(item), _) => {
+                self.toast(if item.album() { tr!("link-finding-album") } else { tr!("link-finding-song") });
+                self.drop_pending_play();
+            }
         }
         self.link_pending = Some(link.clone());
         self.backend.request(Req::Link { link, to: LinkUse::Open });
@@ -721,6 +747,14 @@ impl App {
         palette::shortcut(self, ctx);
         let keys = &self.keybinds.bindings;
         use keybinds::Cmd;
+        // A link pasted outside a text box opens, as one pasted in the search box does with Enter.
+        if !ctx.egui_wants_keyboard_input()
+            && !modal_open
+            && !backup_prompt_open
+            && let Some(link) = ctx.input(|i| crate::link::pasted(&i.events))
+        {
+            self.actions.push(Action::OpenLink(link, false));
+        }
         // Whether something is in front of the player: the palette, a menu, a dialog,
         // or the backup-stream prompt (counted from the frame it opens, before egui
         // has its modal layer).
@@ -942,6 +976,7 @@ impl App {
         } else {
             (self.np_open, self.np_tab) = (true, NpTab::Lyrics);
         }
+        self.queue_open = false;
     }
 
     /// Full screen in now playing, or out of it (Shift+F): opening now playing first
@@ -949,7 +984,7 @@ impl App {
     /// screen is the video's, as F is on YouTube.
     pub(super) fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         if !self.np_open {
-            self.np_open = true;
+            self.set_np_open(true);
             self.set_fullscreen(ctx, true);
         } else if self.fullscreen {
             self.set_fullscreen(ctx, false);
@@ -968,11 +1003,7 @@ impl App {
     /// The player bar's queue button: in now playing its Up next panel, elsewhere the
     /// side drawer.
     pub(super) fn toggle_queue(&mut self) {
-        if self.np_open {
-            self.np_tab = if self.queue_shown() { NpTab::Art } else { NpTab::UpNext };
-        } else {
-            self.queue_open = !self.queue_open;
-        }
+        (self.np_tab, self.queue_open) = queue_toggled(self.np_open, self.np_tab, self.queue_open);
     }
 
     /// Into the mini player or back. Full screen ends first, a frame ahead.
@@ -1036,9 +1067,19 @@ impl App {
         !super::queue::pauses_in(self.page_queue_list().as_ref(), self.queue_list.as_ref(), self.queue.plays_elsewhere())
     }
 
+    /// Open or close now playing, carrying the queue drawer's open state into Up next (#1075).
+    pub(super) fn set_np_open(&mut self, open: bool) {
+        if open && !self.np_open {
+            self.np_tab = np_tab_on_open(self.np_tab, self.queue_open);
+        }
+        self.np_open = open;
+    }
+
     /// Now playing open or shut (N), on the panel it was last on. Full screen goes with it.
     pub(super) fn toggle_now_playing(&mut self, ctx: &egui::Context) {
-        (self.np_open, self.np_tab) = now_playing_toggled(self.np_open, self.np_tab, self.current().is_some());
+        let (open, tab) = now_playing_toggled(self.np_open, self.np_tab, self.current().is_some());
+        self.np_tab = if open && !self.np_open { np_tab_on_open(tab, self.queue_open) } else { tab };
+        self.np_open = open;
         if self.fullscreen && !self.np_open {
             self.set_fullscreen(ctx, false);
         }
@@ -1131,6 +1172,29 @@ fn now_playing_toggled(open: bool, tab: NpTab, song: bool) -> (bool, NpTab) {
     (!open && song, tab)
 }
 
+/// The panel now playing opens on: `UpNext` when the queue drawer is open, `Art` when the
+/// queue was closed while now playing was shut, and otherwise whatever panel was left open.
+fn np_tab_on_open(tab: NpTab, queue_open: bool) -> NpTab {
+    if queue_open {
+        NpTab::UpNext
+    } else if tab == NpTab::UpNext {
+        NpTab::Art
+    } else {
+        tab
+    }
+}
+
+/// Queue state after Q, the bar's queue button, or now playing's Up next chip: keeps
+/// `queue_open` and now playing's `UpNext` tab in sync (#1075).
+fn queue_toggled(np_open: bool, tab: NpTab, queue_open: bool) -> (NpTab, bool) {
+    if np_open {
+        let open = tab != NpTab::UpNext;
+        (if open { NpTab::UpNext } else { NpTab::Art }, open)
+    } else {
+        (tab, !queue_open)
+    }
+}
+
 
 /// Subscribing and unsubscribing from artist pages: one at a time, and what each settled,
 /// so an artist page asked for before a change can't undo it.
@@ -1195,6 +1259,25 @@ mod bare_key_tests {
         let release = Event::Key { key: Key::N, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE };
         let held = Event::Key { key: Key::N, physical_key: None, pressed: true, repeat: true, modifiers: Modifiers::NONE };
         assert_eq!(bare_keys(&[release, held], false, false), BareKeys::default());
+    }
+
+    #[test]
+    fn queue_open_state_is_shared_between_drawer_and_now_playing() {
+        // Opening now playing with the queue drawer open selects Up next regardless of prior tab.
+        for tab in [NpTab::Lyrics, NpTab::UpNext, NpTab::Comments, NpTab::Art] {
+            assert!(np_tab_on_open(tab, true) == NpTab::UpNext);
+        }
+        // Opening now playing with the queue drawer closed leaves Up next, but keeps other panels.
+        assert!(np_tab_on_open(NpTab::UpNext, false) == NpTab::Art);
+        for tab in [NpTab::Lyrics, NpTab::Comments, NpTab::Art] {
+            assert!(np_tab_on_open(tab, false) == tab);
+        }
+        // Toggling the queue inside now playing updates `queue_open` too.
+        assert!(queue_toggled(true, NpTab::Lyrics, false) == (NpTab::UpNext, true));
+        assert!(queue_toggled(true, NpTab::UpNext, true) == (NpTab::Art, false));
+        // Toggling the queue outside now playing flips `queue_open` without altering `np_tab`.
+        assert!(queue_toggled(false, NpTab::Lyrics, false) == (NpTab::Lyrics, true));
+        assert!(queue_toggled(false, NpTab::UpNext, true) == (NpTab::UpNext, false));
     }
 
     #[test]
@@ -1339,6 +1422,45 @@ mod subscription_tests {
         s.start("UCa", false);
         s.finish("UCa", false, false);
         assert!(s.shown("UCa", false, before));
+    }
+}
+
+/// `link`, a click on an unlinked artist credit numbered as a new ask: an answer to an
+/// earlier click on it (before going elsewhere and back) then isn't this one's. `None`:
+/// that credit is being looked up already. Other links as they are.
+fn ask_song_artist(pending: Option<&Link>, link: Link, asks: &mut u64) -> Option<Link> {
+    let Link::SongArtist { video_id, name, .. } = link else { return Some(link) };
+    if let Some(Link::SongArtist { video_id: v, name: n, .. }) = pending
+        && (v, n) == (&video_id, &name)
+    {
+        return None;
+    }
+    *asks += 1;
+    Some(Link::SongArtist { video_id, name, ask: *asks })
+}
+
+#[cfg(test)]
+mod song_artist_ask_tests {
+    use super::*;
+
+    /// Gone elsewhere and back, a second click on the same credit isn't answered by the
+    /// first one's lookup; a click while it's looked up asks nothing more.
+    #[test]
+    fn an_earlier_clicks_answer_is_not_taken_for_a_later_ones() {
+        let credit = || Link::SongArtist { video_id: "v".into(), name: "21 Savage".into(), ask: 0 };
+        let mut asks = 0;
+        let first = ask_song_artist(None, credit(), &mut asks).unwrap();
+        let mut pending = Some(first.clone());
+        assert!(ask_song_artist(pending.as_ref(), credit(), &mut asks).is_none(), "the same click again waits for its answer");
+        // Another page: the lookup is no longer wanted (`App::page_loaded`).
+        pending.take_if(|l| matches!(l, Link::SongArtist { .. }));
+        let second = ask_song_artist(pending.as_ref(), credit(), &mut asks).unwrap();
+        pending = Some(second.clone());
+        // The first lookup's answer arrives: not the one waited for (`Resp::Link`).
+        assert!(pending.take_if(|l| *l == first).is_none());
+        assert_eq!(pending.take_if(|l| *l == second), Some(second));
+        let other = Link::Song { id: "x".into(), list: None, start: None };
+        assert_eq!(ask_song_artist(None, other.clone(), &mut asks), Some(other));
     }
 }
 
