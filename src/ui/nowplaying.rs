@@ -587,6 +587,12 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     // motion's instant reveal — never fires it on the way back in.
     let imp_id = egui::Id::unique("np-vol-impact");
     let mut imp = ui.ctx().data(|d| d.get_temp::<Impact>(imp_id)).unwrap_or_default();
+    // The view on its way out: the bar stops being called once the flight is done,
+    // so the baseline retires now rather than firing on the way back in.
+    if !app.np_open {
+        imp.prev = None;
+        imp.seen = None;
+    }
     if open && imp.seen.is_some_and(|seen| now - seen <= 0.1)
         && let Some(prev) = imp.prev
         && (prev < 0.995 && vol >= 0.995 || prev > 0.0 && vol <= 0.0)
@@ -777,9 +783,11 @@ fn corner_pill(app: &mut App, ui: &mut Ui, now: f64, area: Rect, no_lyrics: bool
         app.np_tab = if on { NpTab::Art } else { NpTab::Lyrics };
     }
     let qr = seg(ui, queue_c, "queue", tr!("ui-up-next"));
-    if qr.clicked() {
+    if qr.clicked() && app.np_open {
         // The player bar's own trip: in now playing the queue is Up next, and the
-        // ⋯ menu's row and the Q key turn it the same way.
+        // ⋯ menu's row and the Q key turn it the same way. The guard keeps the
+        // closing sheet's clicks out of the drawer branch, where np is no longer
+        // open and the trip would turn the background drawer instead.
         app.toggle_queue();
     }
 
