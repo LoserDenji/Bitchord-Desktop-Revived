@@ -8,8 +8,9 @@
     <a href="https://github.com/LoserDenji/Bitchord-Desktop-Revived/releases"><img src="https://img.shields.io/github/downloads/LoserDenji/Bitchord-Desktop-Revived/total?style=flat-square&color=a855f7&labelColor=0d1117" alt="Downloads"></a>
     <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-333?style=flat-square&labelColor=0d1117" alt="Platforms">
     <a href="LICENSE"><img src="https://img.shields.io/github/license/LoserDenji/Bitchord-Desktop-Revived?style=flat-square&color=333&labelColor=0d1117" alt="License: GPL-3.0"></a>
-    <a href="https://discord.gg/bn2u89xUeH"><img src="https://img.shields.io/discord/1570135709866532925?style=flat-square&color=5865F2&labelColor=0d1117&logo=discord&logoColor=white&label=Discord" alt="Discord"></a>
+<a href="https://discord.gg/bn2u89xUeH"><img src="https://img.shields.io/badge/Discord-Join%20Server-5865F2?style=flat-square&labelColor=0d1117&logo=discord&logoColor=white" alt="Discord"></a>
   </p>
+  
   join my very kool server : https://discord.gg/bn2u89xUeH
 
   <p>
