@@ -77,7 +77,7 @@ fn e2e_windows_format_rollback() {
         stream::Format::Pcm { rate: 48_000, channels: 2 }, None);
     let clock = Arc::new(AtomicU64::new(0));
     let decoder = stream::decoder(shared.clone(), true).unwrap();
-    let player = ddplus_player(&output.mixer, tempo::Tempo::new(decoder, status.speed.clone(), Duration::ZERO, clock.clone()));
+    let player = ddplus_player(&output.mixer, tempo::Tempo::new(decoder, status.speed_arc(), Duration::ZERO, clock.clone()));
     player.set_volume(0.0);
     let advance = |from: u64| {
         let start = Instant::now();
