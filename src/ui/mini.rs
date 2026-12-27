@@ -1625,17 +1625,24 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     let x1 = r.right() - 10.0;
     let text_w = (x1 - x0).max(20.0);
     let title_w = if cfg!(target_os = "macos") && reveal > 0.0 { text_w - 30.0 * count } else { text_w };
+    // The quality mark beside the name comes out of its width (Settings › Appearance),
+    // measured before the artist buffer is borrowed.
+    let bw = if app.quality_badge { super::nowplaying::audio_badge_width(ui, app, true) + 6.0 } else { 0.0 };
     let (title, artists) = display_text(track.as_ref(), &mut app.mini.artist_buf);
     let explicit = track.as_ref().is_some_and(|t| t.explicit);
-    let tr = super::widgets::title_at(ui, pos2(x0, art.top() + 1.0), title, explicit, theme::semibold(14.5), theme::text(), title_w);
+    let tr = super::widgets::title_at(ui, pos2(x0, art.top() + 1.0), title, explicit, theme::semibold(14.5), theme::text(), (title_w - bw).max(10.0));
     if let Some(t) = &track {
         named(ui.interact(tr, ui.scope_id().with("mini-title"), Sense::hover()), &super::widgets::song_name(&t.title, t.explicit)).on_hover_text(&t.title);
     }
     let ar = text_at(ui, pos2(x0, art.top() + 22.0), artists, theme::regular(12.5), theme::text_dim(), text_w);
-    // The quality glyph follows the artists, centred on their line, when there's room.
-    let bw = super::nowplaying::audio_badge_icon_width(ui, app, true);
-    if bw > 0.0 && ar.right() + 8.0 + bw <= x1 {
-        super::nowplaying::audio_badge_icon(app, ui, pos2(ar.right() + 8.0 + bw / 2.0, ar.center().y), true);
+    if bw > 6.0 {
+        super::nowplaying::audio_badge(app, ui, pos2(tr.right() + 6.0, tr.center().y - 8.0), true);
+    }
+    // The quality glyph follows the artists, centred on their line, when there's room —
+    // unless the mark has moved beside the song's name (Settings › Appearance).
+    let gw = if !app.quality_badge { super::nowplaying::audio_badge_icon_width(ui, app, true) } else { 0.0 };
+    if gw > 0.0 && ar.right() + 8.0 + gw <= x1 {
+        super::nowplaying::audio_badge_icon(app, ui, pos2(ar.right() + 8.0 + gw / 2.0, ar.center().y), true);
     }
 
     // Top right: pin, full window, close. They show while the pointer is on the strip

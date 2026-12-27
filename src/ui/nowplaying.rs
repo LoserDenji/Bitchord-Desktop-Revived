@@ -933,7 +933,14 @@ fn video_stage(app: &mut App, ui: &mut Ui, content: Rect, track: &crate::model::
         }
     }
     let y = picture.bottom() + 12.0;
-    widgets::title_at(ui, pos2(picture.left(), y), &track.title, track.explicit, theme::bold(20.0), Color32::WHITE, fit.x);
+    // The quality mark beside the name takes the title's last room (Settings ›
+    // Appearance), where the title keeps some of its own.
+    let pw = if app.quality_badge { audio_badge_width(ui, app, true) + 6.0 } else { 0.0 };
+    let pw = if fit.x > pw + 80.0 { pw } else { 0.0 };
+    let title = widgets::title_at(ui, pos2(picture.left(), y), &track.title, track.explicit, theme::bold(20.0), Color32::WHITE, fit.x - pw);
+    if pw > 0.0 {
+        audio_badge(app, ui, pos2(title.right() + 6.0, title.center().y - 8.0), true);
+    }
     let line = track.artist_line();
     widgets::linked_text(ui, pos2(picture.left(), y + 28.0), &line, &track.artists, theme::regular(14.0), theme::text_dim(), fit.x, &mut app.actions);
     if side {
@@ -1386,7 +1393,15 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let info_y = art.bottom() + 22.0;
     // The star and the ⋯ menu share the information line's right end.
     let text_w = w - 76.0;
-    widgets::title_at(ui, pos2(x0, info_y), &track.title, track.explicit, theme::semibold(17.0), Color32::WHITE, text_w);
+    // The quality mark beside the name comes out of the block's width first (Settings ›
+    // Appearance), so a long title leaves room for it — but only where the title keeps
+    // some of its own.
+    let pw = if app.quality_badge { audio_badge_width(ui, app, true) + 6.0 } else { 0.0 };
+    let pw = if text_w > pw + 80.0 { pw } else { 0.0 };
+    let title = widgets::title_at(ui, pos2(x0, info_y), &track.title, track.explicit, theme::semibold(17.0), Color32::WHITE, text_w - pw);
+    if pw > 0.0 {
+        audio_badge(app, ui, pos2(title.right() + 6.0, title.center().y - 8.0), true);
+    }
     // Each artist opens their own page (features included); the album follows the
     // artist behind an em dash, as the reference writes the line.
     let mut line = track.artist_line();
@@ -1550,9 +1565,10 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     } else {
         ui.painter().galley(tat, g, tc);
     }
-    // The quality mark sits between the two times, as the reference draws it.
+    // The quality mark sits between the two times, as the reference draws it — unless
+    // it has moved beside the song's name (Settings › Appearance).
     let badge_w = audio_badge_width(ui, app, false);
-    if badge_w > 0.0 {
+    if badge_w > 0.0 && !app.quality_badge {
         audio_badge(app, ui, pos2(x0 + (w - badge_w) / 2.0, hit.bottom() + 1.0), false);
     }
     if total > 0.0

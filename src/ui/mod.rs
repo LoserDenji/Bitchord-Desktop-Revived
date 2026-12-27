@@ -1257,6 +1257,9 @@ pub struct App {
     rubber_band: bool,
     /// Settings › Appearance: the shadow and glow under the cover in Now playing.
     cover_fx: bool,
+    /// Settings › Appearance: the quality mark beside the playing song's name — in Now
+    /// playing, the player bar and the mini player — rather than in Now playing's seek row.
+    quality_badge: bool,
     /// Settings › Appearance: the theme's blur and glow on the lyrics in Now playing.
     lyric_fx: bool,
     /// Settings › Appearance: the light lyrics renderer (Sonora's) — whole words, a
@@ -2196,6 +2199,7 @@ impl App {
             reduce_motion: get("reduce_motion").is_some_and(|v| v == "1"),
             rubber_band: get("rubber_band").is_none_or(|v| v == "1"),
             cover_fx: get("cover_fx").is_none_or(|v| v == "1"),
+            quality_badge: get("quality_badge").is_some_and(|v| v == "1"),
             lyric_fx: get("lyric_fx").is_none_or(|v| v == "1"),
             lyric_light: get("lyric_light").is_some_and(|v| v == "1"),
             // Older versions saved only whether the Light engine was on; without an
@@ -4521,6 +4525,7 @@ impl App {
         storage.set_string("reduce_motion", b(self.reduce_motion));
         storage.set_string("rubber_band", b(self.rubber_band));
         storage.set_string("cover_fx", b(self.cover_fx));
+        storage.set_string("quality_badge", b(self.quality_badge));
         storage.set_string("lyric_fx", b(self.lyric_fx));
         storage.set_string("lyric_light", b(self.lyric_light));
         storage.set_string("lyric_look", self.lyric_look.clone());
