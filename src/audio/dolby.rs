@@ -145,7 +145,7 @@ fn ddplus_transport(shared: &Arc<Shared>, status: &AudioStatus, raw: Duration, f
     let mut decoder = stream::decoder(shared.clone(), true)?;
     rodio::Source::try_seek(&mut decoder, at).map_err(|e| anyhow::anyhow!("{e}"))?;
     let clock = Arc::new(AtomicU64::new(0));
-    Ok((tempo::Tempo::new(decoder, status.speed.clone(), at, clock.clone()), clock))
+    Ok((tempo::Tempo::new(decoder, status.speed_arc(), at, clock.clone()), clock))
 }
 
 fn ddplus_player(mixer: &Mixer, song: impl rodio::Source + Send + 'static) -> Player {

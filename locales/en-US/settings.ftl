@@ -41,6 +41,8 @@ settings-sign-in = Sign in
 settings-another-channel = Another channel
 settings-channel-not-during-transfer = Not while a transfer runs
 settings-switching = Switching…
+settings-music-premium = My account has YouTube Music Premium
+settings-music-premium-desc = Turn on if songs are slow to start while signed in with Music Premium. With high quality on, they start through the faster built-in player, and if YouTube refuses one, it plays the usual way.
 settings-autoplay = Autoplay
 settings-autoplay-desc = Keep playing similar songs when the queue ends.
 settings-resume-on-open = Resume playback when the app opens
@@ -104,6 +106,20 @@ settings-reverb-room = Room
 settings-reverb-hall = Hall
 settings-reverb-big-hall = Big hall
 settings-playback-speed-jam-note = Back to normal while you're in a jam, so everyone hears the same song.
+
+## Remembered songs: those with an equalizer, speed and effects of their own.
+
+settings-remembered-songs = Remembered songs
+# In a song's list of settings, after its speed: { $preset } is an equalizer preset, "Custom" or "Off".
+settings-remembered-eq = Equalizer: { $preset }
+settings-remembered-forget = Forget
+settings-remembered-forget-all = Forget all
+settings-remembered-count =
+    { $count ->
+        [one] { $count } song
+       *[other] { $count } songs
+    }
+
 settings-songs-not-videos = Play songs, not music videos
 settings-show-music-videos = Show music videos
 settings-video-quality = Video quality
@@ -192,6 +208,8 @@ settings-hidden-home = Hidden on Home
 settings-hidden-home-none = Nothing is hidden. To hide a section on Home, use the ⋮ next to its title.
 settings-hidden-home-show = Show
 settings-close-to-tray = Close to tray
+# Under Close to tray on Linux, when the desktop has no tray to put the icon in.
+settings-tray-no-host = This desktop has no tray to put the icon in. On GNOME, the AppIndicator extension adds one.
 settings-song-notifications = Song notifications
 settings-media-controls = Media controls
 settings-media-controls-desc = Shows the song in the system's media controls, such as the overlay Windows shows for the media and volume keys. When off, the keyboard's media keys no longer reach the app.

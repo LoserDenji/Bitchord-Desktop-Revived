@@ -37,7 +37,7 @@ DISPLAY=:99 YTM_BACKGROUND=1 YTM_DATA_DIR=/tmp/profile YTM_SIZE=1400x900 \
   that's normal. A failed wgpu start falls back to OpenGL and rewrites the
   file itself.
 - Log warnings that are normal on a headless box, not breakage: no D-Bus
-  (media controls), no AppIndicator (tray icon), XRandR 0mm, XSETTINGS.
+  (media controls, tray icon), XRandR 0mm, XSETTINGS.
 - CLI flags: `--show` (raise the running copy), `--no-tray`. The
   `--login`, `--login-spotify`, `--login-discord` and `--turnstile`
   first-arg forms are the internal webview child processes (the Google,

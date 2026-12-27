@@ -837,7 +837,12 @@ fn swap_songs(a: &mut Collection, videos: &[usize], songs: &[AlbumSong]) -> usiz
     for &i in videos {
         let (Some(t), Some(s)) = (a.tracks.get_mut(i), songs.get(i)) else { continue };
         if t.id != s.id && same_title(&t.title, &s.title) {
-            (t.id, t.duration) = (s.id.clone(), s.duration.or(t.duration));
+            let original_video = std::mem::replace(&mut t.id, s.id.clone());
+            if a.album_credit_videos.len() <= i {
+                a.album_credit_videos.resize(i + 1, None);
+            }
+            a.album_credit_videos[i] = Some(original_video);
+            t.duration = s.duration.or(t.duration);
             (t.music_video, t.video) = (false, false);
             swapped += 1;
         }
@@ -909,6 +914,7 @@ fn parse_album(v: &Value, id: &str) -> Option<(Collection, Vec<usize>)> {
         description: text(&h["description"]["musicDescriptionShelfRenderer"]["description"]),
         thumbs,
         tracks,
+        album_credit_videos: Vec::new(),
         set_ids: Vec::new(),
         count: None,
         owned: false,
@@ -933,17 +939,27 @@ fn album_song(mut t: Track, thumbs: &[Thumb], artists: &[Link], album: &Link) ->
 }
 
 fn fill_artist_profiles(artists: &mut [Link], profiles: &[Link]) {
+    // A name the row also credits with a profile may be someone else of that name.
+    let linked: Vec<String> = artists.iter().filter(|a| a.id.is_some()).map(|a| credit_name(&a.name)).collect();
     for artist in artists.iter_mut().filter(|artist| artist.id.is_none()) {
-        let name = artist.name.trim().to_lowercase();
-        let mut ids = profiles.iter()
-            .filter(|profile| profile.name.trim().to_lowercase() == name)
-            .filter_map(|profile| profile.id.as_ref());
-        if let Some(first) = ids.next()
-            && ids.all(|id| id == first)
-        {
-            artist.id = Some(first.clone());
+        if !linked.contains(&credit_name(&artist.name)) {
+            artist.id = artist_profile(&artist.name, profiles).map(str::to_owned);
         }
     }
+}
+
+/// The profile credits of `name` link to, when they all name the same one. None when any
+/// credit of that name has no profile: it may be another artist of the same name.
+fn artist_profile<'a>(name: &str, profiles: &'a [Link]) -> Option<&'a str> {
+    let name = credit_name(name);
+    let mut ids = profiles.iter().filter(|profile| credit_name(&profile.name) == name).map(|profile| profile.id.as_deref());
+    let first = ids.next()??;
+    ids.all(|id| id == Some(first)).then_some(first)
+}
+
+/// A credited name as compared: case and spacing aside.
+fn credit_name(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
 /// A playlist (including mixes and Liked Music), with up to `limit` tracks (`None`: all of them).
@@ -1135,6 +1151,7 @@ fn parse_library_songs(v: &Value) -> (Collection, Option<String>) {
         description: None,
         thumbs: Vec::new(),
         tracks,
+        album_credit_videos: Vec::new(),
         set_ids,
         count: None,
         owned: false,
@@ -1200,6 +1217,7 @@ fn parse_playlist(v: &Value, id: &str) -> Option<(Collection, Option<String>, Op
             description: text(&h["description"]["musicDescriptionShelfRenderer"]["description"]),
             thumbs: thumbs(thumb),
             tracks,
+            album_credit_videos: Vec::new(),
             set_ids,
             owned: owned(two),
             sorts: sorts(shelf),
@@ -1648,11 +1666,48 @@ fn radio_tracks(items: &[(Track, bool)]) -> impl Iterator<Item = &Track> {
 
 /// A song, video or episode by its id alone, as the queue lists it. `None`: there's no such thing.
 pub async fn song(api: &Api, video_id: &str, auth: bool) -> anyhow::Result<Option<Track>> {
-    let body = json!({"videoId": video_id, "isAudioOnly": true, "enablePersistentPlaylistPanel": true});
-    let v = api.call("next", body, auth).await?;
-    let panel = &v["contents"]["singleColumnMusicWatchNextResultsRenderer"]["tabbedRenderer"]["watchNextTabbedResultsRenderer"]["tabs"][0]
-        ["tabRenderer"]["content"]["musicQueueRenderer"]["content"]["playlistPanelRenderer"];
-    Ok(panel_track(panel, video_id))
+    let v = api.call("next", song_body(video_id), auth).await?;
+    Ok(panel_track(song_panel(&v), video_id))
+}
+
+fn song_body(video_id: &str) -> Value {
+    json!({"videoId": video_id, "isAudioOnly": true, "enablePersistentPlaylistPanel": true})
+}
+
+fn song_panel(v: &Value) -> &Value {
+    &v["contents"]["singleColumnMusicWatchNextResultsRenderer"]["tabbedRenderer"]["watchNextTabbedResultsRenderer"]["tabs"][0]["tabRenderer"]["content"]
+        ["musicQueueRenderer"]["content"]["playlistPanelRenderer"]
+}
+
+/// Resolve an unlinked credit when the listener clicks it. The song's own credits
+/// can link an artist the album only names, without looking up artists by name alone.
+pub async fn song_artist(api: &Api, video_id: &str, name: &str, auth: bool) -> anyhow::Result<Option<String>> {
+    let v = api.call("next", song_body(video_id), auth).await?;
+    Ok(song_artist_in(&v, video_id, name))
+}
+
+/// `song_artist` in a `next` answer: the profile the song's byline links `name` to, if
+/// every credit of that name links that one.
+fn song_artist_in(v: &Value, video_id: &str, name: &str) -> Option<String> {
+    let r = arr(&song_panel(v)["contents"]).iter().find_map(|i| {
+        let wrapped = &i["playlistPanelVideoWrapperRenderer"]["primaryRenderer"]["playlistPanelVideoRenderer"];
+        let r = if wrapped.is_null() { &i["playlistPanelVideoRenderer"] } else { wrapped };
+        (r["videoId"].as_str() == Some(video_id)).then_some(r)
+    })?;
+    artist_profile(name, &byline_credits(&r["longBylineText"])).map(str::to_owned)
+}
+
+/// A watch panel byline's credits, before its first "•": the linked artists and the names
+/// it leaves unlinked, not the album or the year after.
+fn byline_credits(byline: &Value) -> Vec<Link> {
+    let all = arr(&byline["runs"]);
+    let end = all.iter().position(|r| r["text"].as_str().is_some_and(|t| t.trim() == "\u{2022}")).unwrap_or(all.len());
+    let all = &all[..end];
+    let artist = |r: &Value| r["navigationEndpoint"].is_null() || matches!(upload_page(r).or_else(|| page_type(r)), Some("MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_USER_CHANNEL"));
+    (0..all.len())
+        .filter(|&i| !joins_names(all, i) && artist(&all[i]))
+        .filter_map(|i| Some(Link { name: all[i]["text"].as_str()?.trim().to_owned(), id: browse_id(&all[i]) }))
+        .collect()
 }
 
 fn panel_track(panel: &Value, video_id: &str) -> Option<Track> {
@@ -2124,6 +2179,7 @@ fn parse_upload_album(v: &Value, id: &str) -> Option<(Collection, Option<String>
         description: text(&h["description"]).or_else(|| text(&h["description"]["musicDescriptionShelfRenderer"]["description"])),
         thumbs,
         tracks,
+        album_credit_videos: Vec::new(),
         set_ids: Vec::new(),
         count: None,
         owned: false,
@@ -2906,7 +2962,199 @@ fn continuation(sec: &Value) -> Option<String> {
 }
 
 fn shelves(contents: &Value, include_videos: bool) -> Vec<Shelf> {
-    arr(contents).iter().filter_map(|s| shelf(s, include_videos)).collect()
+    // YouTube Music can send the Speed dial in both its old carousel and the newer
+    // grid while it rolls the grid out; one shelf is kept, the grid's. The carousel stays
+    // when the grid holds nothing that could be read.
+    let parsed: Vec<(bool, Shelf)> = arr(contents)
+        .iter()
+        .filter_map(|s| {
+            let g = &s["musicGridCarouselShelfViewModel"];
+            let grid = g.is_object();
+            let shelf = if grid { grid_shelf(g, include_videos) } else { shelf(s, include_videos) };
+            shelf.map(|shelf| (grid, shelf))
+        })
+        .collect();
+    let grid_speed_dial = parsed.iter().any(|(grid, shelf)| *grid && shelf.speed_dial);
+    parsed.into_iter().filter(|(grid, shelf)| *grid || !(grid_speed_dial && shelf.speed_dial)).map(|(_, shelf)| shelf).collect()
+}
+
+/// Whether a `musicGridCarouselShelfViewModel` is the Speed dial: its headline says so
+/// (in the feed's language) or its items are typed as Speed dial entries.
+fn grid_is_speed_dial(g: &Value) -> bool {
+    let headline = g["header"]["sectionHeaderViewModel"]["headline"]["content"]
+        .as_str()
+        .unwrap_or_default();
+    headline.eq_ignore_ascii_case("speed dial")
+        || arr(&g["contents"]).iter().any(|i| {
+            i["lockupViewModel"]["contentType"].as_str() == Some("LOCKUP_CONTENT_TYPE_SPEED_DIAL")
+        })
+}
+
+/// A shelf YouTube Music sends in its view-model form (`musicGridCarouselShelfViewModel`),
+/// which the web client uses for the Speed dial: a title above lockup cards whose tap
+/// command names the song, album, playlist or artist. Read as card shelves like the old
+/// carousels, with the same music-video filter.
+fn grid_shelf(g: &Value, include_videos: bool) -> Option<Shelf> {
+    let speed_dial = grid_is_speed_dial(g);
+    let headline = g["header"]["sectionHeaderViewModel"]["headline"]["content"]
+        .as_str()
+        .filter(|t| !t.is_empty());
+    let title = match headline {
+        Some(t) => t.to_owned(),
+        None if speed_dial => "Speed dial".to_owned(),
+        None => return None,
+    };
+    let cards: Vec<Card> = arr(&g["contents"])
+        .iter()
+        .filter_map(|i| lockup_card(&i["lockupViewModel"]))
+        .collect();
+    let cards = if include_videos {
+        cards
+    } else {
+        let kept: Vec<Card> = cards
+            .iter()
+            .filter(|c| !matches!(&c.target, Target::Song(t) if t.has_video()))
+            .cloned()
+            .collect();
+        // Like Listen again's carousel: videos stay when nothing else would be left.
+        if !kept.is_empty() || !speed_dial {
+            kept
+        } else {
+            cards
+        }
+    };
+    (!cards.is_empty()).then_some(Shelf {
+        title,
+        strapline: None,
+        strap_thumb: None,
+        own: false,
+        speed_dial,
+        kind: ShelfKind::Cards(cards),
+    })
+}
+
+/// A lockup view model as a card: its title, the metadata line beneath (and the artist
+/// links in it), its thumbnails, and the page or song its tap command opens.
+fn lockup_card(r: &Value) -> Option<Card> {
+    let title = r["metadata"]["lockupMetadataViewModel"]["title"]["content"]
+        .as_str()
+        .filter(|t| !t.is_empty())?;
+    let tap = &r["rendererContext"]["commandContext"]["onTap"]["innertubeCommand"];
+    if tap.is_null() {
+        return None;
+    }
+    let parts: Vec<&Value> = arr(&r["metadata"]["lockupMetadataViewModel"]["metadata"]["contentMetadataViewModel"]["metadataRows"])
+        .iter()
+        .flat_map(|row| arr(&row["metadataParts"]))
+        .collect();
+    let subtitle = parts
+        .iter()
+        .filter_map(|p| p["text"]["content"].as_str())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" • ");
+    let links: Vec<Link> = parts.iter().flat_map(|p| lockup_links(&p["text"])).collect();
+    let thumbs = lockup_thumbs(r);
+    let target = lockup_target(tap, title, &thumbs, &links, lockup_explicit(&r["metadata"]))?;
+    if let Target::Song(t) = &target {
+        note_library_toggle(&t.id, &r["menu"]);
+    }
+    note_speed_dial(&target, &r["menu"]);
+    let round = matches!(target, Target::Artist(_));
+    Some(Card {
+        title: title.to_owned(),
+        subtitle,
+        thumbs,
+        target,
+        round,
+        links,
+        album: None,
+    })
+}
+
+/// The artists linked in a lockup's text ("A & B"), each named by the part of it their
+/// command covers.
+fn lockup_links(text: &Value) -> Vec<Link> {
+    let Some(content) = text["content"].as_str() else { return Vec::new() };
+    let runs = arr(&text["commandRuns"]);
+    runs.iter()
+        .filter_map(|run| {
+            let be = &run["onTap"]["innertubeCommand"]["browseEndpoint"];
+            let pt = be["browseEndpointContextSupportedConfigs"]["browseEndpointContextMusicConfig"]["pageType"].as_str();
+            if !matches!(pt, Some("MUSIC_PAGE_TYPE_ARTIST" | "MUSIC_PAGE_TYPE_USER_CHANNEL")) {
+                return None;
+            }
+            // Without a usable range, a lone command is the whole text's.
+            let name = run_text(content, run).or_else(|| (runs.len() == 1).then(|| content.to_owned()))?;
+            Some(Link { name, id: be["browseId"].as_str().map(str::to_owned) })
+        })
+        .collect()
+}
+
+/// The part of `content` a command run covers. Its range counts UTF-16 code units.
+fn run_text(content: &str, run: &Value) -> Option<String> {
+    let at = |key: &str| run[key].as_u64().and_then(|n| usize::try_from(n).ok());
+    let start = at("startIndex")?;
+    let end = start.checked_add(at("length")?)?;
+    let units: Vec<u16> = content.encode_utf16().collect();
+    String::from_utf16(units.get(start..end)?).ok().filter(|name| !name.is_empty())
+}
+
+/// Whether a lockup's metadata carries the explicit badge, wherever in it that sits.
+fn lockup_explicit(metadata: &Value) -> bool {
+    match metadata {
+        Value::String(s) => s == "MUSIC_EXPLICIT_BADGE",
+        Value::Object(m) => m.values().any(lockup_explicit),
+        Value::Array(a) => a.iter().any(lockup_explicit),
+        _ => false,
+    }
+}
+
+fn lockup_thumbs(r: &Value) -> Vec<Thumb> {
+    let image = &r["contentImage"];
+    let sources = image["thumbnailViewModel"]["image"]["sources"]
+        .as_array()
+        .or_else(|| {
+            image["collectionThumbnailViewModel"]["primaryThumbnail"]["thumbnailViewModel"]["image"]
+                ["sources"]
+                .as_array()
+        });
+    sources
+        .into_iter()
+        .flatten()
+        .filter_map(|t| {
+            Some(Thumb {
+                url: t["url"].as_str()?.to_owned(),
+                width: t["width"].as_u64().unwrap_or(0) as u32,
+                height: t["height"].as_u64().unwrap_or(0) as u32,
+            })
+        })
+        .collect()
+}
+
+fn lockup_target(tap: &Value, title: &str, thumbs: &[Thumb], artists: &[Link], explicit: bool) -> Option<Target> {
+    if let Some(id) = tap["watchEndpoint"]["videoId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+    {
+        return Some(Target::Song(Track {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            artists: artists.to_vec(),
+            thumbs: thumbs.to_vec(),
+            music_video: music_video(&[tap]),
+            video: has_video(&[tap]),
+            explicit,
+            ..Default::default()
+        }));
+    }
+    if let Some(id) = tap["watchPlaylistEndpoint"]["playlistId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+    {
+        return Some(Target::Playlist(id.to_owned()));
+    }
+    target(tap)
 }
 
 fn shelf(s: &Value, include_videos: bool) -> Option<Shelf> {
@@ -3261,7 +3509,7 @@ fn parse_duration(s: &str) -> Option<u32> {
 }
 
 /// "3.6B plays", "40.1M", "12K subscribers" → the number.
-fn count(s: &str) -> Option<u64> {
+pub(crate) fn count(s: &str) -> Option<u64> {
     let n = s.split_whitespace().next()?.replace(',', "");
     let (num, mult) = match n.chars().last()? {
         'K' => (&n[..n.len() - 1], 1e3),
@@ -3630,6 +3878,191 @@ mod tests {
         let told = shelf(&shelf_with(channeled(channel)), false).unwrap();
         assert!(told.own && told.speed_dial);
         assert!(!shelf(&shelf_with(channeled(Value::Null)), false).unwrap().own);
+    }
+
+    #[test]
+    fn speed_dial_grid_is_parsed_from_lockups() {
+        let artist = |name: &str| {
+            json!({"text": {"content": name, "commandRuns": [{"onTap": {"innertubeCommand": {"browseEndpoint": {
+                "browseId": "UCartist1",
+                "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}
+            }}}}]}})
+        };
+        let thumb = |url: &str, width: u32, height: u32| json!({"url": url, "width": width, "height": height});
+        let grid = json!({"musicGridCarouselShelfViewModel": {
+            "header": {"sectionHeaderViewModel": {"headline": {"content": "Speed dial"}}},
+            "contents": [
+                {"lockupViewModel": {
+                    "contentType": "LOCKUP_CONTENT_TYPE_SPEED_DIAL",
+                    "metadata": {"lockupMetadataViewModel": {
+                        "title": {"content": "Song One"},
+                        "metadata": {"contentMetadataViewModel": {"metadataRows": [{"metadataParts": [
+                            {"text": {"content": "Song"}}, artist("Artist One"), {"text": {"content": "2026"}}
+                        ]}]}}
+                    }},
+                    "contentImage": {"thumbnailViewModel": {"image": {"sources": [
+                        thumb("https://i.ytimg.com/vi/abc123/hqdefault.jpg", 360, 202),
+                        thumb("https://i.ytimg.com/vi/abc123/maxresdefault.jpg", 1280, 720)
+                    ]}}},
+                    "rendererContext": {"commandContext": {"onTap": {"innertubeCommand": {"watchEndpoint": {
+                        "videoId": "abc123",
+                        "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": "MUSIC_VIDEO_TYPE_ATV"}}
+                    }}}}}
+                }},
+                {"lockupViewModel": {
+                    "contentType": "LOCKUP_CONTENT_TYPE_SPEED_DIAL",
+                    "metadata": {"lockupMetadataViewModel": {"title": {"content": "Album One"}}},
+                    "contentImage": {"collectionThumbnailViewModel": {"primaryThumbnail": {"thumbnailViewModel": {"image": {"sources": [
+                        thumb("https://example.test/album.jpg", 400, 400)
+                    ]}}}}},
+                    "rendererContext": {"commandContext": {"onTap": {"innertubeCommand": {"browseEndpoint": {
+                        "browseId": "MPREALBUM1",
+                        "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}
+                    }}}}}
+                }},
+                {"lockupViewModel": {
+                    "contentType": "LOCKUP_CONTENT_TYPE_SPEED_DIAL",
+                    "metadata": {"lockupMetadataViewModel": {"title": {"content": "Archive Mix"}}},
+                    "rendererContext": {"commandContext": {"onTap": {"innertubeCommand": {"watchPlaylistEndpoint": {"playlistId": "RDTMAKarchive"}}}}}
+                }},
+                {"lockupViewModel": {
+                    "contentType": "LOCKUP_CONTENT_TYPE_SPEED_DIAL",
+                    "metadata": {"lockupMetadataViewModel": {"title": {"content": "Artist One"}}},
+                    "rendererContext": {"commandContext": {"onTap": {"innertubeCommand": {"browseEndpoint": {
+                        "browseId": "UCartist1",
+                        "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}
+                    }}}}}
+                }}
+            ]
+        }});
+        let parsed = grid_shelf(&grid["musicGridCarouselShelfViewModel"], false).unwrap();
+        assert_eq!(parsed.title, "Speed dial");
+        assert!(parsed.speed_dial);
+        let ShelfKind::Cards(cards) = &parsed.kind else {
+            panic!("expected cards")
+        };
+        assert_eq!(cards.len(), 4);
+        assert_eq!(cards[0].subtitle, "Song • Artist One • 2026");
+        assert_eq!(
+            cards[0].links,
+            [Link {
+                name: "Artist One".into(),
+                id: Some("UCartist1".into())
+            }]
+        );
+        assert_eq!(
+            cards[0].thumbs[1].url,
+            "https://i.ytimg.com/vi/abc123/maxresdefault.jpg"
+        );
+        let Target::Song(track) = &cards[0].target else {
+            panic!("expected song")
+        };
+        assert_eq!(track.id, "abc123");
+        assert_eq!(track.artists, cards[0].links);
+        assert!(!track.has_video());
+        assert_eq!(cards[1].target, Target::Album("MPREALBUM1".into()));
+        assert_eq!(cards[1].thumbs[0].url, "https://example.test/album.jpg");
+        assert_eq!(cards[2].target, Target::Playlist("RDTMAKarchive".into()));
+        assert!(cards[3].round);
+        assert_eq!(cards[3].target, Target::Artist("UCartist1".into()));
+    }
+
+    #[test]
+    fn speed_dial_grid_keeps_one_shelf_and_needs_no_headline() {
+        let grid = json!({"musicGridCarouselShelfViewModel": {"contents": [{"lockupViewModel": {
+            "contentType": "LOCKUP_CONTENT_TYPE_SPEED_DIAL",
+            "metadata": {"lockupMetadataViewModel": {"title": {"content": "Mix"}}},
+            "rendererContext": {"commandContext": {"onTap": {"innertubeCommand": {"watchPlaylistEndpoint": {"playlistId": "RD1"}}}}}
+        }}]}});
+        let legacy = json!({"musicCarouselShelfRenderer": {
+            "header": {"musicCarouselShelfBasicHeaderRenderer": {
+                "title": {"runs": [{"text": "Listen again"}]},
+                "moreContentButton": {"buttonRenderer": {"navigationEndpoint": {"browseEndpoint": {"browseId": "FEmusic_listen_again"}}}}
+            }},
+            "contents": [{"musicTwoRowItemRenderer": {"title": {"runs": [{"text": "Old"}]}, "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREOLD",
+                "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}}}]
+        }});
+        let parsed = shelves(&json!([legacy, grid]), false);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].title, "Speed dial");
+        assert!(parsed[0].speed_dial);
+    }
+
+    #[test]
+    fn speed_dial_grid_replaces_the_carousel_only_when_it_can_be_read() {
+        let lockup = |tap: Value| json!({"musicGridCarouselShelfViewModel": {
+            "header": {"sectionHeaderViewModel": {"headline": {"content": "Speed dial"}}},
+            "contents": [{"lockupViewModel": {
+                "contentType": "LOCKUP_CONTENT_TYPE_SPEED_DIAL",
+                "metadata": {"lockupMetadataViewModel": {"title": {"content": "Mix"}}},
+                "rendererContext": {"commandContext": {"onTap": tap}}
+            }}]
+        }});
+        let carousel = |title: &str, more: &str| json!({"musicCarouselShelfRenderer": {
+            "header": {"musicCarouselShelfBasicHeaderRenderer": {
+                "title": {"runs": [{"text": title}]},
+                "moreContentButton": {"buttonRenderer": {"navigationEndpoint": {"browseEndpoint": {"browseId": more}}}}
+            }},
+            "contents": [{"musicTwoRowItemRenderer": {"title": {"runs": [{"text": "Old"}]}, "navigationEndpoint": {"browseEndpoint": {"browseId": "MPREOLD",
+                "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}}}]
+        }});
+        let (old, other) = (carousel("Listen again", "FEmusic_listen_again"), carousel("Covers", "FEmusic_covers"));
+        let titles = |contents: Value| shelves(&contents, false).into_iter().map(|s| s.title).collect::<Vec<_>>();
+        // No tap command: the grid holds no cards, so the old shelf stays.
+        let unread = lockup(Value::Null);
+        assert_eq!(titles(json!([old, other, unread])), ["Listen again", "Covers"]);
+        assert_eq!(titles(json!([unread, other, old])), ["Covers", "Listen again"]);
+        // Read, it takes the old one's place, whichever comes first.
+        let read = lockup(json!({"innertubeCommand": {"watchPlaylistEndpoint": {"playlistId": "RD1"}}}));
+        assert_eq!(titles(json!([old, other, read])), ["Covers", "Speed dial"]);
+        assert_eq!(titles(json!([read, other, old])), ["Speed dial", "Covers"]);
+    }
+
+    #[test]
+    fn lockup_links_name_each_artist_by_their_part_of_the_text() {
+        let run = |id: &str, range: Value| {
+            let mut run = json!({"onTap": {"innertubeCommand": {"browseEndpoint": {"browseId": id,
+                "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}});
+            for (k, v) in range.as_object().unwrap() {
+                run[k] = v.clone();
+            }
+            run
+        };
+        let link = |name: &str, id: &str| Link { name: name.into(), id: Some(id.into()) };
+        // "🎸" is two UTF-16 code units and four bytes, "é" one unit and two bytes.
+        let both = json!({"content": "Zoé 🎸 & Björk", "commandRuns": [
+            run("UCa", json!({"startIndex": 0, "length": 6})), run("UCb", json!({"startIndex": 9, "length": 5}))]});
+        assert_eq!(lockup_links(&both), [link("Zoé 🎸", "UCa"), link("Björk", "UCb")]);
+        // A run among several with no range, or one that can't be cut, is skipped.
+        let bad = json!({"content": "Zoé 🎸 & Björk", "commandRuns": [
+            run("UCa", json!({})),
+            run("UCb", json!({"startIndex": 9, "length": 50})),
+            run("UCc", json!({"startIndex": u64::MAX, "length": 2})),
+            run("UCd", json!({"startIndex": -1, "length": 2})),
+            run("UCe", json!({"startIndex": 0, "length": 5})),
+            run("UCf", json!({"startIndex": 9, "length": 5}))]});
+        assert_eq!(lockup_links(&bad), [link("Björk", "UCf")]);
+        // Alone, it names the whole text.
+        assert_eq!(lockup_links(&json!({"content": "Björk", "commandRuns": [run("UCb", json!({}))]})), [link("Björk", "UCb")]);
+    }
+
+    #[test]
+    fn lockup_songs_are_marked_explicit_by_their_badge() {
+        let song = |icon: &str| {
+            let card = lockup_card(&json!({
+                "metadata": {"lockupMetadataViewModel": {
+                    "title": {"content": "Song"},
+                    "metadata": {"contentMetadataViewModel": {"metadataRows": [{"metadataParts": [
+                        {"badge": {"icon": {"iconType": icon}}}, {"text": {"content": "Song"}}
+                    ]}]}}
+                }},
+                "rendererContext": {"commandContext": {"onTap": {"innertubeCommand": {"watchEndpoint": {"videoId": "x"}}}}}
+            }));
+            let Target::Song(track) = card.unwrap().target else { panic!("expected song") };
+            track
+        };
+        assert!(song("MUSIC_EXPLICIT_BADGE").explicit);
+        assert!(!song("OFFLINE_PIN").explicit);
     }
 
     #[test]
@@ -4598,6 +5031,61 @@ mod tests {
         assert!(!same_title("Levitating (Remix)", "Levitating"));
         assert!(!same_title("Mitwa", "Tere Mere Honthon Pe - Mitwa"));
         assert!(!same_title("", ""));
+    }
+
+    /// Two rows that play one song each link their credits through their own music video.
+    #[test]
+    fn album_rows_playing_one_song_keep_their_own_credit_videos() {
+        let rows = [("vidAAAAAAAA", "Song", "MUSIC_VIDEO_TYPE_OMV"), ("vidBBBBBBBB", "Song", "MUSIC_VIDEO_TYPE_OMV"), ("d0t04zd918U", "Other", "MUSIC_VIDEO_TYPE_ATV")];
+        let (mut a, videos) = parse_album(&album_page(&rows), "MPREb_x").unwrap();
+        let songs = album_songs(&vr_album("Album - X", &[("songAAAAAAA", "Song", "3:00"), ("songAAAAAAA", "Song", "3:00"), ("d0t04zd918U", "Other", "4:21")])).unwrap();
+        assert_eq!(swap_songs(&mut a, &videos, &songs), 2);
+        assert_eq!((a.tracks[0].id.as_str(), a.tracks[1].id.as_str()), ("songAAAAAAA", "songAAAAAAA"));
+        assert_eq!(a.artist_credit_video(0, "songAAAAAAA"), "vidAAAAAAAA");
+        assert_eq!(a.artist_credit_video(1, "songAAAAAAA"), "vidBBBBBBBB");
+        // Not swapped, or past the rows: the song's own.
+        assert_eq!(a.artist_credit_video(2, "d0t04zd918U"), "d0t04zd918U");
+        assert_eq!(a.artist_credit_video(9, "songAAAAAAA"), "songAAAAAAA");
+    }
+
+    /// A credit takes a profile only when every credit of its name (case and spacing
+    /// aside) links that one: not on conflicting profiles, nor beside an unlinked namesake.
+    #[test]
+    fn a_credit_links_only_a_profile_its_namesakes_agree_on() {
+        let linked = |name: &str, id: &str| Link { name: name.into(), id: Some(id.into()) };
+        let named = |name: &str| Link { name: name.into(), id: None };
+        assert_eq!(artist_profile("Guest", &[linked("Guest", "UC_a"), linked("Lead", "UC_l")]), Some("UC_a"));
+        assert_eq!(artist_profile("  guest ", &[linked("GUEST", "UC_a")]), Some("UC_a"));
+        assert_eq!(artist_profile("Lil  Baby", &[linked("lil baby", "UC_lb")]), Some("UC_lb"));
+        assert_eq!(artist_profile("Guest", &[linked("Guest", "UC_a"), linked("guest", "UC_b")]), None, "conflicting profiles");
+        assert_eq!(artist_profile("Guest", &[linked("Guest", "UC_a"), named("GUEST")]), None, "an unlinked namesake");
+        assert_eq!(artist_profile("Guest", &[named("Guest")]), None, "unresolved");
+        assert_eq!(artist_profile("Morray", &[linked("Guest", "UC_a")]), None, "not credited");
+        // A row crediting a name both with and without a profile leaves the unlinked one be.
+        let mut row = vec![linked("Nova", "UC_a"), named("nova")];
+        fill_artist_profiles(&mut row, &[linked("Nova", "UC_a")]);
+        assert_eq!(row[1].id, None);
+    }
+
+    /// A clicked credit resolves through the song's own byline, unlinked names included.
+    #[test]
+    fn a_songs_byline_resolves_a_credit_only_when_unambiguous() {
+        let artist = |name: &str, id: &str| json!({"text": name, "navigationEndpoint": {"browseEndpoint": {
+            "browseId": id, "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}});
+        let album = json!({"text": "The Off-Season", "navigationEndpoint": {"browseEndpoint": {
+            "browseId": "MPREb_x", "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ALBUM"}}}}});
+        let next = |runs: Value| json!({"contents": {"singleColumnMusicWatchNextResultsRenderer": {"tabbedRenderer": {"watchNextTabbedResultsRenderer": {"tabs": [
+            {"tabRenderer": {"content": {"musicQueueRenderer": {"content": {"playlistPanelRenderer": {"contents": [
+                {"playlistPanelVideoRenderer": {"videoId": "vid", "title": {"runs": [{"text": "my.life"}]}, "longBylineText": {"runs": runs}}}
+            ]}}}}}}
+        ]}}}}});
+        let clear = next(json!([artist("J. Cole", "UC_cole"), {"text": ", "}, artist("21 Savage", "UC_21"), {"text": " & "}, {"text": "Morray"}, {"text": " • "}, album, {"text": " • "}, {"text": "2021"}]));
+        assert_eq!(song_artist_in(&clear, "vid", "21  savage").as_deref(), Some("UC_21"));
+        assert_eq!(song_artist_in(&clear, "vid", "Morray"), None, "named, but linked nowhere");
+        assert_eq!(song_artist_in(&clear, "vid", "The Off-Season"), None, "the album isn't a credit");
+        assert_eq!(song_artist_in(&clear, "other", "21 Savage"), None, "another song");
+        let twice = next(json!([artist("21 Savage", "UC_21"), {"text": " & "}, {"text": "21 Savage"}, {"text": " • "}, album]));
+        assert_eq!(song_artist_in(&twice, "vid", "21 Savage"), None, "linked and unlinked namesakes");
     }
 
     /// Asks the Android VR client for a real album (no sign-in). Run alone:

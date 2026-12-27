@@ -9,7 +9,7 @@ use super::arrive;
 use super::row_drag;
 use super::widgets::{self, RowOpts, card, card_sized, chip, h_scroll, h_scroll_widths, named, paint_cover, pill, shelf_header, shelf_header_ext, track_row, video_card};
 use super::{Action, App, Dialog, HomeRows, LibTab, Page, ProviderVerdicts, Selection, glass};
-use crate::backend::{PlaylistSort, SearchSection};
+use crate::backend::{Collection, PlaylistSort, SearchSection};
 use crate::model::{Card, Link, ShelfKind, Target, Track};
 use crate::theme::{self, icon};
 use crate::ytm::Spelling;
@@ -278,11 +278,16 @@ fn play_pill(ui: &mut Ui, acts: &mut Vec<Action>, target: &Target, tracks: &[Tra
 }
 
 fn card_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &mut Vec<Action>) {
+    card_row_buttons(ui, id, title, cards, acts, &[]);
+}
+
+/// [`card_row`] with buttons in its heading: which of them was clicked.
+fn card_row_buttons(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &mut Vec<Action>, buttons: &[widgets::HeaderButton]) -> Option<usize> {
     if cards.is_empty() {
-        return;
+        return None;
     }
     let g = arrive::group(ui, id);
-    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, None, None, Some(widgets::shelf_arrows(ui, id, false))));
+    let (l, r, _, clicked) = arrive::item(ui, g, 0, 10.0, |ui| widgets::shelf_header_buttons(ui, title, None, None, Some(widgets::shelf_arrows(ui, id, false)), false, buttons, None));
     let nudge = r as i32 - l as i32;
     let tile = feed_tile(ui, true);
     h_scroll(ui, id, nudge, cards.len(), tile, 20.0, |ui| {
@@ -291,6 +296,7 @@ fn card_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &mut Vec<A
             arrive::item(ui, g, 1 + i, 16.0, |ui| card(ui, c, tile, false, None, acts));
         }
     });
+    clicked
 }
 
 /// A shelf of Mochy's concert cards: video frames a little wider than tall, the
@@ -384,8 +390,9 @@ struct ListCtx<'a> {
     sel: &'a mut Selection,
     page: &'a Page,
     own: bool,
-    /// An album's own artists: rows by just them leave their artist line out.
-    album_artists: &'a [Link],
+    /// The album the rows are of: rows by just its own artists leave their artist line
+    /// out, and the rest link their credits through the album's own songs.
+    album: Option<&'a Collection>,
 }
 
 /// A song is by the album's own artists (in any order), so its row needn't name them:
@@ -411,7 +418,7 @@ fn row_artists(song: &[Link], album: &[Link], column: bool) -> (bool, bool) {
 /// or picks it while selecting: Ctrl-click picks one song, Shift-click a run of them.
 #[allow(clippy::too_many_arguments)]
 fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], order: Option<&[usize]>, show_album: bool, number: impl Fn(usize, &Track) -> Option<usize>, cx: ListCtx, drag: &mut Option<row_drag::RowDrag>, drag_list: egui::Id, acts: &mut Vec<Action>) {
-    let ListCtx { sel, page, own, album_artists } = cx;
+    let ListCtx { sel, page, own, album } = cx;
     let selecting = sel.on(page);
     let count = order.map_or(tracks.len(), |o| o.len());
     let dur_w = widgets::list_dur_w(tracks);
@@ -425,7 +432,7 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], ord
         ui.push_id(&t.id, |ui| {
             // Any song can be dragged onto a playlist in the sidebar.
             row_drag::grip(ui, drag, drag_list, i, t);
-            let (album_artists, artist_col) = row_artists(&t.artists, album_artists, rows.artist_column);
+            let (album_artists, artist_col) = row_artists(&t.artists, album.map_or(&[][..], |c| &c.artists), rows.artist_column);
             let o = RowOpts {
                 dur_w,
                 selected: selecting.then(|| sel.rows.contains(&i)),
@@ -434,7 +441,8 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], ord
                 artist_col,
                 ..rows.opts(liked, t, number(i, t), show_album)
             };
-            let resp = arrive::item(ui, g, k, 10.0, |ui| track_row(ui, t, &o, acts));
+            let credit_video = album.map(|album| album.artist_credit_video(i, &t.id));
+            let resp = arrive::item(ui, g, k, 10.0, |ui| widgets::track_row_with_artist_links(ui, t, &o, credit_video, acts));
             // A run of picks is of the rows on show, in their order on screen.
             let click = widgets::row_click(ui, &resp, rows.transfer_pick, selecting, sel.active);
             if sel.click(page, i, order, click) {
@@ -666,7 +674,7 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
         if i == 1 {
             card_row(ui, "local-hits", "All time hits", &app.all_time_hits, &mut app.actions);
         }
-        if app.hidden_home.contains(&s.title) {
+        if app.hidden_home.iter().any(|t| same_home_section(t, &s.title)) {
             continue;
         }
         let mut hide = false;
@@ -782,6 +790,13 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
 /// would leave it short, one row, which does reach it or shows every card.
 fn speed_dial_rows(cards: usize, visible: usize) -> usize {
     if cards.div_ceil(2) >= visible { 2 } else { 1 }
+}
+
+/// Whether two section titles are one section: YouTube Music sends Listen again as Speed
+/// dial too, so hiding either hides both.
+fn same_home_section(a: &str, b: &str) -> bool {
+    let listen_again = |t: &str| matches!(t, "Listen again" | "Speed dial");
+    a == b || (listen_again(a) && listen_again(b))
 }
 
 /// Card width for a shelf entry: 16:9 widescreen (`tile` wide and tall) for videos when
@@ -1642,6 +1657,13 @@ fn top_result(ui: &mut Ui, c: &Card, pick: bool, liked: bool, acts: &mut Vec<Act
         let pc = rect.right_bottom() + vec2(-44.0, -44.0 + 6.0 * (1.0 - h));
         let pr = Rect::from_center_size(pc, Vec2::splat(52.0));
         let active = widgets::active_state(ui, &c.target);
+        // A song's: Alt held over it plays a bit of its hook (hook_preview), bars on its cover.
+        if let Target::Song(t) = &c.target
+            && super::hook_preview::row(ui, t, widgets::pointer_on(&resp) && active.is_none())
+        {
+            ui.painter().rect_filled(img, theme::card_radius(), theme::shade(0.45));
+            widgets::equalizer(ui, img.shrink(32.0), ui.input(|i| i.time), true, Color32::WHITE);
+        }
         let playing = active == Some(true);
         let label = format!("{} {}", if playing { tr!("ui-pause") } else { tr!("ui-play") }, c.title);
         let p = named(ui.interact(pr, resp.id.with("play"), Sense::click()), &label).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1726,7 +1748,11 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let preview = is_album && !c.thumbs.is_empty();
     ui.horizontal_top(|ui| {
         let (img, img_resp) = ui.allocate_exact_size(Vec2::splat(232.0), if editable || preview { Sense::click() } else { Sense::hover() });
-        widgets::soft_shadow(ui, img, 10.0, 40.0, 0.5);
+        // A faint close shadow under a wide, light one: the cover sits on the page
+        // without a dark halo round it. Lighter still on a pale page.
+        let k = if theme::light() { 0.6 } else { 1.0 };
+        widgets::soft_shadow_placed(ui, img.translate(vec2(0.0, 4.0)), 10.0, 12.0, 0.16 * k);
+        widgets::soft_shadow_placed(ui, img.translate(vec2(0.0, 14.0)), 10.0, 44.0, 0.26 * k);
         paint_cover(ui, img, &c.thumbs, theme::card_radius() + 2.0, 1.0);
         if let Some(s) = &sprite {
             widgets::paint_motion(ui, img, theme::card_radius() + 2.0, s);
@@ -1968,25 +1994,36 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         app.coll_search = None;
     }
     let needle = app.coll_search.as_ref().filter(|(fid, _)| fid == id).map(|(_, q)| q.trim().to_lowercase()).unwrap_or_default();
-    let filtered: Vec<Track> = if needle.is_empty() {
+    let filtered: Vec<usize> = if needle.is_empty() {
         Vec::new()
     } else {
         c.tracks
             .iter()
-            .filter(|t| {
+            .enumerate()
+            .filter(|(_, t)| {
                 t.title.to_lowercase().contains(&needle)
                     || t.artist_line().to_lowercase().contains(&needle)
                     || t.album.as_ref().is_some_and(|a| a.name.to_lowercase().contains(&needle))
             })
-            .cloned()
+            .map(|(i, _)| i)
             .collect()
     };
-    let shown: &[Track] = if needle.is_empty() { tracks } else { &filtered };
-    let order = super::sorts::list_id(&app.page).and_then(|l| app.sorts.order(&l, shown));
+    let sort_order = super::sorts::list_id(&app.page).and_then(|l| app.sorts.order(&l, tracks));
+    let order: Option<Vec<usize>> = if needle.is_empty() {
+        sort_order
+    } else if let Some(sorted) = sort_order {
+        let mut on_show = vec![false; c.tracks.len()];
+        for &i in &filtered {
+            on_show[i] = true;
+        }
+        Some(sorted.into_iter().filter(|&r| on_show[r]).collect())
+    } else {
+        Some(filtered)
+    };
     let number = |i: usize, t: &Track| is_album.then(|| t.track_nr.map_or(i + 1, |n| n as usize));
     let own = app.logged_in && c.owned && !is_album;
     let suggest = own && o.complete && !matches!(id, "LM" | "SE");
-    list(ui, &rows, &app.liked, shown, order.as_deref(), !is_album, number, ListCtx { sel: &mut app.selection, page: &app.page, own, album_artists: if is_album { &c.artists } else { &[] } }, &mut app.row_drag, egui::Id::unique(("list", id)), acts);
+    list(ui, &rows, &app.liked, tracks, order.as_deref(), !is_album, number, ListCtx { sel: &mut app.selection, page: &app.page, own, album: is_album.then_some(c) }, &mut app.row_drag, egui::Id::unique(("list", id)), acts);
     if more {
         widgets::skeleton_rows(ui, now, 3);
     }
@@ -2346,34 +2383,30 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     // Their songs you've saved, less those hidden as explicit.
     let library: Vec<Card> = a.library.iter().filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t))).cloned().collect();
     if !library.is_empty() {
-        card_row(ui, &format!("a-lib-{id}"), tr!("nav-from-library"), &library, acts);
         // All of them as one queue: the cards only play one each, and the shelf only has
         // some of them. Without the list they're on, the shelf's.
         let songs: Vec<Track> = library.iter().filter_map(|c| if let Target::Song(t) = &c.target { Some(t.clone()) } else { None }).collect();
+        let list = a.library_list.clone().map(Target::Playlist);
+        let mut buttons = Vec::new();
         if !songs.is_empty() {
-            ui.push_id(("a-lib-play", id), |ui| ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                let list = a.library_list.clone().map(Target::Playlist);
-                if pill(ui, tr!("ui-play"), Some(icon::PLAY), false).clicked() {
-                    acts.push(list.clone().map_or_else(|| Action::Play(songs.clone(), 0), |l| Action::PlayCollection(l, false)));
-                }
-                if pill(ui, tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
-                    // The fork has no Shuffle action: its shuffle is the shuffled queue.
-                    acts.push(list.clone().map_or_else(
-                        || {
-                            let mut t = songs.clone();
-                            super::shuffle(&mut t);
-                            Action::Play(t, 0)
-                        },
-                        |l| Action::PlayCollection(l, true),
-                    ));
-                }
-                if let Some(list) = list
-                    && pill(ui, tr!("nav-show-all"), None, false).clicked()
-                {
-                    acts.push(Action::Open(list));
-                }
-            }));
+            buttons.push(widgets::HeaderButton { glyph: Some(icon::PLAY), ..widgets::HeaderButton::new(tr!("ui-play")) });
+            buttons.push(widgets::HeaderButton { glyph: Some(icon::SHUFFLE), ..widgets::HeaderButton::new(tr!("ui-shuffle")) });
+            if list.is_some() {
+                buttons.push(widgets::HeaderButton::new(tr!("nav-show-all")));
+            }
+        }
+        match (card_row_buttons(ui, &format!("a-lib-{id}"), tr!("nav-from-library"), &library, acts, &buttons), list) {
+            (Some(0), Some(list)) => acts.push(Action::PlayCollection(list, false)),
+            (Some(0), None) => acts.push(Action::Play(songs, 0)),
+            (Some(1), Some(list)) => acts.push(Action::PlayCollection(list, true)),
+            // The fork has no Shuffle action: its shuffle is the shuffled queue.
+            (Some(1), None) => {
+                let mut t = songs;
+                super::shuffle(&mut t);
+                acts.push(Action::Play(t, 0));
+            }
+            (Some(_), Some(list)) => acts.push(Action::Open(list)),
+            _ => {}
         }
     }
     card_row(ui, &format!("a-pl-{id}"), tr!("nav-featured-on"), &a.playlists, acts);
@@ -2431,7 +2464,7 @@ fn artist_shelf(app: &mut App, ui: &mut Ui, artist: &str, title: &str, now: f64)
         let plain = |_: usize, _: &Track| None;
         let mut sel = std::mem::take(&mut app.selection);
         let page = app.page.clone();
-        let cx = ListCtx { sel: &mut sel, page: &page, own: false, album_artists: &[] };
+        let cx = ListCtx { sel: &mut sel, page: &page, own: false, album: None };
         let clicked = list(ui, &rows, liked, tracks, None, true, plain, cx, &mut app.row_drag, egui::Id::unique(("shelf", app.page.clone())), acts);
         app.selection = sel;
         let _ = clicked;
@@ -2506,7 +2539,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             });
             ui.add_space(10.0);
             let order = app.sorts.order("history", h);
-            list(ui, &rows, &app.liked, h, order.as_deref(), true, plain, ListCtx { sel: &mut app.selection, page: &app.page, own: false, album_artists: &[] }, &mut app.row_drag, egui::Id::unique("history"), &mut app.actions);
+            list(ui, &rows, &app.liked, h, order.as_deref(), true, plain, ListCtx { sel: &mut app.selection, page: &app.page, own: false, album: None }, &mut app.row_drag, egui::Id::unique("history"), &mut app.actions);
         }
         LibTab::Uploads => uploads_tab(app, ui, now, &rows),
         // Liked Music, and the songs saved to the library: kept like any playlist.
@@ -2546,7 +2579,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 ui.add_space(10.0);
             }
             let order = app.sorts.order(id, liked);
-            list(ui, &rows, &app.liked, liked, order.as_deref(), true, plain, ListCtx { sel: &mut app.selection, page: &app.page, own: false, album_artists: &[] }, &mut app.row_drag, egui::Id::unique("liked"), &mut app.actions);
+            list(ui, &rows, &app.liked, liked, order.as_deref(), true, plain, ListCtx { sel: &mut app.selection, page: &app.page, own: false, album: None }, &mut app.row_drag, egui::Id::unique("liked"), &mut app.actions);
             if more {
                 widgets::skeleton_rows(ui, now, 3);
             }
@@ -2644,7 +2677,7 @@ fn uploads_tab(app: &mut App, ui: &mut Ui, now: f64, rows: &Rows) {
             ui.add_space(10.0);
         }
         let order = app.sorts.order("uploads", up);
-        list(ui, rows, &app.liked, up, order.as_deref(), true, plain, ListCtx { sel: &mut app.selection, page: &app.page, own: false, album_artists: &[] }, &mut app.row_drag, egui::Id::unique("uploads"), &mut app.actions);
+        list(ui, rows, &app.liked, up, order.as_deref(), true, plain, ListCtx { sel: &mut app.selection, page: &app.page, own: false, album: None }, &mut app.row_drag, egui::Id::unique("uploads"), &mut app.actions);
     }
     ui.add_space(30.0);
     ui.label(RichText::new("Local music").font(theme::bold(15.0)).color(theme::text()));
@@ -2686,7 +2719,7 @@ fn uploads_tab(app: &mut App, ui: &mut Ui, now: f64, rows: &Rows) {
     // Its rows pick nothing: the Select bar belongs to the uploads above, whose rows
     // are a different list.
     let mut no_sel = Selection::default();
-    list(ui, rows, &app.liked, &app.local, order.as_deref(), true, plain, ListCtx { sel: &mut no_sel, page: &app.page, own: false, album_artists: &[] }, &mut app.row_drag, egui::Id::unique("local"), &mut app.actions);
+    list(ui, rows, &app.liked, &app.local, order.as_deref(), true, plain, ListCtx { sel: &mut no_sel, page: &app.page, own: false, album: None }, &mut app.row_drag, egui::Id::unique("local"), &mut app.actions);
 }
 
 fn downloads(app: &mut App, ui: &mut Ui, now: f64) {
@@ -2754,7 +2787,7 @@ fn downloads(app: &mut App, ui: &mut Ui, now: f64) {
     ui.add_space(12.0);
     let rows = Rows::new(app, now);
     let order = app.sorts.order("downloads", songs);
-    list(ui, &rows, &app.liked, songs, order.as_deref(), true, |_, _| None, ListCtx { sel: &mut app.selection, page: &app.page, own: false, album_artists: &[] }, &mut app.row_drag, egui::Id::unique("downloads"), &mut app.actions);
+    list(ui, &rows, &app.liked, songs, order.as_deref(), true, |_, _| None, ListCtx { sel: &mut app.selection, page: &app.page, own: false, album: None }, &mut app.row_drag, egui::Id::unique("downloads"), &mut app.actions);
 }
 
 // ------------------------------------------------------------------ settings
@@ -3357,6 +3390,16 @@ fn settings_account(app: &mut App, ui: &mut Ui) {
                     channel_picker(app, ui);
                 });
             }
+            divider(ui);
+            setting_row(ui, tr!("settings-music-premium"), Some(tr!("settings-music-premium-desc")), |ui| {
+                if toggle(ui, &mut app.music_premium, tr!("settings-music-premium")).changed() {
+                    app.backend.set_music_premium(app.music_premium);
+                    // Turned on: the signed-in player gets ready for the songs it now plays.
+                    if app.music_premium {
+                        app.backend.warm_signed_in();
+                    }
+                }
+            });
         } else {
             setting_row(ui, tr!("settings-not-signed-in"), Some(tr!("settings-not-signed-in-desc")), |ui| {
                 if busy {
@@ -3603,6 +3646,7 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
         setting_row(ui, tr!("settings-show-comments"), Some("A Comments tab in now playing, beside Up next and Lyrics: what people say about the song, Top or Newest, with replies. Signed in, you can comment, reply and like too."), |ui| {
             if toggle(ui, &mut app.show_comments, "Show comments").changed() && !app.show_comments && app.np_tab == super::NpTab::Comments {
                 app.np_tab = super::NpTab::Art;
+                app.queue_open = false;
             }
         });
         divider(ui);
@@ -3648,6 +3692,7 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
     settings_audio_output(app, ui);
     settings_equalizer(app, ui);
     settings_tempo(app, ui);
+    settings_remembered(app, ui);
     settings_ratings(app, ui);
 }
 
@@ -3856,7 +3901,7 @@ fn settings_tempo(app: &mut App, ui: &mut Ui) {
     let note = if jam { Some(tempo_in_jam()) } else if bp { Some(BIT_PERFECT_BYPASS) } else { None };
     settings_section(ui, "Playback speed", None, note, |ui| {
         ui.add_enabled_ui(!bp, |ui| {
-            setting_row(ui, "Playback speed", Some("Play songs faster or slower, also from a button in the player bar. Lyrics stay in time. Back to 1× each time BitChord starts."), |ui| {
+            setting_row(ui, "Playback speed", Some("Play songs faster or slower, also from a button in the player bar. Lyrics stay in time. Back to 1× each time BitChord starts, except for songs you had it remember."), |ui| {
                 toggle(ui, &mut app.tempo_on, "Playback speed");
             });
             ui.add_enabled_ui(app.tempo_on && !jam, |ui| {
@@ -3887,9 +3932,83 @@ fn settings_tempo(app: &mut App, ui: &mut Ui) {
                         }
                     }
                 });
+                divider(ui);
+                remember_song_row(app, ui);
             });
         });
     });
+}
+
+/// "Remember for this song", in the equalizer's and the speed's settings: one switch, as
+/// both are remembered together.
+fn remember_song_row(app: &mut App, ui: &mut Ui) {
+    let own = app.song_sound.is_own();
+    // Which song that is: Settings can cover the player.
+    let title = app.current().map(|t| t.title.clone());
+    ui.add_enabled_ui(title.is_some(), |ui| {
+        setting_row(ui, tr!("player-remember-song"), title.as_deref(), |ui| {
+            let mut on = own;
+            if toggle(ui, &mut on, tr!("player-remember-song")).changed() {
+                app.set_song_remembered(on);
+            }
+        });
+    });
+}
+
+/// Settings › Playback › Remembered songs: those with a sound of their own, and what it
+/// is, each with a button that forgets it. Only once there are any.
+fn settings_remembered(app: &mut App, ui: &mut Ui) {
+    // Before "Show all".
+    const SHOWN: usize = 8;
+    let count = app.song_sound.songs().len();
+    if count == 0 {
+        return;
+    }
+    let all_id = egui::Id::unique("remembered-songs-all");
+    // A search looks through all of them.
+    let all = filtering() || ui.data(|d| d.get_temp(all_id).unwrap_or(false));
+    settings_section(ui, tr!("settings-remembered-songs"), None, None, |ui| {
+        let mut forget = None;
+        for (i, song) in app.song_sound.songs().take(if all { count } else { SHOWN }).enumerate() {
+            if i > 0 {
+                divider(ui);
+            }
+            let desc = std::iter::once(song.artist.clone()).filter(|a| !a.is_empty()).chain(remembered_parts(song)).collect::<Vec<_>>().join(" · ");
+            setting_row(ui, &song.title, Some(&desc), |ui| {
+                if widgets::pill(ui, tr!("settings-remembered-forget"), None, false).clicked() {
+                    forget = Some(song.clone());
+                }
+            });
+        }
+        if let Some(song) = forget {
+            app.forget_song(&song);
+        }
+        if count > 1 {
+            divider(ui);
+            setting_row(ui, &tr!("settings-remembered-count", count = count), None, |ui| {
+                if widgets::pill(ui, tr!("settings-remembered-forget-all"), None, false).clicked() {
+                    app.forget_all_songs();
+                }
+                if !all && count > SHOWN && widgets::pill(ui, tr!("nav-show-all"), None, false).clicked() {
+                    ui.data_mut(|d| d.insert_temp(all_id, true));
+                }
+            });
+        }
+    });
+}
+
+/// What a remembered song is set to: "1.25×", "Reverb 40%", "Equalizer: Rock".
+fn remembered_parts(song: &super::song_sound::Saved) -> Vec<String> {
+    use crate::audio::eq;
+    let tempo = song.tempo.unwrap_or_default();
+    let mut parts: Vec<_> = [((tempo.speed - 1.0).abs() > 0.001).then(|| times(tempo.speed)), (tempo.reverb > 0).then(|| reverb_amount(tempo.reverb))].into_iter().flatten().collect();
+    let preset = if song.eq.on {
+        eq::preset_name(&song.eq.gains).unwrap_or(tr!("settings-custom")).to_owned()
+    } else {
+        tr!("ui-off").to_owned()
+    };
+    parts.push(tr!("settings-remembered-eq", preset = preset));
+    parts
 }
 
 /// Settings › Playback › Song ratings: the like half of YouTube Music's ratings, read
@@ -3949,6 +4068,9 @@ fn settings_equalizer(app: &mut App, ui: &mut Ui) {
                     app.set_eq();
                 }
             });
+            // Whether the equalizer is on or off: off can be what the song is to have.
+            divider(ui);
+            remember_song_row(app, ui);
             ui.add_enabled_ui(app.eq_on, |ui| {
                 divider(ui);
                 setting_row(ui, tr!("settings-preset"), None, |ui| {
@@ -4895,12 +5017,7 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
                     entry.1 = enabled;
                 }
                 row.add_space(10.0);
-                let kind = match p.sync() {
-                    crate::lyrics::SyncKind::Syllable => "syllable",
-                    crate::lyrics::SyncKind::Word => "word",
-                    crate::lyrics::SyncKind::Line => "line",
-                    crate::lyrics::SyncKind::Unsynced => "plain",
-                };
+                let kind = super::nowplaying::sync_label(p.sync());
                 row.label(egui::RichText::new(p.name()).font(theme::semibold(13.5)).color(if on { theme::text() } else { theme::text_dim() }));
                 row.label(egui::RichText::new(kind).font(theme::regular(12.0)).color(theme::text_dim()));
                 row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -5407,7 +5524,9 @@ fn settings_home(app: &mut App, ui: &mut Ui) {
             });
         }
         if let Some(i) = show {
-            app.hidden_home.remove(i);
+            // Both names of Listen again go, or the one left would keep it hidden.
+            let title = app.hidden_home.remove(i);
+            app.hidden_home.retain(|t| !same_home_section(t, &title));
         }
     });
 }
@@ -5415,7 +5534,7 @@ fn settings_home(app: &mut App, ui: &mut Ui) {
 /// Settings › Window.
 fn settings_window(app: &mut App, ui: &mut Ui) {
     settings_section(ui, tr!("settings-window"), None, None, |ui| {
-        setting_row(ui, tr!("settings-close-to-tray"), Some("Clicking × hides the window and keeps the music playing. The tray icon is always up: left-click brings the window back, and its menu has the transport buttons, Launch at login and Quit. If the icon never shows up, launching BitChord again brings the window back; --no-tray starts a session without an icon, where × quits for real. On Linux, clicking the song in the system's media controls brings it back too, and Ctrl+Q quits."), |ui| {
+        setting_row(ui, tr!("settings-close-to-tray"), Some("Clicking × hides the window and keeps the music playing. The tray icon is always up: left-click shows or hides the window, and its menu has the transport buttons, Launch at login and Quit. On some Linux desktops, such as GNOME, a click opens the menu. If the icon never shows up, launching BitChord again brings the window back; --no-tray starts a session without an icon, where × quits for real. On Linux, clicking the song in the system's media controls brings it back too, and Ctrl+Q quits."), |ui| {
             toggle(ui, &mut app.close_to_tray, tr!("settings-close-to-tray"));
         });
         // A Wayland window can only be minimized, and can't bring itself back: from the
@@ -5428,15 +5547,17 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
                 toggle(ui, &mut app.mini_x11, tr!("settings-keep-on-top-wayland"));
             });
         }
-        // Linux tray icons can't tell a click from a menu request. The icon itself
+        // On some Linux desktops a click on the icon opens its menu. The icon itself
         // doesn't depend on Close to tray, so the row gates on it existing at all.
-        if !app.tray_off && !cfg!(target_os = "linux") {
+        if !app.tray_off {
             divider(ui);
-            setting_row(ui, tr!("window-tray-click-plays"), Some("A click on the icon plays or pauses, a moment later, instead of bringing the window back. A double-click brings it back, as does a click with nothing to play."), |ui| {
+            setting_row(ui, tr!("window-tray-click-plays"), Some("A click on the icon plays or pauses, a moment later, instead of showing or hiding the window. A double-click shows or hides it, as does a click with nothing to play."), |ui| {
                 toggle(ui, &mut app.tray_click_plays, tr!("window-tray-click-plays"));
             });
         }
-        if let Some(e) = &app.tray_error {
+        // The icon, with nowhere to put it (Linux): the same reason, while that lasts.
+        let no_tray = app.tray.is_some() && !app.tray_visible();
+        if let Some(e) = app.tray_error.as_deref().or(no_tray.then(|| tr!("settings-tray-no-host"))) {
             ui.label(RichText::new(e).font(theme::regular(12.5)).color(theme::RED));
             ui.add_space(8.0);
         }
@@ -5711,6 +5832,9 @@ fn network(app: &mut App, ui: &mut Ui) {
                 }
                 (Some(p), false) => {
                     setting_row(ui, tr!("settings-system-proxy"), Some(&format!("The environment sets {}.", proxy::redact(&p))), |_| {});
+                }
+                (None, false) if proxy::env_proxy_bypassed() => {
+                    setting_row(ui, tr!("settings-system-proxy"), Some("An environment proxy is set, but NO_PROXY=* bypasses it, so BitChord connects directly."), |_| {});
                 }
                 (None, false) => {
                     setting_row(ui, tr!("settings-system-proxy"), Some("No HTTPS_PROXY or ALL_PROXY is set, so BitChord connects directly."), |_| {});
@@ -6692,7 +6816,7 @@ mod banner_tests {
 
 #[cfg(test)]
 mod speed_dial_tests {
-    use super::{CARD, Card, Target, Track, card_width, speed_dial_columns, speed_dial_rows, speed_dial_two_rows, speed_dial_wide};
+    use super::{CARD, Card, Target, Track, card_width, same_home_section, speed_dial_columns, speed_dial_rows, speed_dial_two_rows, speed_dial_wide};
 
     fn item(video: bool) -> Card {
         Card { title: String::new(), subtitle: String::new(), thumbs: Vec::new(), target: Target::Song(Track { video, ..Default::default() }), round: false, links: Vec::new(), album: None }
@@ -6700,6 +6824,16 @@ mod speed_dial_tests {
 
     fn shelf_width(columns: usize) -> f32 {
         columns as f32 * (CARD + 18.0) - 18.0
+    }
+
+    /// Hidden under one name, Listen again stays hidden under the other.
+    #[test]
+    fn hidden_listen_again_and_speed_dial_are_one_section() {
+        assert!(same_home_section("Listen again", "Speed dial"));
+        assert!(same_home_section("Speed dial", "Listen again"));
+        assert!(same_home_section("Covers", "Covers"));
+        assert!(!same_home_section("Listen again", "Quick picks"));
+        assert!(!same_home_section("Covers", "Speed dial"));
     }
 
     /// Two rows while their columns reach the page's edge, so the shelf pages by as many

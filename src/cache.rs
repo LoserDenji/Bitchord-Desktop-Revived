@@ -242,7 +242,7 @@ fn read_usage(data_dir: &Path, downloads: &Path) -> Usage {
     } else {
         vec![Drive { label: String::new(), total, free, app: cache + app_data + songs }]
     };
-    Usage { drives, cache, downloads: songs, app_data, kept: dir_size(&crate::audio_cache::dir(data_dir)), folder: downloads.to_owned() }
+    Usage { drives, cache, downloads: songs, app_data, kept: kept_size(data_dir), folder: downloads.to_owned() }
 }
 
 /// `bytes` the way Android's own storage screen writes them: powers of 1000, one

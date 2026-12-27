@@ -193,7 +193,7 @@ struct Entry {
 
 /// Settings' categories and sections, by their titles. One named as its category opens
 /// that; any other is looked for with Settings' own search.
-fn sections() -> [(&'static str, SettingsTab); 41] {
+fn sections() -> [(&'static str, SettingsTab); 42] {
     use SettingsTab::*;
     [
         (tr!("settings-playback"), Playback),
@@ -201,6 +201,7 @@ fn sections() -> [(&'static str, SettingsTab); 41] {
         ("Playback speed", Playback),
         (tr!("settings-equalizer"), Playback),
         (tr!("settings-song-ratings"), Playback),
+        (tr!("settings-remembered-songs"), Playback),
         ("Transition", Playback),
         ("Pause, play, forward and backward transitions", Playback),
         ("Music sources", Sources),
@@ -767,7 +768,7 @@ fn run_command(app: &mut App, ctx: &egui::Context, cmd: Command) {
             Act::Queue => app.toggle_queue(),
             Act::Mini => app.actions.push(Action::Mini(!app.mini.target())),
             Act::FullScreen => {
-                app.np_open = true;
+                app.set_np_open(true);
                 app.toggle_fullscreen(ctx);
             }
             Act::Jam if app.jam.active() => jam::leave(app),
