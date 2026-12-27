@@ -717,13 +717,15 @@ impl Impact {
     /// as the impact reads: the spring's overshoot lifts the peak a third past it.
     const STRETCH: f32 = 7.0;
 
+    /// The upward kick a re-fire gives: the old way down is not the crest, and a
+    /// crossing above the target — just past it — needs the energy to stretch
+    /// again before the way home.
+    const REKICK: f64 = 7.0;
+
     fn fire(&mut self) {
         self.target = 1.0;
-        // A re-fire on the way home keeps its rise: the old way down is not the
-        // crest, and leaving it would let the same frame's flip take the new
-        // impulse home before the spring could answer it.
         if self.vel < 0.0 {
-            self.vel = 0.0;
+            self.vel = Self::REKICK;
         }
     }
 
@@ -4510,8 +4512,8 @@ mod tests {
 
     /// The volume impact stands up past its rest and comes home: the fire is one
     /// impulse, the spring overshoots it, and the bounce settles flat. A second
-    /// crossing on the way home keeps its own rise — the same frame's flip does not
-    /// take the new impulse back.
+    /// crossing while the first bounce is on its way — mid-fall, or just past the
+    /// crest where the spring still stands above the target — keeps its own rise.
     #[test]
     fn the_volume_impact_bounces_and_settles() {
         let mut imp = Impact::default();
@@ -4522,18 +4524,20 @@ mod tests {
         assert!(imp.value.abs() < 0.001, "settled flat: {}", imp.value);
         assert_eq!(imp.target, 0.0, "one impulse, never a hold");
 
-        // Mute lands while the first bounce is on its way home: the re-fire rises
-        // again, crests, and comes home the same way.
-        let mut imp = Impact::default();
-        imp.fire();
-        for i in 0..40 {
-            imp.tick(f64::from(i) / 120.0);
+        for at in [33, 40] {
+            let mut imp = Impact::default();
+            imp.fire();
+            for i in 0..at {
+                imp.tick(f64::from(i) / 120.0);
+            }
+            assert!(imp.vel < 0.0 && imp.target == 0.0, "on the way home when the crossing lands");
+            imp.fire();
+            let second_peak = (0..600).fold(0.0_f32, |peak, i| {
+                peak.max(imp.tick((f64::from(i) + f64::from(at)) / 120.0))
+            });
+            assert!(second_peak > 1.0, "the second bounce overshoots its crest: {second_peak}");
+            assert!(!imp.live(), "and comes home");
         }
-        assert!(imp.vel < 0.0 && imp.target == 0.0, "mid-fall when mute lands");
-        imp.fire();
-        let second_peak = (0..600).fold(0.0_f32, |peak, i| peak.max(imp.tick((f64::from(i) + 40.0) / 120.0)));
-        assert!(second_peak > 1.0, "the second bounce overshoots its crest: {second_peak}");
-        assert!(!imp.live(), "and comes home");
     }
 
     /// A verified upgrade wins over every mark, and Bit-Perfect over the tiers; of
