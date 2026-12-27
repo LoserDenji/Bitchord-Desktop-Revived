@@ -43,7 +43,7 @@ const BUFFERED: i64 = 103;
 const FEEDBACK: Duration = Duration::from_secs(2);
 
 pub struct Buffered {
-    rtsp: Rtsp,
+    rtsp: Arc<Mutex<Rtsp>>,
     events: Events,
     clock: Clock,
     data: TcpStream,
@@ -111,7 +111,7 @@ impl Buffered {
         data.set_write_timeout(Some(Duration::from_secs(5)))?;
 
         let volume = rtsp.volume();
-        let mut session = Self { rtsp, events, clock, data, key, stream_id, anchor: (0, 0.0), identity, volume };
+        let mut session = Self { rtsp: Arc::new(Mutex::new(rtsp)), events, clock, data, key, stream_id, anchor: (0, 0.0), identity, volume };
         session.set_anchor(0)?;
         Ok(session)
     }
@@ -147,7 +147,7 @@ impl Buffered {
             ("rate", Value::from(1i64)),
             ("rtpTime", Value::from(i64::from(rtp))),
         ]);
-        self.rtsp.request("SETRATEANCHORTIME", None, &[], Some((PLIST, &binary(&Value::Dictionary(body))?)))?;
+        self.rtsp.lock().unwrap_or_else(|e| e.into_inner()).request("SETRATEANCHORTIME", None, &[], Some((PLIST, &binary(&Value::Dictionary(body))?)))?;
         self.anchor = (rtp, at);
         Ok(())
     }
@@ -160,9 +160,43 @@ impl Buffered {
         // Paused, where the speaker had got to: nothing's sent till it plays again.
         let mut paused: Option<u32> = None;
         let mut seeking = false;
-        let mut fed = Instant::now();
-        // Off once the speaker turns it down: it doesn't need it, and plays on.
-        let mut feedback = true;
+        // Feedback runs on its own thread so a slow answer doesn't stall the audio send loop.
+        let feedback_stop = Arc::new(AtomicBool::new(false));
+        let (feedback_tx, feedback_rx) = crossbeam_channel::unbounded::<anyhow::Result<u16>>();
+        let feedback_thread = {
+            let (rtsp, stop) = (self.rtsp.clone(), feedback_stop.clone());
+            std::thread::Builder::new()
+                .name("airplay-feedback".into())
+                .spawn(move || {
+                    let mut fed = Instant::now();
+                    loop {
+                        while fed.elapsed() < FEEDBACK {
+                            if stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let left = FEEDBACK.saturating_sub(fed.elapsed());
+                            std::thread::sleep(left.min(Duration::from_millis(20)));
+                        }
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        fed = Instant::now();
+                        let got = send_feedback(&mut rtsp.lock().unwrap_or_else(|e| e.into_inner()));
+                        match got {
+                            Ok(200) => log::trace!("airplay: feedback"),
+                            Ok(status) => {
+                                let _ = feedback_tx.send(Ok(status));
+                                return;
+                            }
+                            Err(e) => {
+                                let _ = feedback_tx.send(Err(e));
+                                return;
+                            }
+                        }
+                    }
+                })
+                .ok()
+        };
         let gone = loop {
             if stop.load(Ordering::Relaxed) {
                 break false;
@@ -180,7 +214,7 @@ impl Buffered {
                     // block gets a fresh anchor; paused, when it plays again.
                     Ctl::Flush => {
                         let body = Dictionary::from_iter([("flushUntilSeq", i64::from(seq)), ("flushUntilTS", i64::from(rtp))]);
-                        let flushed = binary(&Value::Dictionary(body)).and_then(|b| self.rtsp.request("FLUSHBUFFERED", None, &[], Some((PLIST, &b))));
+                        let flushed = binary(&Value::Dictionary(body)).and_then(|b| self.rtsp.lock().unwrap_or_else(|e| e.into_inner()).request("FLUSHBUFFERED", None, &[], Some((PLIST, &b))));
                         match paused {
                             Some(_) => {
                                 paused = Some(rtp);
@@ -198,7 +232,8 @@ impl Buffered {
                         };
                         paused = Some(at);
                         let body = Dictionary::from_iter([("rate", 0i64)]);
-                        binary(&Value::Dictionary(body)).and_then(|b| self.rtsp.request("SETRATEANCHORTIME", None, &[], Some((PLIST, &b)))).map(drop)
+                        let mut rtsp = self.rtsp.lock().unwrap_or_else(|e| e.into_inner());
+                        binary(&Value::Dictionary(body)).and_then(|b| rtsp.request("SETRATEANCHORTIME", None, &[], Some((PLIST, &b)))).map(drop)
                     }
                     Ctl::Resume => match paused.take() {
                         Some(at) => self.set_anchor(at),
@@ -224,26 +259,24 @@ impl Buffered {
             if failed {
                 break true;
             }
-            // A speaker with its volume fixed plays on all the same.
-            if let Some(v) = volume
-                && let Err(e) = self.rtsp.set_volume(v)
-            {
-                log::warn!("airplay: the speaker didn't take the volume: {e:#}");
-            }
-            // Paused too: the session lasts as long as it keeps hearing from us.
-            if feedback && fed.elapsed() >= FEEDBACK {
-                fed = Instant::now();
-                match send_feedback(&mut self.rtsp) {
+            for status in feedback_rx.try_iter() {
+                match status {
                     Ok(200) => log::trace!("airplay: feedback"),
-                    Ok(status) => {
-                        log::debug!("airplay: the speaker answers feedback with {status}, so no more is sent");
-                        feedback = false;
-                    }
+                    Ok(status) => log::debug!("airplay: the speaker answers feedback with {status}, so no more is sent"),
                     Err(e) => {
                         log::warn!("airplay: {e:#}");
-                        break true;
+                        failed = true;
                     }
                 }
+            }
+            if failed {
+                break true;
+            }
+            // A speaker with its volume fixed plays on all the same.
+            if let Some(v) = volume
+                && let Err(e) = self.rtsp.lock().unwrap_or_else(|e| e.into_inner()).set_volume(v)
+            {
+                log::warn!("airplay: the speaker didn't take the volume: {e:#}");
             }
             if paused.is_some() || seeking {
                 std::thread::sleep(Duration::from_millis(10));
@@ -280,6 +313,10 @@ impl Buffered {
             rtp = rtp.wrapping_add(FRAMES as u32);
             nonce += 1;
         };
+        feedback_stop.store(true, Ordering::Relaxed);
+        if let Some(t) = feedback_thread {
+            let _ = t.join();
+        }
         // Hands the mixer back (its bridge is in `frames`) before the goodbye, which the
         // engine doesn't wait for.
         drop(frames);
@@ -287,16 +324,17 @@ impl Buffered {
         if gone {
             lost();
         } else {
-            self.rtsp.response_timeout = Duration::from_secs(1);
+            let mut rtsp = self.rtsp.lock().unwrap_or_else(|e| e.into_inner());
+            rtsp.response_timeout = Duration::from_secs(1);
             if let Some(id) = self.stream_id {
                 let stream = Dictionary::from_iter([("streamID", id), ("type", BUFFERED)]);
                 let streams = Dictionary::from_iter([("streams", Value::Array(vec![stream.into()]))]);
                 if let Ok(b) = binary(&Value::Dictionary(streams)) {
-                    let _ = self.rtsp.request("TEARDOWN", None, &[], Some((PLIST, &b)));
+                    let _ = rtsp.request("TEARDOWN", None, &[], Some((PLIST, &b)));
                 }
             }
             if let Ok(b) = binary(&Value::Dictionary(Dictionary::new())) {
-                let _ = self.rtsp.request("TEARDOWN", None, &[], Some((PLIST, &b)));
+                let _ = rtsp.request("TEARDOWN", None, &[], Some((PLIST, &b)));
             }
         }
     }
