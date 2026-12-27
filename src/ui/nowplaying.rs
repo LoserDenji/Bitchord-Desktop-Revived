@@ -554,11 +554,13 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
 }
 
 /// The volume along the view's left edge: the margin stays empty until the pointer
-/// comes into it, then a capsule grows in — the level filling it from the foot in the
-/// accent the view wears, the mute at its foot, dragged or clicked like any slider,
-/// the wheel a nudge. Topping out stands the top up past the capsule and bounces it
-/// home; muting lands the same bounce at the foot, where the level fell. The view
-/// keeps its breathing room; the edge only has to be asked.
+/// comes into it — or the view opens, where the capsule stands for a spell so the
+/// edge is met before it is needed — then a capsule fades in, the level filling it
+/// from the foot in the accent the view wears, the mute at its foot, dragged or
+/// clicked like any slider, the wheel a nudge. Left alone it lingers two seconds.
+/// Topping out stands the top up past the capsule and bounces it home; muting lands
+/// the same bounce at the foot, where the level fell. The view keeps its breathing
+/// room; the edge only has to be asked.
 fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     let open_id = egui::Id::unique("np-vol-open");
     let was = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
@@ -573,11 +575,40 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     let h = (content.height() * 0.55).clamp(150.0, 320.0);
     let rest = Rect::from_center_size(pos2(full.left() + 18.0, content.center().y), vec2(30.0, h));
     let ground = rest.expand(6.0);
-    let open = hover(strip) || (was && (hover(ground) || ui.input(|i| i.pointer.any_down())));
-    ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
+    let now = ui.input(|i| i.time);
+
+    // The bar lingers two seconds past its last reason to stand — the pointer on the
+    // strip or its ground, a held press — instead of vanishing with it, and the view
+    // opens to the capsule standing for the same spell, so the listener meets it once
+    // before they need it.
+    const DWELL: f64 = 2.0;
+    let until_id = egui::Id::unique("np-vol-until");
+    let mut until = ui.ctx().data(|d| d.get_temp::<f64>(until_id)).unwrap_or(0.0);
+    let greet_id = egui::Id::unique("np-vol-greeted");
+    let mut greeted = ui.ctx().data(|d| d.get_temp::<bool>(greet_id)).unwrap_or(false);
+    if !app.np_open {
+        greeted = false;
+    } else if !greeted {
+        until = now + DWELL;
+        greeted = true;
+    }
+    let held = was && (hover(ground) || ui.input(|i| i.pointer.any_down()));
+    if hover(strip) || held {
+        until = now + DWELL;
+    }
+    let open = hover(strip) || held || now < until;
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(open_id, open);
+        d.insert_temp(until_id, until);
+        d.insert_temp(greet_id, greeted);
+    });
+    if open {
+        // The dwell's deadline needs a frame to land on even when nothing else
+        // repaints, or a still pointer would hold the capsule up long past it.
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((until - now).max(0.016)));
+    }
     let locked = app.volume_locked();
     let vol = super::shell::volume_now(app);
-    let now = ui.input(|i| i.time);
     let reduce = theme::speed() <= 0.0;
 
     // The impact: the level topping out or the mute landing fires it — one crossing
