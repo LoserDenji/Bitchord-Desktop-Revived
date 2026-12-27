@@ -162,7 +162,7 @@ impl Buffered {
         let mut seeking = false;
         // Feedback runs on its own thread so a slow answer doesn't stall the audio send loop.
         let feedback_stop = Arc::new(AtomicBool::new(false));
-        let (feedback_tx, feedback_rx) = crossbeam_channel::unbounded::<anyhow::Result<u16>>();
+        let (feedback_tx, feedback_rx) = crossbeam_channel::unbounded::<anyhow::Error>();
         let feedback_thread = {
             let (rtsp, stop) = (self.rtsp.clone(), feedback_stop.clone());
             std::thread::Builder::new()
@@ -181,15 +181,23 @@ impl Buffered {
                             return;
                         }
                         fed = Instant::now();
-                        let got = send_feedback(&mut rtsp.lock().unwrap_or_else(|e| e.into_inner()));
+                        let got = {
+                            let mut rtsp = rtsp.lock().unwrap_or_else(|e| e.into_inner());
+                            rtsp.drain_replies(Duration::from_millis(2)).and_then(|status| {
+                                if let Some(status) = status
+                                    && status != 200
+                                {
+                                    log::debug!("airplay: the speaker answers feedback with {status}, so no more is sent");
+                                    return Ok(false);
+                                }
+                                rtsp.feedback().map(|()| true)
+                            })
+                        };
                         match got {
-                            Ok(200) => log::trace!("airplay: feedback"),
-                            Ok(status) => {
-                                let _ = feedback_tx.send(Ok(status));
-                                return;
-                            }
+                            Ok(true) => log::trace!("airplay: feedback"),
+                            Ok(false) => return,
                             Err(e) => {
-                                let _ = feedback_tx.send(Err(e));
+                                let _ = feedback_tx.send(e);
                                 return;
                             }
                         }
@@ -259,15 +267,9 @@ impl Buffered {
             if failed {
                 break true;
             }
-            for status in feedback_rx.try_iter() {
-                match status {
-                    Ok(200) => log::trace!("airplay: feedback"),
-                    Ok(status) => log::debug!("airplay: the speaker answers feedback with {status}, so no more is sent"),
-                    Err(e) => {
-                        log::warn!("airplay: {e:#}");
-                        failed = true;
-                    }
-                }
+            for e in feedback_rx.try_iter() {
+                log::warn!("airplay: {e:#}");
+                failed = true;
             }
             if failed {
                 break true;
@@ -342,6 +344,7 @@ impl Buffered {
 
 /// Tells the speaker we're still here, giving back the status it answers with: an error
 /// only when the connection failed.
+#[cfg(test)]
 fn send_feedback(rtsp: &mut Rtsp) -> anyhow::Result<u16> {
     Ok(rtsp.exchange("POST", Some("/feedback"), &[("Content-Length", "0".into())], None).context("feedback")?.status)
 }
