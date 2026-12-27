@@ -315,13 +315,13 @@ impl Buffered {
             rtp = rtp.wrapping_add(FRAMES as u32);
             nonce += 1;
         };
+        // Hands the mixer back (its bridge is in `frames`) before the goodbye, which the
+        // engine doesn't wait for.
+        drop(frames);
         feedback_stop.store(true, Ordering::Relaxed);
         if let Some(t) = feedback_thread {
             let _ = t.join();
         }
-        // Hands the mixer back (its bridge is in `frames`) before the goodbye, which the
-        // engine doesn't wait for.
-        drop(frames);
         drop(self.clock);
         if gone {
             lost();

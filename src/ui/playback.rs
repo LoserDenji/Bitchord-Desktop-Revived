@@ -1351,9 +1351,6 @@ impl App {
         self.left_at_end();
         self.left_from = self.current().map(|t| t.id.clone());
         self.generation = generation;
-        // The song that now plays came with its own speed (staged at `stage_next`), its own
-        // sound going in around it.
-        self.start_sound(staged.speed);
         // A gapless handoff (including Repeat One) is a new play for scrobbling.
         self.scrobble_unscrobbled_generation = Some(generation);
         // The next song starts from the setting, not the switch's choice of the one before.
@@ -1385,6 +1382,9 @@ impl App {
                 track
             }
         };
+        // The song that now plays came with its own speed (staged at `stage_next`), its own
+        // sound going in around it.
+        self.start_sound(staged.speed);
         self.backend.request(Req::GaplessStarted { track: shown.clone(), generation });
         self.show_in_media(&shown);
         if let Some(m) = &mut self.media {
@@ -2142,7 +2142,7 @@ mod tests {
 fn plays(link: &Link) -> bool {
     match link {
         Link::Song { .. } => true,
-        Link::Elsewhere(item) => !item.album(),
+        Link::Elsewhere(item, _) => !item.album(),
         _ => false,
     }
 }
@@ -2155,18 +2155,18 @@ mod pending_link_tests {
     /// A Spotify song still being found doesn't replace a song played by hand meanwhile.
     #[test]
     fn a_late_music_link_answer_does_not_replace_a_song_played_meanwhile() {
-        let song = Link::Elsewhere(Item::SpotifyTrack("4PTG3Z6ehGkBFwjybzWkR8".into()));
+        let song = Link::Elsewhere(Item::SpotifyTrack("4PTG3Z6ehGkBFwjybzWkR8".into()), 0);
         let mut pending = Some(song.clone());
         // Played by hand (`drop_pending_play`).
         pending.take_if(|l| plays(l));
         // The answer comes: only taken while it's still the pending link (`Resp::Link`).
         assert!(pending.take_if(|l| *l == song).is_none());
 
-        for link in [Link::Elsewhere(Item::Short("https://spotify.link/ZcVGq9dB2Mb".into())), Link::Elsewhere(Item::Shazam("5933917".into()))] {
+        for link in [Link::Elsewhere(Item::Short("https://spotify.link/ZcVGq9dB2Mb".into()), 0), Link::Elsewhere(Item::Shazam("5933917".into()), 0)] {
             assert!(plays(&link), "{link:?}");
         }
         // An album only opens its page.
-        assert!(!plays(&Link::Elsewhere(Item::SpotifyAlbum("6eUW0wxWtzkFdaEFsTJto6".into()))));
+        assert!(!plays(&Link::Elsewhere(Item::SpotifyAlbum("6eUW0wxWtzkFdaEFsTJto6".into()), 0)));
         assert!(!plays(&Link::SpotifyPlaylist("37i9dQZF1DXcBWIGoYBM5M".into())));
     }
 }

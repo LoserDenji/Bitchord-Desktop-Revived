@@ -257,6 +257,8 @@ pub struct EqParams {
     target: [AtomicU32; 10],
     target_pre: AtomicU32,
     floor: AtomicU32,
+    /// The long-glide level schedule, computed by `set` on the calling thread.
+    levels: [AtomicU32; 9],
     /// The rate `target` was fitted at, so a device at another rate knows to fit again.
     fit_rate: AtomicU32,
     /// Bumped after the rest is written, for the device's thread to notice.
@@ -302,11 +304,24 @@ impl EqParams {
         let from = std::array::from_fn(|i| f32::from_bits(self.at[i].load(Ordering::Relaxed)));
         let from_pre = f32::from_bits(self.at_pre.load(Ordering::Relaxed));
         let floor = room(from, from_pre, target, target_pre, no_clip, rate);
+        let levels = {
+            let mut levels: [f32; 9] = std::array::from_fn(|k| lerp(from_pre, target_pre, k as f32 / 8.0));
+            if no_clip {
+                for k in 1..8 {
+                    let partway = headroom_db(&std::array::from_fn(|i| lerp(from[i], target[i], k as f32 / 8.0)), rate);
+                    levels[k] = levels[k].min(partway);
+                }
+            }
+            levels
+        };
         for (a, g) in self.target.iter().zip(&target) {
             a.store(g.to_bits(), Ordering::Relaxed);
         }
         self.target_pre.store(target_pre.to_bits(), Ordering::Relaxed);
         self.floor.store(floor.to_bits(), Ordering::Relaxed);
+        for (a, l) in self.levels.iter().zip(&levels) {
+            a.store(l.to_bits(), Ordering::Relaxed);
+        }
         self.fit_rate.store(rate as u32, Ordering::Relaxed);
         self.version.fetch_add(1, Ordering::Release);
     }
@@ -435,13 +450,19 @@ impl Eq {
         self.target = target;
         self.target_pre = target_pre;
         self.floor = floor;
-        self.levels = std::array::from_fn(|k| lerp(self.from_pre, self.target_pre, k as f32 / 8.0));
-        if p.no_clip.load(Ordering::Relaxed) {
-            // Partway between the curves the level can be over either end: the glide stays
-            // under the loudest of a few points along the way, as `room` does for a drag.
-            for k in 1..8 {
-                let partway = headroom_db(&std::array::from_fn(|i| lerp(self.from[i], self.target[i], k as f32 / 8.0)), self.rate);
-                self.levels[k] = self.levels[k].min(partway);
+        if fitted {
+            for k in 0..9 {
+                self.levels[k] = f32::from_bits(p.levels[k].load(Ordering::Relaxed));
+            }
+        } else {
+            self.levels = std::array::from_fn(|k| lerp(self.from_pre, self.target_pre, k as f32 / 8.0));
+            if p.no_clip.load(Ordering::Relaxed) {
+                // Partway between the curves the level can be over either end: the glide stays
+                // under the loudest of a few points along the way, as `room` does for a drag.
+                for k in 1..8 {
+                    let partway = headroom_db(&std::array::from_fn(|i| lerp(self.from[i], self.target[i], k as f32 / 8.0)), self.rate);
+                    self.levels[k] = self.levels[k].min(partway);
+                }
             }
         }
         self.publish();

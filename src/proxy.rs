@@ -563,7 +563,9 @@ pub fn system() -> Option<url::Url> {
         parse(&addr).ok()
     }
     #[cfg(not(windows))]
-    None
+    {
+        env_proxy()
+    }
 }
 
 #[cfg(windows)]

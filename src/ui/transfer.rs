@@ -2021,6 +2021,10 @@ fn synced_card(app: &mut App, ui: &mut Ui, row: &Row, collapsed: bool, fade: f32
 
 /// The transfer, with a pasted Spotify playlist's link filled in (the page looks it up).
 pub fn open_playlist(app: &mut App, id: &str) {
+    // A completed job would otherwise keep the new playlist from reaching setup.
+    if app.transfer.job.lock().unwrap().as_ref().is_some_and(|j| j.phase == Phase::Done) {
+        *app.transfer.job.lock().unwrap() = None;
+    }
     app.xfer.picked.clear();
     app.xfer.link = format!("https://open.spotify.com/playlist/{id}");
     app.go(Page::Transfer);

@@ -372,8 +372,26 @@ impl Session {
     /// the logo doesn't show). Either one saying so is enough. Both checks must settle
     /// negatively for `None`: a failed check stays retryable rather than caching a no.
     pub async fn premium(&self, http: &reqwest::Client) -> anyhow::Result<Option<PremiumFrom>> {
-        let (youtube, music) = tokio::join!(self.is_premium(http), self.has_music_premium(http));
-        match (youtube, music) {
+        // Return as soon as either check says Premium; keep waiting after a negative or
+        // failed check so the other can still establish it.
+        let is_premium = self.is_premium(http);
+        let has_music = self.has_music_premium(http);
+        tokio::pin!(is_premium, has_music);
+        let mut youtube = None;
+        let mut music = None;
+        while youtube.is_none() || music.is_none() {
+            tokio::select! {
+                r = &mut is_premium, if youtube.is_none() => { youtube = Some(r); }
+                r = &mut has_music, if music.is_none() => { music = Some(r); }
+            }
+            if matches!(youtube, Some(Ok(true))) {
+                return Ok(Some(PremiumFrom::YouTube));
+            }
+            if matches!(music, Some(Ok(true))) {
+                return Ok(Some(PremiumFrom::Music));
+            }
+        }
+        match (youtube.unwrap(), music.unwrap()) {
             (Ok(true), _) => Ok(Some(PremiumFrom::YouTube)),
             (_, Ok(true)) => Ok(Some(PremiumFrom::Music)),
             (Ok(false), Ok(false)) => Ok(None),

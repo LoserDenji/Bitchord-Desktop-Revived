@@ -103,7 +103,7 @@ pub fn parse(host: &str, path: &str, query: &str) -> Option<Link> {
         },
         _ => return None,
     };
-    Some(Link::Elsewhere(item))
+    Some(Link::Elsewhere(item, 0))
 }
 
 fn digits(s: &str) -> bool {
@@ -231,7 +231,7 @@ async fn read(http: &reqwest::Client, item: &Item) -> Result<Found> {
         Item::Short(url) => {
             let (at, page) = get(http, url).await?;
             match crate::link::parse(at.as_str()) {
-                Some(Link::Elsewhere(item)) if !matches!(item, Item::Short(_)) => (item, Some(page)),
+                Some(Link::Elsewhere(item, _)) if !matches!(item, Item::Short(_)) => (item, Some(page)),
                 Some(Link::SpotifyPlaylist(id)) => return Ok(Found::Playlist(id)),
                 _ => bail!("the short link led nowhere known"),
             }
@@ -435,7 +435,7 @@ mod tests {
 
     fn item(url: &str) -> Option<Item> {
         match crate::link::parse(url) {
-            Some(Link::Elsewhere(i)) => Some(i),
+            Some(Link::Elsewhere(i, _)) => Some(i),
             _ => None,
         }
     }
@@ -640,7 +640,7 @@ mod tests {
             "https://www.tiktok.com/music/Never-Gonna-Give-You-Up-6705100960446122754",
             "https://spotify.link/ZcVGq9dB2Mb",
         ] {
-            let Some(Link::Elsewhere(item)) = crate::link::parse(url) else { panic!("{url}") };
+            let Some(Link::Elsewhere(item, _)) = crate::link::parse(url) else { panic!("{url}") };
             let read = read(&client().unwrap(), &item).await;
             let found = find(&api, &item, false).await;
             let found = match found {

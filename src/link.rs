@@ -17,7 +17,8 @@ pub enum Link {
     /// A jam's code, and the Listen Together server its invite names, if any.
     Jam(String, Option<String>),
     /// A song or album on another music service, found on YouTube Music by its details.
-    Elsewhere(crate::elsewhere::Item),
+    /// `ask`: which lookup this is, so an older one's failure can't cancel a newer one.
+    Elsewhere(crate::elsewhere::Item, u64),
     /// A Spotify playlist's id, for the transfer.
     SpotifyPlaylist(String),
 }

@@ -203,11 +203,17 @@ impl Store {
 
     /// Songs forgotten come back where they were, but for one remembered anew since.
     fn put_back(&mut self, songs: Vec<(usize, Saved)>) {
+        // An entry remembered again in the meantime keeps its new settings and its new
+        // place at the end; the rest go back in their original order before it.
+        let mut skipped = 0;
         for (at, song) in songs {
-            if self.songs.iter().all(|s| s.id != song.id) {
-                self.songs.insert(at.min(self.songs.len()), song);
-                self.changed = true;
+            if self.songs.iter().any(|s| s.id == song.id) {
+                skipped += 1;
+                continue;
             }
+            let pos = at.saturating_sub(skipped).min(self.songs.len());
+            self.songs.insert(pos, song);
+            self.changed = true;
         }
         self.keep_to_limit();
     }

@@ -205,7 +205,7 @@ pub async fn video_stream(http: &reqwest::Client, video_id: &str, visitor_data: 
 /// The video's H.264 as HLS segments, each one's start (s) and URL: what plays where
 /// YouTube refuses the file's URL past its first minute or so. The variant as tall as the
 /// file (`height`), whose segments are the file's fragments, or else the tallest under it.
-pub async fn hls_video(http: &reqwest::Client, master_url: &str, user_agent: &str, height: u32) -> anyhow::Result<Vec<(f64, String)>> {
+pub async fn hls_video(http: &reqwest::Client, master_url: &str, user_agent: &str, height: u32) -> anyhow::Result<(Vec<(f64, String)>, u32)> {
     let get = |url: String| async move {
         let r = http.get(url).header("User-Agent", user_agent).timeout(std::time::Duration::from_secs(8)).send().await.and_then(reqwest::Response::error_for_status).map_err(reqwest::Error::without_url)?;
         let base = r.url().clone();
@@ -216,7 +216,7 @@ pub async fn hls_video(http: &reqwest::Client, master_url: &str, user_agent: &st
     let (base, media) = get(base.join(&uri)?.into()).await?;
     let playlist = crate::hls::media_playlist(&base, &media)?;
     log::info!("video: HLS {tall}p, {} segments", playlist.segments.len());
-    Ok(playlist.segments)
+    Ok((playlist.segments, tall))
 }
 
 /// The URI of the H.264 variant in an HLS master playlist that's `height` tall, or else the

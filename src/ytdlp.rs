@@ -697,7 +697,25 @@ pub async fn resolve(http: &reqwest::Client, data_dir: &Path, cookie: &str, vide
     // A Safari HLS playlist's size is its own to give (segments, below).
     if format == Format::File && s.size == 0 {
         // Errors leave the URL out: it carries the client's IP address and signatures (logs).
-        let head = http.head(&s.url).header("User-Agent", &s.user_agent).send().await.and_then(reqwest::Response::error_for_status).map_err(reqwest::Error::without_url)?;
+        // Keep checking `cancel` while the HEAD request runs, so a skipped lookup doesn't
+        // finish and return success after cancellation.
+        if cancel() {
+            return Err(Cancelled.into());
+        }
+        let head_req = http.head(&s.url).header("User-Agent", &s.user_agent).send();
+        let head = tokio::select! {
+            res = head_req => res,
+            _ = async {
+                while !cancel() {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            } => return Err(Cancelled.into()),
+        }
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(reqwest::Error::without_url)?;
+        if cancel() {
+            return Err(Cancelled.into());
+        }
         // Not `content_length()`: for a HEAD response that reports the empty body.
         let len = head.headers().get(reqwest::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
         s.size = len.filter(|&n| n > 0).ok_or_else(|| anyhow::anyhow!("unknown stream size"))?;

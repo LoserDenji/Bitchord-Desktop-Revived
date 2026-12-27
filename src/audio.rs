@@ -1533,6 +1533,9 @@ impl Preview {
     /// Fades it out (it goes once quiet: `leaving`).
     fn end(self, leaving: &mut Vec<(Player, Arc<Shared>)>) -> bool {
         self.stop.store(true, Ordering::Relaxed);
+        // Wake a read that is blocked waiting for the next block, so the preview can
+        // empty and the mixer move on; the buffered samples still fade out normally.
+        self.shared.interrupt();
         leaving.push((self.player, self.shared));
         self.paused_song
     }
@@ -4646,7 +4649,7 @@ fn run(
                 let (pos, live) = match cmd {
                     AudioCmd::Resume | AudioCmd::ResumePreview { .. } => {
                         if let AudioCmd::ResumePreview { seq } = &cmd
-                            && (*seq != status.preview_seq.load(Ordering::Relaxed) || status.hushed.load(Ordering::Relaxed))
+                            && (*seq != status.preview_seq.load(Ordering::Relaxed))
                         {
                             continue 'commands;
                         }

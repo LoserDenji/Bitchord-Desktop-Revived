@@ -46,7 +46,7 @@ fn fit(at: i32, secs: u32) -> u32 {
 /// The first line labeled the chorus. A file that labels nothing so (some call every part
 /// a verse) has none.
 fn chorus(lines: &[Line]) -> Option<i32> {
-    lines.iter().find(|l| l.section.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("chorus")) && l.start > 0).map(|l| l.start)
+    lines.iter().find(|l| l.section.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("chorus")) && l.start >= 0).map(|l| l.start)
 }
 
 /// A line's words, lowercased, for lines sung alike to match.

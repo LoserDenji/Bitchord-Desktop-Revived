@@ -501,7 +501,7 @@ fn credit_spans(text: &str, kept: usize, rtl_base: bool, links: &[Link]) -> Vec<
 /// Whether another credit in the row has the same name as credit `i`: a name lookup
 /// for it could answer with the other one's profile.
 fn has_namesake(links: &[Link], i: usize) -> bool {
-    let key = |l: &Link| l.name.trim().to_lowercase();
+    let key = |l: &Link| l.name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let name = key(&links[i]);
     links.iter().enumerate().any(|(j, l)| j != i && key(l) == name)
 }

@@ -659,7 +659,7 @@ impl App {
             (Link::Resolve(_) | Link::SongArtist { .. }, _) => {}
             (Link::SpotifyPlaylist(id), _) => return transfer::open_playlist(self, id),
             // Reading the other service and searching takes a few seconds.
-            (Link::Elsewhere(item), _) => {
+            (Link::Elsewhere(item, _), _) => {
                 self.toast(if item.album() { tr!("link-finding-album") } else { tr!("link-finding-song") });
                 self.drop_pending_play();
             }
@@ -1429,14 +1429,27 @@ mod subscription_tests {
 /// earlier click on it (before going elsewhere and back) then isn't this one's. `None`:
 /// that credit is being looked up already. Other links as they are.
 fn ask_song_artist(pending: Option<&Link>, link: Link, asks: &mut u64) -> Option<Link> {
-    let Link::SongArtist { video_id, name, .. } = link else { return Some(link) };
-    if let Some(Link::SongArtist { video_id: v, name: n, .. }) = pending
-        && (v, n) == (&video_id, &name)
-    {
-        return None;
+    match link {
+        Link::SongArtist { video_id, name, .. } => {
+            if let Some(Link::SongArtist { video_id: v, name: n, .. }) = pending
+                && (v, n) == (&video_id, &name)
+            {
+                return None;
+            }
+            *asks += 1;
+            Some(Link::SongArtist { video_id, name, ask: *asks })
+        }
+        Link::Elsewhere(item, _) => {
+            if let Some(Link::Elsewhere(pending_item, _)) = pending
+                && *pending_item == item
+            {
+                return None;
+            }
+            *asks += 1;
+            Some(Link::Elsewhere(item, *asks))
+        }
+        other => Some(other),
     }
-    *asks += 1;
-    Some(Link::SongArtist { video_id, name, ask: *asks })
 }
 
 #[cfg(test)]

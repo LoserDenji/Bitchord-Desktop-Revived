@@ -1181,19 +1181,22 @@ fn drop_prefetch(prefetched: &PrefetchSlot) {
 /// song's, which leaves the next one's prefetch be. A prefetch of anything else is moot
 /// now (playback went elsewhere), and stops.
 fn take_prefetched(prefetched: &PrefetchSlot, video_id: &str, replay: Option<Opened>, usable: impl Fn(&Arc<Shared>, &Source) -> bool) -> Option<Opened> {
-    let taken = prefetched.lock().unwrap().take();
+    let mut guard = prefetched.lock().unwrap();
+    let taken = guard.take();
     match taken {
         // Not one whose download failed (refused, say): that opens afresh.
         // Nor a file stream fetched before file streams turned out to be cut off.
         Some((id, (s, source, deferred, fallback))) if id == video_id && usable(&s, &source) => Some((s, source, deferred, fallback)),
         // Replaying the current song keeps the next one's prefetch.
         other if replay.is_some() => {
-            *prefetched.lock().unwrap() = other;
+            *guard = other;
             replay
         }
         // Playback went elsewhere: that prefetch is moot.
         other => {
-            if let Some((_, (s, ..))) = other {
+            let cancelled = other.map(|(_, (s, ..))| s);
+            drop(guard);
+            if let Some(s) = cancelled {
                 s.cancel();
             }
             None
@@ -1796,6 +1799,8 @@ pub struct Backend {
     ytdlp_runs: Arc<YtDlpRuns<ResolvedStream>>,
     /// Whether the TV player (`Source::Tv`) is worth asking just now.
     tv: Arc<std::sync::Mutex<tv::Record>>,
+    /// A play for which TV failed after it started: TV is excluded from its recovery.
+    tv_excluded: Arc<std::sync::Mutex<Option<String>>>,
     /// The song the latest prefetch was asked for, and the play asked for it since: how
     /// long a prefetch waits for yt-dlp's run (`prefetch`).
     prefetch_for: Arc<std::sync::Mutex<PrefetchFor>>,
@@ -1907,7 +1912,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), music_premium: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), listed: Default::default(), ytdlp_runs: Default::default(), tv: Default::default(), prefetch_for: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), #[cfg(windows)] windows: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), addon_rows: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), music_premium: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), listed: Default::default(), ytdlp_runs: Default::default(), tv: Default::default(), tv_excluded: Default::default(), prefetch_for: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), #[cfg(windows)] windows: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), addon_rows: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -2256,7 +2261,7 @@ impl Backend {
                 let id = ytm::song_artist(api, video_id, name, me).await?;
                 Ok(id.map(|id| LinkTo::Page(Target::Artist(id))))
             }
-            Link::Elsewhere(item) => crate::elsewhere::find(api, item, me).await,
+            Link::Elsewhere(item, _) => crate::elsewhere::find(api, item, me).await,
             Link::Page(_) | Link::Jam(_, _) | Link::SpotifyPlaylist(_) => Ok(None),
         }
     }
@@ -3815,6 +3820,16 @@ impl Backend {
                     log::warn!("{video_id}: the {:?} stream it opened won't play; trying the lower-rung addon copy", source2);
                     let (retry, _, deferred, next_fallback) = this.start_stream(&video_id, Found::Url(Source::HiRes, *stream), false, deferred_addons.take());
                     (retry, Source::HiRes, deferred, next_fallback)
+                } else if source2 == Source::Tv {
+                    *this.tv_excluded.lock().unwrap() = Some(video_id.clone());
+                    log::warn!("{video_id}: the Tv stream it opened won't play; trying the remaining sources");
+                    let Ok(found) = this.resolve(
+                        &video_id, false, re_resolve.as_ref(), this.allow_direct(),
+                        false, &failed, &mut deferred_addons,
+                        &|| audio.status.wanted_gen.load(Ordering::Relaxed) != generation,
+                    ).await else { break };
+                    let (retry, source, deferred, next_fallback) = this.start_stream(&video_id, found, false, deferred_addons);
+                    (retry, source, deferred, next_fallback)
                 } else if fallback.is_none() && let Some(kind) = source2.music_source() {
                     failed.push(kind);
                     log::warn!("{video_id}: the {} stream it opened won't play; trying the remaining sources", kind.label());
@@ -4302,11 +4317,13 @@ impl Backend {
         // happens.
         if source == Source::Tv {
             shared.gives_way();
-            let (tv, id) = (self.tv.clone(), video_id.to_owned());
+            let (tv, tv_excluded, id) = (self.tv.clone(), self.tv_excluded.clone(), video_id.to_owned());
             shared.on_refused(move |for_good| {
                 log::warn!("{id}: Tv {} its stream; trying the next source from now on", if for_good { "refused" } else { "broke off" });
                 if for_good {
                     tv.lock().unwrap().refused(true, std::time::Instant::now());
+                } else {
+                    *tv_excluded.lock().unwrap() = Some(id.clone());
                 }
             });
         }
@@ -4856,7 +4873,7 @@ impl Backend {
                 // of a second asked, and yt-dlp plays what it can't. Unless it's resting:
                 // several songs failed or one was cut off lately, so asking it would have
                 // the song wait on it, ads and all, before yt-dlp (`tv::Record`).
-                if premium == Some(false) {
+                if premium == Some(false) && self.tv_excluded.lock().unwrap().as_deref() != Some(video_id) {
                     if self.tv.lock().unwrap().resting(std::time::Instant::now()) {
                         log::info!("{video_id}: Tv failed several songs or cut one off lately; passing it over");
                     } else {

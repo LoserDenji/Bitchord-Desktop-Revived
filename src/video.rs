@@ -7,7 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BinaryHeap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -595,6 +595,8 @@ struct Shared {
     taken: Condvar,
     stop: AtomicBool,
     failed: AtomicBool,
+    /// The height it plays at (the HLS variant's, when that's used).
+    height: AtomicU32,
 }
 
 /// Without a word from the UI, a paused video's thread looks this often whether the clock
@@ -635,7 +637,6 @@ pub type Refresh = Box<dyn Fn(&str) -> tokio::task::JoinHandle<anyhow::Result<(r
 pub struct Player {
     shared: Arc<Shared>,
     status: Arc<AudioStatus>,
-    height: u32,
 }
 
 impl Player {
@@ -646,8 +647,8 @@ impl Player {
     }
 
     fn start_with(stream: VideoStream, status: Arc<AudioStatus>, refresh: Refresh, hls_first: Arc<AtomicBool>, http: reqwest::Client) -> Self {
-        let height = stream.height;
         let shared = Arc::new(Shared::default());
+        shared.height.store(stream.height, Ordering::Relaxed);
         let (s, clock) = (shared.clone(), status.clone());
         std::thread::Builder::new()
             .name("video".into())
@@ -661,12 +662,12 @@ impl Player {
                 }
             })
             .expect("a thread for the video");
-        Self { shared, status, height }
+        Self { shared, status }
     }
 
     /// How tall the stream it plays is: the quality it plays at.
     pub fn height(&self) -> u32 {
-        self.height
+        self.shared.height.load(Ordering::Relaxed)
     }
 
     /// The frame to show now, if a newer one than the last is due.
@@ -748,16 +749,17 @@ fn run(stream: &VideoStream, http: reqwest::Client, status: &AudioStatus, shared
     let master = RefCell::new(stream.hls.clone());
     let download = |from: u64, to: u64| Download { rt: &rt, http: &http, url: &url, user_agent: &user_agent, master: &master, renewal: &renewal, from, to, resp: None, tries: 0 };
     // The video's HLS segments, as fragments (their starts) and URLs.
-    let load_hls = |master: &str| -> anyhow::Result<(Vec<Fragment>, Vec<String>)> {
-        let segments = block_until_stopped(&rt, &renewal.shared.stop, crate::innertube::hls_video(&http.borrow(), master, &user_agent.borrow(), stream.height))
+    let load_hls = |master: &str| -> anyhow::Result<(Vec<Fragment>, Vec<String>, u32)> {
+        let (segments, tall) = block_until_stopped(&rt, &renewal.shared.stop, crate::innertube::hls_video(&http.borrow(), master, &user_agent.borrow(), stream.height))
             .ok_or_else(|| anyhow::anyhow!("video stopped"))??;
-        Ok(segments.into_iter().map(|(start, url)| (Fragment { offset: 0, size: 0, start }, url)).unzip())
+        let (frags, urls): (Vec<Fragment>, Vec<String>) = segments.into_iter().map(|(start, url)| (Fragment { offset: 0, size: 0, start }, url)).unzip();
+        Ok((frags, urls, tall))
     };
     // The header and the index after it, in one request: the file's first bytes, which
     // even a network that refuses the rest of it gets.
     let (mut track, mut fragments) = match download(0, stream.index.1).all().and_then(|start| file_track(&start, stream)) {
         Ok(found) => found,
-        Err(e) if stream.hls.is_some() && !shared.stop.load(Ordering::Relaxed) => {
+        Err(e) if master.borrow().is_some() && !shared.stop.load(Ordering::Relaxed) => {
             // The segments carry their own setup, before each picture everything after starts from.
             log::warn!("video: no header from the file ({e:#}); playing HLS");
             (Track { params: Vec::new(), nal_len: 4, timescale: 90_000, default_duration: 0, start: 0, colors: Colors::default() }, Vec::new())
@@ -776,12 +778,13 @@ fn run(stream: &VideoStream, http: reqwest::Client, status: &AudioStatus, shared
     // And should their clock not start at 0 as the playlist's does, how far off it is.
     let mut shift = None;
     let mut colors_known = header;
-    if let Some(master) = stream.hls.as_deref()
+    if let Some(master) = master.borrow().as_deref()
         && (!header || hls_first.load(Ordering::Relaxed))
     {
         // (A playlist that reads has segments: `hls::media_playlist`.)
         match load_hls(master) {
-            Ok((f, urls)) => {
+            Ok((f, urls, tall)) => {
+                shared.height.store(tall, Ordering::Relaxed);
                 if header {
                     log::info!("video: visionOS file streams are refused here; playing HLS");
                 }
@@ -833,10 +836,11 @@ fn run(stream: &VideoStream, http: reqwest::Client, status: &AudioStatus, shared
                     Ok(more) => (more, parse_fragment(&bytes, &track)),
                     // Refused even at fresh URLs: on from the same place in its segments.
                     Err(e) if crate::stream::is_forbidden(&e) && !shared.stop.load(Ordering::Relaxed) && let Some(latest) = master.borrow().clone() => {
-                        let (segments, urls) = match load_hls(&latest) {
+                        let (segments, urls, tall) = match load_hls(&latest) {
                             Ok(found) => found,
                             Err(hls_e) => return Err(e.context(format!("and HLS: {hls_e:#}"))),
                         };
+                        shared.height.store(tall, Ordering::Relaxed);
                         if !hls_first.swap(true, Ordering::Relaxed) {
                             log::warn!("visionOS file streams are refused here partway; playing HLS from now on");
                         }
@@ -979,7 +983,10 @@ fn hls_segment(rt: &tokio::runtime::Runtime, http: &RefCell<reqwest::Client>, us
             let Some((fresh_http, fresh)) = renewal.renew(rt, &urls[i]) else { return Err(e) };
             let Some(master) = fresh.hls.as_deref() else { return Err(e) };
             let segments = match block_until_stopped(rt, &renewal.shared.stop, crate::innertube::hls_video(&fresh_http, master, &fresh.user_agent, fresh.height)) {
-                Some(Ok(segments)) => segments,
+                Some(Ok((segments, tall))) => {
+                    renewal.shared.height.store(tall, Ordering::Relaxed);
+                    segments
+                }
                 Some(Err(hls_e)) => return Err(e.context(format!("and HLS: {hls_e:#}"))),
                 None => return Err(e.context("and the video stopped")),
             };

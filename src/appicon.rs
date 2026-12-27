@@ -500,10 +500,13 @@ mod desktop {
             }
             let updated = match &target {
                 Some(icon) => {
-                    let before = original_icon(&desktop)
-                        .or_else(|| main_group(&desktop).find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == "Icon").map(|(_, v)| v.trim().to_owned())))
-                        .filter(|v| v != icon)
-                        .unwrap_or_else(|| CLASSIC_ICON.to_owned());
+                    let before = match original_icon(&desktop) {
+                        Some(v) => v,
+                        None => main_group(&desktop)
+                            .find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == "Icon").map(|(_, v)| v.trim().to_owned()))
+                            .filter(|v| v != icon)
+                            .unwrap_or_else(|| CLASSIC_ICON.to_owned()),
+                    };
                     with_marked_icon(&desktop, icon, is_copy(&desktop), Some(&before))
                 }
                 None => match original_icon(&desktop) {
