@@ -166,6 +166,17 @@ impl Lists {
         self.opened.iter().flat_map(|o| &o.c.tracks).filter(|t| t.id == song).find_map(|t| t.duration)
     }
 
+    /// Every kept song's length, by id, for a batch lookup without a scan per song.
+    pub fn durations(&self) -> HashMap<&str, u32> {
+        let mut out = HashMap::new();
+        for t in self.opened.iter().flat_map(|o| &o.c.tracks) {
+            if let Some(d) = t.duration {
+                out.entry(t.id.as_str()).or_insert(d);
+            }
+        }
+        out
+    }
+
     /// A load of it is under way.
     pub fn loading(&self, id: &str) -> bool {
         self.running.contains_key(id)

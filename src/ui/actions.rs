@@ -331,9 +331,8 @@ impl App {
             Action::ViewQueue => {
                 if self.np_open {
                     self.np_tab = NpTab::UpNext;
-                } else {
-                    self.queue_open = true;
                 }
+                self.queue_open = true;
             }
             // Settings › Music videos › Show music videos: the default for new plays, not
             // the switch's choice for this one.
@@ -611,8 +610,11 @@ impl App {
     pub(super) fn queue_tracks(&mut self, tracks: Vec<Track>, next: bool) {
         let hidden = self.hide_explicit;
         let mut tracks: Vec<Track> = tracks.into_iter().filter(|t| !(hidden && t.explicit)).collect();
+        let durations = self.lists.durations();
         for t in &mut tracks {
-            known_length(self, t);
+            if t.duration.is_none() {
+                t.duration = crate::downloads::duration(&t.id).or_else(|| self.queue.duration(&t.id)).or_else(|| durations.get(t.id.as_str()).copied());
+            }
         }
         if tracks.is_empty() {
             return;
@@ -974,6 +976,7 @@ impl App {
         } else {
             (self.np_open, self.np_tab) = (true, NpTab::Lyrics);
         }
+        self.queue_open = false;
     }
 
     /// Full screen in now playing, or out of it (Shift+F): opening now playing first
