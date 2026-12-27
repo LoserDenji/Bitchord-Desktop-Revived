@@ -550,20 +550,15 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
     // returns to the artwork alone — the same trip the ⋯ menu's rows and the L/Q keys make.
     corner_pill(app, ui, now, area, no_lyrics);
 
-    edge_volume(app, ui, full, content);
-}
-
-/// The volume at Now playing's left edge, in whichever shape Settings › Appearance
-/// asks for: the bar the view grew up with — the default — or the half disc on the
-/// edge that came for it later.
-fn edge_volume(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
-    if app.np_vol_dial { volume_dial(app, ui, full, content) } else { volume_bar(app, ui, full, content) }
+    volume_bar(app, ui, full, content);
 }
 
 /// The volume along the view's left edge: the margin stays empty until the pointer
-/// comes into it, then a bar grows in — dragged or clicked like any slider, its foot
-/// a mute, the wheel a nudge. The view keeps its breathing room; the edge only has
-/// to be asked.
+/// comes into it, then a capsule grows in — the level filling it from the foot in the
+/// accent the view wears, the mute at its foot, dragged or clicked like any slider,
+/// the wheel a nudge. Topping out or muting gives the top an impact: it stretches a
+/// little past the capsule and bounces back. The view keeps its breathing room; the
+/// edge only has to be asked.
 fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     let open_id = egui::Id::unique("np-vol-open");
     let was = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
@@ -572,12 +567,12 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     // `rect_contains_pointer`, which would report the border's verdict instead.
     let hover = |r: Rect| ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
     // The strip that wakes the bar starts past the resize border; once awake, the
-    // bar's own ground holds it — and any press, so a drag past the track doesn't
-    // leave the knob behind a closing bar.
+    // capsule's own ground holds it — and any press, so a drag past it doesn't
+    // leave the level behind a closing bar.
     let strip = Rect::from_min_max(pos2(full.left() + 5.0, content.top()), pos2(full.left() + 38.0, content.bottom()));
     let h = (content.height() * 0.55).clamp(150.0, 320.0);
-    let track = Rect::from_center_size(pos2(full.left() + 16.0, content.center().y), vec2(6.0, h));
-    let ground = Rect::from_min_max(pos2(full.left(), track.top() - 6.0), pos2(full.left() + 34.0, track.bottom() + 42.0));
+    let rest = Rect::from_center_size(pos2(full.left() + 18.0, content.center().y), vec2(30.0, h));
+    let ground = rest.expand(6.0);
     let open = hover(strip) || (was && (hover(ground) || ui.input(|i| i.pointer.any_down())));
     ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
     let reveal = theme::anim_bool(ui.ctx(), "np-vol-reveal", open, 0.15);
@@ -585,56 +580,72 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
         return;
     }
     let locked = app.volume_locked();
-        let vol = super::shell::volume_now(app);
-        let mut resp = ui.interact(
-            track.expand2(vec2(5.0, 0.0)),
-            egui::Id::unique("np-vol"),
-            if locked { Sense::hover() } else { Sense::click_and_drag() },
-        );
-        if !locked {
-            resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+    let vol = super::shell::volume_now(app);
+
+    // The impact: the level topping out or the mute landing fires it — one crossing,
+    // not a state, and only while the bar is awake to see it.
+    let imp_id = egui::Id::unique("np-vol-impact");
+    let mut imp = ui.ctx().data(|d| d.get_temp::<Impact>(imp_id)).unwrap_or_default();
+    if open {
+        if let Some(prev) = imp.prev
+            && (prev < 0.995 && vol >= 0.995 || prev > 0.0 && vol <= 0.0)
+        {
+            imp.fire();
         }
-        let vh = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || (!locked && resp.dragged()), 0.15);
-        resp.widget_info(|| egui::WidgetInfo::slider(!locked, vol as f64, tr!("ui-volume")));
-        if !locked {
-            if let Some(p) = resp.interact_pointer_pos() && (resp.dragged() || resp.clicked()) {
-                super::shell::set_volume(app, ((track.bottom() - p.y) / track.height()).clamp(0.0, 1.0));
-            }
-            if resp.hovered() {
-                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                if scroll != 0.0 {
-                    super::shell::set_volume(app, (vol + scroll * app.volume_per_px()).clamp(0.0, 1.0));
-                }
-            }
-        }
-  
-    // The pill the bar sits in, glass over whatever cover the background carries.
-    let pill = Rect::from_min_max(pos2(track.left() - 8.0, track.top() - 8.0), pos2(track.right() + 8.0, track.bottom() + 40.0));
-    ui.painter().rect_filled(pill, pill.width() / 2.0, theme::shade(0.30 * reveal));
-    let tw = 3.0 + 1.5 * vh;
-    let tr = Rect::from_center_size(track.center(), vec2(tw, track.height()));
-    ui.painter().rect_filled(tr, tw / 2.0, theme::with_alpha(Color32::WHITE, 0.22 * reveal));
-    let now = super::shell::volume_now(app);
-    let fill = Rect::from_min_size(pos2(tr.left(), tr.bottom() - tr.height() * now), vec2(tw, tr.height() * now));
-    let (bar, knob) = if locked {
-        (Color32::from_white_alpha(150), Color32::from_white_alpha(200))
-    } else if app.accent_controls {
-        let a = app.accent_color();
-        (a, a)
+        imp.prev = Some(vol);
     } else {
-        (Color32::WHITE, Color32::WHITE)
-    };
-    ui.painter().rect_filled(fill, tw / 2.0, theme::with_alpha(bar, reveal));
-    let knob_at = pos2(tr.center().x, tr.bottom() - tr.height() * now);
-    ui.painter().circle_filled(knob_at, 4.5 + 1.5 * vh, theme::with_alpha(knob, reveal));
+        imp.prev = None;
+    }
+    let impact = imp.tick(ui.input(|i| i.time));
+    let live = imp.live();
+    ui.ctx().data_mut(|d| d.insert_temp(imp_id, imp));
+    if live {
+        ui.ctx().request_repaint();
+    }
+
+    // The capsule stands taller by the impact's stretch, from its foot: the top is
+    // what moves, the mute keeps its place.
+    let capsule = Rect::from_min_max(pos2(rest.left(), rest.top() - Impact::STRETCH * impact), rest.max);
+    let mut resp = ui.interact(
+        capsule.expand2(vec2(5.0, 0.0)),
+        egui::Id::unique("np-vol"),
+        if locked { Sense::hover() } else { Sense::click_and_drag() },
+    );
+    if !locked {
+        resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+    }
+    let vh = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || (!locked && resp.dragged()), 0.15);
+    resp.widget_info(|| egui::WidgetInfo::slider(!locked, vol as f64, tr!("ui-volume")));
+    if !locked {
+        if let Some(p) = resp.interact_pointer_pos() && (resp.dragged() || resp.clicked()) {
+            super::shell::set_volume(app, ((capsule.bottom() - p.y) / capsule.height()).clamp(0.0, 1.0));
+        }
+        if resp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                super::shell::set_volume(app, (vol + scroll * app.volume_per_px()).clamp(0.0, 1.0));
+            }
+        }
+    }
+
+    // The capsule itself, over whatever cover the background carries; the level fills
+    // it from the foot in the accent — the sleeve's colour the view wears — where the
+    // old bar stood in white. A volume locked at 100 keeps its faint ink.
+    ui.painter().rect_filled(capsule, capsule.width() / 2.0, theme::shade(0.30 * reveal));
+    let now = super::shell::volume_now(app);
+    let fill_col = if locked { theme::text_faint() } else { app.accent_color() };
+    let fill = Rect::from_min_max(pos2(capsule.left(), capsule.bottom() - capsule.height() * now), capsule.max);
+    ui.painter().rect_filled(fill, capsule.width() / 2.0, theme::with_alpha(fill_col, reveal));
     if vh > 0.0 {
-        // How loud it stands, said beside the knob only while the bar is being held.
-        let at = pos2(pill.right() + 6.0, knob_at.y);
+        // How loud it stands, said beside the level only while the bar is being held.
+        let at = pos2(capsule.right() + 6.0, fill.top());
         let pct = if locked { "100% (Locked)".to_owned() } else { format!("{}%", (now * 100.0).round()) };
         ui.painter().text(at, egui::Align2::LEFT_CENTER, pct, theme::semibold(11.5), theme::with_alpha(theme::text(), vh * reveal));
     }
-    // The mute at the pill's foot, the player bar's own trip.
-    let m = Rect::from_center_size(pos2(pill.center().x, pill.bottom() - 15.0), Vec2::splat(26.0));
+    // The mute at the capsule's foot, the player bar's own trip. Its ink flips where
+    // the fill has climbed past it — dark over a pale accent, the text ink otherwise —
+    // and reads over the empty capsule as the text ink does.
+    let m = Rect::from_center_size(pos2(capsule.center().x, capsule.bottom() - 15.0), Vec2::splat(26.0));
     let mut mresp = ui.interact(m, egui::Id::unique("np-vol-mute"), if locked { Sense::hover() } else { Sense::click() });
     if !locked {
         mresp = mresp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -645,131 +656,73 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     if mh > 0.0 && !locked {
         ui.painter().circle_filled(m.center(), 15.0, theme::glass(0.09 * mh));
     }
-    let mute_ink = if locked { theme::text_faint() } else { theme::lerp_color(theme::text_dim(), theme::text(), mh.max(reveal)) };
-    glyphs::draw(ui, m.center(), 15.0, glyphs::VOLUME[glyphs::volume_step(now)], mute_ink);
+    let on_fill = {
+        let luma = 0.299 * fill_col.r() as f32 + 0.587 * fill_col.g() as f32 + 0.114 * fill_col.b() as f32;
+        if luma > 150.0 { theme::shade(0.85) } else { theme::text() }
+    };
+    let empty_ink = theme::lerp_color(theme::text_dim(), theme::text(), mh.max(reveal));
+    // How much of the mute the fill stands behind: the glyph is 15 pt, so from its
+    // centre ±9 the fill's top edge walks it from bare to covered.
+    let covered = ((m.center().y + 9.0 - fill.top()) / 18.0).clamp(0.0, 1.0);
+    let mute_ink = if locked {
+        theme::text_faint()
+    } else {
+        theme::lerp_color(empty_ink, on_fill, covered)
+    };
+    glyphs::draw(ui, m.center(), 15.0, glyphs::VOLUME[glyphs::volume_step(now)], theme::with_alpha(mute_ink, reveal));
     if !locked && mresp.clicked() {
         super::shell::toggle_mute(app, ui.ctx());
     }
 }
 
-/// The volume at the screen's left edge: a half disc pressed flat against it, its rim
-/// running the whole window edge with no spacing. The level is a neon arc round the
-/// rim — the foot silence, the crown full — the number at its heart, the speaker a
-/// mute. Dragged up and down along the rim like the arc reads it, the wheel a nudge.
-/// Only its own ground wakes it: the edge stays empty until the pointer comes onto
-/// the half disc, then the dial grows in.
-fn volume_dial(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
-    let open_id = egui::Id::unique("np-vol-open");
-    let was = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
-    // The window's resize border owns the outermost sliver in a layer above this
-    // one, so the hover is read from the pointer's position rather than egui's
-    // `rect_contains_pointer`, which would report the border's verdict instead.
-    let hover_pos = ui.input(|i| i.pointer.hover_pos());
-    let r = 74.0;
-    // The flat side sits on the window's left edge, centred on the view: no spacing
-    // anywhere, the dial hanging off the screen's border like the reference's.
-    let at = pos2(full.left(), content.center().y);
-    let dial = Rect::from_min_size(pos2(full.left(), at.y - r), vec2(r, r * 2.0));
-    // Its own ground, and nothing else: on the half disc (the corners of its rect
-    // are air), a touch past the rim so the edge is easy to catch.
-    let over = |p: Pos2, pad: f32| dial.expand(pad).contains(p) && p.distance(at) <= r + pad;
-    // Once awake, the dial's own ground holds it — and any press, so a drag off the
-    // dial doesn't drop it mid-turn.
-    let open = hover_pos.is_some_and(|p| over(p, 12.0)) || (was && (hover_pos.is_some_and(|p| over(p, 10.0)) || ui.input(|i| i.pointer.any_down())));
-    ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
-    let reveal = theme::anim_bool(ui.ctx(), "np-vol-reveal", open, 0.15);
-    if reveal <= 0.001 {
-        return;
+/// The capsule's top impact: an under-damped spring fired on one crossing — the level
+/// topping out or the mute landing — that stands the top up past the capsule and takes
+/// it home, the way back its second bounce. Only the crossing fires it: a level parked
+/// at either end says nothing, and a bounce already on its way is not re-fired by the
+/// frame that sees it.
+#[derive(Clone, Default)]
+struct Impact {
+    value: f64,
+    vel: f64,
+    target: f64,
+    /// The level the last awake frame saw, so a top-out or a mute is read as one
+    /// crossing; `None` while the bar sleeps, so a change out of sight never fires
+    /// it on the way back in.
+    prev: Option<f32>,
+    last: Option<f64>,
+}
+
+impl Impact {
+    /// Under-damped on purpose — ζ ≈ 0.36 at k = 170 — so the stretch overshoots its
+    /// crest and the way home undershoots: the bounce.
+    const STIFFNESS: f64 = 170.0;
+    const DAMPING: f64 = 9.5;
+    /// How far the top stands past the capsule at full stretch, points — a little,
+    /// as the impact reads: the spring's overshoot lifts the peak a third past it.
+    const STRETCH: f32 = 7.0;
+
+    fn fire(&mut self) {
+        self.target = 1.0;
     }
-    let locked = app.volume_locked();
-    let vol = super::shell::volume_now(app);
-    let mut resp = ui.interact(
-        dial,
-        egui::Id::unique("np-vol"),
-        if locked { Sense::hover() } else { Sense::click_and_drag() },
-    );
-    if !locked {
-        resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
-    }
-    let vh = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || (!locked && resp.dragged()), 0.15);
-    resp.widget_info(|| egui::WidgetInfo::slider(!locked, vol as f64, tr!("ui-volume")));
-    // Round the rim the way the arc reads it: the foot silence, the crown full, a
-    // drag up the half disc louder and down quieter.
-    if !locked {
-        if let Some(p) = resp.interact_pointer_pos()
-            && (resp.dragged() || resp.clicked())
-        {
-            let a = (p.y - at.y).atan2(p.x - at.x);
-            super::shell::set_volume(app, ((std::f32::consts::FRAC_PI_2 - a) / std::f32::consts::PI).clamp(0.0, 1.0));
+
+    /// One frame of the spring. The way home is flipped to once the stretch has
+    /// crested — the spring's own overshoot past the target is the bounce's rise —
+    /// so the fire is always one impulse and never a hold.
+    fn tick(&mut self, now: f64) -> f32 {
+        let dt = (now - self.last.unwrap_or(now)).clamp(0.0, 0.1);
+        self.last = Some(now);
+        let (x, v) = spring_step(self.value, self.vel, self.target, dt, Self::STIFFNESS, Self::DAMPING);
+        self.value = x;
+        self.vel = v;
+        if self.target > 0.0 && self.vel < 0.0 {
+            self.target = 0.0;
         }
-        if resp.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                super::shell::set_volume(app, (vol + scroll * app.volume_per_px()).clamp(0.0, 1.0));
-            }
-        }
+        self.value as f32
     }
-    // The disc: darker than the old pill, so the gauge reads over whatever the
-    // background carries, with a rim to lift it off the art. The window clips its
-    // half past the edge — the flat side is the screen's own border.
-    let outer = ui.clip_rect();
-    ui.set_clip_rect(Rect::from_min_max(pos2(outer.left().max(full.left()), (outer.top()).max(full.top())), pos2(outer.right(), outer.bottom())));
-    ui.painter().circle_filled(at, r, theme::shade(0.60 * reveal));
-    ui.painter().circle_stroke(at, r, egui::Stroke::new(1.0, theme::glass(0.10 * reveal)));
-    // The level as a neon arc: from the dial's foot, round the rim and up to where
-    // the volume puts it — a notch stays at the foot, as in the reference, so full
-    // never closes. egui can't blur; layered strokes stand in for the glow, lit a
-    // touch stronger while it has the pointer.
-    let accent = if app.accent_controls { app.accent_color() } else { Color32::WHITE };
-    let len = std::f32::consts::PI * vol.clamp(0.0, 1.0);
-    let steps = 48;
-    let arc_r = r - 9.0;
-    let pts: Vec<Pos2> = (0..=steps)
-        .map(|i| {
-            let a = std::f32::consts::FRAC_PI_2 - len * i as f32 / steps as f32;
-            at + vec2(a.cos(), a.sin()) * arc_r
-        })
-        .collect();
-    for (w, a) in [(9.0, 0.10), (5.5, 0.22), (2.8 + 0.6 * vh, 1.0)] {
-        ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(pts.clone(), egui::epaint::PathStroke::new(w, theme::with_alpha(accent, a * reveal)))));
-    }
-    // Round caps: egui paths end square, the reference's glow doesn't.
-    if len > 0.01 {
-        for p in [pts[0], *pts.last().unwrap()] {
-            ui.painter().circle_filled(p, 1.5, theme::with_alpha(accent, reveal));
-        }
-    }
-    // The level, said the way the reference says it: MAX near the crown, the bare
-    // number under way, both at the heart of the half disc.
-    let label = if locked { "LOCK".to_owned() } else if vol >= 0.995 { "MAX".to_owned() } else { format!("{}", (vol * 100.0).round()) };
-    ui.painter().text(pos2(at.x + r * 0.5, at.y - 24.0), egui::Align2::CENTER_CENTER, &label, theme::bold(if locked { 20.0 } else { 26.0 }), theme::with_alpha(Color32::WHITE, reveal));
-    // The speaker in its puck under the number: a click mutes (the player bar's own
-    // trip), a hover rings it in the accent, as the reference's hovered icon.
-    let chip = Rect::from_center_size(pos2(at.x + r * 0.5, at.y + 26.0), Vec2::splat(34.0));
-    let mut mresp = ui.interact(chip, egui::Id::unique("np-vol-mute"), if locked { Sense::hover() } else { Sense::click() });
-    if !locked {
-        mresp = mresp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    } else {
-        mresp = mresp.on_hover_text("Volume locked at 100%");
-    }
-    let mh = theme::anim_bool(ui.ctx(), mresp.id.with("h"), mresp.hovered(), 0.15);
-    ui.painter().circle_filled(chip.center(), 17.0, theme::glass(0.10 * reveal));
-    if mh > 0.0 && !locked {
-        ui.painter().circle_stroke(chip.center(), 19.0, egui::Stroke::new(2.0, theme::with_alpha(accent, mh * reveal)));
-    }
-    let chip_ink = if locked { theme::text_faint() } else { Color32::WHITE };
-    glyphs::draw(ui, chip.center(), 17.0, glyphs::VOLUME[glyphs::volume_step(vol)], theme::with_alpha(chip_ink, reveal));
-    ui.set_clip_rect(outer);
-    if !locked {
-        if mresp.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                super::shell::set_volume(app, (vol + scroll * app.volume_per_px()).clamp(0.0, 1.0));
-            }
-        }
-        if mresp.clicked() {
-            super::shell::toggle_mute(app, ui.ctx());
-        }
+
+    /// Whether the bounce still has anything left to draw.
+    fn live(&self) -> bool {
+        self.target > 0.0 || self.value.abs() > 0.001 || self.vel.abs() > 0.01
     }
 }
 
@@ -4487,7 +4440,7 @@ fn lang_name(code: &str) -> std::borrow::Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CornerPill, QualityBadge, bit_perfect, contain_rect, lyrics_panel_wanted, overwrite, quality_badge, stats_line};
+    use super::{CornerPill, Impact, QualityBadge, bit_perfect, contain_rect, lyrics_panel_wanted, overwrite, quality_badge, stats_line};
 
     /// The corner pill lands where it is sent, deflated: a tap travels, the lift and
     /// its rim shed on landing, and the motion settles — while Reduce motion puts the
@@ -4516,6 +4469,19 @@ mod tests {
         assert_eq!(pill.position, 1.0);
         assert!(!pill.tick(0.0, 44.0), "reduce motion has nothing left to ride");
         assert_eq!(pill.material, 0.0);
+    }
+
+    /// The volume impact stands up past its rest and comes home: the fire is one
+    /// impulse, the spring overshoots it, and the bounce settles flat.
+    #[test]
+    fn the_volume_impact_bounces_and_settles() {
+        let mut imp = Impact::default();
+        imp.fire();
+        let peak = (0..600).fold(0.0_f32, |peak, i| peak.max(imp.tick(f64::from(i) / 120.0)));
+        assert!(peak > 1.0, "the stretch overshoots its crest: {peak}");
+        assert!(!imp.live(), "the bounce comes home");
+        assert!(imp.value.abs() < 0.001, "settled flat: {}", imp.value);
+        assert_eq!(imp.target, 0.0, "one impulse, never a hold");
     }
 
     /// A verified upgrade wins over every mark, and Bit-Perfect over the tiers; of
