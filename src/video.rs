@@ -642,6 +642,10 @@ impl Player {
     /// `hls_first`: whether visionOS's file URLs are refused partway here, so the video
     /// plays from its HLS segments; set when this finds that out itself.
     pub fn start(stream: VideoStream, status: Arc<AudioStatus>, refresh: Refresh, hls_first: Arc<AtomicBool>) -> Self {
+        Self::start_with(stream, status, refresh, hls_first, crate::proxy::http_alone())
+    }
+
+    fn start_with(stream: VideoStream, status: Arc<AudioStatus>, refresh: Refresh, hls_first: Arc<AtomicBool>, http: reqwest::Client) -> Self {
         let height = stream.height;
         let shared = Arc::new(Shared::default());
         let (s, clock) = (shared.clone(), status.clone());
@@ -649,7 +653,7 @@ impl Player {
             .name("video".into())
             .spawn(move || {
                 // Stopped while asking for a fresh URL isn't a failure.
-                if let Err(e) = run(&stream, crate::proxy::http_alone(), &clock, &s, &refresh, &hls_first)
+                if let Err(e) = run(&stream, http, &clock, &s, &refresh, &hls_first)
                     && !s.stop.load(Ordering::Relaxed)
                 {
                     log::warn!("video: {e:#}");
@@ -745,7 +749,8 @@ fn run(stream: &VideoStream, http: reqwest::Client, status: &AudioStatus, shared
     let download = |from: u64, to: u64| Download { rt: &rt, http: &http, url: &url, user_agent: &user_agent, master: &master, renewal: &renewal, from, to, resp: None, tries: 0 };
     // The video's HLS segments, as fragments (their starts) and URLs.
     let load_hls = |master: &str| -> anyhow::Result<(Vec<Fragment>, Vec<String>)> {
-        let segments = rt.block_on(crate::innertube::hls_video(&http.borrow(), master, &user_agent.borrow(), stream.height))?;
+        let segments = block_until_stopped(&rt, &renewal.shared.stop, crate::innertube::hls_video(&http.borrow(), master, &user_agent.borrow(), stream.height))
+            .ok_or_else(|| anyhow::anyhow!("video stopped"))??;
         Ok(segments.into_iter().map(|(start, url)| (Fragment { offset: 0, size: 0, start }, url)).unzip())
     };
     // The header and the index after it, in one request: the file's first bytes, which
@@ -925,20 +930,40 @@ fn run(stream: &VideoStream, http: reqwest::Client, status: &AudioStatus, shared
 /// Segment `i` of the video's HLS, whole. As [`Download`] does: the second host for one
 /// that doesn't answer, three tries, and fresh URLs (the segments of a fresh playlist) for
 /// refused ones.
+/// Waits for `fut`, dropping it as soon as the player stops.
+fn block_until_stopped<F: std::future::Future>(rt: &tokio::runtime::Runtime, stop: &AtomicBool, fut: F) -> Option<F::Output> {
+    rt.block_on(async move {
+        tokio::pin!(fut);
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            tokio::select! {
+                out = &mut fut => return Some(out),
+                _ = tokio::time::sleep(LOOK_EVERY) => {}
+            }
+        }
+    })
+}
+
 fn hls_segment(rt: &tokio::runtime::Runtime, http: &RefCell<reqwest::Client>, user_agent: &RefCell<String>, renewal: &Renewal<'_>, urls: &mut Vec<String>, i: usize) -> anyhow::Result<Vec<u8>> {
     let mut tries = 0;
     loop {
-        let got = rt.block_on(async {
-            let request = http.borrow().get(&urls[i]).header("User-Agent", user_agent.borrow().as_str());
-            request.timeout(Duration::from_secs(30)).send().await?.error_for_status()?.bytes().await
+        if renewal.shared.stop.load(Ordering::Relaxed) {
+            anyhow::bail!("video stopped");
+        }
+        let request = http.borrow().get(&urls[i]).header("User-Agent", user_agent.borrow().as_str()).timeout(Duration::from_secs(30));
+        let got = block_until_stopped(rt, &renewal.shared.stop, async move {
+            request.send().await?.error_for_status()?.bytes().await
         });
         // Errors leave the URL out: it carries the client's IP address and signatures (logs).
-        let e = match got.map_err(|e: reqwest::Error| anyhow::Error::from(e.without_url())) {
-            Ok(segment) => {
+        let e = match got {
+            None => anyhow::bail!("video stopped"),
+            Some(Ok(segment)) => {
                 renewal.count.set(0);
                 return Ok(segment.into());
             }
-            Err(e) => e,
+            Some(Err(e)) => anyhow::Error::from(e.without_url()),
         };
         // Not a try lost: the first host was never going to answer. Each segment goes there.
         if unresponsive(&e) && crate::stream::second_host(&urls[i]).is_some() {
@@ -953,9 +978,10 @@ fn hls_segment(rt: &tokio::runtime::Runtime, http: &RefCell<reqwest::Client>, us
         if crate::stream::is_forbidden(&e) {
             let Some((fresh_http, fresh)) = renewal.renew(rt, &urls[i]) else { return Err(e) };
             let Some(master) = fresh.hls.as_deref() else { return Err(e) };
-            let segments = match rt.block_on(crate::innertube::hls_video(&fresh_http, master, &fresh.user_agent, fresh.height)) {
-                Ok(segments) => segments,
-                Err(hls_e) => return Err(e.context(format!("and HLS: {hls_e:#}"))),
+            let segments = match block_until_stopped(rt, &renewal.shared.stop, crate::innertube::hls_video(&fresh_http, master, &fresh.user_agent, fresh.height)) {
+                Some(Ok(segments)) => segments,
+                Some(Err(hls_e)) => return Err(e.context(format!("and HLS: {hls_e:#}"))),
+                None => return Err(e.context("and the video stopped")),
             };
             // What's decoded so far, and where each segment starts, are the first one's.
             if segments.len() != urls.len() {
@@ -1368,19 +1394,52 @@ mod tests {
         assert!(Renewal { stream: &stream, refresh: &refresh, shared: &Shared::default(), count: Cell::new(0) }.renew(&rt, "").is_none());
     }
 
+    /// A frame's bytes, from x264: one 160×90 IDR picture, with the SPS/PPS it needs.
+    const SPS: [u8; 23] = [0x67, 0x42, 0xc0, 0x1e, 0xdc, 0x28, 0xdf, 0x93, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0x20, 0xf1, 0x62, 0xf8];
+    const PPS: [u8; 5] = [0x68, 0xce, 0x0f, 0x2c, 0x80];
+    const IDR: [u8; 57] = [
+        0x65, 0x88, 0x84, 0x04, 0xbc, 0x98, 0xa0, 0x00, 0x20, 0x2f, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+        0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75,
+        0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x78,
+    ];
+
     /// The player's thread leaves its connections alone while it naps. A song's request to
     /// the same host mustn't go out on one of them: it would wait for the nap to end.
     #[test]
     fn a_resting_player_doesnt_hold_up_the_audio() {
         use std::io::{Read, Write};
-        const PART: usize = 100_000;
-        const PARTS: usize = 6;
-        let track = [boxed(b"mdhd", &u32s(&[0, 0, 0, 1000, 0, 0])), boxed(b"minf", &boxed(b"stbl", &boxed(b"stsd", b"avcC\x01\0\0\0\x03\0\0")))].concat();
+        const PARTS: usize = 20;
+        let mut sample = (IDR.len() as u32).to_be_bytes().to_vec();
+        sample.extend_from_slice(&IDR);
+        let avcc = {
+            let mut c = vec![1, 0x42, 0xc0, 0x1e, 0xff, 0xe1];
+            c.extend((SPS.len() as u16).to_be_bytes());
+            c.extend(SPS);
+            c.push(1);
+            c.extend((PPS.len() as u16).to_be_bytes());
+            c.extend(PPS);
+            let mut stsd = b"avcC".to_vec();
+            stsd.extend(c);
+            boxed(b"stsd", &stsd)
+        };
+        let track = [boxed(b"mdhd", &u32s(&[0, 0, 0, 1000, 0, 0])), boxed(b"minf", &boxed(b"stbl", &avcc))].concat();
         let head = boxed(b"moov", &boxed(b"trak", &boxed(b"mdia", &track)));
-        let entries: Vec<u32> = (0..PARTS).flat_map(|_| [PART as u32, 1000, 0]).collect();
+        let fragment = |time: u32, offset: u32| {
+            let tfhd = boxed(b"tfhd", &u32s(&[0, 1]));
+            let tfdt = boxed(b"tfdt", &u32s(&[0, time]));
+            let trun = boxed(b"trun", &u32s(&[0x301, 1, offset, 1000, sample.len() as u32]));
+            let traf = boxed(b"traf", &[tfhd, tfdt, trun].concat());
+            let moof = boxed(b"moof", &traf);
+            [moof, boxed(b"mdat", &sample)].concat()
+        };
+        let probe = fragment(0, 0);
+        let moof_len = probe.len() - sample.len() - 8;
+        let frag_len = probe.len();
+        let parts: Vec<Vec<u8>> = (0..PARTS as u32).map(|i| fragment(i * 1000, moof_len as u32 + 8)).collect();
+        let entries: Vec<u32> = (0..PARTS).flat_map(|_| [frag_len as u32, 1000, 0]).collect();
         let index = boxed(b"sidx", &[u32s(&[0, 1, 1000, 0, 0, PARTS as u32]), u32s(&entries)].concat());
         let (init_end, index_end) = (head.len() as u64 - 1, (head.len() + index.len()) as u64 - 1);
-        let file = [head, index, boxed(b"mdat", &[0; PART - 8]).repeat(PARTS)].concat();
+        let file = [head, index, parts.concat()].concat();
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/file?a=1", listener.local_addr().unwrap());
@@ -1396,7 +1455,7 @@ mod tests {
                         let request = String::from_utf8_lossy(&request[..n]);
                         let (from, to) = request.split_once("range=").unwrap().1.split_once(' ').unwrap().0.split_once('-').unwrap();
                         let body = &file[from.parse().unwrap()..=to.parse().unwrap()];
-                        std::thread::sleep(Duration::from_millis(20));
+                        std::thread::sleep(Duration::from_millis(5));
                         let _ = socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes());
                         let _ = socket.write_all(body);
                         let _ = tx.send(());
@@ -1405,16 +1464,40 @@ mod tests {
             }
         });
 
-        let stream = VideoStream { init_end, index: (init_end + 1, index_end), ..file_at(url.clone(), size) };
-        let player = Player::start(stream, Arc::default(), Box::new(|_| unreachable!("nothing was refused")), Arc::default());
-        for _ in 0..=PARTS {
-            served.recv_timeout(Duration::from_secs(10)).unwrap();
+        let stream = VideoStream { init_end, index: (init_end + 1, index_end), width: 160, height: 90, ..file_at(url.clone(), size) };
+        // The same client for the player and the song's request, so a held connection would show.
+        // No idle pooling: the client is driven by the player's runtime, which rests while the
+        // worker waits, so a reused connection's driver would not run.
+        let http = reqwest::Client::builder().no_proxy().pool_max_idle_per_host(0).build().unwrap();
+        let player = Player::start_with(stream, Arc::default(), Box::new(|_| unreachable!("nothing was refused")), Arc::default(), http.clone());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while player.shared.frames.lock().unwrap().len() < READY {
+            assert!(std::time::Instant::now() < deadline, "the player never filled its frame queue");
+            assert!(!player.failed(), "the player failed instead of resting");
+            std::thread::sleep(Duration::from_millis(10));
         }
-        // It has all of the file: once it has read the last of it, it rests.
-        std::thread::sleep(Duration::from_millis(100));
+        // Taking a frame wakes it: the worker is alive, not a panicked thread that left frames.
+        let taken = player.shared.frames.lock().unwrap().pop_front();
+        assert!(taken.is_some());
+        player.shared.took();
+        while player.shared.frames.lock().unwrap().len() < READY {
+            assert!(std::time::Instant::now() < deadline, "the resting player never woke up");
+            assert!(!player.failed(), "the player failed after waking");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // No further requests go out while it waits for room: let the one in flight settle, then it is resting.
+        std::thread::sleep(Duration::from_millis(150));
+        while served.try_recv().is_ok() {}
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(served.try_recv().is_err(), "the resting player kept requesting fragments");
+        assert!(!player.failed(), "the player is still alive and waiting");
         let app = tokio::runtime::Runtime::new().unwrap();
-        let audio = async { tokio::time::timeout(Duration::from_secs(5), crate::proxy::http().get(format!("{url}&range=0-9")).send()).await };
-        assert!(app.block_on(audio).expect("the song's request got no answer").is_ok());
+        let audio = async {
+            let sent = tokio::time::timeout(Duration::from_secs(5), http.get(format!("{url}&range=0-9")).send()).await;
+            let resp = sent.expect("the song's request got no answer").expect("the song's request failed");
+            resp.bytes().await.expect("reading the song's response failed")
+        };
+        assert_eq!(app.block_on(audio).len(), 10);
         assert!(!player.failed());
     }
 
