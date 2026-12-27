@@ -556,9 +556,9 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
 /// The volume along the view's left edge: the margin stays empty until the pointer
 /// comes into it, then a capsule grows in — the level filling it from the foot in the
 /// accent the view wears, the mute at its foot, dragged or clicked like any slider,
-/// the wheel a nudge. Topping out or muting gives the top an impact: it stretches a
-/// little past the capsule and bounces back. The view keeps its breathing room; the
-/// edge only has to be asked.
+/// the wheel a nudge. Topping out stands the top up past the capsule and bounces it
+/// home; muting lands the same bounce at the foot, where the level fell. The view
+/// keeps its breathing room; the edge only has to be asked.
 fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     let open_id = egui::Id::unique("np-vol-open");
     let was = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
@@ -593,9 +593,19 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
         imp.prev = None;
         imp.seen = None;
     }
+    // The crest stands the top up; the mute lands the bounce at the foot, where the
+    // level fell.
+    let crossing = imp.prev.and_then(|prev| {
+        if prev < 0.995 && vol >= 0.995 {
+            Some(true)
+        } else if prev > 0.0 && vol <= 0.0 {
+            Some(false)
+        } else {
+            None
+        }
+    });
     if open && imp.seen.is_some_and(|seen| now - seen <= 0.1)
-        && let Some(prev) = imp.prev
-        && (prev < 0.995 && vol >= 0.995 || prev > 0.0 && vol <= 0.0)
+        && let Some(up) = crossing
     {
         if reduce {
             // Every transition lands at once: the crossing is the level's, the
@@ -604,7 +614,7 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
             imp.vel = 0.0;
             imp.target = 0.0;
         } else {
-            imp.fire();
+            imp.fire(up);
         }
     }
     imp.seen = Some(now);
@@ -618,6 +628,9 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
         imp.tick(now)
     };
     let live = imp.live();
+    // Which end the standing bounce moves, read before the state goes back: the draw
+    // hangs the stretch off the fired end.
+    let at_foot = !imp.up;
     ui.ctx().data_mut(|d| d.insert_temp(imp_id, imp));
     if live {
         ui.ctx().request_repaint();
@@ -626,10 +639,11 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     if reveal <= 0.001 {
         return;
     }
-
-    // The capsule stands taller by the impact's stretch, from its foot: the top is
-    // what moves, the mute keeps its place.
-    let capsule = Rect::from_min_max(pos2(rest.left(), rest.top() - Impact::STRETCH * impact), rest.max);
+    // The capsule stands taller by the impact's stretch — the fired end is what
+    // moves: the top on a top-out, the foot on a mute, where the level fell.
+    let rise = if at_foot { 0.0 } else { Impact::STRETCH * impact };
+    let sink = if at_foot { Impact::STRETCH * impact } else { 0.0 };
+    let capsule = Rect::from_min_max(pos2(rest.left(), rest.top() - rise), pos2(rest.right(), rest.bottom() + sink));
     let mut resp = ui.interact(
         capsule.expand2(vec2(5.0, 0.0)),
         egui::Id::unique("np-vol"),
@@ -643,9 +657,9 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     if !locked {
         if let Some(p) = resp.interact_pointer_pos() && (resp.dragged() || resp.clicked()) {
             // The drag maps onto the resting capsule: while the impact stands the
-            // top is taller, and the stretch would read the held pointer lower
-            // than it is — and dip below the top-out, re-firing the bounce it
-            // rides, over and over.
+            // fired end past the capsule, mapping onto the stretched one would read
+            // the held pointer against the wrong height — and a top-out would dip
+            // below the crossing, re-firing the bounce it rides, over and over.
             super::shell::set_volume(app, ((rest.bottom() - p.y) / rest.height()).clamp(0.0, 1.0));
         }
         if resp.hovered() {
@@ -699,16 +713,20 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     }
 }
 
-/// The capsule's top impact: an under-damped spring fired on one crossing — the level
-/// topping out or the mute landing — that stands the top up past the capsule and takes
-/// it home, the way back its second bounce. Only the crossing fires it: a level parked
-/// at either end says nothing, and a bounce already on its way is not re-fired by the
-/// frame that sees it.
+/// The capsule's end impact: an under-damped spring fired on one crossing — the level
+/// topping out stands the top up past the capsule, the mute landing drops the foot
+/// below it — that takes the fired end home, the way back its second bounce. Only the
+/// crossing fires it: a level parked at either end says nothing, and a bounce already
+/// on its way is not re-fired by the frame that sees it.
 #[derive(Clone, Default)]
 struct Impact {
     value: f64,
     vel: f64,
     target: f64,
+    /// Which end the standing bounce moves: the top on a top-out, the foot on a
+    /// mute. A crossing carries its own direction in, and a re-fire keeps the
+    /// bounce's end with it.
+    up: bool,
     /// The level the last awake frame saw, so a top-out or a mute is read as one
     /// crossing; `None` while the bar sleeps, so a change out of sight never fires
     /// it on the way back in.
@@ -725,8 +743,9 @@ impl Impact {
     /// crest and the way home undershoots: the bounce.
     const STIFFNESS: f64 = 170.0;
     const DAMPING: f64 = 9.5;
-    /// How far the top stands past the capsule at full stretch, points — a little,
-    /// as the impact reads: the spring's overshoot lifts the peak a third past it.
+    /// How far the fired end stands past the capsule at full stretch, points — a
+    /// little, as the impact reads: the spring's overshoot lifts the peak a third
+    /// past it.
     const STRETCH: f32 = 7.0;
 
     /// The upward kick a re-fire gives: the old way down is not the crest, and a
@@ -734,7 +753,10 @@ impl Impact {
     /// again before the way home.
     const REKICK: f64 = 7.0;
 
-    fn fire(&mut self) {
+    /// A crossing fired the bounce: `up` stands the top past the capsule, a mute
+    /// drops the foot below it.
+    fn fire(&mut self, up: bool) {
+        self.up = up;
         self.target = 1.0;
         if self.vel < 0.0 {
             self.vel = Self::REKICK;
@@ -4531,14 +4553,15 @@ mod tests {
         assert_eq!((pill.position, pill.material, pill.deviation), (1.0, 0.0, 0.0));
     }
 
-    /// The volume impact stands up past its rest and comes home: the fire is one
-    /// impulse, the spring overshoots it, and the bounce settles flat. A second
-    /// crossing while the first bounce is on its way — mid-fall, or just past the
-    /// crest where the spring still stands above the target — keeps its own rise.
+    /// The volume impact stands its fired end up past its rest and comes home: the
+    /// fire is one impulse, the spring overshoots it, and the bounce settles flat. A
+    /// second crossing while the first bounce is on its way — mid-fall, or just past
+    /// the crest where the spring still stands above the target — keeps its own rise.
     #[test]
     fn the_volume_impact_bounces_and_settles() {
         let mut imp = Impact::default();
-        imp.fire();
+        imp.fire(true);
+        assert!(imp.up, "the crest stands the top up");
         let peak = (0..600).fold(0.0_f32, |peak, i| peak.max(imp.tick(f64::from(i) / 120.0)));
         assert!(peak > 1.0, "the stretch overshoots its crest: {peak}");
         assert!(!imp.live(), "the bounce comes home");
@@ -4547,18 +4570,27 @@ mod tests {
 
         for at in [33, 40] {
             let mut imp = Impact::default();
-            imp.fire();
+            imp.fire(true);
             for i in 0..at {
                 imp.tick(f64::from(i) / 120.0);
             }
             assert!(imp.vel < 0.0 && imp.target == 0.0, "on the way home when the crossing lands");
-            imp.fire();
+            imp.fire(true);
             let second_peak = (0..600).fold(0.0_f32, |peak, i| {
                 peak.max(imp.tick((f64::from(i) + f64::from(at)) / 120.0))
             });
             assert!(second_peak > 1.0, "the second bounce overshoots its crest: {second_peak}");
             assert!(!imp.live(), "and comes home");
         }
+
+        // The mute lands the bounce at the foot: the same spring, the other end, and
+        // a crossing carries its own direction in.
+        let mut imp = Impact::default();
+        imp.fire(false);
+        assert!(!imp.up, "the mute drops the foot");
+        let peak = (0..600).fold(0.0_f32, |peak, i| peak.max(imp.tick(f64::from(i) / 120.0)));
+        assert!(peak > 1.0, "the foot's bounce overshoots its crest: {peak}");
+        assert!(!imp.live(), "and comes home");
     }
 
     /// A verified upgrade wins over every mark, and Bit-Perfect over the tiers; of
