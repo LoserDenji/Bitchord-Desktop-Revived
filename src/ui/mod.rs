@@ -43,7 +43,6 @@ mod saved;
 mod settings_file;
 mod seek_wheel;
 mod shell;
-mod song_sound;
 mod sorts;
 mod steer;
 mod storage;
@@ -60,7 +59,6 @@ pub use titlebar::set_view as set_titlebar_view;
 mod transfer;
 mod transition;
 mod recognize;
-mod hook_preview;
 // The startup regression test (its own file: it drives the whole App).
 #[cfg(test)]
 mod startup_tests;
@@ -678,8 +676,6 @@ pub struct App {
     queue_pending: Vec<(Target, bool, u64)>,
     /// The last link to play or open whose answer (`Req::Link`) isn't here yet.
     link_pending: Option<Link>,
-    /// Clicks on unlinked artist credits so far, to number each one's lookup.
-    link_asks: u64,
     /// The song a link is playing and where in it the link starts it, while it's started
     /// (`play_from_link`).
     link_start: Option<(String, Duration)>,
@@ -905,9 +901,6 @@ pub struct App {
     skip_silence: bool,
     high_quality: bool,
     backup_stream: bool,
-    /// Settings › Account: the account counts as having YouTube Music Premium, for when
-    /// the check misses it (#1220).
-    music_premium: bool,
     /// Settings › Storage › Keep played songs on disk, and the size it's kept to (GB).
     audio_cache: bool,
     audio_cache_gb: u32,
@@ -922,8 +915,8 @@ pub struct App {
     show_video: bool,
     /// The tallest a music video plays at, one of [`VIDEO_QUALITIES`].
     video_quality: u32,
-    /// The video on show or on its way, by id. Its lookup goes on while the `Arc` is here.
-    video: Option<(String, Option<crate::video::Player>, std::sync::Arc<()>)>,
+    /// The video on show or on its way, by id.
+    video: Option<(String, Option<crate::video::Player>)>,
     video_frame: Option<egui::TextureHandle>,
     /// Full screen fills the screen with the video, past the black bars that came with it.
     video_fill: bool,
@@ -1112,10 +1105,6 @@ pub struct App {
     /// for the addons before the song starts.
     disable_direct_stream: bool,
     accent: Color32,
-    /// The cover accent being faded out from, as the accent comes in with the background.
-    accent_from: Color32,
-    /// [`Self::art_blend_at`] for this frame.
-    art_blend: f32,
     /// The still cover of the song playing, as the accent and background were last set
     /// from it (`art_key` says whose it is).
     track_art: Option<crate::art::Art>,
@@ -1182,9 +1171,6 @@ pub struct App {
     /// for every song. Its room is saved, as a taste.
     reverb: u8,
     reverb_room: crate::audio::reverb::RoomSize,
-    /// Songs with a sound of their own. While one plays, the equalizer and the speed's
-    /// fields above are that song's, and the usual ones wait in here.
-    song_sound: song_sound::SongSound,
     /// The next song starts because this one is ending: crossfade into it.
     handoff: Option<crate::audio::Blend>,
     /// The handoff just begun, for the play that starts the next song to pick up.
@@ -1203,9 +1189,6 @@ pub struct App {
     /// YouTube's "Most replayed" graphs this run, by video id: `None` while one is on its
     /// way, or when the video has none.
     heatmaps: HashMap<String, Option<crate::heatmap::Heatmap>>,
-    /// The same videos' public like counts, from the same answers: `None` while on their
-    /// way, or when they're hidden.
-    likes: HashMap<String, Option<u64>>,
     /// Background animation clock: advances only while music plays, so pausing
     /// freezes the motion instead of jumping when resumed.
     bg_time: f64,
@@ -1318,8 +1301,6 @@ pub struct App {
     recognize: Arc<crate::recognize::Recognizer>,
     /// It paused our playback to listen; play again once it has.
     recognizing: recognize::Recognizing,
-    /// Alt over a song row: the preview of its hook it's playing.
-    hook_preview: hook_preview::HookPreview,
     /// Whether the window runs under Wayland, refreshed each frame (it can't be raised
     /// or focused there; the recognize card brings the app back without a frame at hand).
     wayland: bool,
@@ -1385,13 +1366,11 @@ pub struct App {
     language: Option<String>,
     /// Clicking × hides the window to the tray instead of quitting.
     close_to_tray: bool,
-    /// A left click on the tray icon plays or pauses instead of showing or hiding the window
-    /// (on some Linux desktops a click opens the icon's menu instead).
+    /// A left click on the tray icon plays or pauses instead of bringing the window back
+    /// (Windows and macOS: on Linux a click always opens the icon's menu).
     tray_click_plays: bool,
     /// When a tray click that plays or pauses came, while it may still turn out a double-click.
     tray_click: Option<std::time::Instant>,
-    /// When a tray click last showed or hid the window, so a double-click does it only once.
-    tray_toggled: Option<std::time::Instant>,
     /// Linux, Wayland session: an X11 window from the next start, so the mini player can
     /// stay above other windows.
     mini_x11: bool,
@@ -1695,8 +1674,6 @@ impl App {
         backend.set_high_quality(get("high_quality").is_none_or(|v| v == "1"));
         let backup_stream = get("backup_stream").is_some_and(|v| v == "1");
         backend.set_backup_stream(backup_stream);
-        let music_premium = get("music_premium").is_some_and(|v| v == "1");
-        backend.set_music_premium(music_premium);
         let audio_cache = get("audio_cache").is_some_and(|v| v == "1");
         let audio_cache_gb = get("audio_cache_gb").and_then(|v| v.parse().ok()).filter(|g| crate::audio_cache::CAPS_GB.contains(g)).unwrap_or(crate::audio_cache::DEFAULT_GB);
         backend.set_audio_cache(if audio_cache { crate::audio_cache::cap_bytes(audio_cache_gb) } else { 0 });
@@ -1799,7 +1776,6 @@ impl App {
         let token_carries = discord_link_preferred && discord_link_token.is_some();
         let discord = (discord_enabled && !token_carries).then(|| integrations::spawn_discord_ipc(&backend)).flatten();
         let mut app = Self {
-            song_sound: song_sound::SongSound::load(backend.data_dir()),
             backend,
             audio,
             ch,
@@ -1855,7 +1831,6 @@ impl App {
             play_pending: None,
             queue_pending: Vec::new(),
             link_pending: None,
-            link_asks: 0,
             link_start: None,
             link_preview: None,
             bg,
@@ -1968,7 +1943,6 @@ impl App {
             skip_silence: get("skip_silence").is_some_and(|v| v == "1"),
             high_quality: get("high_quality").is_none_or(|v| v == "1"),
             backup_stream,
-            music_premium,
             audio_cache,
             audio_cache_gb,
             local_network: get("local_network").is_some_and(|v| v == "1"),
@@ -2015,7 +1989,6 @@ impl App {
             close_to_tray: !no_tray && get("close_to_tray").is_none_or(|v| v == "1"),
             tray_click_plays: get("tray_click_plays").is_some_and(|v| v == "1"),
             tray_click: None,
-            tray_toggled: None,
             language: get("language").filter(|l| !l.is_empty()),
             mini_x11: get("mini_x11").is_some_and(|v| v == "1"),
             launch_at_login: crate::autostart::enabled(),
@@ -2145,8 +2118,6 @@ impl App {
             disable_direct_stream,
             art_changed: -10.0,
             accent: theme::RED,
-            accent_from: theme::RED,
-            art_blend: 1.0,
             theme_id: crate::preset::DEFAULT_ID.to_owned(),
             chrome_applied: None,
             // Dev hook: YTM_APPEARANCE=light|dark|system tries a mode without saving it.
@@ -2173,7 +2144,6 @@ impl App {
             reverb_room: get("reverb_room").map(|v| crate::audio::reverb::RoomSize::from_key(&v)).unwrap_or_default(),
             segments: None,
             heatmaps: HashMap::new(),
-            likes: HashMap::new(),
             segment_skipped: None,
             bg_time: 0.0,
             last_frame: 0.0,
@@ -2237,7 +2207,6 @@ impl App {
             xfer: Default::default(),
             recognize: crate::recognize::Recognizer::new(),
             recognizing: Default::default(),
-            hook_preview: Default::default(),
             wayland: false,
             jam: Default::default(),
             connect,
@@ -2282,10 +2251,6 @@ impl App {
         if let Some(s) = get(SESSION_KEY).filter(|_| std::env::var_os("YTM_SMOKE").is_none()) {
             app.restore_session(&s);
             app.resume_on_open_pending = app.resume_on_open && app.resume_at.is_some();
-            // Playing on by itself, it opens the stream anyway.
-            if !app.resume_on_open_pending {
-                app.prefetch_restored();
-            }
         }
         let smoke = std::env::var("YTM_SMOKE").ok().filter(|q| !q.is_empty());
         if let Some(ids) = smoke.as_deref().and_then(|q| q.strip_prefix("id:")) {
@@ -2345,10 +2310,7 @@ impl App {
         // Dev hook: YTM_NP_TAB=comments|upnext|art opens that panel.
         match std::env::var("YTM_NP_TAB").as_deref() {
             Ok("comments") => app.np_tab = NpTab::Comments,
-            Ok("upnext") => {
-                app.np_tab = NpTab::UpNext;
-                app.queue_open = true;
-            }
+            Ok("upnext") => app.np_tab = NpTab::UpNext,
             Ok("art") => app.np_tab = NpTab::Art,
             _ => {}
         }
@@ -2543,7 +2505,7 @@ impl App {
         self.page_art_asked.clear();
         self.reset_search();
         // A page still looked up from a link isn't the newest place to go any more.
-        self.link_pending.take_if(|l| matches!(l, Link::Resolve(_) | Link::Elsewhere(_) | Link::SongArtist { .. }));
+        self.link_pending.take_if(|l| matches!(l, Link::Resolve(_)));
         self.xfer.page_shown(&self.page);
         if let Some(id) = self.page_list().map(str::to_owned) {
             self.lists.move_to_front(&id);
@@ -2938,11 +2900,6 @@ impl App {
         self.sync_colours(now);
     }
 
-    /// How far the background is through its crossfade to the latest art, 0..1 eased.
-    fn art_blend_at(&self, now: f64) -> f32 {
-        theme::ease_in_out(((now - self.art_changed) / 1.4) as f32)
-    }
-
     /// The playing song's cover colours, preferring its visible animated cover.
     fn cover_colours(&self) -> Option<&crate::art::Art> {
         let id = self.current_id()?;
@@ -3038,12 +2995,8 @@ impl App {
             return;
         }
         let owned = art.clone();
-        // A fade still under way hands over from its middle: both the background's
-        // slots and the accent start from what shows now, not from either cover alone.
-        let blend = self.art_blend_at(now);
-        self.accent_from = theme::lerp_color(self.accent_from, self.worn.as_ref().map_or(self.accent, |(_, a)| a.accent), blend);
         if let Some(bg) = &self.bg {
-            bg.set_art(owned.clone(), blend);
+            bg.set_art(owned.clone());
         }
         // The wgpu blur frosts whatever the background wears (egui-prismglass's
         // backdrop image), so its glass surfaces follow the same source selection
@@ -3141,10 +3094,7 @@ impl App {
         // Now playing wears the playing cover's accent (the song before's while the new
         // art is on its way); the pages wear their scoped artwork's, or the idle
         // backdrop's when nothing adapts — the app as it stands with nothing playing.
-        let c = self.worn_accent().unwrap_or(self.accent);
-        // The accent fades with the background's crossfade instead of changing at once.
-        let c = if self.art_blend < 1.0 && !self.reduce_motion { theme::lerp_color(self.accent_from, c, self.art_blend) } else { c };
-        let c = self.look().accent(c);
+        let c = self.look().accent(self.worn_accent().unwrap_or(self.accent));
         if theme::light() {
             // A pale cover colour would barely show on light pages: deepen it.
             let luma = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
@@ -3729,7 +3679,6 @@ impl eframe::App for App {
                 if now >= t {
                     ctx.data_mut(|d| d.insert_temp(id, done + 1));
                     self.np_tab = if self.np_tab == NpTab::Lyrics { NpTab::Art } else { NpTab::Lyrics };
-                    self.queue_open = false;
                 } else {
                     ctx.request_repaint_after(Duration::from_secs_f64(t - now));
                 }
@@ -3761,7 +3710,6 @@ impl eframe::App for App {
         #[cfg(windows)]
         self.mini.sync_spaces(ctx, frame);
         recognize::tick(self, ctx);
-        hook_preview::tick(self, ctx);
         self.tray_window(ctx, frame);
         crate::tray::finish_interaction();
         #[cfg(target_os = "macos")]
@@ -3822,8 +3770,6 @@ impl eframe::App for App {
         // Windows or X11), and would otherwise draw the whole window, background and all,
         // for every frame the player asks for. The player's bookkeeping above is all in
         // `logic`; `ui` below returns before drawing anything while hidden.
-        self.sync_song_sound();
-        self.sync_tempo();
         if self.window_hidden {
             self.visualizer.hide();
             // In the tray, minimized or covered: nothing to draw, only the player
@@ -3835,6 +3781,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(wait);
             return;
         }
+        self.sync_tempo();
         self.sync_server_queue(refocused, now);
         self.tick_updates(ctx, now);
         let np = widgets::NowPlaying {
@@ -3926,12 +3873,6 @@ impl eframe::App for App {
         // Shortcuts above can open or close now playing (or move the page) after `logic`
         // synchronized: catch the colours up before the accent and background read them.
         self.sync_colours(now);
-        self.art_blend = self.art_blend_at(now);
-        if self.art_blend < 1.0 {
-            // The crossfade to new art (and its accent) finishes even while paused, on
-            // pages that draw no art at all.
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
-        }
         // The glass materials read this off the static, not off the app: the widgets that
         // draw surfaces can't see `self` (glass.rs).
         glass::set_blur_enabled(!self.disable_blur);
@@ -4348,7 +4289,6 @@ impl App {
         storage.set_string("skip_silence", b(self.skip_silence));
         storage.set_string("high_quality", b(self.high_quality));
         storage.set_string("backup_stream", b(self.backup_stream));
-        storage.set_string("music_premium", b(self.music_premium));
         storage.set_string("audio_cache", b(self.audio_cache));
         storage.set_string("audio_cache_gb", self.audio_cache_gb.to_string());
         storage.set_string("local_network", b(self.local_network));
@@ -4494,14 +4434,12 @@ impl App {
         storage.set_string("time_left", b(self.time_left));
         storage.set_string("artist_column", b(self.artist_column));
         self.transition.save(storage);
-        // Not a remembered song's, when one is playing.
-        let usual = self.usual_sound();
-        storage.set_string("eq", b(usual.eq.on));
-        storage.set_string("eq_gains", usual.eq.gains.map(|g| g.to_string()).join(","));
+        storage.set_string("eq", b(self.eq_on));
+        storage.set_string("eq_gains", self.eq_gains.map(|g| g.to_string()).join(","));
         storage.set_string("eq_no_clip", b(self.eq_no_clip));
         storage.set_string("tempo", b(self.tempo_on));
-        storage.set_string("keep_pitch", b(usual.tempo.keep_pitch));
-        storage.set_string("reverb_room", usual.tempo.room.key().to_owned());
+        storage.set_string("keep_pitch", b(self.keep_pitch));
+        storage.set_string("reverb_room", self.reverb_room.key().to_owned());
         storage.set_string("show_roman", b(self.show_roman));
         storage.set_string("roman_only", b(self.roman_only));
         storage.set_string("show_trans", b(self.show_trans));
@@ -4531,7 +4469,6 @@ impl App {
             storage.set_string(SESSION_KEY, s);
         }
         if !test_run {
-            self.song_sound.save();
             self.note_where_left();
             storage.set_string("resume_points", serde_json::to_string(&self.resume).unwrap_or_default());
             storage.set_string("playlist_left_at", serde_json::to_string(&self.left_lists).unwrap_or_default());
@@ -4695,8 +4632,6 @@ struct StagedNext {
     repeat_one: bool,
     want_song: bool,
     track: Track,
-    /// Its own, kept up to date until it plays (`sync_staged`).
-    speed: std::sync::Arc<crate::audio::tempo::Speed>,
 }
 
 

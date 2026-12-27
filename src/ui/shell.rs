@@ -129,7 +129,11 @@ pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Opti
         painter.rect_filled(screen, 0.0, base_color(app));
     }
     if let Some(bg) = bg {
-        let blend = app.art_blend_at(now);
+        let blend = theme::ease_in_out(((now - app.art_changed) / 1.4) as f32);
+        if blend < 1.0 {
+            // The crossfade to new art finishes even while paused.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        }
         let level = if app.reactive_bg && app.playing() { app.audio.status.level() * b.reactive } else { 0.0 };
         let still = mode == BgMode::CoverStatic;
         bg.paint(
@@ -1172,13 +1176,9 @@ fn link_row(ui: &mut Ui, app: &mut App, link: Link) {
                 Link::Song { .. } | Link::Page(Target::Song(_)) => (icon::MUSIC, tr!("link-play-song")),
                 Link::Page(Target::Album(_)) => (icon::DISC_3, tr!("link-open-album")),
                 Link::Page(Target::Playlist(_)) => (icon::LIST_MUSIC, tr!("link-open-playlist")),
-                Link::Page(Target::Artist(_)) | Link::SongArtist { .. } => (icon::USER, tr!("link-open-artist")),
+                Link::Page(Target::Artist(_)) => (icon::USER, tr!("link-open-artist")),
                 Link::Resolve(_) => (icon::LINK, tr!("link-open")),
                 Link::Jam(_, _) => (icon::USERS, tr!("nav-listen-together")),
-                Link::Elsewhere(item) if item.album() => (icon::DISC_3, tr!("link-find-album")),
-                Link::Elsewhere(crate::elsewhere::Item::Short(_)) => (icon::LINK, tr!("link-open")),
-                Link::Elsewhere(_) => (icon::MUSIC, tr!("link-find-song")),
-                Link::SpotifyPlaylist(_) => (icon::UPLOAD, tr!("link-transfer-playlist")),
             };
             let line = matches!(link, Link::Song { .. }).then(|| preview.and_then(Result::err).map_or(hint, String::as_str));
             // With a line under it, as tall as with its song.
@@ -1353,18 +1353,18 @@ const ALT_WAIT: f64 = 0.25;
 /// Whether Alt has been held on its own a moment, in the focused window. A key with it
 /// makes it a shortcut (Alt+Left goes back): nothing shows until it's let go. A click
 /// doesn't, so the graph it shows can be clicked to seek.
-pub(super) fn alt_alone(ctx: &egui::Context) -> bool {
+pub(super) fn alt_alone(ui: &Ui) -> bool {
     // Alt itself comes as a key too (`AltLeft`), held down: not another one. A key counts
     // even when it went down and up within one frame (a quick Alt+Left).
     let not_alt = |k: &egui::Key| !matches!(k, egui::Key::AltLeft | egui::Key::AltRight);
-    let (down, other, now) = ctx.input(|i| {
+    let (down, other, now) = ui.input(|i| {
         let m = i.modifiers;
         let key = i.keys_down.iter().any(not_alt) || i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, .. } if not_alt(key)));
         (i.focused && m.alt, m.ctrl || m.shift || m.command || m.mac_cmd || key, i.time)
     });
     let id = egui::Id::unique("alt-alone-since");
     // When it went down, or never (infinity) once it was used with something else.
-    let since = ctx.data_mut(|d| {
+    let since = ui.ctx().data_mut(|d| {
         let since = d.get_temp_mut_or_default::<Option<f64>>(id);
         *since = match (down, other) {
             (false, _) => None,
@@ -1376,7 +1376,7 @@ pub(super) fn alt_alone(ctx: &egui::Context) -> bool {
     let Some(since) = since else { return false };
     let left = ALT_WAIT - (now - since);
     if left > 0.0 && since.is_finite() {
-        ctx.request_repaint_after_secs(left as f32);
+        ui.ctx().request_repaint_after_secs(left as f32);
     }
     left <= 0.0
 }
@@ -1668,7 +1668,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     let on_bar = sresp.hovered() || sresp.dragged() || ui.rect_contains_pointer(cap);
     let was_open = ctx.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
     // Asked every frame: it keeps track of when Alt went down.
-    let alt = alt_alone(ui.ctx());
+    let alt = alt_alone(ui);
     let open = heat.is_some() && on_bar && (was_open || alt);
     ctx.data_mut(|d| d.insert_temp(open_id, open));
     let heat_shown = if heat.is_some() { theme::anim_bool(&ctx, "bar-heat", open, 0.2) } else { 0.0 };
@@ -1835,29 +1835,12 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         // What's heard, like Now playing's menu: a song version standing in for the video.
         let heard = if held { track.clone() } else { app.playing_track().cloned().or_else(|| track.clone()) };
         let liked = heard.as_ref().is_some_and(|t| app.song_is_liked(&t.id));
-        let like_name = if liked { "Remove from favourites" } else { "Add to favourites" };
-        // Built here rather than through `rbtn`: its hover text is the like count when
-        // that's the count for the version the heart rates.
-        let base = named(
-            ui.interact(Rect::from_center_size(pos2(rslot(0), cy), Vec2::splat(28.0)), ui.scope_id().with(("bar-r", "like")), Sense::click()),
-            like_name,
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-        // Held, the star drains and the like goes only once the hold is done (see `ratings`).
-        let gesture = super::ratings::like_gesture(ui, &base, heard.as_ref().map(|t| (t.id.clone(), app.generation)), liked, None);
-        // Named on hover like the bar's other buttons, but not over "hold to remove"; with
-        // how many like it, when that's the count for the version the heart rates.
-        let likes = app.playing_likes().filter(|_| heard.as_ref().is_some_and(|t| app.playing_id() == Some(t.id.as_str())));
-        let r = if gesture.hint {
-            base
-        } else if let Some(n) = likes {
-            base.on_hover_text(tr!("player-likes", shown = crate::i18n::count(n)))
-        } else {
-            base.on_hover_text(like_name)
-        };
+        let r = rbtn(ui, 0, "like", if liked { "Remove from favourites" } else { "Add to favourites" });
         let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.15);
         let pop = heard.as_ref().map_or(0.0, |t| theme::anim_bool(&ctx, ("liked", &t.id), liked, 0.3));
         let dim = if heard.is_some() { 1.0 } else { 0.4 };
+        // Held, the star drains and the like goes only once the hold is done (see `ratings`).
+        let gesture = super::ratings::like_gesture(ui, &r, heard.as_ref().map(|t| (t.id.clone(), app.generation)), liked, None);
         // The filled star grows in under the ring rather than replacing it, as the
         // reference's own two-weight mark does.
         let tint = theme::lerp_color(ink(h), accent, pop).gamma_multiply(dim);
@@ -2067,26 +2050,17 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
     let bp = app.bit_perfect_active();
     let bypassed = jam || bp;
     let changed = !bypassed && ((app.speed - 1.0).abs() > 0.001 || app.reverb > 0);
-    let own = app.song_sound.is_own();
-    let resp = if own {
-        resp.on_hover_ui(|ui| { ui.label(egui::RichText::new(tr!("player-sound-saved")).font(theme::regular(13.0)).color(theme::text_dim())); })
-    } else {
-        resp
-    };
     let r = resp.rect;
     let h = theme::anim_bool(&ctx, resp.id.with("h"), resp.hovered(), 0.15);
     if h > 0.0 {
         ui.painter().rect_filled(r, r.height() / 2.0, theme::glass(0.10 * h));
     }
-    let color = if changed || own { theme::text() } else { theme::lerp_color(theme::text_dim(), theme::text(), h) };
+    let color = if changed { theme::text() } else { theme::lerp_color(theme::text_dim(), theme::text(), h) };
     let speed = if bypassed { 1.0 } else { app.speed };
     let g = widgets::galley(ui, &super::pages::times(speed), theme::semibold(12.5), color, 60.0);
     ui.painter().galley(r.center() - g.size() / 2.0, g, color);
-    // The dot is a short bar while the song plays with a sound of its own.
-    let wide = theme::anim_bool(&ctx, resp.id.with("own"), own, 0.2);
-    if changed || own {
-        let dot = Rect::from_center_size(pos2(r.center().x, (r.bottom() + 3.0).min(dot_floor)), vec2(4.0 + 8.0 * wide, 4.0));
-        ui.painter().rect_filled(dot, 2.0, accent);
+    if changed {
+        ui.painter().circle_filled(pos2(r.center().x, (r.bottom() + 3.0).min(dot_floor)), 2.0, accent);
     }
     // A small card over the button: the speed, its slider under it.
     glass::popup(egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| {
@@ -2145,19 +2119,6 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
                 }
             });
             ui.add_space(4.0);
-            ui.add_enabled_ui(app.current().is_some(), |ui| {
-                let mut on = own;
-                ui.horizontal(|ui| {
-                    ui.add_space(pad);
-                    ui.label(egui::RichText::new(tr!("player-remember-song")).font(theme::semibold(13.5)).color(theme::text()));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(pad);
-                        if super::pages::toggle(ui, &mut on, tr!("player-remember-song")).changed() {
-                            app.set_song_remembered(on);
-                        }
-                    });
-                });
-            });
             // Always there, so the card keeps its size while the slider moves.
             ui.add_space(5.0);
             let (d, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());

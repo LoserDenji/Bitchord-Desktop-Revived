@@ -4,13 +4,16 @@
 //! keeps working while the window is hidden behind it — the music goes on after a
 //! close.
 //!
-//! On Windows and macOS the icon is created on the UI thread (it owns the platform
-//! message window), so the app creates and drops it from `logic`. Clicks arrive on
-//! that thread's loop; they are queued here and the UI is woken to handle them.
+//! The icon must be created on the UI thread (it owns a Win32 message window), so
+//! the app creates and drops it from `logic`. Clicks arrive on that thread's message
+//! loop; they are queued here and the UI is woken to handle them. On macOS it is a
+//! menu bar item, made the same way (AppKit wants it on the main thread, which is the
+//! UI thread there).
 //!
-//! On Linux the icon is a StatusNotifierItem (ksni) on D-Bus. A thread of its own makes
-//! it, changes it and takes it away, so a slow bus can't hold up the UI. The desktop may
-//! have no tray, or get one later: `visible` says whether the icon has one to be in.
+//! On Linux the icon is a GTK one, and GTK runs its own loop on one thread for the
+//! life of the process (it can't be started twice); the icon is made and dropped
+//! there, and its menu items are touched only on that thread — the label updates
+//! below hop over by way of the GTK main context.
 //!
 //! Note that on Windows the shell can accept the icon (so `Tray::new` succeeds) and
 //! then never draw it — taskbar replacements and a busy notification-area cache can
@@ -19,11 +22,14 @@
 //! launching the app again (or `--show`) shows the window regardless.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
+
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cmd {
-    /// A left click on the icon, stamped when it was queued: shows or hides the window, or
+    /// A left click on the icon, stamped when it was queued: brings the window back, or
     /// plays/pauses if the setting says so. A double-click is two of these close together
     /// (on Windows, its own event between them is ignored).
     Click(std::time::Instant),
@@ -49,7 +55,7 @@ pub fn double_click_time() -> std::time::Duration {
     std::time::Duration::from_millis(500)
 }
 
-/// The tray can't work on this system (Linux: the desktop has none, or there's no D-Bus):
+/// The tray can't work on this system (no AppIndicator library, or GTK won't start):
 /// shown under the setting, which says why it's needed.
 #[derive(Debug)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -65,14 +71,21 @@ impl std::error::Error for Unsupported {}
 
 pub struct Tray {
     #[cfg(not(target_os = "linux"))]
-    icon: Icon,
-    /// Changes for the icon's thread to make. Dropped, the thread takes the icon away.
-    #[cfg(target_os = "linux")]
-    changes: std::sync::mpsc::Sender<Change>,
-    /// Whether the desktop has a tray now.
-    #[cfg(target_os = "linux")]
-    online: std::sync::Arc<AtomicBool>,
-    /// The song the menu and tooltip show now, and whether it says "Pause".
+    icon: TrayIcon,
+    /// The menu items that follow the player: the song, and Play/Pause.
+    #[cfg(not(target_os = "linux"))]
+    song: MenuItem,
+    #[cfg(not(target_os = "linux"))]
+    play: MenuItem,
+    /// Next and Previous, with nothing to skip to until something plays.
+    #[cfg(not(target_os = "linux"))]
+    next: MenuItem,
+    #[cfg(not(target_os = "linux"))]
+    prev: MenuItem,
+    /// The Launch at login item, so the tick answers right after a click on it.
+    #[cfg(not(target_os = "linux"))]
+    autostart: CheckMenuItem,
+    /// The song the menu and tooltip show now, and whether the player says "Pause".
     now: Now,
 }
 
@@ -85,57 +98,55 @@ struct Now {
 }
 
 impl Tray {
-    /// `wake` is called (from the UI thread's message loop / tray thread) after each click.
+    /// `wake` is called (from the UI thread's message loop) after each click.
     /// `playing` and `autostart_on` are what the menu shows until the next update.
     pub fn new(icon: &crate::appicon::Variant, playing: bool, autostart_on: bool, wake: impl Fn() + Send + Sync + Clone + 'static) -> anyhow::Result<Self> {
+        // The handlers are process-wide and can only be set once.
+        static HANDLERS: Once = Once::new();
+        HANDLERS.call_once(|| {
+            let w = wake.clone();
+            TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+                match e {
+                    TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => {
+                        push(Cmd::Click(std::time::Instant::now()), &w);
+                    }
+                    TrayIconEvent::Click { .. } | TrayIconEvent::DoubleClick { .. } => interact(&w),
+                    _ => {}
+                }
+            }));
+            MenuEvent::set_event_handler(Some(move |e: MenuEvent| match e.id.as_ref() {
+                "show" => push(Cmd::Show, &wake),
+                "play-pause" => push(Cmd::PlayPause, &wake),
+                "next" => push(Cmd::Next, &wake),
+                "previous" => push(Cmd::Prev, &wake),
+                "recognize" => push(Cmd::Recognize, &wake),
+                "autostart" => push(Cmd::Autostart, &wake),
+                "quit" => push(Cmd::Quit, &wake),
+                _ => {}
+            }));
+        });
+
         let png = icon.rgba(32).ok_or_else(|| anyhow::anyhow!("icon doesn't decode"))?;
         #[cfg(not(target_os = "linux"))]
-        return Ok(Self { icon: build(png, playing, autostart_on, wake)?, now: Now::default() });
+        return Self::non_linux(png, playing, autostart_on);
         #[cfg(target_os = "linux")]
         {
-            use std::sync::mpsc::{RecvTimeoutError, channel};
-            // The tray is up from the first frame, so it waits for the desktop's own tray
-            // (it may only be late): a desktop that never has one shows no error, the icon
-            // just never appears, and × closes instead of hiding a window nothing could
-            // bring back. Only D-Bus itself being unreachable says so.
-            let online = std::sync::Arc::new(AtomicBool::new(true));
-            let tray = LinuxTray::new(png, playing, autostart_on, online.clone(), wake);
-            let (changes, to_make) = channel::<Change>();
-            let (tx, made) = channel();
-            std::thread::Builder::new().name("tray".into()).spawn(move || {
-                use ksni::blocking::TrayMethods;
-                // A Flatpak may not own the icon's usual D-Bus name: the sandbox refuses it,
-                // and the tray takes the connection's own name as well.
-                let handle = match tray.disable_dbus_name(crate::update::flatpak()).assume_sni_available(true).spawn() {
-                    Ok(handle) => handle,
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                        return;
-                    }
-                };
-                let _ = tx.send(Ok(()));
-                // Ends when the `Tray` is dropped.
-                for change in to_make {
-                    handle.update(change);
-                }
-                handle.shutdown().wait();
-            })?;
-            match made.recv_timeout(std::time::Duration::from_secs(5)) {
-                Ok(Ok(())) => Ok(Self { changes, online, now: Now::default() }),
-                Ok(Err(e)) => Err(failed(e)),
-                Err(RecvTimeoutError::Timeout) => Err(anyhow::anyhow!("D-Bus didn't take the icon within 5 s")),
-                Err(RecvTimeoutError::Disconnected) => Err(anyhow::anyhow!("making the icon panicked")),
-            }
+            gtk_thread::show(png, playing, autostart_on)?;
+            Ok(Self { now: Now::default() })
         }
     }
 
-    /// Whether there's an icon to bring the window back with. On Linux there isn't while
-    /// the desktop has no tray (not started yet, turned off or restarting).
-    pub fn visible(&self) -> bool {
-        #[cfg(not(target_os = "linux"))]
-        return true;
-        #[cfg(target_os = "linux")]
-        self.online.load(Ordering::Relaxed)
+    #[cfg(not(target_os = "linux"))]
+    fn non_linux(png: image::RgbaImage, playing: bool, autostart_on: bool) -> anyhow::Result<Self> {
+        let menu = TrayMenu::new(playing, autostart_on);
+        let (w, h) = png.dimensions();
+        let icon = TrayIconBuilder::new()
+            .with_icon(tray_icon::Icon::from_rgba(png.into_raw(), w, h)?)
+            .with_tooltip("BitChord")
+            .with_menu(Box::new(menu.menu))
+            .with_menu_on_left_click(false)
+            .build()?;
+        Ok(Self { icon, song: menu.song, play: menu.play, next: menu.next, prev: menu.prev, autostart: menu.autostart, now: Now::default() })
     }
 
     /// The song (title and artists) in the menu and the tooltip, and "Pause" while it plays.
@@ -147,43 +158,38 @@ impl Tray {
         }
         self.now = now.clone();
         #[cfg(not(target_os = "linux"))]
-        self.icon.set_now(&now);
+        self.icon_menu_set(&now);
         #[cfg(target_os = "linux")]
-        let _ = self.changes.send(Box::new(move |t| t.set_now(now)));
+        gtk_thread::set_now(now);
+    }
+
+    /// The menu items on the windowing system's own thread; the icon's tooltip with them.
+    #[cfg(not(target_os = "linux"))]
+    fn icon_menu_set(&self, now: &Now) {
+        self.song.set_text(now.song.as_deref().map_or_else(|| tr!("player-nothing-playing").to_owned(), menu_song));
+        self.play.set_text(if now.playing { tr!("ui-pause") } else { tr!("ui-play") });
+        // Nothing to play, skip or go back to.
+        for item in [&self.play, &self.next, &self.prev] {
+            item.set_enabled(now.song.is_some());
+        }
+        let _ = self.icon.set_tooltip(Some(tooltip(now.song.as_deref())));
     }
 
     /// Flips the Launch at login tick after the app toggled the OS state itself.
+    #[cfg(not(target_os = "linux"))]
     pub fn set_autostart(&self, on: bool) {
-        #[cfg(not(target_os = "linux"))]
-        self.icon.set_autostart(on);
-        #[cfg(target_os = "linux")]
-        let _ = self.changes.send(Box::new(move |t| t.autostart = on));
+        self.autostart.set_checked(on);
     }
-}
 
-#[cfg(target_os = "linux")]
-type Change = Box<dyn FnOnce(&mut LinuxTray) + Send>;
-
-/// Why there's no icon: the bus itself couldn't be reached, so the tray can't work here.
-#[cfg(target_os = "linux")]
-fn failed(e: ksni::Error) -> anyhow::Error {
-    log::warn!("tray: {e}");
-    Unsupported(crate::tr!("settings-tray-no-host").to_owned()).into()
-}
-
-/// The song for a tooltip that may read it as markup. Only one with a "<" is escaped:
-/// KDE shows the rest as plain text, where "&amp;" would stay "&amp;".
-#[cfg(target_os = "linux")]
-fn tooltip_song(song: &str) -> String {
-    if !song.contains('<') {
-        return song.to_owned();
+    /// The menu item handles live on the GTK thread on Linux; these hop over.
+    #[cfg(target_os = "linux")]
+    pub fn set_autostart(&self, on: bool) {
+        gtk_thread::set_autostart(on);
     }
-    song.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 /// "BitChord", with the song under it. Windows cuts a tooltip off at 127 characters
 /// (UTF-16 ones), so a long one ends in "…" there instead.
-#[cfg(any(not(target_os = "linux"), test))]
 fn tooltip(song: Option<&str>) -> String {
     let Some(song) = song else { return "BitChord".to_owned() };
     cut(&format!("BitChord\n{song}"), 127, |g| g.encode_utf16().count())
@@ -218,158 +224,27 @@ fn cut(s: &str, max: usize, len: impl Fn(&str) -> usize) -> String {
     out
 }
 
-/// Add a small, opaque play/pause badge without changing the selected app icon underneath it.
-/// The badge is drawn into the bitmap so Windows, macOS and Linux show the same state.
-fn state_badge(mut image: image::RgbaImage, playing: bool) -> image::RgbaImage {
-    let side = image.width().min(image.height());
-    if side < 8 {
-        return image;
-    }
-    let cx = image.width() as f32 * 0.76;
-    let cy = image.height() as f32 * 0.76;
-    let radius = side as f32 * 0.235;
-    let blend = |dst: &mut image::Rgba<u8>, src: [u8; 4]| {
-        let sa = src[3] as f32 / 255.0;
-        let da = dst[3] as f32 / 255.0;
-        let out_a = sa + da * (1.0 - sa);
-        if out_a == 0.0 {
-            *dst = image::Rgba([0, 0, 0, 0]);
-            return;
-        }
-        for i in 0..3 {
-            dst[i] = (((src[i] as f32 * sa) + (dst[i] as f32 * da * (1.0 - sa))) / out_a).round() as u8;
-        }
-        dst[3] = (out_a * 255.0).round() as u8;
-    };
-    for y in 0..image.height() {
-        for x in 0..image.width() {
-            let dx = x as f32 + 0.5 - cx;
-            let dy = y as f32 + 0.5 - cy;
-            if dx * dx + dy * dy <= radius * radius {
-                blend(image.get_pixel_mut(x, y), [20, 20, 20, 235]);
-            }
-        }
-    }
-    // Kept well inside the disc, so a dark ring shows around the glyph.
-    let half_h = side as f32 * 0.14;
-    let top = (cy - half_h).round().max(0.0) as u32;
-    let bottom = (cy + half_h).round().min(image.height() as f32) as u32;
-    if playing {
-        // Whole pixels, so both bars come out the same width at every size.
-        let bar = (side as f32 * 0.09).round().max(1.0) as u32;
-        let gap = (side as f32 * 0.105).round().max(1.0) as u32;
-        let left = (cx - (2 * bar + gap) as f32 / 2.0).round().max(0.0) as u32;
-        for bar_left in [left, left + bar + gap] {
-            for y in top..bottom {
-                for x in bar_left..(bar_left + bar).min(image.width()) {
-                    blend(image.get_pixel_mut(x, y), [255, 255, 255, 255]);
-                }
-            }
-        }
-    } else {
-        // Sits a little right of centre, where a play triangle looks centred.
-        let left = (cx - side as f32 * 0.09).round().max(0.0) as u32;
-        let length = side as f32 * 0.27;
-        let mid = (top + bottom) as f32 / 2.0;
-        let half = (bottom - top) as f32 / 2.0;
-        for y in top..bottom {
-            let fy = (y as f32 + 0.5 - mid).abs();
-            let to = left + (length * (1.0 - fy / half)).round() as u32;
-            for x in left..to.min(image.width()) {
-                blend(image.get_pixel_mut(x, y), [255, 255, 255, 255]);
-            }
-        }
-    }
-    image
+/// The tray menu, ForkChord's: the song, Open, transport (Play/Pause named for the state
+/// it would switch to, like every desktop player's), Launch at login, Quit.
+struct TrayMenu {
+    menu: Menu,
+    song: MenuItem,
+    play: MenuItem,
+    next: MenuItem,
+    prev: MenuItem,
+    autostart: CheckMenuItem,
 }
 
-fn tray_image(image: image::RgbaImage, now: &Now) -> image::RgbaImage {
-    if now.song.is_some() {
-        state_badge(image, now.playing)
-    } else {
-        image
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-mod desktop {
-    use std::sync::Once;
-
-    use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-
-    use super::{Cmd, Now, interact, menu_song, push, tooltip, tray_image};
-
-    /// The icon and the menu items that change.
-    pub struct Icon {
-        icon: TrayIcon,
-        png: image::RgbaImage,
-        song: MenuItem,
-        play: MenuItem,
-        next: MenuItem,
-        prev: MenuItem,
-        autostart: CheckMenuItem,
-    }
-
-    impl Icon {
-        pub fn set_now(&self, now: &Now) {
-            let (w, h) = self.png.dimensions();
-            match tray_icon::Icon::from_rgba(tray_image(self.png.clone(), now).into_raw(), w, h) {
-                Ok(icon) => {
-                    if let Err(e) = self.icon.set_icon(Some(icon)) {
-                        log::warn!("tray: couldn't update play/pause badge: {e}");
-                    }
-                }
-                Err(e) => log::warn!("tray: couldn't build play/pause badge: {e}"),
-            }
-            self.song.set_text(now.song.as_deref().map_or_else(|| crate::tr!("player-nothing-playing").to_owned(), menu_song));
-            self.play.set_text(if now.playing { crate::tr!("ui-pause") } else { crate::tr!("ui-play") });
-            // Nothing to play, skip or go back to.
-            for item in [&self.play, &self.next, &self.prev] {
-                item.set_enabled(now.song.is_some());
-            }
-            let _ = self.icon.set_tooltip(Some(tooltip(now.song.as_deref())));
-        }
-
-        pub fn set_autostart(&self, on: bool) {
-            self.autostart.set_checked(on);
-        }
-    }
-
-    pub fn build(png: image::RgbaImage, playing: bool, autostart_on: bool, wake: impl Fn() + Send + Sync + Clone + 'static) -> anyhow::Result<Icon> {
-        // The handlers are process-wide and can only be set once.
-        static HANDLERS: Once = Once::new();
-        HANDLERS.call_once(|| {
-            let w = wake.clone();
-            TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-                match e {
-                    TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => {
-                        push(Cmd::Click(std::time::Instant::now()), &w);
-                    }
-                    TrayIconEvent::Click { .. } | TrayIconEvent::DoubleClick { .. } => interact(&w),
-                    _ => {}
-                }
-            }));
-            MenuEvent::set_event_handler(Some(move |e: MenuEvent| match e.id.as_ref() {
-                "show" => push(Cmd::Show, &wake),
-                "play-pause" => push(Cmd::PlayPause, &wake),
-                "next" => push(Cmd::Next, &wake),
-                "previous" => push(Cmd::Prev, &wake),
-                "recognize" => push(Cmd::Recognize, &wake),
-                "autostart" => push(Cmd::Autostart, &wake),
-                "quit" => push(Cmd::Quit, &wake),
-                _ => {}
-            }));
-        });
-
-        let song = MenuItem::with_id("song", crate::tr!("player-nothing-playing"), false, None);
-        let open = MenuItem::with_id("show", crate::tr!("window-tray-show"), true, None);
-        let previous = MenuItem::with_id("previous", crate::tr!("ui-previous"), false, None);
-        let play = MenuItem::with_id("play-pause", if playing { crate::tr!("ui-pause") } else { crate::tr!("ui-play") }, false, None);
-        let next = MenuItem::with_id("next", crate::tr!("ui-next"), false, None);
-        let recognize = MenuItem::with_id("recognize", crate::tr!("recognize-song"), true, None);
+impl TrayMenu {
+    fn new(playing: bool, autostart_on: bool) -> Self {
+        let song = MenuItem::with_id("song", tr!("player-nothing-playing"), false, None);
+        let open = MenuItem::with_id("show", tr!("window-tray-show"), true, None);
+        let previous = MenuItem::with_id("previous", tr!("ui-previous"), false, None);
+        let play = MenuItem::with_id("play-pause", if playing { tr!("ui-pause") } else { tr!("ui-play") }, false, None);
+        let next = MenuItem::with_id("next", tr!("ui-next"), false, None);
+        let recognize = MenuItem::with_id("recognize", tr!("recognize-song"), true, None);
         let autostart = CheckMenuItem::with_id("autostart", "Launch at login", true, autostart_on, None);
-        let quit = MenuItem::with_id("quit", crate::tr!("window-quit"), true, None);
+        let quit = MenuItem::with_id("quit", tr!("window-quit"), true, None);
         let menu = Menu::with_items(&[
             &song,
             &PredefinedMenuItem::separator(),
@@ -383,171 +258,200 @@ mod desktop {
             &autostart,
             &PredefinedMenuItem::separator(),
             &quit,
-        ])?;
-        let (w, h) = png.dimensions();
-        let icon = TrayIconBuilder::new()
-            .with_icon(tray_icon::Icon::from_rgba(png.clone().into_raw(), w, h)?)
-            .with_tooltip("BitChord")
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
-            .build()?;
-        Ok(Icon { icon, png, song, play, next, prev: previous, autostart })
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-use desktop::{Icon, build};
-
-#[cfg(target_os = "linux")]
-struct LinuxTray {
-    icon: ksni::Icon,
-    png: image::RgbaImage,
-    now: Now,
-    /// The Launch at login item's tick.
-    autostart: bool,
-    online: std::sync::Arc<AtomicBool>,
-    wake: Box<dyn Fn() + Send + Sync>,
-}
-
-#[cfg(target_os = "linux")]
-impl LinuxTray {
-    fn new(png: image::RgbaImage, playing: bool, autostart: bool, online: std::sync::Arc<AtomicBool>, wake: impl Fn() + Send + Sync + 'static) -> Self {
-        let (width, height) = png.dimensions();
-        // ksni expects ARGB32 in network byte order.
-        let mut argb = Vec::with_capacity((width * height * 4) as usize);
-        for p in png.pixels() {
-            let [r, g, b, a] = p.0;
-            argb.extend_from_slice(&[a, r, g, b]);
-        }
-        Self {
-            icon: ksni::Icon { width: width as i32, height: height as i32, data: argb },
-            png,
-            now: Now { song: None, playing },
-            autostart,
-            online,
-            wake: Box::new(wake),
-        }
-    }
-
-    fn push(&self, cmd: Cmd) {
-        push(cmd, &self.wake);
-    }
-
-    fn set_now(&mut self, now: Now) {
-        self.now = now.clone();
-        let image = tray_image(self.png.clone(), &now);
-        self.icon.data.clear();
-        for p in image.pixels() {
-            let [r, g, b, a] = p.0;
-            self.icon.data.extend_from_slice(&[a, r, g, b]);
-        }
+        ])
+        .expect("tray menu");
+        Self { menu, song, play, next, prev: previous, autostart }
     }
 }
 
 #[cfg(target_os = "linux")]
-impl ksni::Tray for LinuxTray {
-    fn id(&self) -> String {
-        "bitchord".to_owned()
+impl Drop for Tray {
+    fn drop(&mut self) {
+        gtk_thread::hide();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn build(png: image::RgbaImage, playing: bool, autostart_on: bool) -> anyhow::Result<(TrayIcon, TrayMenuItems)> {
+    let menu = TrayMenu::new(playing, autostart_on);
+    let (w, h) = png.dimensions();
+    let mut builder = TrayIconBuilder::new()
+        .with_icon(tray_icon::Icon::from_rgba(png.into_raw(), w, h)?)
+        .with_tooltip("BitChord")
+        .with_menu(Box::new(menu.menu))
+        .with_menu_on_left_click(false);
+    if crate::update::flatpak()
+        && let Some(dir) = flatpak_icon_dir(std::env::var_os("XDG_RUNTIME_DIR"), std::env::var_os("FLATPAK_ID"))
+    {
+        builder = builder.with_temp_dir_path(dir);
+    }
+    let icon = builder.build()?;
+    let items = TrayMenuItems { song: menu.song, play: menu.play, next: menu.next, prev: menu.prev, autostart: menu.autostart };
+    Ok((icon, items))
+}
+
+/// Where a Flatpak keeps the icon's picture. The tray, outside the sandbox, reads it from
+/// a file, and by default that's in `$XDG_RUNTIME_DIR/tray-icon`, which the host can't
+/// see unless the Flatpak is given it. The app's own `$XDG_RUNTIME_DIR/app/<its id>` is
+/// shared with the host at the same path, so the icon shows with no extra permission and
+/// doesn't share a folder with other apps' icons.
+#[cfg(target_os = "linux")]
+fn flatpak_icon_dir(runtime: Option<std::ffi::OsString>, id: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    let (runtime, id) = (runtime.filter(|r| !r.is_empty())?, id.filter(|i| !i.is_empty())?);
+    Some(std::path::Path::new(&runtime).join("app").join(id).join("tray-icon"))
+}
+
+/// The menu items the GTK thread keeps, so their labels can be set from it alone.
+#[cfg(target_os = "linux")]
+struct TrayMenuItems {
+    song: MenuItem,
+    play: MenuItem,
+    next: MenuItem,
+    prev: MenuItem,
+    autostart: CheckMenuItem,
+}
+
+#[cfg(target_os = "linux")]
+mod gtk_thread {
+    use std::cell::RefCell;
+    use std::panic::AssertUnwindSafe;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+
+    use super::Unsupported;
+    use tray_icon::TrayIcon;
+
+    thread_local! {
+        static ICON: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
+        /// The menu items that follow the player and the login setting; kept so
+        /// their labels can be set from this thread alone.
+        static LABELS: RefCell<Option<super::TrayMenuItems>> = const { RefCell::new(None) };
     }
 
-    fn title(&self) -> String {
-        "BitChord".to_owned()
+    /// Start GTK's thread once; an error if GTK can't start (no display).
+    fn start() -> anyhow::Result<()> {
+        static STARTED: OnceLock<Result<(), String>> = OnceLock::new();
+        STARTED
+            .get_or_init(|| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::Builder::new()
+                    .name("gtk".into())
+                    .spawn(move || match gtk::init() {
+                        Ok(()) => {
+                            let _ = tx.send(Ok(()));
+                            gtk::main();
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e.to_string()));
+                        }
+                    })
+                    .map_err(|e| e.to_string())?;
+                rx.recv().map_err(|e| e.to_string())?
+            })
+            .clone()
+            .map_err(|e| Unsupported(format!("The tray icon needs GTK, which couldn't start ({e}).")).into())
     }
 
-    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        vec![self.icon.clone()]
+    /// The names libappindicator-sys 0.9.0 loads the AppIndicator library by, in its
+    /// order (its `LIB`, with the `backcompat` names it has by default).
+    const APPINDICATOR: [&std::ffi::CStr; 4] =
+        [c"libayatana-appindicator3.so.1", c"libappindicator3.so.1", c"libayatana-appindicator3.so", c"libappindicator3.so"];
+
+    /// Load the AppIndicator library before tray-icon does: libappindicator-sys panics if
+    /// it can't, and that panic, on GTK's thread, would end the app. Loaded the same way
+    /// (same names, order and flags, from the same executable), so its own load then finds
+    /// this one, which stays loaded. A failure isn't remembered: installing the library
+    /// and turning the setting on again tries again.
+    fn load_appindicator() -> Result<(), String> {
+        static LOADED: AtomicBool = AtomicBool::new(false);
+        if LOADED.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let mut errors = Vec::new();
+        for name in APPINDICATOR {
+            // SAFETY: `name` is a C string. This is the library tray-icon loads anyway
+            // (running its initializers); the handle is never closed.
+            if !unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) }.is_null() {
+                LOADED.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
+            // SAFETY: dlerror's message is a C string, valid until the next dl* call on this thread.
+            let e = unsafe { libc::dlerror() };
+            errors.push(if e.is_null() { name.to_string_lossy().into_owned() } else { unsafe { std::ffi::CStr::from_ptr(e) }.to_string_lossy().into_owned() });
+        }
+        Err(errors.join("; "))
     }
 
-    fn tool_tip(&self) -> ksni::ToolTip {
-        ksni::ToolTip {
-            title: "BitChord".to_owned(),
-            description: self.now.song.as_deref().map(tooltip_song).unwrap_or_default(),
-            ..Default::default()
+    /// Run `f` on GTK's thread. A panic can't unwind out of GLib's callback (it would end
+    /// the app), so it stops here; the panic hook has logged it.
+    fn invoke(f: impl FnOnce() + Send + 'static) {
+        gtk::glib::MainContext::default().invoke(move || {
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(f));
+        });
+    }
+
+    pub fn show(png: image::RgbaImage, playing: bool, autostart_on: bool) -> anyhow::Result<()> {
+        if let Err(e) = load_appindicator() {
+            log::warn!("tray: no AppIndicator library: {e}");
+            return Err(Unsupported(
+                "The tray icon needs the AppIndicator library, which isn't installed: libayatana-appindicator3-1 on Debian and Ubuntu, libayatana-appindicator-gtk3 on Fedora (on Bazzite, Silverblue and other atomic systems: rpm-ostree install libayatana-appindicator-gtk3, then restart the computer), libayatana-appindicator on Arch."
+                    .to_owned(),
+            )
+            .into());
+        }
+        start()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        invoke(move || {
+            let res = super::build(png, playing, autostart_on).map(|(icon, items)| {
+                ICON.with(|i| *i.borrow_mut() = Some(icon));
+                LABELS.with(|l| *l.borrow_mut() = Some(items));
+            });
+            let _ = tx.send(res.map_err(|e| e.to_string()));
+        });
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(res) => res.map_err(|e| anyhow::anyhow!(e)),
+            Err(RecvTimeoutError::Timeout) => Err(anyhow::anyhow!("GTK didn't make the icon within 5 s")),
+            Err(RecvTimeoutError::Disconnected) => Err(anyhow::anyhow!("making the icon panicked")),
         }
     }
 
-    fn watcher_online(&self) {
-        log::info!("tray: the desktop has one now");
-        self.online.store(true, Ordering::Relaxed);
-        (self.wake)();
+    pub fn hide() {
+        invoke(|| ICON.with(|i| drop(i.borrow_mut().take())));
     }
 
-    /// True: keep the icon ready for when the tray is (back) there.
-    fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
-        log::info!("tray: the desktop has none now ({reason:?})");
-        self.online.store(false, Ordering::Relaxed);
-        (self.wake)();
-        true
+    /// The song in the menu and the tooltip, and "Pause" while it plays, as the
+    /// windowing system's own update does.
+    pub fn set_now(now: super::Now) {
+        invoke(move || {
+            let tip = super::tooltip(now.song.as_deref());
+            ICON.with(|i| {
+                if let Some(icon) = &*i.borrow() {
+                    let _ = icon.set_tooltip(Some(tip));
+                }
+            });
+            LABELS.with(|l| {
+                if let Some(items) = l.borrow().as_ref() {
+                    items.song.set_text(now.song.as_deref().unwrap_or(tr!("player-nothing-playing")));
+                    items.play.set_text(if now.playing { tr!("ui-pause") } else { tr!("ui-play") });
+                    // Nothing to play, skip or go back to.
+                    for item in [&items.play, &items.next, &items.prev] {
+                        item.set_enabled(now.song.is_some());
+                    }
+                }
+            });
+        });
     }
 
-    fn activate(&mut self, _x: i32, _y: i32) {
-        self.push(Cmd::Click(std::time::Instant::now()));
-    }
-
-    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        use ksni::menu::*;
-        let has_song = self.now.song.is_some();
-        let song_label = self.now.song.as_deref().map_or_else(|| crate::tr!("player-nothing-playing").to_owned(), menu_song);
-        let play_label = if self.now.playing { crate::tr!("ui-pause") } else { crate::tr!("ui-play") }.to_owned();
-
-        vec![
-            StandardItem {
-                label: song_label,
-                enabled: false,
-                ..Default::default()
-            }
-            .into(),
-            MenuItem::Separator,
-            StandardItem {
-                label: crate::tr!("window-tray-show").to_owned(),
-                activate: Box::new(|t: &mut Self| t.push(Cmd::Show)),
-                ..Default::default()
-            }
-            .into(),
-            MenuItem::Separator,
-            StandardItem {
-                label: crate::tr!("ui-previous").to_owned(),
-                enabled: has_song,
-                activate: Box::new(|t: &mut Self| t.push(Cmd::Prev)),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: play_label,
-                enabled: has_song,
-                activate: Box::new(|t: &mut Self| t.push(Cmd::PlayPause)),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: crate::tr!("ui-next").to_owned(),
-                enabled: has_song,
-                activate: Box::new(|t: &mut Self| t.push(Cmd::Next)),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: crate::tr!("recognize-song").to_owned(),
-                activate: Box::new(|t: &mut Self| t.push(Cmd::Recognize)),
-                ..Default::default()
-            }
-            .into(),
-            MenuItem::Separator,
-            CheckmarkItem {
-                label: "Launch at login".to_owned(),
-                checked: self.autostart,
-                activate: Box::new(|t: &mut Self| t.push(Cmd::Autostart)),
-                ..Default::default()
-            }
-            .into(),
-            MenuItem::Separator,
-            StandardItem {
-                label: crate::tr!("window-quit").to_owned(),
-                activate: Box::new(|t: &mut Self| t.push(Cmd::Quit)),
-                ..Default::default()
-            }
-            .into(),
-        ]
+    pub fn set_autostart(on: bool) {
+        invoke(move || {
+            LABELS.with(|l| {
+                if let Some(items) = l.borrow().as_ref() {
+                    items.autostart.set_checked(on);
+                }
+            });
+        });
     }
 }
 
@@ -557,7 +461,6 @@ fn push(cmd: Cmd, wake: &impl Fn()) {
     wake();
 }
 
-#[cfg(not(target_os = "linux"))]
 fn interact(wake: &impl Fn()) {
     INTERACTING.store(true, Ordering::Relaxed);
     wake();
@@ -581,6 +484,16 @@ pub fn finish_interaction() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_flatpak_keeps_its_icon_in_its_own_runtime_folder() {
+        let dir = flatpak_icon_dir(Some("/run/user/1000".into()), Some("com.example.Bitchord".into()));
+        assert_eq!(dir.as_deref(), Some(std::path::Path::new("/run/user/1000/app/com.example.Bitchord/tray-icon")));
+        // Without either, the library's own default.
+        assert!(flatpak_icon_dir(None, Some("x".into())).is_none());
+        assert!(flatpak_icon_dir(Some("/run/user/1000".into()), Some("".into())).is_none());
+    }
 
     #[test]
     fn tooltip_fits_windows() {
@@ -611,77 +524,12 @@ mod tests {
         assert_eq!(menu_song(&format!("{} b{}", "a".repeat(58), "c".repeat(50))), format!("{}…", "a".repeat(58)));
     }
 
+    /// `gtk_thread::APPINDICATOR` is libappindicator-sys 0.9.0's list of names: another
+    /// version must be read again before this is changed.
     #[test]
-    fn state_badge_has_separate_pause_bars_and_a_pointed_play_triangle() {
-        let base = image::RgbaImage::from_pixel(32, 32, image::Rgba([0, 120, 80, 255]));
-        let paused = state_badge(base.clone(), true);
-        let play = state_badge(base, false);
-        let white = |image: &image::RgbaImage, x, y| image.get_pixel(x, y).0 == [255, 255, 255, 255];
-
-        // The gap between the bars remains the dark badge at the glyph's centre.
-        assert!(!white(&paused, 24, 24));
-        assert!(white(&paused, 21, 24));
-        assert!(white(&paused, 27, 24));
-
-        // The play glyph keeps a straight left edge and narrows only on the right.
-        assert!(white(&play, 21, 20));
-        assert!(white(&play, 21, 24));
-        assert!(!white(&play, 20, 24));
-        assert!(!white(&play, 26, 22));
-        assert_eq!(paused.dimensions(), play.dimensions());
-
-        // Both glyphs stay inside the dark disc at the tray's sizes.
-        for side in [16, 24, 32] {
-            let base = image::RgbaImage::from_pixel(side, side, image::Rgba([0, 120, 80, 255]));
-            let (centre, radius) = (side as f32 * 0.76, side as f32 * 0.235);
-            for playing in [true, false] {
-                let badge = state_badge(base.clone(), playing);
-                let mut drawn = 0;
-                for (x, y, _) in badge.enumerate_pixels().filter(|(x, y, _)| white(&badge, *x, *y)) {
-                    let (dx, dy) = (x as f32 + 0.5 - centre, y as f32 + 0.5 - centre);
-                    assert!(dx * dx + dy * dy <= radius * radius, "{side} px, playing {playing}: ({x}, {y}) is outside the disc");
-                    drawn += 1;
-                }
-                assert!(drawn > 0);
-            }
-        }
-    }
-
-    #[test]
-    fn tray_badge_is_hidden_without_a_loaded_song() {
-        let base = image::RgbaImage::from_pixel(32, 32, image::Rgba([0, 120, 80, 255]));
-        assert_eq!(tray_image(base.clone(), &Now::default()), base);
-        assert_ne!(tray_image(base, &Now { song: Some("Song".to_owned()), playing: false }), image::RgbaImage::from_pixel(32, 32, image::Rgba([0, 120, 80, 255])));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn no_bus_keeps_the_setting_from_working() {
-        assert!(failed(ksni::Error::WontShow).downcast_ref::<Unsupported>().is_some());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_icon_follows_the_desktops_tray() {
-        use ksni::Tray as _;
-        let online = std::sync::Arc::new(AtomicBool::new(true));
-        let tray = LinuxTray::new(image::RgbaImage::new(1, 1), false, false, online.clone(), || {});
-        // Stays ready for the tray to come back.
-        assert!(tray.watcher_offline(ksni::OfflineReason::No));
-        assert!(!online.load(Ordering::Relaxed));
-        tray.watcher_online();
-        assert!(online.load(Ordering::Relaxed));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_tooltip_has_the_name_once_and_the_song_as_written() {
-        use ksni::Tray as _;
-        let mut tray = LinuxTray::new(image::RgbaImage::new(1, 1), false, false, Default::default(), || {});
-        assert_eq!((tray.tool_tip().title.as_str(), tray.tool_tip().description.as_str()), ("BitChord", ""));
-        tray.now.song = Some("This & That — Artist".to_owned());
-        assert_eq!(tray.tool_tip().description, "This & That — Artist");
-        tray.now.song = Some("<b>This</b> & That — Artist".to_owned());
-        assert_eq!(tray.tool_tip().description, "&lt;b&gt;This&lt;/b&gt; &amp; That — Artist");
+    fn appindicator_names_are_from_the_locked_version() {
+        let lock: Vec<&str> = include_str!("../Cargo.lock").lines().map(str::trim).collect();
+        let versions: Vec<&str> = lock.windows(2).filter(|w| w[0] == "name = \"libappindicator-sys\"").map(|w| w[1]).collect();
+        assert_eq!(versions, ["version = \"0.9.0\""]);
     }
 }

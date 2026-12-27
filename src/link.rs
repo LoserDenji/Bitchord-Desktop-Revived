@@ -1,5 +1,4 @@
-//! Links to YouTube Music and YouTube, pasted into the app, to a jam, and to songs on
-//! other music services (`elsewhere`).
+//! Links to YouTube Music and YouTube, pasted into the app.
 
 use crate::model::Target;
 
@@ -8,18 +7,10 @@ pub enum Link {
     /// A song or video, perhaps as one of a playlist's; `start`: the seconds in it starts at.
     Song { id: String, list: Option<String>, start: Option<u32> },
     Page(Target),
-    /// An artist credited without a profile on an album row. Resolve it from that song.
-    /// `ask`: which click this is (`App::open_link` numbers them), so an answer to an
-    /// earlier click on the same credit isn't taken for this one's.
-    SongArtist { video_id: String, name: String, ask: u64 },
     /// Only YouTube Music knows what this address stands for (`ytm::resolve`).
     Resolve(String),
     /// A jam's code, and the Listen Together server its invite names, if any.
     Jam(String, Option<String>),
-    /// A song or album on another music service, found on YouTube Music by its details.
-    Elsewhere(crate::elsewhere::Item),
-    /// A Spotify playlist's id, for the transfer.
-    SpotifyPlaylist(String),
 }
 
 /// The first link in `text`.
@@ -49,9 +40,6 @@ fn parse_one(word: &str) -> Option<Link> {
     let (host, path) = address.split_once('/')?;
     let host = host.to_ascii_lowercase();
     let host = host.strip_prefix("www.").or(host.strip_prefix("m.")).unwrap_or(&host);
-    if let Some(link) = crate::elsewhere::parse(host, path, query) {
-        return Some(link);
-    }
     let mut path = path.split('/');
     let (first, second) = (path.next()?, path.next().unwrap_or(""));
     let param = |name: &str| query.split('&').find_map(|p| p.strip_prefix(name)?.strip_prefix('='));

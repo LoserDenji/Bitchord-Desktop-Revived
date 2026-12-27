@@ -107,21 +107,6 @@ fn as_song_version(play_songs: bool, setting: bool, choice: Option<bool>, music_
     has_song_version(play_songs, music_video, jam) && !video_on(setting, choice)
 }
 
-/// The fetch ahead of `track`, paused at `at` with nothing loaded (a restored session),
-/// for Play to start it at once: asked for as `start_current` will ask, as the song
-/// version that was playing (`playing_as`) when it goes on partway in. `None` in a jam,
-/// which plays at the room's position, or for a download, which opens at once anyway.
-fn restored_prefetch(track: &Track, at: Duration, playing_as: Option<&Track>, song_of: Option<Track>, jam: bool, downloaded: bool) -> Option<Req> {
-    if jam || downloaded {
-        return None;
-    }
-    let (video_id, song_of, listed) = match playing_as.filter(|_| !at.is_zero()) {
-        Some(song) => (song.id.clone(), None, Some(song.clone())),
-        None => (track.id.clone(), song_of, Some(track.clone())),
-    };
-    Some(Req::Prefetch { video_id, song_of, track: listed, restored: Some(at) })
-}
-
 /// Whether Now playing shows the Song/Video switch: a music video keeps its own; a song
 /// gets one while its music video plays or is known, or when this play chose a side;
 /// songs-only leaves a song without one unless that happened.
@@ -514,7 +499,7 @@ impl App {
     /// Whatever was about to play doesn't: something else does.
     pub(super) fn drop_pending_play(&mut self) {
         self.play_pending = None;
-        self.link_pending.take_if(|l| plays(l));
+        self.link_pending.take_if(|l| matches!(l, Link::Song { .. }));
     }
 
     /// Put last session's queue back, paused at the saved position, without loading audio.
@@ -540,17 +525,6 @@ impl App {
         self.show_in_media(&shown);
         self.want_lyrics(shown);
         self.request_heatmap();
-    }
-
-    /// The current track waits paused where it was left, nothing of it loaded: its start
-    /// (and that place's part) is fetched ahead, so Play doesn't wait on YouTube. Only so
-    /// much (`stream::HEAD_BLOCKS`): the rest comes once it plays.
-    pub(super) fn prefetch_restored(&self) {
-        let (Some(at), Some(track)) = (self.resume_at, self.current()) else { return };
-        let req = restored_prefetch(track, at, self.playing_as(), self.song_of_current(track), self.jam.active(), crate::downloads::path(&track.id).is_some());
-        if let Some(req) = req {
-            self.backend.request(req);
-        }
     }
 
     /// Settings › Resume playback when the app opens: last session's song plays on, once,
@@ -614,7 +588,6 @@ impl App {
         self.clear_staged();
         self.audio.send(AudioCmd::Stop);
         self.hold_at_start(&track);
-        self.prefetch_restored();
         self.toast(format!("Picked up \"{}\" from your other device. Press play to carry on.", track.title));
     }
 
@@ -914,7 +887,6 @@ impl App {
         if swap == QualitySwap::Recover && !self.bit_perfect_active() {
             self.audio.status.ease_gen.store(self.generation, Ordering::Relaxed);
         }
-        self.song_sound.crossfading_into = blend.then_some(self.generation);
         self.audio.send(AudioCmd::Warm);
         self.buffering = true;
         self.seek_drag = None;
@@ -922,7 +894,6 @@ impl App {
         let song_of = if carried.is_none() && (at.is_zero() || as_song) { self.song_of_current(&track) } else { None };
         self.playing_as = carried.clone().map(|song| PlayingAs { generation: self.generation, listed: track.id.clone(), song });
         self.song_lookup = song_of.is_some().then_some(self.generation);
-        self.start_sound(std::sync::Arc::default());
         self.backend.request(Req::Play { video_id: track.id.clone(), generation: self.generation, at: from, report, song_of, song: carried, track: Some(track.clone()), swap: swapping });
         if mixing {
             // The outgoing song keeps the art, lyrics and media info it still deserves.
@@ -998,10 +969,8 @@ impl App {
         // A few hundred bytes each: a long run's worth is let go at once.
         if self.heatmaps.len() >= 500 {
             self.heatmaps.clear();
-            self.likes.clear();
         }
         self.heatmaps.insert(id.clone(), None);
-        self.likes.insert(id.clone(), None);
         self.backend.request(Req::Heatmap { video_id: id });
     }
 
@@ -1014,11 +983,6 @@ impl App {
             None => self.playing_id()?,
         };
         self.heatmaps.get(id)?.as_ref().filter(|h| h.fits(secs))
-    }
-
-    /// How many people like what plays on YouTube, once known and when not hidden.
-    pub(crate) fn playing_likes(&self) -> Option<u64> {
-        *self.likes.get(self.playing_id()?)?
     }
 
     /// `playing`'s lyrics are the ones to show, asked for when `ask_lyrics` says. The same
@@ -1118,24 +1082,12 @@ impl App {
 
     /// Every frame: a jam starting or ending changes it too. Normal in a jam, where
     /// everyone hears the same song at the same moment (and no reverb, which is only
-    /// for here: downloads don't get it either). What's shown is what's heard.
-    pub(super) fn sync_tempo(&mut self) {
-        let in_use = self.tempo_in_use();
-        let tempo = self.sound().tempo.heard(in_use);
-        tempo.put_in(&self.audio.status.speed_arc());
-        self.audio.sync_speed_pref();
-        if self.sound_waits() {
-            return;
-        }
-        // Crossfaded into, they come in along with the song.
-        let over = self.song_sound.crossfading_into.take().map_or(0, |generation| self.audio.status.fades_in(generation));
-        // Told again even when they're the same: skipped to in the middle of a crossfade, its
-        // glide would go on without the song it was for.
-        let anew = std::mem::take(&mut self.song_sound.starting);
-        if std::mem::take(&mut self.song_sound.eq_due) || anew {
-            self.audio.set_eq(self.eq_on, &self.eq_gains, self.eq_no_clip, over);
-        }
-        self.audio.set_reverb(tempo.reverb, tempo.room, over, anew);
+    /// for here: downloads don't get it either).
+    pub(super) fn sync_tempo(&self) {
+        let normal = self.jam.active() || !self.tempo_on;
+        self.audio.set_speed(if normal { 1.0 } else { self.speed });
+        self.audio.set_keep_pitch(self.keep_pitch);
+        self.audio.set_reverb(if normal { 0 } else { self.reverb }, self.reverb_room);
     }
 
     /// Apply the transition settings to the engine: the mode's crossfade length and
@@ -1261,18 +1213,13 @@ impl App {
         }
         let repeat_one = self.repeats_one();
         let Some(track) = self.gapless_next(repeat_one).cloned() else { return };
-        // The song playing may have changed since the last frame.
-        self.sync_song_sound();
-        let speed = std::sync::Arc::<crate::audio::tempo::Speed>::default();
-        speed.set_bypass(self.bit_perfect_active());
-        self.staged_tempo(&track.id, None).put_in(&speed);
         let song_of = self.song_of(&track);
         let generation = self.alloc_generation();
         let fallback_duration_ms = track.duration.map_or(0, |d| d as u64 * 1000);
         self.audio.status.staged_gen.store(generation, Ordering::Release);
-        self.staged = Some(StagedNext { after, generation, repeat_one, want_song: song_of.is_some(), track: track.clone(), speed: speed.clone() });
+        self.staged = Some(StagedNext { after, generation, repeat_one, want_song: song_of.is_some(), track: track.clone() });
         let video_id = track.id.clone();
-        self.backend.request(Req::StageNext { video_id, after, generation, song_of, fallback_duration_ms, track: Some(track), speed });
+        self.backend.request(Req::StageNext { video_id, after, generation, song_of, fallback_duration_ms, track: Some(track) });
     }
 
     /// Drop any staged gapless next track (when the queue, repeat/shuffle, or settings change).
@@ -1284,8 +1231,7 @@ impl App {
     }
 
     /// Every frame: if what plays next no longer matches the staged gapless track, drop it so
-    /// the audio engine won't play the wrong one. One that does is kept at its speed, which
-    /// may change until then.
+    /// the audio engine won't play the wrong one.
     pub(super) fn sync_staged(&mut self) {
         let Some(staged) = &self.staged else { return };
         let repeat_one = self.repeats_one();
@@ -1295,9 +1241,7 @@ impl App {
             && staged.after == self.generation
             && staged.repeat_one == repeat_one
             && expected.is_some_and(|t| t.id == staged.track.id && self.wants_song_version(t) == staged.want_song);
-        if matches {
-            self.staged_tempo(&staged.track.id, None).put_in(&staged.speed);
-        } else {
+        if !matches {
             self.clear_staged();
         }
     }
@@ -1351,9 +1295,6 @@ impl App {
         self.left_at_end();
         self.left_from = self.current().map(|t| t.id.clone());
         self.generation = generation;
-        // The song that now plays came with its own speed (staged at `stage_next`), its own
-        // sound going in around it.
-        self.start_sound(staged.speed);
         // A gapless handoff (including Repeat One) is a new play for scrobbling.
         self.scrobble_unscrobbled_generation = Some(generation);
         // The next song starts from the setting, not the switch's choice of the one before.
@@ -1398,16 +1339,7 @@ impl App {
     }
 
     pub(crate) fn set_eq(&self) {
-        self.audio.set_eq(self.eq_on, &self.eq_gains, self.eq_no_clip, 0);
-    }
-
-    /// The song now current plays at `speed`, its own: set before it can start, not with the
-    /// next frame, and out of the way of the one before, which may still be fading out.
-    fn start_sound(&mut self, speed: std::sync::Arc<crate::audio::tempo::Speed>) {
-        self.audio.use_speed(speed);
-        self.song_sound.starting = true;
-        self.sync_song_sound();
-        self.sync_tempo();
+        self.audio.set_eq(self.eq_on, &self.eq_gains, self.eq_no_clip);
     }
 
     pub(super) fn bit_perfect_active(&self) -> bool {
@@ -1615,15 +1547,10 @@ impl App {
 
     /// Fetch whatever plays after the current track so skipping is instant.
     pub(super) fn prefetch_next(&self) {
-        // Paused with nothing loaded, the current track's own fetch ahead (`prefetch_restored`)
-        // is what's wanted; this one would take its place. Once it plays, the next is fetched.
-        if self.resume_at.is_some() {
-            return;
-        }
         if let Some(t) = self.queue.upcoming()
             && self.staged.as_ref().is_none_or(|s| s.track.id != t.id)
         {
-            self.backend.request(Req::Prefetch { video_id: t.id.clone(), song_of: self.song_of(t), track: Some(t.clone()), restored: None });
+            self.backend.request(Req::Prefetch { video_id: t.id.clone(), song_of: self.song_of(t), track: Some(t.clone()) });
         }
     }
 
@@ -1886,30 +1813,11 @@ pub(super) fn shifted(pos: Duration, ms: i64) -> Duration {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{SKIP_SETTLE, ExtrasAsked, as_song_version, has_song_version, has_stand_in, needs_extras, plan_extras, restored_prefetch, segments_for, shows_video_switch, strip_home_videos, video_on, wait_left};
+    use super::{SKIP_SETTLE, ExtrasAsked, as_song_version, has_song_version, has_stand_in, needs_extras, plan_extras, segments_for, shows_video_switch, strip_home_videos, video_on, wait_left};
     use crate::model::{Card, Shelf, ShelfKind, Target, Track};
 
     fn segment_track(id: &str, music_video: bool, video: bool) -> Track {
         Track { id: id.to_owned(), music_video, video, ..Track::default() }
-    }
-
-    /// Last session's song, paused: fetched ahead as Play will ask for it. As the song version
-    /// that was playing, when it goes on partway in; from the top, looked up as ever.
-    #[test]
-    fn a_restored_song_is_fetched_ahead_as_play_asks_for_it() {
-        use crate::backend::Req;
-        let video = Track { id: "mv".into(), title: "Blue Monday".into(), artists: vec![crate::model::Link { name: "New Order".into(), id: None }], music_video: true, ..Default::default() };
-        let song = Track { id: "song".into(), ..video.clone() };
-        let song = Track { music_video: false, ..song };
-        let at = Duration::from_secs(105);
-        let Some(Req::Prefetch { video_id, song_of, track, restored }) = restored_prefetch(&video, at, Some(&song), Some(video.clone()), false, false) else { panic!("not fetched ahead") };
-        assert_eq!((video_id.as_str(), song_of, track, restored), ("song", None, Some(song.clone()), Some(at)));
-        // From 0:00 it's a new play: the song version is looked up again.
-        let Some(Req::Prefetch { video_id, song_of, restored, .. }) = restored_prefetch(&video, Duration::ZERO, Some(&song), Some(video.clone()), false, false) else { panic!("not fetched ahead") };
-        assert_eq!((video_id.as_str(), song_of.map(|t| t.id), restored), ("mv", Some("mv".to_owned()), Some(Duration::ZERO)));
-        // Not in a jam, which plays where the room is, nor for a download, there already.
-        assert!(restored_prefetch(&video, at, None, None, true, false).is_none());
-        assert!(restored_prefetch(&video, at, None, None, false, true).is_none());
     }
 
     #[test]
@@ -2134,39 +2042,5 @@ mod tests {
         assert!(matches!(&shelves[1].kind, ShelfKind::Cards(c) if c.len() == 1 && c[0].title == "s0"));
         assert_eq!(shelves[2].title, "Mixed");
         assert!(matches!(&shelves[2].kind, ShelfKind::Cards(c) if c.len() == 1 && c[0].title == "s1"));
-    }
-}
-
-/// Whether the link's answer can start a song, so that a song played meanwhile drops it.
-/// An album from another service only opens its page, which a new page drops (`App::go`).
-fn plays(link: &Link) -> bool {
-    match link {
-        Link::Song { .. } => true,
-        Link::Elsewhere(item) => !item.album(),
-        _ => false,
-    }
-}
-
-#[cfg(test)]
-mod pending_link_tests {
-    use super::*;
-    use crate::elsewhere::Item;
-
-    /// A Spotify song still being found doesn't replace a song played by hand meanwhile.
-    #[test]
-    fn a_late_music_link_answer_does_not_replace_a_song_played_meanwhile() {
-        let song = Link::Elsewhere(Item::SpotifyTrack("4PTG3Z6ehGkBFwjybzWkR8".into()));
-        let mut pending = Some(song.clone());
-        // Played by hand (`drop_pending_play`).
-        pending.take_if(|l| plays(l));
-        // The answer comes: only taken while it's still the pending link (`Resp::Link`).
-        assert!(pending.take_if(|l| *l == song).is_none());
-
-        for link in [Link::Elsewhere(Item::Short("https://spotify.link/ZcVGq9dB2Mb".into())), Link::Elsewhere(Item::Shazam("5933917".into()))] {
-            assert!(plays(&link), "{link:?}");
-        }
-        // An album only opens its page.
-        assert!(!plays(&Link::Elsewhere(Item::SpotifyAlbum("6eUW0wxWtzkFdaEFsTJto6".into()))));
-        assert!(!plays(&Link::SpotifyPlaylist("37i9dQZF1DXcBWIGoYBM5M".into())));
     }
 }

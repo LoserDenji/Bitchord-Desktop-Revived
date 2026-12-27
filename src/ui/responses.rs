@@ -389,12 +389,12 @@ impl App {
             }
             Resp::VideoStream { video_id, max_height, stream } => {
                 // Not one asked for before the quality changed.
-                if let Some((id, player, _)) = &mut self.video
+                if let Some((id, player)) = &mut self.video
                     && *id == video_id
                     && max_height == self.video_quality
                 {
                     let none = stream.is_none();
-                    *player = stream.map(|s| crate::video::Player::start(s, self.audio.status.clone(), self.backend.video_refresher(video_id, max_height), self.backend.visionos_hls_flag()));
+                    *player = stream.map(|s| crate::video::Player::start(s, self.backend.http(), self.audio.status.clone()));
                     if none {
                         // Not the picture from before a change of quality, frozen.
                         self.video_frame = None;
@@ -720,21 +720,19 @@ impl App {
                     self.segments = Some((video_id, segments));
                 }
             }
-            Resp::Heatmap { video_id, info } => {
-                match info {
-                    Ok(crate::heatmap::WatchInfo { heatmap, likes }) => {
+            Resp::Heatmap { video_id, heatmap } => {
+                match heatmap {
+                    Ok(heatmap) => {
                         match &heatmap {
                             Some(h) => log::info!("most replayed {video_id}: {:.0} s, peak {:?}", h.secs, h.peak.map(|p| (p * h.secs).round())),
                             None => log::info!("most replayed {video_id}: none"),
                         }
-                        self.likes.insert(video_id.clone(), likes);
                         self.heatmaps.insert(video_id, heatmap);
                     }
                     // Asked again the next time it plays.
                     Err(e) => {
                         log::warn!("most replayed {video_id}: {e}");
                         self.heatmaps.remove(&video_id);
-                        self.likes.remove(&video_id);
                     }
                 }
             }
@@ -921,13 +919,6 @@ impl App {
                         app.queue_source = Some(source);
                         app.play_list(tracks, i);
                     }),
-                    Ok(LinkTo::Search(q)) => {
-                        self.toast(tr!("link-search-instead"));
-                        self.search_scope = crate::ytm::Scope::Everywhere;
-                        self.search_addons = false;
-                        self.apply(Action::Go(Page::Search(q)));
-                    }
-                    Ok(LinkTo::Transfer(id)) => super::transfer::open_playlist(self, &id),
                 }
             }
             // Unless something else was asked to play meanwhile; shuffled as last asked.

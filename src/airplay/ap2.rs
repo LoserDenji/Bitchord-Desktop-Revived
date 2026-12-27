@@ -38,12 +38,9 @@ const PLIST: &str = "application/x-apple-binary-plist";
 /// every block, whose SSRC says what it holds.
 const ALAC: u32 = 0x40000;
 const BUFFERED: i64 = 103;
-/// How often the speaker hears from us on the RTSP connection, playing or paused: a
-/// speaker that hears nothing there for a while (a HomePod, two minutes) ends the session.
-const FEEDBACK: Duration = Duration::from_secs(2);
 
 pub struct Buffered {
-    rtsp: Arc<Mutex<Rtsp>>,
+    rtsp: Rtsp,
     events: Events,
     clock: Clock,
     data: TcpStream,
@@ -111,7 +108,7 @@ impl Buffered {
         data.set_write_timeout(Some(Duration::from_secs(5)))?;
 
         let volume = rtsp.volume();
-        let mut session = Self { rtsp: Arc::new(Mutex::new(rtsp)), events, clock, data, key, stream_id, anchor: (0, 0.0), identity, volume };
+        let mut session = Self { rtsp, events, clock, data, key, stream_id, anchor: (0, 0.0), identity, volume };
         session.set_anchor(0)?;
         Ok(session)
     }
@@ -147,7 +144,7 @@ impl Buffered {
             ("rate", Value::from(1i64)),
             ("rtpTime", Value::from(i64::from(rtp))),
         ]);
-        self.rtsp.lock().unwrap_or_else(|e| e.into_inner()).request("SETRATEANCHORTIME", None, &[], Some((PLIST, &binary(&Value::Dictionary(body))?)))?;
+        self.rtsp.request("SETRATEANCHORTIME", None, &[], Some((PLIST, &binary(&Value::Dictionary(body))?)))?;
         self.anchor = (rtp, at);
         Ok(())
     }
@@ -160,51 +157,6 @@ impl Buffered {
         // Paused, where the speaker had got to: nothing's sent till it plays again.
         let mut paused: Option<u32> = None;
         let mut seeking = false;
-        // Feedback runs on its own thread so a slow answer doesn't stall the audio send loop.
-        let feedback_stop = Arc::new(AtomicBool::new(false));
-        let (feedback_tx, feedback_rx) = crossbeam_channel::unbounded::<anyhow::Error>();
-        let feedback_thread = {
-            let (rtsp, stop) = (self.rtsp.clone(), feedback_stop.clone());
-            std::thread::Builder::new()
-                .name("airplay-feedback".into())
-                .spawn(move || {
-                    let mut fed = Instant::now();
-                    loop {
-                        while fed.elapsed() < FEEDBACK {
-                            if stop.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            let left = FEEDBACK.saturating_sub(fed.elapsed());
-                            std::thread::sleep(left.min(Duration::from_millis(20)));
-                        }
-                        if stop.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        fed = Instant::now();
-                        let got = {
-                            let mut rtsp = rtsp.lock().unwrap_or_else(|e| e.into_inner());
-                            rtsp.drain_replies(Duration::from_millis(2)).and_then(|status| {
-                                if let Some(status) = status
-                                    && status != 200
-                                {
-                                    log::debug!("airplay: the speaker answers feedback with {status}, so no more is sent");
-                                    return Ok(false);
-                                }
-                                rtsp.feedback().map(|()| true)
-                            })
-                        };
-                        match got {
-                            Ok(true) => log::trace!("airplay: feedback"),
-                            Ok(false) => return,
-                            Err(e) => {
-                                let _ = feedback_tx.send(e);
-                                return;
-                            }
-                        }
-                    }
-                })
-                .ok()
-        };
         let gone = loop {
             if stop.load(Ordering::Relaxed) {
                 break false;
@@ -222,7 +174,7 @@ impl Buffered {
                     // block gets a fresh anchor; paused, when it plays again.
                     Ctl::Flush => {
                         let body = Dictionary::from_iter([("flushUntilSeq", i64::from(seq)), ("flushUntilTS", i64::from(rtp))]);
-                        let flushed = binary(&Value::Dictionary(body)).and_then(|b| self.rtsp.lock().unwrap_or_else(|e| e.into_inner()).request("FLUSHBUFFERED", None, &[], Some((PLIST, &b))));
+                        let flushed = binary(&Value::Dictionary(body)).and_then(|b| self.rtsp.request("FLUSHBUFFERED", None, &[], Some((PLIST, &b))));
                         match paused {
                             Some(_) => {
                                 paused = Some(rtp);
@@ -240,8 +192,7 @@ impl Buffered {
                         };
                         paused = Some(at);
                         let body = Dictionary::from_iter([("rate", 0i64)]);
-                        let mut rtsp = self.rtsp.lock().unwrap_or_else(|e| e.into_inner());
-                        binary(&Value::Dictionary(body)).and_then(|b| rtsp.request("SETRATEANCHORTIME", None, &[], Some((PLIST, &b)))).map(drop)
+                        binary(&Value::Dictionary(body)).and_then(|b| self.rtsp.request("SETRATEANCHORTIME", None, &[], Some((PLIST, &b)))).map(drop)
                     }
                     Ctl::Resume => match paused.take() {
                         Some(at) => self.set_anchor(at),
@@ -267,16 +218,9 @@ impl Buffered {
             if failed {
                 break true;
             }
-            for e in feedback_rx.try_iter() {
-                log::warn!("airplay: {e:#}");
-                failed = true;
-            }
-            if failed {
-                break true;
-            }
             // A speaker with its volume fixed plays on all the same.
             if let Some(v) = volume
-                && let Err(e) = self.rtsp.lock().unwrap_or_else(|e| e.into_inner()).set_volume(v)
+                && let Err(e) = self.rtsp.set_volume(v)
             {
                 log::warn!("airplay: the speaker didn't take the volume: {e:#}");
             }
@@ -315,10 +259,6 @@ impl Buffered {
             rtp = rtp.wrapping_add(FRAMES as u32);
             nonce += 1;
         };
-        feedback_stop.store(true, Ordering::Relaxed);
-        if let Some(t) = feedback_thread {
-            let _ = t.join();
-        }
         // Hands the mixer back (its bridge is in `frames`) before the goodbye, which the
         // engine doesn't wait for.
         drop(frames);
@@ -326,27 +266,19 @@ impl Buffered {
         if gone {
             lost();
         } else {
-            let mut rtsp = self.rtsp.lock().unwrap_or_else(|e| e.into_inner());
-            rtsp.response_timeout = Duration::from_secs(1);
+            self.rtsp.response_timeout = Duration::from_secs(1);
             if let Some(id) = self.stream_id {
                 let stream = Dictionary::from_iter([("streamID", id), ("type", BUFFERED)]);
                 let streams = Dictionary::from_iter([("streams", Value::Array(vec![stream.into()]))]);
                 if let Ok(b) = binary(&Value::Dictionary(streams)) {
-                    let _ = rtsp.request("TEARDOWN", None, &[], Some((PLIST, &b)));
+                    let _ = self.rtsp.request("TEARDOWN", None, &[], Some((PLIST, &b)));
                 }
             }
             if let Ok(b) = binary(&Value::Dictionary(Dictionary::new())) {
-                let _ = rtsp.request("TEARDOWN", None, &[], Some((PLIST, &b)));
+                let _ = self.rtsp.request("TEARDOWN", None, &[], Some((PLIST, &b)));
             }
         }
     }
-}
-
-/// Tells the speaker we're still here, giving back the status it answers with: an error
-/// only when the connection failed.
-#[cfg(test)]
-fn send_feedback(rtsp: &mut Rtsp) -> anyhow::Result<u16> {
-    Ok(rtsp.exchange("POST", Some("/feedback"), &[("Content-Length", "0".into())], None).context("feedback")?.status)
 }
 
 /// One block of buffered audio: its length (counting itself), the marker and a 23-bit
@@ -705,59 +637,6 @@ mod tests {
         assert!(head.starts_with("POST /command"));
         assert_eq!(&two[len..len + 3], b"GET");
         assert!(request(&two[..40]).is_none());
-    }
-
-    /// Sends feedback to a pretend speaker answering with `status`, or hanging up without
-    /// an answer when there's none: what it got, and the status handed back.
-    fn feedback_to(status: Option<&'static str>) -> (String, anyhow::Result<u16>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let (mut tcp, _) = listener.accept().unwrap();
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                match tcp.read(&mut chunk) {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                }
-            }
-            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
-            let Some(status) = status else { return };
-            let _ = tcp.write_all(format!("RTSP/1.0 {status}\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n").as_bytes());
-        });
-        let speaker = Speaker { id: String::new(), name: "Test".into(), addr, pair: false, buffered: true, auth_setup: false };
-        let mut rtsp = Rtsp::open(&speaker, 1).unwrap();
-        let status = send_feedback(&mut rtsp);
-        (rx.recv_timeout(Duration::from_secs(2)).unwrap(), status)
-    }
-
-    #[test]
-    fn feedback_is_a_bodiless_post_saying_who_we_are() {
-        let (req, status) = feedback_to(Some("200 OK"));
-        assert_eq!(status.unwrap(), 200);
-        assert!(req.starts_with("POST /feedback RTSP/1.0\r\n"), "{req}");
-        for header in ["CSeq: 1\r\n", "DACP-ID: ", "Active-Remote: ", "Client-Instance: ", "Content-Length: 0\r\n"] {
-            assert!(req.contains(header), "no {header:?} in {req}");
-        }
-        assert!(req.ends_with("\r\n\r\n"), "{req}");
-    }
-
-    #[test]
-    fn feedback_turned_down_is_a_status_not_an_error() {
-        // Even the ones a request takes as pairing refused.
-        for answer in ["403 Forbidden", "404 Not Found", "501 Not Implemented"] {
-            let (_, status) = feedback_to(Some(answer));
-            assert_eq!(status.unwrap(), answer[..3].parse::<u16>().unwrap());
-        }
-    }
-
-    #[test]
-    fn feedback_unanswered_is_an_error() {
-        let (_, status) = feedback_to(None);
-        let e = status.unwrap_err();
-        assert!(format!("{e:#}").starts_with("feedback: POST"), "{e:#}");
     }
 
     #[test]

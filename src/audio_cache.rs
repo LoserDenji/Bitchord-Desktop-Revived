@@ -86,11 +86,6 @@ fn path(data_dir: &Path, video_id: &str) -> Option<PathBuf> {
     ok.then(|| dir(data_dir).join(format!("{video_id}{EXT}")))
 }
 
-/// Whether a copy of `video_id` is kept (readable or not: `open` says).
-pub fn kept(data_dir: &Path, video_id: &str) -> bool {
-    path(data_dir, video_id).is_some_and(|p| p.exists())
-}
-
 /// An audio file's first bytes: MP4 (`ftyp`), WebM (EBML) or Ogg.
 pub fn audio_magic(data: &[u8]) -> bool {
     data.get(4..8) == Some(b"ftyp") || data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) || data.starts_with(b"OggS")
@@ -346,7 +341,7 @@ mod tests {
 
         // Failed (a 403 past its refreshes, say).
         let failed = finished(mp4(1000), false);
-        failed.fail_for_test("HTTP 403", true, true);
+        failed.fail_for_test("HTTP 403", true);
         assert_eq!(whole(&failed), Err(Skip::Failed));
         // Stopped: skipped before it was all there.
         let stopped = finished(mp4(1000), false);

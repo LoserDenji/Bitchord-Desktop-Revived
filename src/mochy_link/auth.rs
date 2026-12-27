@@ -5,33 +5,11 @@
 use super::http::{equal_secret, percent_decode_path, Request};
 use base64::Engine;
 use hmac::{Hmac, Mac};
-use p256::elliptic_curve::rand_core::{Infallible, TryCryptoRng, TryRng};
-use p256::elliptic_curve::sec1::ToSec1Point;
+use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::{ecdh::EphemeralSecret, PublicKey};
+use p256::elliptic_curve::rand_core::OsRng;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-
-/// The OS's own entropy for the pairing key, as the RNG p256's ECDH asks for —
-/// rand_core 0.10 ships no OsRng, and getrandom is already under the fork.
-struct OsRng;
-impl TryRng for OsRng {
-    type Error = Infallible;
-    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        let mut b = [0; 4];
-        self.try_fill_bytes(&mut b)?;
-        Ok(u32::from_ne_bytes(b))
-    }
-    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-        let mut b = [0; 8];
-        self.try_fill_bytes(&mut b)?;
-        Ok(u64::from_ne_bytes(b))
-    }
-    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
-        getrandom::fill(dst).unwrap();
-        Ok(())
-    }
-}
-impl TryCryptoRng for OsRng {}
 
 pub const HEADER: &str = "x-mochy-auth";
 // A turned away call says who turned it away, why, and the time there, so the
@@ -233,7 +211,7 @@ pub fn new_key_pair() -> Option<(EphemeralSecret, String)> {
     let private = EphemeralSecret::random(&mut OsRng);
     let point = private.public_key();
     let mut spki = SPKI_P256_HEAD.to_vec();
-    spki.extend_from_slice(point.to_sec1_point(false).as_bytes());
+    spki.extend_from_slice(point.to_encoded_point(false).as_bytes());
     Some((private, base64::engine::general_purpose::STANDARD.encode(spki)))
 }
 
