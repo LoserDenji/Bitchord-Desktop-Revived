@@ -21,14 +21,6 @@ ui-song = 曲
 ui-video = 動画
 ui-artist = アーティスト
 ui-album = アルバム
-ui-duration-days-hours = { $days ->
-    [one] 1 日
-   *[other] { $days } 日
-} { $hours } 時間
-ui-duration-days = { $days ->
-    [one] 1 日
-   *[other] { $days } 日
-}
 ui-duration-hours-minutes = { $hours } 時間 { $minutes } 分
 ui-duration-hours = { $hours } 時間
 ui-duration-minutes-seconds = { $minutes } 分 { $seconds } 秒

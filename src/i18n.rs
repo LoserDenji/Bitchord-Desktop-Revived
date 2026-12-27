@@ -496,12 +496,12 @@ mod tests {
         }
         // Romanian's own plurals, through the RO_PLURAL function the ro-RO bundle carries:
         // the last two digits decide, so 101 and 119 are "few" where 100 and 120 aren't.
-        for (days, expected) in [
-            (0, "0 zile"), (1, "1 zi"), (2, "2 zile"), (20, "20 de zile"),
-            (100, "100 de zile"), (101, "101 zile"), (119, "119 zile"), (120, "120 de zile"),
+        for (count, expected) in [
+            (0, "0 piese adăugate"), (1, "1 piesă adăugată"), (2, "2 piese adăugate"), (20, "20 de piese adăugate"),
+            (100, "100 de piese adăugate"), (101, "101 piese adăugate"), (119, "119 piese adăugate"), (120, "120 de piese adăugate"),
         ] {
-            let args = FluentArgs::from_iter([("days", arg(days))]);
-            assert_eq!(lookup("ro-RO", "ui-duration-days", Some(&args)), expected);
+            let args = FluentArgs::from_iter([("count", arg(count))]);
+            assert_eq!(lookup("ro-RO", "sync-added", Some(&args)), expected);
         }
     }
 
