@@ -172,18 +172,23 @@ the truth.
   `command not found`.
 - **The full test gate outlives a single command window.** Cold, it takes
   more than ten minutes; instead of retrying inline, run it detached and
-  poll — `nohup sh -c 'cd <repo> && . scripts/env.sh && CARGO_PROFILE_TEST_DEBUG=false cargo test --locked -j1' > /tmp/test.log 2>&1 &`
+  poll — remove a stale `/tmp/test.status` first, then
+  `nohup sh -c 'cd <repo> && . scripts/env.sh && CARGO_PROFILE_TEST_DEBUG=false cargo test --locked -j1; echo $? > /tmp/test.status' > /tmp/test.log 2>&1 &`
   — `nohup` runs a program, not a shell chain, so the `sh -c` is what
   carries the cd/source/cargo sequence — then `tail /tmp/test.log` between
   other work. (An `&` at the end of a tool command backgrounds the whole
   `cd && … && nohup …` chain, not just the `nohup`: the chain dies with the
   command window, half-deleting whatever it was doing. Keep the `nohup sh
   -c` as its own statement, after the synchronous parts have finished.)
-  The last thing the gate runs is build.rs's own smoke binary
+  The redirect alone loses cargo's exit status — a run interrupted halfway
+  reads as a finished one — which is why the chain writes it to
+  `/tmp/test.status`: 0 passes, nonzero fails, and a file still missing
+  means the run is going or was interrupted. The last thing the gate runs
+  is build.rs's own smoke binary
   (`Running macos/native_smoke.rs (target/debug/build/bitchord/<hash>/out/native_atmos-<hash>)`),
   which prints no `test result:` line of its own: the log ending right
-  there is the run finishing normally, not a truncated one — trust the
-  exit code, don't re-run the gate over it.
+  there is the run finishing normally, not a truncated one — check the
+  status file, don't re-run the gate over it.
 - **`target/debug/` comes without `deps/` and without `.fingerprint/` on
   this toolchain (cargo 1.101).** A finished pass leaves only `build/` and
   `incremental/` there, and unit freshness is tracked through
