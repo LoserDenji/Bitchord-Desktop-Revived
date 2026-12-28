@@ -54,23 +54,23 @@ const INSET: f32 = 4.0;
 /// Their `componentSpacing`: the clearance between the pages, the covers and
 /// the foot — the standalone's own.
 const GAP: f32 = 8.0;
-/// How far past the pill's sides the lifted selection pill stands — their
-/// `PILL_GROW_HEIGHT`.
-const GROW: f32 = 9.0;
+/// Outer dock pill width (concentric inside the 76 pt gutter: 10 pt margin each side).
+const PILL_W: f32 = ROW + 2.0 * INSET;
+/// Inner selection/hover circle size (44 pt inside 56 pt pill = 6 pt uniform margin all around).
+const ITEM_PILL: f32 = 44.0;
+/// Subtle lift expansion while the selection pill travels — stays strictly inside the dock.
+const GROW: f32 = 2.0;
 /// The radius their tab glyphs' enter runs at: the smear's reach, in points.
 const ENTER_BLUR: f32 = 12.0;
-/// A cover's size, as the sidebar's playlist rows carry it.
-const COVER: f32 = 36.0;
-/// The fold's spring: Compose's `animateContentSize` default, critically
-/// damped at stiffness 1500 — the nearest spring the framework carries for a
-/// surface that grows to its content.
-const FOLD_STIFF: f32 = 1500.0;
-const FOLD_DAMP: f32 = 77.46;
-/// The selected glyph's swell (theirs: 1.08 on their `GlassSpring`, ratio
-/// 0.72, stiffness 320).
-const SWELL: f32 = 1.08;
+/// A cover's size, cleanly nested inside the 44 pt selection circle.
+const COVER: f32 = 34.0;
+/// The fold's spring: critically damped for a silky-smooth unfold without snapping.
+const FOLD_STIFF: f32 = 380.0;
+const FOLD_DAMP: f32 = 39.0;
+/// The selected glyph's subtle swell.
+const SWELL: f32 = 1.06;
 const SWELL_STIFF: f32 = 320.0;
-const SWELL_DAMP: f32 = 25.77;
+const SWELL_DAMP: f32 = 26.0;
 
 // ------------------------------------------------------------------ springs
 
@@ -91,7 +91,7 @@ impl Spring {
     /// calls — a spring resting while nothing steps it — is clamped away, so
     /// the next move doesn't pay the whole gap in one frame.
     fn step(&mut self, target: f32, now: f64, stiffness: f32, damping: f32) -> bool {
-        let dt = (now - self.last.unwrap_or(now)).clamp(0.0, 0.1);
+        let dt = (now - self.last.unwrap_or(now)).clamp(0.0, 0.05);
         self.last = Some(now);
         let (mut x, mut v) = (f64::from(self.pos), f64::from(self.vel));
         let mut t = dt;
@@ -104,7 +104,13 @@ impl Spring {
         }
         self.pos = x as f32;
         self.vel = v as f32;
-        (self.pos - target).abs() > 0.001 || self.vel.abs() > 0.01
+        let active = (self.pos - target).abs() > 0.001 || self.vel.abs() > 0.01;
+        if !active {
+            self.pos = target;
+            self.vel = 0.0;
+            self.last = None;
+        }
+        active
     }
 }
 
@@ -490,8 +496,8 @@ impl PillMotion {
 /// travel axis overshoots a shade further); the material's critically damped
 /// and four times as stiff, so the lift is on long before the size settles;
 /// the hand-off starts 92% of the way there.
-const TRAVEL_STIFFNESS: f64 = 280.0;
-const TRAVEL_DAMPING: f64 = 31.4;
+const TRAVEL_STIFFNESS: f64 = 320.0;
+const TRAVEL_DAMPING: f64 = 32.0;
 const LIFT_STIFFNESS: f64 = 250.0;
 const LIFT_ACROSS: f64 = 22.1;
 const LIFT_TRAVEL: f64 = 19.0;
@@ -690,23 +696,16 @@ fn enter_alpha(fold: f32) -> f32 {
     super::nowplaying::cubic_bezier(0.4, 0.0, 0.2, 1.0, t)
 }
 
-/// Paint through the enter's blur: egui cannot re-filter what it has painted,
-/// so the dissolve is five samples spreading to the blur's radius, weighted
-/// like a small gaussian — the nearest read of a 12 pt blur of a glyph.
+/// Clean single-pass fade-in for unfolding dock items (replaces the 5-sample
+/// cross offset, which ghosted icons/covers and caused heavy overdraw).
 fn smear(ui: &mut Ui, alpha: f32, paint: impl Fn(&mut Ui, Vec2)) {
-    let o = ui.opacity();
-    if alpha >= 0.995 {
-        ui.multiply_opacity(alpha);
-        paint(ui, Vec2::ZERO);
-        ui.set_opacity(o);
+    if alpha <= 0.005 {
         return;
     }
-    let r = (1.0 - alpha) * ENTER_BLUR;
-    for (off, w) in [(Vec2::ZERO, 0.4), (vec2(r, 0.0), 0.15), (vec2(-r, 0.0), 0.15), (vec2(0.0, r), 0.15), (vec2(0.0, -r), 0.15)] {
-        ui.multiply_opacity((alpha * w).clamp(0.0, 1.0));
-        paint(ui, off);
-        ui.set_opacity(o);
-    }
+    let o = ui.opacity();
+    ui.multiply_opacity(alpha.clamp(0.0, 1.0));
+    paint(ui, Vec2::ZERO);
+    ui.set_opacity(o);
 }
 
 /// Where a continuous position sits among the item centers.
@@ -773,8 +772,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     // under it, and where there is none the pair floats beside the pill.
     let notch = titlebar::notch_shown(ctx);
     let pill = Rect::from_min_size(
-        pos2((shell::rail_w() - (ROW + 2.0 * INSET)) / 2.0, if notch { top.max(titlebar::notch_height() + 8.0) } else { top }),
-        vec2(ROW + 2.0 * INSET, INSET + 32.0 + INSET),
+        pos2((shell::rail_w() - PILL_W) / 2.0, if notch { top.max(titlebar::notch_height() + 8.0) } else { top }),
+        vec2(PILL_W, PILL_W),
     );
     logo_pill(app, ctx, pill);
     history(app, ctx, notch, pill);
@@ -997,16 +996,12 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
     let walk = |fold: f32, scroll: f32| -> (Rect, Vec<(Rect, usize, f32)>, f32) {
         let content: f32 = items.iter().enumerate().map(|(i, it)| item_h(it, fold, &always, ordinal(i))).sum::<f32>() + 2.0 * INSET;
         let h = content.min(band);
-        // The pill's left edge sits where it does in the gutter, folded and
-        // unfolded alike: it grows down its own line only, never sideways.
-        let left = (shell::rail_w() - ROW) / 2.0;
-        let rect = Rect::from_min_size(pos2(left, top + (band - h) / 2.0), vec2(ROW, h));
+        // Centered cleanly in the 76 pt left gutter with concentric pill corners.
+        let left = (shell::rail_w() - PILL_W) / 2.0;
+        let rect = Rect::from_min_size(pos2(left, top + (band - h) / 2.0), vec2(PILL_W, h));
         let mut rows = Vec::with_capacity(items.len());
         let mut y = rect.top() + INSET;
         let mut covers_top = f32::INFINITY;
-        // Every item takes a slot, folded ones included: the pill's lattice
-        // walks the whole list whatever the fold is doing — what the pill
-        // shows is culled where the rows are drawn.
         for (i, it) in items.iter().enumerate() {
             let h = item_h(it, fold, &always, ordinal(i));
             let is_cover = matches!(it, Item::Cover { .. });
@@ -1014,10 +1009,31 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
                 covers_top = y;
             }
             let at = y - if is_cover { scroll } else { 0.0 };
-            rows.push((Rect::from_min_size(pos2(rect.left(), at), vec2(ROW, ROW)), i, h));
+            rows.push((Rect::from_min_size(pos2(rect.left() + INSET, at), vec2(ROW, ROW)), i, h));
             y += h;
         }
         (rect, rows, covers_top)
+    };
+
+    let hover_rect_id = egui::Id::unique("dock-hover-rect");
+    let hover_open_id = egui::Id::unique("dock-hover-open");
+    let prev_rect = ctx.data(|d| d.get_temp::<Rect>(hover_rect_id));
+    let was_open = ctx.data(|d| d.get_temp::<bool>(hover_open_id)).unwrap_or(false);
+    // Test hover against the previous frame's pill rect (with a small grace band while
+    // open so edges don't flicker), and step the fold *before* laying out this frame's
+    // pill and rows so everything stays in lockstep with zero 1-frame lag.
+    let probe = prev_rect.unwrap_or_else(|| walk(fold.pos, 0.0).0);
+    let hit = if was_open { probe.expand(6.0) } else { probe };
+    let hovered = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| hit.contains(p));
+    let want = if hovered { 1.0 } else { 0.0 };
+    let fold_live = if speed <= 0.0 {
+        let was = fold.pos;
+        fold.pos = want;
+        fold.vel = 0.0;
+        fold.last = None;
+        was != want
+    } else {
+        fold.step(want, now, FOLD_STIFF, FOLD_DAMP)
     };
 
     let pill_rect = walk(fold.pos, 0.0).0;
@@ -1026,7 +1042,7 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
         // is always scrolled into view — read from the unscrolled lattice, so
         // the clamp is against where the row is, not where the scroll has put
         // it so far.
-        if ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| pill_rect.contains(p)) {
+        if hovered {
             scroll += ctx.input(|i| i.smooth_scroll_delta.y);
         }
         let content = (open_h - band).max(0.0);
@@ -1043,6 +1059,10 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
         scroll = scroll.clamp(0.0, content);
     }
     let (pill_rect, all_rows, covers_top) = walk(fold.pos, scroll);
+    ctx.data_mut(|d| {
+        d.insert_temp(hover_rect_id, pill_rect);
+        d.insert_temp(hover_open_id, hovered);
+    });
     // What the pill shows: the rows inside it, and the covers never above
     // their own section — the pages, the badge and Settings keep their rows
     // clear of the scroll.
@@ -1062,25 +1082,13 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
             // A canvas the lifted pill can stand past the dock's edges on; hover
             // only, so the page beneath keeps its clicks wherever the pill isn't.
             ui.allocate_exact_size(canvas.size(), Sense::hover());
-            // Hovering the pill unfolds it; leaving where it stands folds it
-            // back. The rect grows as it unfolds, so the pointer stays on it
-            // without any extra grace to keep track of.
-            let hovered = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| pill_rect.contains(p));
-            let want = if hovered { 1.0 } else { 0.0 };
-            let fold_live = if speed <= 0.0 {
-                // Their reduce motion: every move lands at once. A move is a
-                // move all the same — the rows were built folded, so the frame
-                // that snapped them asks for the one that shows it.
-                let was = fold.pos;
-                fold.pos = want;
-                was != want
-            } else {
-                fold.step(want, now, FOLD_STIFF, FOLD_DAMP)
-            };
 
-            // The dock's own surface, behind everything drawn into it.
-            let m = glass::Material::panel(app.accent_color(), app.look().app.sidebar_alpha.max(0.3), pill_rect.width() / 2.0);
+            // The dock's own glass surface + delicate outer capsule edge highlight.
+            let dock_r = pill_rect.width() / 2.0;
+            let m = glass::Material::panel(app.accent_color(), app.look().app.sidebar_alpha.max(0.35), dock_r);
             glass::paint(ui, pill_rect, &m);
+            let outer_rim = if theme::light() { Color32::from_white_alpha(95) } else { Color32::from_white_alpha(34) };
+            ui.painter().rect_stroke(pill_rect, dock_r, egui::Stroke::new(1.0, outer_rim), egui::StrokeKind::Inside);
 
             // The drag: a press anywhere on the pill picks the selection up and
             // the pointer walks it between items, as theirs does along its row.
@@ -1121,16 +1129,40 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
                 }
             }
 
-            // The flat selection pill, under the items it rests on.
-            if pill.flat && selected.is_some() {
-                let at = Rect::from_center_size(pos2(pill_rect.center().x, lattice_y(&centers, pill.position)), vec2(pill_rect.width() - 2.0 * INSET, ROW));
-                flat_pill(ui, look, at, 1.0);
+            // Clip the selection pill and items inside the dock's inner capsule padding so
+            // nothing can ever protrude past the rounded ends during animations.
+            let clip = ui.clip_rect();
+            ui.set_clip_rect(pill_rect.shrink(1.0).intersect(clip));
+
+            // The selection pill always travels smoothly *behind* the icons and stays
+            // strictly concentric inside the dock pill (44x44 circle at rest, gentle
+            // liquid stretch while moving).
+            if selected.is_some() {
+                let cy = lattice_y(&centers, pill.position);
+                let rest = Vec2::splat(ITEM_PILL);
+                let raw = if pill.flat {
+                    rest
+                } else {
+                    pill.live_size(rest, Vec2::splat(ITEM_PILL + GROW))
+                };
+                // Clamp so even at peak spring overshoot the outline keeps breathing room inside the dock.
+                let size = vec2(raw.x.clamp(ITEM_PILL - 4.0, PILL_W - 8.0), raw.y.clamp(ITEM_PILL - 4.0, ITEM_PILL + 6.0));
+                let at = Rect::from_center_size(pos2(pill_rect.center().x, cy), size);
+                if !pill.flat {
+                    let rim = pill.material * pill.rim();
+                    if rim > 0.0 {
+                        let r = at.width().min(at.height()) / 2.0;
+                        ui.painter().rect_filled(at.translate(vec2(0.0, 1.5)), r, theme::with_alpha(Color32::BLACK, 0.16 * rim));
+                        ui.painter().rect_filled(at, r, theme::with_alpha(Color32::WHITE, 0.10 * rim));
+                        ui.painter().rect_stroke(at, r, egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, 0.30 * rim)), egui::StrokeKind::Inside);
+                    }
+                    flat_pill(ui, look, at, (1.0 - pill.material * 0.45).max(0.55));
+                } else {
+                    flat_pill(ui, look, at, 1.0);
+                }
             }
 
-            // The rows. The hidden set comes in through the smear as the fold
-            // passes its halfway mark; the labels ride the same fade.
-            let clip = ui.clip_rect();
-            ui.set_clip_rect(pill_rect.intersect(clip));
+            // The rows. Hidden items fade in smoothly as the fold passes halfway.
             let swell_on = selected.is_some() && speed > 0.0;
             let swell_live = swell.step(f32::from(swell_on), now, SWELL_STIFF, SWELL_DAMP);
             let enter = enter_alpha(fold.pos);
@@ -1150,9 +1182,15 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
                         let resp = ui.interact(rect, id, Sense::click());
                         let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label.as_str());
                         let hov = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-                        let icon_fg = shell::nav_bg(ui, look, rect, hov, 0.0);
-                        // Their selected tab's glyph swells on its GlassSpring;
-                        // one spring carries the move here.
+                        if hov > 0.005 && !is_sel {
+                            let hrect = Rect::from_center_size(rect.center(), Vec2::splat(ITEM_PILL));
+                            ui.painter().rect_filled(hrect, ITEM_PILL / 2.0, theme::glass(0.065 * hov * alpha));
+                        }
+                        let icon_fg = if is_sel && matches!(look.style, crate::preset::NavStyle::Accent) {
+                            look.accent
+                        } else {
+                            theme::lerp_color(theme::text_dim(), theme::text(), (hov + f32::from(is_sel)).min(1.0))
+                        };
                         let scale = if is_sel { SWELL + (1.0 - SWELL) * swell.pos } else { 1.0 };
                         smear(ui, alpha, |ui, off| {
                             glyphs::draw(ui, rect.center() + off, *size * scale, glyph, icon_fg);
@@ -1171,25 +1209,6 @@ fn dock(app: &mut App, ctx: &egui::Context, top: f32, bottom: f32) {
                 app.hidden_playlists.insert(id);
             }
             ui.set_clip_rect(clip);
-
-            // The lifted pill over the rows, clear while it travels: the fill
-            // fades out with the material, a rim and a contact shadow shed on
-            // landing, the refraction eased out behind them.
-            if !pill.flat && selected.is_some() {
-                let rest = vec2(pill_rect.width() - 2.0 * INSET, ROW);
-                let lifted_w = rest.x + 2.0 * INSET + GROW;
-                let at = Rect::from_center_size(
-                    pos2(pill_rect.center().x, lattice_y(&centers, pill.position)),
-                    pill.live_size(rest, vec2(lifted_w, lifted_w * ROW / rest.x.max(1.0))),
-                );
-                flat_pill(ui, look, at, 1.0 - pill.material);
-                let rim = pill.material * pill.rim();
-                if rim > 0.0 {
-                    ui.painter().rect_stroke(at, ROW / 2.0, egui::Stroke::new(1.5, theme::with_alpha(Color32::WHITE, 0.35 * rim)), egui::StrokeKind::Inside);
-                    let shadow = at.translate(vec2(0.0, 2.0));
-                    ui.painter().rect_filled(shadow, ROW / 2.0, theme::with_alpha(Color32::BLACK, 0.12 * rim));
-                }
-            }
 
             // While the pill rests its clock is cleared, so an idle stretch
             // between moves never lands as one long frame of the next one.
@@ -1233,21 +1252,27 @@ fn open_page(app: &mut App, page: Page) {
     }
 }
 
-/// The flat selection pill, in the theme's own nav style — the same fills
-/// [`shell::nav_bg`] draws a row with, at the pill's live rect instead.
+/// The concentric selection pill inside the dock, styled to match the theme's nav look.
 fn flat_pill(ui: &Ui, look: NavLook, rect: Rect, k: f32) {
     use crate::preset::NavStyle;
-    let (r, accent) = (look.radius, look.accent);
+    let r = rect.width().min(rect.height()) / 2.0;
+    let accent = look.accent;
     match look.style {
         NavStyle::Pill => {
-            ui.painter().rect_filled(rect, r, theme::glass(0.10 * k));
+            let fill = if theme::light() { Color32::from_black_alpha((22.0 * k) as u8) } else { theme::glass(0.14 * k) };
+            ui.painter().rect_filled(rect, r, fill);
+            let rim = if theme::light() { Color32::from_white_alpha((120.0 * k) as u8) } else { theme::with_alpha(Color32::WHITE, 0.16 * k) };
+            ui.painter().rect_stroke(rect, r, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
         }
         NavStyle::Accent => {
-            ui.painter().rect_filled(rect, r, theme::with_alpha(accent, 0.22 * k));
+            ui.painter().rect_filled(rect, r, theme::with_alpha(accent, 0.24 * k));
+            ui.painter().rect_stroke(rect, r, egui::Stroke::new(1.0, theme::with_alpha(accent, 0.36 * k)), egui::StrokeKind::Inside);
         }
         NavStyle::Bar => {
-            let bar = Rect::from_center_size(pos2(rect.left() + 2.0, rect.center().y), vec2(3.0, 20.0));
-            ui.painter().rect_filled(bar, 2.0, theme::with_alpha(accent, k));
+            let fill = theme::glass(0.08 * k);
+            ui.painter().rect_filled(rect, r, fill);
+            let bar = Rect::from_center_size(pos2(rect.left() - 2.0, rect.center().y), vec2(3.0, 18.0));
+            ui.painter().rect_filled(bar, 1.5, theme::with_alpha(accent, k));
         }
     }
 }
@@ -1270,20 +1295,23 @@ fn cover_row(app: &mut App, ui: &mut Ui, it: &Item, rect: Rect, alpha: f32, hide
         d.get_temp_mut_or_default::<Vec<(String, Rect)>>(egui::Id::unique("dock-covers")).push((id.clone(), rect.intersect(ui.clip_rect())));
     });
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-    if h > 0.0 {
-        ui.painter().rect_filled(rect, 12.0, theme::glass(0.05 * h));
+    if h > 0.005 {
+        let hrect = Rect::from_center_size(rect.center(), Vec2::splat(ITEM_PILL));
+        ui.painter().rect_filled(hrect, ITEM_PILL / 2.0, theme::glass(0.065 * h * alpha));
     }
     smear(ui, alpha, |ui, off| {
         paint_cover(ui, img.translate(off), thumbs, radius, 1.0);
     });
-    if let Target::Album(_) | Target::Playlist(_) = target {
-        widgets::download_veil(ui, img, radius, id);
-    }
-    // Pinned: a badge on the cover's corner, as the sidebar's rows carry it.
-    if *pinned {
-        let at = img.right_bottom() - vec2(1.0, 1.0);
-        ui.painter().circle_filled(at, 8.0, theme::shade(0.8));
-        widgets::icon_turned(ui, at, icon::PIN, 10.0, Color32::WHITE, shell::PIN_TILT);
+    if alpha > 0.005 {
+        if let Target::Album(_) | Target::Playlist(_) = target {
+            widgets::download_veil(ui, img, radius, id);
+        }
+        // Pinned: a badge on the cover's corner, scaled with fade alpha.
+        if *pinned {
+            let at = img.right_bottom() - vec2(1.0, 1.0);
+            ui.painter().circle_filled(at, 7.5, theme::shade(0.85).gamma_multiply(alpha));
+            widgets::icon_turned(ui, at, icon::PIN, 9.5, Color32::WHITE.gamma_multiply(alpha), shell::PIN_TILT);
+        }
     }
     // Only a playlist carries the sidebar's pin-and-hide menu: an album's or an
     // artist's pin has no list to come back to, so there is nothing to pin.
