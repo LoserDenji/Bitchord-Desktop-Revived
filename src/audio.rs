@@ -1429,12 +1429,14 @@ struct SeekJob {
 fn build_seek(mut j: SeekJob, pending: &std::sync::Mutex<Option<SeekJob>>, tx: &Sender<AudioCmd>) {
     let seekable = !j.pos.is_zero();
     let decoder = stream::decoder(j.shared.clone(), seekable);
-    // That may have waited a long time (the download, the index). A seek in the same song
-    // asked for meanwhile takes this decoder, which can go anywhere, rather than have it
-    // dropped as stale and another built.
+    // A newer seek can use this index only on the same copy of the song.
+    // An upgrade keeps the generation but changes the stream underneath it.
     if seekable && decoder.is_ok() {
         let mut next = pending.lock().unwrap();
-        if next.as_ref().is_some_and(|n| n.generation == j.generation && !n.pos.is_zero()) {
+        if let Some(n) = next.as_ref() {
+            if n.generation != j.generation || !Arc::ptr_eq(&n.shared, &j.shared) || n.pos.is_zero() {
+                return;
+            }
             j = next.take().unwrap();
         }
     }
@@ -3883,6 +3885,9 @@ fn run(
     let mut seekable = false;
     // Latest seek; a slower, older seek's decoder must not land after a newer one.
     let mut seek_seq: u64 = 0;
+    // Once the worker takes the job, an upgrade still needs its target and
+    // the original host clock for a live seek.
+    let mut last_seek = None;
     // Upgrades commit in the order they are taken; the identity goes back with the
     // acknowledgement, so the backend publishes in commit order, not in the order
     // the acknowledgements happen to arrive.
@@ -4229,17 +4234,12 @@ fn run(
                 wake();
             }
             Ok(AudioCmd::Replace { generation, seek, decoder, shared: decoder_shared, at, seekable: s }) => {
-                // A stale seek (skipped past, or an Upgrade replaced the stream it was
-                // built over) releases its hold on the output rather than installing a
-                // decoder over the wrong source.
-                if generation != current
-                    || seek != seek_seq
-                    || !shared.as_ref().is_some_and(|s| Arc::ptr_eq(s, &decoder_shared))
-                {
-                    // An older reply can't lift a newer seek's hold.
-                    if !paused_local_seek || seek == seek_seq {
-                        output.seek_hold(false);
-                    }
+                // Only the latest job owns the hold, even across a change of output.
+                if generation != current || seek != seek_seq {
+                    continue;
+                }
+                if !shared.as_ref().is_some_and(|s| Arc::ptr_eq(s, &decoder_shared)) {
+                    output.seek_hold(false);
                     continue;
                 }
                 log::debug!("audio: seek to {at:?} via new decoder (seekable: {s})");
@@ -4482,6 +4482,13 @@ fn run(
                     && !Arc::ptr_eq(&old, &s)
                 {
                     old.cancel();
+                }
+                // An upgrade can land during the pause fade, before the player
+                // pauses. Keep the hold and any waiting Play for the new copy;
+                // both success and failure from the old worker are now stale.
+                if cfg!(target_os = "macos") && output.seeking && let Some((pos, live)) = last_seek {
+                    seek_seq += 1;
+                    schedule_seek(&seek_job, &seek_busy, &tx, SeekJob { shared: s.clone(), pos, live, generation, seek: seek_seq });
                 }
                 seekable = s_seekable;
                 ending_sent = false;
@@ -4852,6 +4859,7 @@ fn run(
                 // header, so it may wait for the download) and swap it in. Back to the
                 // start, a fresh non-seekable decoder is enough and opens at once.
                 if let Some(s) = shared.clone() {
+                    last_seek = Some((pos, live));
                     output.seek_hold(true);
                     schedule_seek(&seek_job, &seek_busy, &tx, SeekJob { shared: s, pos, live, generation: current, seek: seek_seq });
                 }
@@ -6089,13 +6097,29 @@ mod tests {
         assert!(watch.release_due(&mut deadline, true, retry));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    #[ignore = "requires a real CoreAudio default output; plays silence"]
-    fn a_paused_song_lets_go_of_coreaudio_and_resumes_in_place() {
-        let (events, rx) = unbounded();
-        let audio = spawn(0.0, false, Destination::default(), events, || {});
-        let wait = |what: &str, ready: &dyn Fn() -> bool| {
+    fn a_seek_cannot_reuse_a_decoder_from_before_an_upgrade() {
+        let job = |rate, seek| SeekJob {
+            shared: Shared::from_bytes_with_format(vec![0; rate as usize * 4], 1000, None,
+                stream::Format::Pcm { rate, channels: 2 }, None),
+            pos: Duration::from_millis(500), live: None, generation: 1, seek,
+        };
+        let (tx, rx) = unbounded();
+        let pending = std::sync::Mutex::new(Some(job(48_000, 2)));
+        build_seek(job(44_100, 1), &pending, &tx);
+        let next = pending.lock().unwrap().take();
+        if let Some(next) = next {
+            build_seek(next, &pending, &tx);
+        }
+        let Some(AudioCmd::Replace { seek: 2, decoder, .. }) = rx.try_iter().last() else {
+            panic!("missing upgraded seek");
+        };
+        assert_eq!(rodio::Source::sample_rate(&decoder).get(), 48_000);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn wait_for_audio<'a>(audio: &'a AudioHandle, rx: &'a Receiver<AudioEvent>) -> impl Fn(&str, &dyn Fn() -> bool) + 'a {
+        move |what, ready| {
             let until = Instant::now() + Duration::from_secs(4);
             loop {
                 for event in rx.try_iter() {
@@ -6111,12 +6135,77 @@ mod tests {
                 assert!(Instant::now() < until, "{what}: timed out at {:?}", audio.status.position());
                 std::thread::sleep(Duration::from_millis(10));
             }
-        };
-        let silence = |info| {
-            let format = stream::Format::Pcm { rate: 48_000, channels: 2 };
-            let shared = Shared::from_bytes_with_format(vec![0; 48_000 * 4 * 12], 12_000, None, format, info);
-            (stream::decoder(shared.clone(), true).unwrap(), shared)
-        };
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn silence(info: Option<crate::hires::Info>) -> (TrackDecoder, Arc<Shared>) {
+        let format = stream::Format::Pcm { rate: 48_000, channels: 2 };
+        let shared = Shared::from_bytes_with_format(vec![0; 48_000 * 4 * 12], 12_000, None, format, info);
+        (stream::decoder(shared.clone(), true).unwrap(), shared)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn upgrade(at: Duration, seek: u64) -> (AudioCmd, tokio::sync::oneshot::Receiver<Option<u64>>) {
+        let (mut decoder, shared) = silence(Some(crate::hires::Info {
+            source: "Test".into(), host: String::new(), codec: "PCM".into(), quality: "Lossless".into(),
+            bitrate_kbps: None, sample_rate: Some(48_000), bit_depth: Some(16), channels: Some(2),
+            atmos: false, size: 48_000 * 4 * 12, duration_ms: 12_000,
+        }));
+        rodio::Source::try_seek(&mut decoder, at).unwrap();
+        let (accepted, reply) = tokio::sync::oneshot::channel();
+        (AudioCmd::Upgrade {
+            generation: 1, decoder, shared, at, seekable: true, seek, accepted: Some(accepted),
+            revision: 0, mode: stream::UpgradeMode::Better,
+        }, reply)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a real CoreAudio default output; plays silence"]
+    fn play_waits_for_the_upgraded_copy_when_a_seek_outlives_the_pause_fade() {
+        // Hold the worker's replies until Play, without timing a download.
+        let (tx, commands) = unbounded();
+        let (worker, replies) = unbounded();
+        let (events, rx) = unbounded();
+        let status = Arc::new(AudioStatus::default());
+        let audio = AudioHandle { tx, status: status.clone() };
+        std::thread::spawn(move || run(commands, worker, status, OutputConfig::default(), events, || {}));
+        let wait = wait_for_audio(&audio, &rx);
+        let (decoder, shared) = silence(None);
+        audio.set_fade_secs(2.0);
+        audio.status.wanted_gen.store(1, Ordering::Release);
+        audio.send(AudioCmd::Start { generation: 1, decoder, shared: shared.clone(), at: Duration::ZERO });
+        wait("start", &|| audio.status.position() >= Duration::from_millis(200));
+        let target = Duration::from_secs(7);
+        let (better, mut accepted) = upgrade(audio.status.position(), 0);
+        audio.send(AudioCmd::Pause);
+        audio.send(AudioCmd::Seek(target));
+        let old = replies.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(&old, AudioCmd::Replace { shared: s, .. } if Arc::ptr_eq(s, &shared)));
+        audio.send(better);
+        wait("upgrade during fade", &|| !accepted.is_empty());
+        assert_eq!(accepted.try_recv().unwrap(), Some(1));
+        audio.set_pause_fade(false);
+        wait("release", &|| audio.active_output().sample_rate == 0);
+        audio.send(AudioCmd::Resume);
+        audio.send(old);
+        let replacement = replies.recv_timeout(Duration::from_secs(2)).expect("seek lost after upgrade");
+        assert!(matches!(&replacement, AudioCmd::Replace { shared: s, at, .. } if !Arc::ptr_eq(s, &shared) && *at == target));
+        audio.send(replacement);
+        wait("playing from the seek", &|| audio.status.started(1) && audio.status.position() > target);
+        assert_eq!(audio.status.seek_revision.load(Ordering::Acquire), 1);
+        audio.send(AudioCmd::Pause);
+        wait("release again", &|| audio.active_output().sample_rate == 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a real CoreAudio default output; plays silence"]
+    fn a_paused_song_lets_go_of_coreaudio_and_resumes_in_place() {
+        let (events, rx) = unbounded();
+        let audio = spawn(0.0, false, Destination::default(), events, || {});
+        let wait = wait_for_audio(&audio, &rx);
         let (mut decoder, shared) = silence(None);
         let original = Arc::downgrade(&shared);
         let at = Duration::from_millis(100);
@@ -6154,19 +6243,6 @@ mod tests {
         // stream the seek worker is still reading.
         audio.send(AudioCmd::Pause);
         wait("second pause", &|| audio.active_output().sample_rate == 0);
-        let upgrade = |at, seek| {
-            let (mut decoder, shared) = silence(Some(crate::hires::Info {
-                source: "Test".into(), host: String::new(), codec: "PCM".into(), quality: "Lossless".into(),
-                bitrate_kbps: None, sample_rate: Some(48_000), bit_depth: Some(16), channels: Some(2),
-                atmos: false, size: 48_000 * 4 * 12, duration_ms: 12_000,
-            }));
-            rodio::Source::try_seek(&mut decoder, at).unwrap();
-            let (accepted, reply) = tokio::sync::oneshot::channel();
-            (AudioCmd::Upgrade {
-                generation: 1, decoder, shared, at, seekable: true, seek, accepted: Some(accepted),
-                revision: 0, mode: stream::UpgradeMode::Better,
-            }, reply)
-        };
         let (old, stale) = upgrade(audio.status.position(), 0);
         let target = Duration::from_secs(3);
         audio.send(AudioCmd::Seek(target));
