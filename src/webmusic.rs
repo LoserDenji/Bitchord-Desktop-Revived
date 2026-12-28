@@ -7,6 +7,7 @@
 //! Mirrors yt-dlp's `web_music` client; update together if YouTube changes it.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::Url;
@@ -448,7 +449,7 @@ impl Session {
     /// `opus`: Premium's Opus (774) first; otherwise AAC, which downloads save as .m4a.
     /// The solver's player is taken cached if one is prepared: `ready` says this path
     /// plays while its version is re-checked, and it must not wait for that check.
-    pub async fn audio_stream(&self, http: &reqwest::Client, solver: &Solver, video_id: &str, opus: bool) -> anyhow::Result<Audio> {
+    pub async fn audio_stream(&self, http: &reqwest::Client, solver: &Arc<Solver>, video_id: &str, opus: bool) -> anyhow::Result<Audio> {
         let player = solver.player_cached(http, Script::Web).await?;
         let resp = self.player(http, video_id, player.sts).await?;
         if let Some(feed) = feed_of(&resp)? {

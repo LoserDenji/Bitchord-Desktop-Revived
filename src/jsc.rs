@@ -162,11 +162,18 @@ impl Solver {
 
     /// The player to solve a song's request with, at once: the one prepared last,
     /// however due a re-check (`ready` says it's good to play on while one runs in the
-    /// background) — playback must not wait for the check that decided it could. With
-    /// nothing prepared (a new install), it still waits for and runs the preparation,
-    /// as [`Solver::player`] does.
-    pub async fn player_cached(&self, http: &reqwest::Client, script: Script) -> anyhow::Result<Player> {
-        if let Some(p) = self.slot(script).player.lock().unwrap().as_ref().map(|(p, _)| p.clone()) {
+    /// background) — playback must not wait for the check that decided it could. An
+    /// expired one plays on while its version is re-checked in the background, so even
+    /// a session that only downloads keeps up with new versions. With nothing prepared
+    /// (a new install), it still waits for and runs the preparation, as
+    /// [`Solver::player`] does.
+    pub async fn player_cached(self: &Arc<Self>, http: &reqwest::Client, script: Script) -> anyhow::Result<Player> {
+        let (p, due) = self.slot(script).player.lock().unwrap().as_ref().map_or((None, false), |(p, at)| (Some(p.clone()), at.elapsed() >= PLAYER_TTL));
+        if let Some(p) = p {
+            if due {
+                let (solver, http) = (Arc::clone(self), http.clone());
+                tokio::spawn(async move { let _ = solver.player(&http, script).await; });
+            }
             return Ok(p);
         }
         self.player(http, script).await
@@ -619,7 +626,7 @@ mod tests {
     async fn a_prepared_player_is_ready_while_its_version_is_checked() {
         // (A PC started less than an hour ago has no such time.)
         let Some(old) = Instant::now().checked_sub(PLAYER_TTL) else { return };
-        let s = Solver::new(Path::new("nowhere"));
+        let s = Arc::new(Solver::new(Path::new("nowhere")));
         *s.web.player.lock().unwrap() = Some((Player { id: "0badc0de".into(), sts: 20802001, script: Script::Web }, old));
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = reqwest::Proxy::all(format!("http://{}", silent.local_addr().unwrap())).unwrap();
