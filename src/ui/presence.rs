@@ -612,6 +612,12 @@ fn example() -> Presence {
     }
 }
 
+/// The card's small picture when it is one of the song's covers: that hides with the
+/// covers, while the app's own marks stay.
+fn small_hides_with_covers(prefs: &Prefs) -> bool {
+    crate::covers::hidden() && matches!(prefs.images[1].mode, Mode::Album | Mode::Artist | Mode::SpinAlbum | Mode::SpinArtist)
+}
+
 /// The profile card and member list as Discord would show them, under the Discord section.
 fn preview(app: &App, ui: &mut Ui, prefs: &Prefs) {
     let (p, state) = shown(app);
@@ -646,7 +652,7 @@ fn preview(app: &App, ui: &mut Ui, prefs: &Prefs) {
                 ui.vertical(|ui| {
                     ui.set_width(card_w);
                     caption(ui, tr!("discord-profile-card"));
-                    profile_card(ui, &card, card_w, !app.reduce_motion);
+                    profile_card(ui, &card, card_w, !app.reduce_motion, small_hides_with_covers(prefs));
                 });
                 ui.add_space(24.0);
                 ui.vertical(side);
@@ -658,7 +664,7 @@ fn preview(app: &App, ui: &mut Ui, prefs: &Prefs) {
                 ui.vertical(|ui| {
                     ui.set_width(card_w);
                     caption(ui, tr!("discord-profile-card"));
-                    profile_card(ui, &card, card_w, !app.reduce_motion);
+                    profile_card(ui, &card, card_w, !app.reduce_motion, small_hides_with_covers(prefs));
                     ui.add_space(14.0);
                     side(ui);
                 });
@@ -734,7 +740,7 @@ const GAP: f32 = 8.0;
 /// Discord's green: the online dot, and the music note before what's playing.
 const GREEN: Color32 = Color32::from_rgb(0x23, 0xa5, 0x5a);
 
-fn profile_card(ui: &mut Ui, c: &Card, width: f32, animate: bool) {
+fn profile_card(ui: &mut Ui, c: &Card, width: f32, animate: bool, hide_small: bool) {
     let lines: Vec<_> = c.lines[..2].iter().flatten().collect();
     let text_h = (lines.len() + usize::from(c.annotation.is_some())) as f32 * LINE + if c.times.is_some() { TIME } else { 0.0 };
     let body_h = if c.art.is_some() { ART.max(text_h) } else { text_h };
@@ -763,7 +769,12 @@ fn profile_card(ui: &mut Ui, c: &Card, width: f32, animate: bool) {
         if let Some(small) = &c.small_art {
             let badge = Rect::from_center_size(r.right_bottom() - vec2(8.0, 8.0), Vec2::splat(30.0));
             ui.painter().circle_filled(badge.center(), 17.0, theme::panel(1.0));
-            paint_picture(ui, badge, small, 15.0, "small", animate);
+            // A cover-based small picture hides with the covers; the app's own marks don't.
+            if hide_small {
+                widgets::cover_note(ui, badge);
+            } else {
+                paint_picture(ui, badge, small, 15.0, "small", animate);
+            }
             over_badge = ui.rect_contains_pointer(badge);
             if let Some(text) = &c.small_text {
                 ui.interact(badge, ui.scope_id().with("discord small artwork"), Sense::hover()).on_hover_text(text);

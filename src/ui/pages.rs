@@ -1756,7 +1756,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     // Apple files the release's clip with its songs, and the canvas finds it there.
     let px = (232.0 * ui.ctx().pixels_per_point()).round().max(256.0) as u32;
     let proxy = app.opened(id).and_then(|o| o.c.tracks.first().cloned());
-    let sprite = proxy.and_then(|t| app.animated_cover(ui.ctx(), &t, px)).filter(|_| !crate::covers::hidden());
+    let sprite = proxy.and_then(|t| app.animated_cover(ui.ctx(), &t, px));
     let Some(o) = app.lists.get(id) else { return };
     let more = app.receiving(id);
     // Sorted once all of it is here: until then it plays as it arrives.
@@ -2370,7 +2370,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             if resp.clicked() {
                 // The picture rides along when the channel has one (the microformat's);
                 // without it the card still opens — the description is the point.
-                let avatar = crate::model::pick(&a.avatar, 120).map(str::to_owned);
+                let avatar = if crate::covers::hidden() { None } else { crate::model::pick(&a.avatar, 120).map(str::to_owned) };
                 app.dialog = Some(Dialog::ArtistAbout { name: name.clone(), description: d.trim().to_owned(), avatar, subscribers: a.subscribers });
             }
         }

@@ -463,8 +463,18 @@ impl App {
     pub(super) fn covers_switched(&mut self) {
         crate::covers::set_hidden(self.hide_covers);
         self.art_key = None;
+        if crate::covers::hidden() {
+            // An Automix hold discards the art answer: the hidden state's colours apply
+            // now, not once a handoff lets one through.
+            self.track_art = Some(crate::art::idle().clone());
+            // A clip cancelled mid-download leaves its view behind: ask for it again
+            // once covers come back, instead of a view that never loads.
+            self.motion_views.clear();
+        }
         self.request_art();
-        if let Some(shown) = self.playing_track().cloned() {
+        // The hold still owns the outgoing song's words: only the cover changes, not
+        // the incoming one's title, artist and length.
+        if let Some(shown) = self.shown().cloned() {
             self.show_in_media(&shown);
         }
     }

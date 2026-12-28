@@ -2296,6 +2296,8 @@ impl App {
         // Dev hooks: YTM_SMOKE="query" searches and plays the first song ("id:<videoId>[,<videoId>…]"
         // plays that video; with YTM_VIDEO, shown as a video); YTM_SEARCH
         // only searches; YTM_PAGE opens a page; YTM_NOWPLAYING opens the overlay.
+        // Before the session's song comes back: its art and media cover follow the flag.
+        crate::covers::set_hidden(app.hide_covers);
         if let Some(s) = get(SESSION_KEY).filter(|_| std::env::var_os("YTM_SMOKE").is_none()) {
             app.restore_session(&s);
             app.resume_on_open_pending = app.resume_on_open && app.resume_at.is_some();
@@ -2406,7 +2408,6 @@ impl App {
         }
         app.rebuild_home_rows();
         app.audio.set_normalize(app.normalize);
-        crate::covers::set_hidden(app.hide_covers);
         app.set_transition();
         app.audio.set_skip_silence(app.skip_silence);
         app.set_eq();
@@ -2748,7 +2749,7 @@ impl App {
     /// canvas for the song where Apple has none. The newest frame of it, started the
     /// first time it's seen; `None` until a source has answered (or if neither has one).
     fn animated_cover(&mut self, ctx: &egui::Context, track: &crate::model::Track, max_width: u32) -> Option<widgets::MotionSprite> {
-        if !self.animated_covers || track.id.is_empty() {
+        if !self.animated_covers || crate::covers::hidden() || track.id.is_empty() {
             return None;
         }
         // Borrowed for the lookups: this runs every frame, and the id only needs

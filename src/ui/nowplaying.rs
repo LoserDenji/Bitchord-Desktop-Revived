@@ -2256,6 +2256,10 @@ fn contain_rect(area: Rect, tex: Vec2) -> Rect {
 /// Returns the opacity the canvas is shown at, 0 while there is nothing to show,
 /// so the sleeve can crossfade its still into it.
 fn canvas_art(app: &mut App, ui: &mut Ui, area: Rect, px: u32, vis: f32) -> f32 {
+    // The canvas is the artwork: with covers hidden, the still art stands alone.
+    if crate::covers::hidden() {
+        return 0.0;
+    }
     // The song the lyrics belong to: a handoff's first half still shows the outgoing
     // song, and a song standing in for a listed music video keeps the video's own
     // ask out of it (the sleeve beside it stays the listed one).

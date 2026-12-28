@@ -430,8 +430,6 @@ pub(crate) async fn load_bounded(http: &reqwest::Client, url: &str, side: u32, l
     let mut out = Vec::with_capacity(files.len());
     let mut remaining = limit;
     for f in &files {
-        // Hidden partway through: the rest isn't fetched.
-        anyhow::ensure!(!crate::covers::hidden(), "covers are hidden");
         let segment = bytes(playlist_url.join(f)?, remaining).await?;
         remaining -= segment.len();
         out.push(segment);
