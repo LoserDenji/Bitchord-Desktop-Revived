@@ -6007,6 +6007,11 @@ impl Backend {
         }
 
         let started = std::time::Instant::now();
+        // Show the "Upgrading quality" indicator as soon as the upgrade search starts
+        // when the song isn't already lossless (or the listener explicitly asked).
+        // Periodic background Atmos rechecks stay quiet unless they install a copy.
+        let show_search = !recheck && (playing_tier < 2 || matches!(request, UpgradeRequest::Manual | UpgradeRequest::Song(_)));
+        let mut search_progress = show_search.then(|| begin_upgrade(&self.upgrading, &self.tx, &self.wake, generation));
         // Open each useful answer as it comes in, but keep each source's place in
         // Settings' priority order: a lower-priority copy (JioSaavn's 320 kbps AAC)
         // is held while a higher-priority source (the addons) is still looking, so
@@ -6095,6 +6100,9 @@ impl Backend {
                     // publication; its own checks drop it if the song moved on.
                     let published = matches!(flying.task.await, Ok(InstallOutcome::Finished(true)));
                     upgraded |= published;
+                    if published {
+                        search_progress.take();
+                    }
                     #[cfg(windows)]
                     if published {
                         self.windows_after_publish(generation, track, mode, revision);
@@ -6116,6 +6124,11 @@ impl Backend {
                     }
                     Ok(InstallOutcome::Finished(done)) => {
                         upgraded |= done;
+                        // Stop showing "Upgrading quality" the instant an upgrade lands,
+                        // instead of staying lit while slower/failing addons finish timing out.
+                        if done {
+                            search_progress.take();
+                        }
                         #[cfg(windows)]
                         if done {
                             self.windows_after_publish(generation, track, mode, revision);
