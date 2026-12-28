@@ -856,7 +856,19 @@ fn run(
                     }
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => {
+                // The sender is quit(): a clear still pending behind the rate-limit gate
+                // would go with it, and Discord keeps the card up after the app is gone —
+                // so it goes out now, gate or not; quit()'s own timeout bounds how long
+                // the attempt may take.
+                if dirty
+                    && want.is_none()
+                    && let Some(c) = client.as_mut()
+                {
+                    let _ = c.clear_activity().and_then(|()| c.recv());
+                }
+                break;
+            }
         }
         if !dirty || !wait_to_send(&sent, Instant::now()).is_zero() {
             continue;
