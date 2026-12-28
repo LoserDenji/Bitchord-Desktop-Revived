@@ -104,9 +104,11 @@ impl App {
             self.load_list(&id, false, true);
         }
         let cover = self.media_cover.lock().unwrap().take();
-        // The listed track's art.
+        // The cover's song is the one the card names (the shown track), and it arrives
+        // for whatever was shown when it was asked for.
         if let Some((id, file)) = cover
-            && self.current().is_some_and(|t| t.id == id)
+            && !crate::covers::hidden()
+            && self.shown().is_some_and(|t| t.id == id)
             && let Some(m) = &mut self.media
         {
             m.set_cover(&file);
@@ -766,6 +768,8 @@ impl App {
                 }
             }
             Resp::Art { key, art, .. } => {
+                // Asked for before covers were hidden.
+                let art = art.filter(|_| !crate::covers::hidden());
                 // An older request's failure doesn't take away a cover already showing.
                 let covered = self.art_key.as_deref() == Some(key.as_str()) && !self.art_uncovered;
                 if self.mix_hold().is_none() && self.current_id() == Some(key.as_str()) && (art.is_some() || !covered) {

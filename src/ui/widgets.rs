@@ -723,6 +723,11 @@ fn steady_url_for(ctx: &egui::Context, base: &str, px: u32, wide: bool) -> Strin
     }
 }
 
+/// The note on a cover's empty panel when there is no cover to draw.
+pub fn cover_note(ui: &Ui, rect: Rect) {
+    icon_at(ui, rect.center(), icon::MUSIC, rect.width().min(rect.height()) * 0.3, theme::text_faint());
+}
+
 /// Paint a cover image (square-cropped, CDN-resized) with a placeholder underneath.
 pub fn paint_cover(ui: &Ui, rect: Rect, thumbs: &[Thumb], radius: f32, zoom: f32) {
     let px = (rect.width() * ui.ctx().pixels_per_point()) as u32;
@@ -736,7 +741,10 @@ pub fn paint_preview_cover(ui: &Ui, rect: Rect, thumbs: &[Thumb], side: f32, rad
     use std::f32::consts::FRAC_PI_2;
     let ppp = ui.ctx().pixels_per_point();
     let px = fetch_px((side * ppp) as u32);
-    let Some(thumb) = pick_thumb(thumbs, px.min(544)) else { return };
+    let Some(thumb) = pick_thumb(thumbs, px.min(544)) else {
+        paint_cover_px(ui, rect, thumbs, radius, 1.0, px);
+        return;
+    };
     let url = steady_url(ui.ctx(), &thumb.url, px);
     let Ok(egui::load::TexturePoll::Ready { texture }) = egui::Image::new(url.as_str()).load_for_size(ui.ctx(), rect.size()) else {
         paint_cover_px(ui, rect, thumbs, radius, 1.0, px);
@@ -964,6 +972,10 @@ fn file_cover(ui: &Ui, t: &Track, px: u32) -> Option<(egui::load::SizedTexture, 
 /// [`file_cover`] where the song's own cover is drawn from `url`, `px` across: for the
 /// covers that pick theirs another way. `None` for a song that has none to fetch.
 pub fn file_cover_for(ui: &Ui, t: &Track, url: Option<&str>, px: u32) -> Option<(egui::load::SizedTexture, Rect)> {
+    // Covers hidden: a downloaded song's file cover is a cover too, so it goes the same way.
+    if crate::covers::hidden() {
+        return None;
+    }
     let ctx = ui.ctx();
     let failed = match url {
         Some(url) => {
@@ -1083,7 +1095,12 @@ pub fn paint_disc(ui: &Ui, site: egui::Id, center: Pos2, r: f32, t: &Track, angl
         shown_file_cover(ui, site, t, uv, texture);
         return;
     }
-    let Some(thumb) = pick_thumb(&t.thumbs, px.min(544)) else { return };
+    let Some(thumb) = pick_thumb(&t.thumbs, px.min(544)) else {
+        if crate::covers::hidden() {
+            cover_note(ui, Rect::from_center_size(center, Vec2::splat(r * 2.0)));
+        }
+        return;
+    };
     let url = steady_url(ui.ctx(), &thumb.url, px);
     let ready = matches!(egui::Image::new(&url).load_for_size(ui.ctx(), Vec2::splat(r * 2.0)), Ok(egui::load::TexturePoll::Ready { .. }));
     let uv = thumb.square_uv();
@@ -2640,12 +2657,19 @@ impl<'a> HeaderButton<'a> {
 pub fn shelf_header_buttons(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thumb: Option<&str>, arrows: Option<(bool, bool)>, show_all: bool, buttons: &[HeaderButton], hide: Option<&mut bool>) -> (bool, bool, bool, Option<usize>) {
     let mut res = (false, false, false, None);
     let arrow_size = 18.0;
+    let look = &crate::preset::active().app;
+    // With nowhere to scroll, the arrows leave the edge to the buttons.
+    let arrows = arrows.filter(|&(left, right)| left || right || buttons.is_empty());
     ui.add_space(30.0);
     ui.horizontal(|ui| {
         if let Some(url) = strap_thumb {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
             ui.painter().circle_filled(r.center(), 17.0, theme::glass(0.1));
-            paint_remote(ui, url, r, 17.0, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            if crate::covers::hidden() {
+                cover_note(ui, r);
+            } else {
+                paint_remote(ui, url, r, 17.0, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
             ui.add_space(4.0);
         }
         // The buttons' room is kept free, so a long title wraps before it: each icon
@@ -3842,10 +3866,15 @@ mod shelf_header_tests {
     /// `buttons` in the heading of a page `width` wide: which was clicked,
     /// where each is, and where the cards start.
     fn header(ctx: &egui::Context, width: f32, buttons: &[HeaderButton], events: Vec<Event>) -> (Option<usize>, Vec<Rect>, f32) {
+        header_scrolling(ctx, width, (false, true), buttons, events)
+    }
+
+    /// [`header`], its shelf scrolling left and right as `arrows` say.
+    fn header_scrolling(ctx: &egui::Context, width: f32, arrows: (bool, bool), buttons: &[HeaderButton], events: Vec<Event>) -> (Option<usize>, Vec<Rect>, f32) {
         let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 400.0))), events, ..Default::default() };
         let (mut clicked, mut below) = (None, 0.0);
         let mut out = ctx.run_ui(raw, |ui| {
-            clicked = shelf_header_buttons(ui, "From your library", None, None, Some((false, true)), false, buttons, None).3;
+            clicked = shelf_header_buttons(ui, "From your library", None, None, Some(arrows), false, buttons, None).3;
             below = ui.cursor().top();
         });
         out.textures_delta.clear();
@@ -3855,6 +3884,19 @@ mod shelf_header_tests {
             Rect::from_min_max(egui::pos2(r.x0 as f32, r.y0 as f32), egui::pos2(r.x1 as f32, r.y1 as f32))
         });
         (clicked, rects.collect(), below)
+    }
+
+    #[test]
+    fn a_shelf_with_nowhere_to_scroll_has_its_button_at_the_edge() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let buttons = [HeaderButton::new("Show all")];
+        let right = |arrows| header_scrolling(&ctx, 900.0, arrows, &buttons, vec![]).1[0].right();
+        let edge = right((false, false));
+        assert!((899.0..=900.0).contains(&edge), "{edge}");
+        // Left of the arrows, once there are any.
+        assert!(right((false, true)) < edge - 60.0);
+        assert_eq!(right((true, false)), right((false, true)));
     }
 
     #[test]

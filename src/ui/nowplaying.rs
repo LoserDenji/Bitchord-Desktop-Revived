@@ -488,9 +488,10 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
     let glide = p * p * (3.0 - 2.0 * p);
     let lyrics_only = narrow || cs.layout == Layout::LyricsOnly;
     // reCover: the backdrop cover sits on the left, so the lyrics take the right side.
-    // The backdrop override counts: the layout follows the mode actually showing.
-    let beside_cover = !narrow && cs.layout == Layout::LyricsOnly
-        && app.np_bg.unwrap_or(look.background.mode) == crate::preset::BgMode::CoverFullbleed;
+    // The backdrop override counts: the layout follows the mode actually showing. With
+    // covers hidden there's nothing there, and they take the middle.
+    let bleeds = app.np_bg.unwrap_or(look.background.mode) == crate::preset::BgMode::CoverFullbleed;
+    let beside_cover = !narrow && cs.layout == Layout::LyricsOnly && bleeds && !crate::covers::hidden();
     let centered = lyrics_only && !beside_cover;
     // The three panels' crossfade values, worked out once here: the lyrics one is read
     // below, where the canvas takes the artwork's place before the panel loop draws
@@ -1708,6 +1709,10 @@ fn quality_rows(app: &mut App, ui: &mut Ui) {
 /// whole 16:9 of it, sharp once YouTube's biggest one has loaded.
 pub(super) fn video_placeholder(ui: &Ui, picture: Rect, track: &crate::model::Track, radius: f32) {
     ui.painter().rect_filled(picture, radius, Color32::BLACK);
+    if crate::covers::hidden() {
+        widgets::icon_at(ui, picture.center(), icon::MUSIC, picture.height() * 0.3, theme::with_alpha(Color32::WHITE, 0.4));
+        return;
+    }
     if let Some(t) = track.thumbs.iter().max_by_key(|t| t.width) {
         let ratio = t.width as f32 / t.height.max(1) as f32;
         // 16:9 inside a 4:3 frame, as the smaller ones are: the middle three quarters.
@@ -1869,12 +1874,13 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
             ui.multiply_opacity(1.0 - canvas);
         }
         // Settings › Appearance: the sleeve's shadow and glow can be left out entirely,
-        // and stand down while the sleeve flies rather than travelling before it.
-        if !flying && app.cover_fx && cs.glow > 0.0 {
+        // and stand down while the sleeve flies rather than travelling before it. An empty
+        // tile is see-through: a shadow would show inside it.
+        if !flying && app.cover_fx && cs.glow > 0.0 && !crate::covers::hidden() {
             let s = egui::epaint::Shadow { offset: [0, 16], blur: 90, spread: 6, color: theme::with_alpha(app.accent_color(), cs.glow.min(1.0) * 0.7) };
             ui.painter().add(s.as_shape(art, cr));
         }
-        if !flying && app.cover_fx && cs.shadow > 0.0 {
+        if !flying && app.cover_fx && cs.shadow > 0.0 && !crate::covers::hidden() {
             widgets::soft_shadow(ui, art, radius.min(255.0), 60.0, cs.shadow.min(1.0));
         }
         let tint = Color32::from_gray((cs.brightness.clamp(0.1, 1.0) * 255.0) as u8);
@@ -2250,6 +2256,10 @@ fn contain_rect(area: Rect, tex: Vec2) -> Rect {
 /// Returns the opacity the canvas is shown at, 0 while there is nothing to show,
 /// so the sleeve can crossfade its still into it.
 fn canvas_art(app: &mut App, ui: &mut Ui, area: Rect, px: u32, vis: f32) -> f32 {
+    // The canvas is the artwork: with covers hidden, the still art stands alone.
+    if crate::covers::hidden() {
+        return 0.0;
+    }
     // The song the lyrics belong to: a handoff's first half still shows the outgoing
     // song, and a song standing in for a listed music video keeps the video's own
     // ask out of it (the sleeve beside it stays the listed one).
@@ -2496,7 +2506,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
         }
     };
     let glow_boost = if app.lyric_prefs.glow_boost { app.lyric_prefs.glow_strength } else { 0.0 };
-    let own = karaoke::Own { scale: app.lyric_prefs.text_scale, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false, shadow: false };
+    let own = karaoke::Own { scale: app.lyric_prefs.text_scale, ..Default::default() };
     let frame = karaoke::Frame { lyrics, key, roman, trans, roman_only: app.roman_only, t, playing, now, rect, style, accent, centered, own, glow_boost, light: app.lyric_light, soft: false, copy_menu: true };
     // The view lives in `app`; the frame borrows `app` for decorations, so swap it out.
     let mut view = std::mem::take(&mut app.lyric_view);

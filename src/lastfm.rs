@@ -121,7 +121,7 @@ pub async fn sign_in(http: &reqwest::Client) -> anyhow::Result<String> {
                 // bound to, so a later build with another key knows to ask again.
                 crate::vault::set(VAULT, &data_dir, format!("{name}\n{key}\n{API_KEY}").as_bytes())?;
                 STATE.lock().unwrap().session = Some(Session { name: name.clone(), key });
-                log::info!("last.fm: signed in as {name}");
+                log::info!("last.fm: signed in");
                 return Ok(name);
             }
             // 14: not allowed yet.

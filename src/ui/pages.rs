@@ -1731,6 +1731,18 @@ fn collection_duration(seconds: u64) -> String {
     }
 }
 
+/// The header's line under the byline: how many songs, and how long they are. A playlist's
+/// byline already has YouTube Music's own count, so only the length goes here, and only once
+/// `complete`: until then `seconds` is just the songs that have loaded. The line keeps its
+/// height meanwhile, so the page doesn't move when it comes.
+fn length_line(c: &crate::backend::Collection, seconds: u64, complete: bool, shown: u64) -> String {
+    match (c.count, complete) {
+        (Some(_), true) => collection_duration(seconds),
+        (Some(_), false) => " ".to_owned(),
+        (None, _) => format!("{} {} • {}", shown, c.things(), collection_duration(seconds)),
+    }
+}
+
 fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     if app.opened(id).is_none() {
         placeholder(app, ui, now, 1, 232.0);
@@ -1767,14 +1779,17 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     ui.add_space(18.0);
     // Your own playlist's cover opens Edit playlist, where its picture changes too.
     let editable = app.logged_in && !is_album && c.owned && !matches!(id, "LM" | "SE");
-    let preview = is_album && !c.thumbs.is_empty();
+    let preview = is_album && !c.thumbs.is_empty() && !crate::covers::hidden();
     ui.horizontal_top(|ui| {
         let (img, img_resp) = ui.allocate_exact_size(Vec2::splat(232.0), if editable || preview { Sense::click() } else { Sense::hover() });
         // A faint close shadow under a wide, light one: the cover sits on the page
         // without a dark halo round it. Lighter still on a pale page.
         let k = if theme::light() { 0.6 } else { 1.0 };
-        widgets::soft_shadow_placed(ui, img.translate(vec2(0.0, 4.0)), 10.0, 12.0, 0.16 * k);
-        widgets::soft_shadow_placed(ui, img.translate(vec2(0.0, 14.0)), 10.0, 44.0, 0.26 * k);
+        // An empty tile is see-through: a shadow would show inside it.
+        if !crate::covers::hidden() {
+            widgets::soft_shadow_placed(ui, img.translate(vec2(0.0, 4.0)), 10.0, 12.0, 0.16 * k);
+            widgets::soft_shadow_placed(ui, img.translate(vec2(0.0, 14.0)), 10.0, 44.0, 0.26 * k);
+        }
         paint_cover(ui, img, &c.thumbs, theme::card_radius() + 2.0, 1.0);
         if let Some(s) = &sprite {
             widgets::paint_motion(ui, img, theme::card_radius() + 2.0, s);
@@ -1817,9 +1832,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             widgets::linked_text(ui, r.min, &c.byline(), &c.artists, theme::regular(15.0), theme::text_dim(), r.width(), acts);
             let total_seconds: u64 = tracks.iter().filter_map(|t| t.duration).map(u64::from).sum();
             if total_seconds > 0 {
-                ui.label(
-                    RichText::new(format!("{} {} • {}", tracks.len(), c.things(), collection_duration(total_seconds))).font(theme::regular(13.5)).color(theme::text_faint()),
-                );
+                ui.label(RichText::new(length_line(c, total_seconds, o.complete, tracks.len() as u64)).font(theme::regular(13.5)).color(theme::text_faint()));
             }
             if let Some(d) = c.description.as_deref().filter(|d| !d.trim().is_empty()) {
                 ui.add_space(6.0);
@@ -2178,7 +2191,9 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         // symmetrically at the sides, taller ones keep the top band.
         let uv = banner_cover_uv(img_ratio, bleed.width() / bleed.height().max(1.0));
         ui.painter().rect_filled(bleed, 0.0, theme::glass(0.07));
-        widgets::paint_remote(ui, &t.url, bleed, 0.0, uv, Color32::WHITE);
+        if !crate::covers::hidden() {
+            widgets::paint_remote(ui, &t.url, bleed, 0.0, uv, Color32::WHITE);
+        }
     } else {
         ui.painter().rect_filled(bleed, 0.0, theme::with_alpha(accent, 0.25));
     }
@@ -2355,7 +2370,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             if resp.clicked() {
                 // The picture rides along when the channel has one (the microformat's);
                 // without it the card still opens — the description is the point.
-                let avatar = crate::model::pick(&a.avatar, 120).map(str::to_owned);
+                let avatar = if crate::covers::hidden() { None } else { crate::model::pick(&a.avatar, 120).map(str::to_owned) };
                 app.dialog = Some(Dialog::ArtistAbout { name: name.clone(), description: d.trim().to_owned(), avatar, subscribers: a.subscribers });
             }
         }
@@ -4836,6 +4851,10 @@ fn settings_mini(app: &mut App, ui: &mut Ui) {
                 toggle(ui, &mut app.mini.lyrics_autohide, tr!("settings-mini-autohide"));
             });
             divider(ui);
+            setting_row(ui, tr!("settings-mini-next-line"), Some(tr!("settings-mini-next-line-desc")), |ui| {
+                toggle(ui, &mut app.mini.next_line, tr!("settings-mini-next-line"));
+            });
+            divider(ui);
             setting_row(ui, tr!("settings-mini-translation"), Some(tr!("settings-mini-translation-desc")), |ui| {
                 toggle(ui, &mut app.mini.translation, tr!("settings-mini-translation"));
             });
@@ -5177,6 +5196,14 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
         divider(ui);
         setting_row(ui, tr!("settings-artist-column"), Some(tr!("settings-artist-column-desc")), |ui| {
             toggle(ui, &mut app.artist_column, tr!("settings-artist-column"));
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-hide-covers"), Some(tr!("settings-hide-covers-desc")), |ui| {
+            let before = app.hide_covers;
+            toggle(ui, &mut app.hide_covers, tr!("settings-hide-covers"));
+            if app.hide_covers != before {
+                app.covers_switched();
+            }
         });
         divider(ui);
         setting_row(ui, tr!("settings-animated-background"), Some("The album art slowly drifts behind everything."), |ui| {
@@ -7120,7 +7147,19 @@ mod transfer_pick_tests {
 
 #[cfg(test)]
 mod collection_duration_tests {
-    use super::collection_duration;
+    use super::{collection_duration, length_line};
+    use crate::backend::Collection;
+
+    #[test]
+    fn a_playlist_s_count_shows_once_and_its_length_when_all_of_it_is_here() {
+        let tracks = vec![crate::model::Track::default(); 2];
+        let playlist = Collection { count: Some(300), tracks: tracks.clone(), ..Default::default() };
+        assert_eq!(length_line(&playlist, 256, false, 2).trim(), "");
+        assert_eq!(length_line(&playlist, 256, true, 2), "4 min, 16 sec");
+        // An album's byline has no count.
+        let album = Collection { is_album: true, tracks, ..Default::default() };
+        assert_eq!(length_line(&album, 256, true, 2), "2 songs • 4 min, 16 sec");
+    }
 
     #[test]
     fn uses_seconds_and_minutes_below_an_hour() {

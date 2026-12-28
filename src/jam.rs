@@ -853,7 +853,7 @@ impl Conn {
     /// haven't been given.
     fn frame(&mut self, raw: &str, samples: &mut VecDeque<Sample>, send: &mut Vec<String>) -> Option<End> {
         let Ok(v) = serde_json::from_str::<Value>(raw) else {
-            log::warn!("jam: unreadable message {}", raw.chars().take(160).collect::<String>());
+            log::warn!("jam: unreadable message ({} bytes)", raw.len());
             return None;
         };
         match v.get("type").and_then(Value::as_str).unwrap_or_default() {

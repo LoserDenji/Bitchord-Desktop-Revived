@@ -2451,6 +2451,25 @@ fn playing_from(app: &mut App, ui: &mut Ui) {
     ui.add_space(8.0);
 }
 
+/// Up next's scroll area, for `n` songs and `extra` space among them. A new current song
+/// (`at`: its index and id), or a new queue, brings it to the top of the list, as far as the
+/// list can scroll.
+fn queue_area(ui: &Ui, salt: &str, at: (Option<usize>, Option<String>), n: usize, extra: f32) -> egui::ScrollArea {
+    let area = egui::ScrollArea::vertical().id_salt(("queue", salt)).auto_shrink(false);
+    let shown = egui::Id::unique(("queue-at", salt));
+    if ui.data(|d| d.get_temp::<(Option<usize>, Option<String>)>(shown)).as_ref() == Some(&at) {
+        return area;
+    }
+    let (h, view) = (widgets::ROW_H + ui.spacing().item_spacing.y, ui.available_height());
+    let row = at.0.unwrap_or(0) as f32 * h;
+    ui.data_mut(|d| d.insert_temp(shown, at));
+    // Past the last song it would spring back up.
+    area.vertical_scroll_offset(row.min(n as f32 * h + extra - view).max(0.0))
+}
+
+/// Room under the last song for the pick bar.
+const PICK_BAR_ROOM: f32 = 64.0;
+
 /// The whole queue, scrolled to the current song when it changes: the songs already
 /// played are above it. Shared by the drawer and now playing.
 /// `bar_inset`: the strip at the right that stays clear of the rows, where the panel's
@@ -2471,15 +2490,12 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
     playing_from(app, ui);
     widgets::check(ui, &mut app.autoplay, &tr!("ui-auto-similar"));
     ui.add_space(6.0);
-    // A new current song (or a new queue) brings it back to the top of the list.
-    let mut area = egui::ScrollArea::vertical().id_salt(("queue", salt)).auto_shrink(false);
-    let shown = egui::Id::unique(("queue-at", salt));
+    // A new current song (or a new queue) brings it back to the top of the list, as far
+    // as the list can scroll.
     let at = (app.queue.index, app.queue.current().map(|t| t.id.clone()));
-    if ui.data(|d| d.get_temp::<(Option<usize>, Option<String>)>(shown)).as_ref() != Some(&at) {
-        ui.data_mut(|d| d.insert_temp(shown, at));
-        let h = widgets::ROW_H + ui.spacing().item_spacing.y;
-        area = area.vertical_scroll_offset(start as f32 * h);
-    }
+    // The pick bar's room under the last song.
+    let extra = if picking { PICK_BAR_ROOM } else { 0.0 };
+    let area = queue_area(ui, salt, at, app.queue.tracks.len(), extra);
     // A pick made while picking goes on `sel` once the list is done with `app.queue`; the
     // click itself is read inside, where it's borrowed.
     let mut picked_click = None;
@@ -2546,7 +2562,7 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
             }
             // Room under the last song for the pick bar, so it scrolls clear of the bar.
             if picking {
-                ui.add_space(64.0);
+                ui.add_space(PICK_BAR_ROOM);
             }
         });
     });
@@ -2718,7 +2734,43 @@ pub fn toast(app: &mut App, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::{BAR_GUTTER, QUEUE_W, cover_play_rect, held_centre, load_queue_w};
+    use super::{BAR_GUTTER, PICK_BAR_ROOM, QUEUE_W, cover_play_rect, held_centre, load_queue_w, queue_area};
+    use super::widgets;
+
+    /// Up next with `n` songs, a frame for each current song in `playing`: the scroll offset
+    /// each frame drew its rows at, in rows.
+    fn queue_offsets(n: usize, playing: &[usize]) -> Vec<f32> {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 600.0));
+        let mut drawn = Vec::new();
+        for (frame, &i) in playing.iter().enumerate() {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(frame as f64 / 60.0), ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                let h = widgets::ROW_H + ui.spacing().item_spacing.y;
+                let area = queue_area(ui, "test", (Some(i), Some(i.to_string())), n, 0.0);
+                let view = ui.cursor().top();
+                area.show(ui, |ui| {
+                    drawn.push((view - ui.cursor().top()) / h);
+                    widgets::visible_rows(ui, n, |ui, _| {
+                        ui.allocate_space(egui::vec2(100.0, h - ui.spacing().item_spacing.y));
+                    });
+                });
+            })
+            .textures_delta
+            .clear();
+        }
+        drawn
+    }
+
+    /// At the queue's end there's nothing to scroll past: Up next is drawn where it stays,
+    /// not past its last song and back.
+    #[test]
+    fn up_next_never_scrolls_past_its_last_song() {
+        let at = queue_offsets(30, &[0, 0, 29, 29, 29, 29]);
+        assert!(at[2] < 29.0 && at[2..].iter().all(|o| (o - at[2]).abs() < 0.01), "{at:?}");
+        // Fewer songs than fit: it never moves.
+        assert_eq!(queue_offsets(3, &[0, 1, 1, 2, 2]), [0.0; 5]);
+    }
 
     /// Up next starts at its own width; saved, it stays between its narrowest and widest.
     #[test]

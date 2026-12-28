@@ -759,6 +759,7 @@ fn profile_card(ui: &mut Ui, c: &Card, width: f32, animate: bool) {
         if let Some(small) = &c.small_art {
             let badge = Rect::from_center_size(r.right_bottom() - vec2(8.0, 8.0), Vec2::splat(30.0));
             ui.painter().circle_filled(badge.center(), 17.0, theme::panel(1.0));
+            // A cover-based small picture hides with the covers; the app's own marks don't.
             paint_picture(ui, badge, small, 15.0, "small", animate);
             over_badge = ui.rect_contains_pointer(badge);
             if let Some(text) = &c.small_text {

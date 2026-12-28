@@ -36,7 +36,7 @@ pub const KEYS: &[&str] = &[
     "audio_cache", "audio_cache_gb", "download_format",
     // Look
     "appearance", "theme", "font", "accent_controls", "dynamic_colours", "dynamic_playing", "anim_bg",
-    "reactive_bg", "disable_blur", "sidebar_collapsed", "artist_column", "reduce_motion",
+    "reactive_bg", "disable_blur", "sidebar_collapsed", "artist_column", "hide_covers", "reduce_motion",
     "rubber_band", "cover_fx", "quality_badge", "np_art", "np_bg", "np_visualizer", "visual_preset",
     // Lyrics
     "show_roman", "roman_only", "show_trans", "lyrics_full_rate", "lyric_providers", "lyric_lang", "lyric_fallback_lang", "lyric_offset",
@@ -44,7 +44,7 @@ pub const KEYS: &[&str] = &[
     "lyric_fx", "lyric_light", "lyric_look", "lyric_font",
     // Window, mini player, tray
     "close_to_tray", "tray_click_plays", "song_notifications", "media_controls", "auto_mini_on_focus_loss", "mini_pinned",
-    "mini_all_spaces", "mini_lyrics", "mini_translation", "mini_lyrics_autohide", "mini_swipe_to_corner", "mini_transparent_lyrics", "mini_cover_bg",
+    "mini_all_spaces", "mini_lyrics", "mini_translation", "mini_next_line", "mini_lyrics_autohide", "mini_swipe_to_corner", "mini_transparent_lyrics", "mini_cover_bg",
     "mini_pill_extended", "mini_cover_blur", "mini_cover_opacity", "mini_pill_opacity",
     // Updates and Discord
     "update_channel", "discord_enabled", "discord_link_preferred", "discord",

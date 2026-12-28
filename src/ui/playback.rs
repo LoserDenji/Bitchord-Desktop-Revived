@@ -451,8 +451,36 @@ impl App {
             return;
         }
         // Asked for without a cover too: the answer takes the song before's colours away.
-        let (key, url) = (track.id.clone(), backend::art_uri(track));
+        // With covers hidden it's asked for without a URL, which answers at once with none,
+        // so the backdrop and accent fall back to the theme's own colours.
+        let url = if crate::covers::hidden() { None } else { backend::art_uri(track) };
+        let key = track.id.clone();
         self.backend.request(Req::Art { key, url });
+    }
+
+    /// Hide cover art was switched: what's playing follows at once. The background and
+    /// accent, and the system's media controls, all lose the cover, or get it back.
+    pub(super) fn covers_switched(&mut self) {
+        crate::covers::set_hidden(self.hide_covers);
+        self.art_key = None;
+        if crate::covers::hidden() {
+            // An Automix hold discards the art answer: the hidden state's colours apply
+            // now, and the palette it replaces is kept for the toggle back.
+            self.hidden_art = self.track_art.take();
+            self.track_art = Some(crate::art::idle().clone());
+            // A clip cancelled mid-download leaves its view behind: ask for it again
+            // once covers come back, instead of a view that never loads.
+            self.motion_views.clear();
+        } else if let Some(art) = self.hidden_art.take() {
+            // A hold still discards fresh answers: the palette as it was comes back.
+            self.track_art = Some(art);
+        }
+        self.request_art();
+        // The hold still owns the outgoing song's words: only the cover changes, not
+        // the incoming one's title, artist and length.
+        if let Some(shown) = self.shown().cloned() {
+            self.show_in_media(&shown);
+        }
     }
 
     pub(super) fn play_list(&mut self, tracks: Vec<Track>, start: usize) {
@@ -967,13 +995,15 @@ impl App {
     /// The playing track's title, artist and length for the system's media controls,
     /// with the listed track's art (what the app shows too).
     pub(super) fn show_in_media(&mut self, shown: &Track) {
-        let Some(track) = self.current().cloned() else { return };
         let Some(m) = &mut self.media else { return };
         // Windows fetches a cover URL on its own, through its own proxy setting only.
         let by_url = matches!(crate::proxy::active(), crate::proxy::Setting::System);
+        // The card's cover is the song it names: a handoff's outgoing song keeps its
+        // cover while it still owns the title, artist and length.
+        let track = shown;
         // A local song's cover is a file already: the OS reads it from where it is.
-        let local = crate::local::cover_file(&track.id).map(|p| format!("file://{}", p.display()));
-        let art = backend::art_url(&track);
+        let local = crate::local::cover_file(&track.id).filter(|_| !crate::covers::hidden()).map(|p| format!("file://{}", p.display()));
+        let art = if crate::covers::hidden() { None } else { backend::art_url(track) };
         let cover = local.as_deref().or_else(|| art.as_deref().filter(|_| by_url));
         m.set_track(&shown.title, &shown.artist_line(), shown.album.as_ref().map(|a| a.name.as_str()), cover, shown.duration);
         if !by_url && local.is_none() && let Some(url) = art {

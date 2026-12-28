@@ -584,6 +584,8 @@ pub struct Mini {
     lyrics: bool,
     /// Use Now playing's translations in the pill and card.
     pub translation: bool,
+    /// Show the next line below the current one when both fit.
+    pub next_line: bool,
     /// In lyrics mode, the card's top bar and player controls hide until it's pointed at.
     pub lyrics_autohide: bool,
     /// A two-finger swipe over it moves it to a screen corner, instead of scrolling.
@@ -703,6 +705,7 @@ impl Mini {
             pinned: get("mini_pinned").map_or(PINNED_BY_DEFAULT, |v| v == "1"),
             lyrics: get("mini_lyrics").is_some_and(|v| v == "1"),
             translation: get("mini_translation").is_some_and(|v| v == "1"),
+            next_line: get("mini_next_line").is_some_and(|v| v == "1"),
             lyrics_autohide: get("mini_lyrics_autohide").is_none_or(|v| v == "1"),
             swipe_to_corner: get("mini_swipe_to_corner").is_some_and(|v| v == "1"),
             transparent_lyrics: get("mini_transparent_lyrics").is_some_and(|v| v == "1"),
@@ -926,6 +929,7 @@ impl Mini {
         storage.set_string("mini_all_spaces", if self.all_spaces { "1" } else { "0" }.into());
         storage.set_string("mini_lyrics", if self.lyrics { "1" } else { "0" }.into());
         storage.set_string("mini_translation", if self.translation { "1" } else { "0" }.into());
+        storage.set_string("mini_next_line", if self.next_line { "1" } else { "0" }.into());
         storage.set_string("mini_lyrics_autohide", if self.lyrics_autohide { "1" } else { "0" }.into());
         storage.set_string("mini_swipe_to_corner", if self.swipe_to_corner { "1" } else { "0" }.into());
         storage.set_string("mini_transparent_lyrics", if self.transparent_lyrics { "1" } else { "0" }.into());
@@ -1032,6 +1036,15 @@ impl Mini {
         } else {
             self.place = Some(p);
         }
+    }
+
+    /// While macOS leaves the other app in front, a click can't be the reason
+    /// focus came back. It shouldn't keep the window small on the next Cmd+Tab.
+    pub(super) fn clicks_activate(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.full_prevents_activation.is_none();
+        #[cfg(not(target_os = "macos"))]
+        true
     }
 
     #[cfg(target_os = "macos")]
@@ -2384,6 +2397,7 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
             ink: theme::light().then_some(Color32::BLACK),
             follow: true,
             active_row: true,
+            next_line: app.mini.next_line,
             shadow: false,
         },
         glow_boost: 0.0,
@@ -2474,10 +2488,11 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     // With the chrome showing, the band is only the line being sung: the next line rolls
     // through during the transition, but at rest only the active line is in the card. With
     // the chrome hidden, the band opens to the whole card and the neighbours show, fading
-    // toward its edges like the normal player.
+    // toward its edges like the normal player — unless the next line is previewed, when the
+    // band stays around the pair instead.
     let target_h = if app.mini.lyric_h > 0.0 { (app.mini.lyric_h + 12.0).min(area.height()) } else { 96.0_f32.min(area.height()) };
     let one_h = ui.ctx().animate_value_with_time(egui::Id::unique(("mini-lyric-band", song_key)), target_h, 0.2);
-    let band_h = egui::lerp(one_h..=area.height(), open.clamp(0.0, 1.0));
+    let band_h = if app.mini.next_line { one_h } else { egui::lerp(one_h..=area.height(), open.clamp(0.0, 1.0)) };
     let band = Rect::from_center_size(area.center(), vec2(area.width(), band_h));
     let mut line_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
     line_ui.set_clip_rect(band.intersect(area));
@@ -2505,6 +2520,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
             ink: (!transparent && theme::light()).then_some(Color32::BLACK),
             follow: false,
             active_row: false,
+            next_line: app.mini.next_line,
             shadow: transparent,
         },
         glow_boost: if app.lyric_prefs.glow_boost { app.lyric_prefs.glow_strength } else { 0.0 },
@@ -3807,6 +3823,8 @@ mod tests {
         let m = Mini::load(|_| None);
         assert!(m.lyrics_autohide && !m.transparent_lyrics && m.cover_bg && !m.pill_extended);
         assert!(!m.translation);
+        assert!(!m.next_line);
+        assert!(Mini::load(|k| (k == "mini_next_line").then(|| "1".to_owned())).next_line);
         assert!(Mini::load(|k| (k == "mini_translation").then(|| "1".to_owned())).translation);
         #[cfg(any(target_os = "macos", windows))]
         {

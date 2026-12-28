@@ -1123,6 +1123,9 @@ pub struct App {
     /// The still cover of the song playing, as the accent and background were last set
     /// from it (`art_key` says whose it is).
     track_art: Option<crate::art::Art>,
+    /// The palette `track_art` wore before the covers were hidden mid-play: it comes
+    /// back when they are, while a handoff still owes its own answer.
+    hidden_art: Option<crate::art::Art>,
     /// Settings › Appearance: pages take their background and accent colours from
     /// artwork. Off (the default) nothing adapts; on, an artist, album or playlist
     /// page wears its own artwork's colours, and every other page stays as it stands.
@@ -1167,6 +1170,8 @@ pub struct App {
     time_left: bool,
     /// On a wide song list, the artists in a column of their own instead of under the title.
     artist_column: bool,
+    /// Leave every cover as the neutral tile and fetch none (see `crate::covers`).
+    hide_covers: bool,
     /// Skip the parts of music videos SponsorBlock marks as not music.
     sponsorblock: bool,
     /// How songs run into each other, and how pausing, playing and skipping fade
@@ -2101,6 +2106,7 @@ impl App {
             art_key: None,
             art_uncovered: false,
             track_art: None,
+            hidden_art: None,
             dynamic_colours: get("dynamic_colours").map_or(true, |v| v == "1"),
             dynamic_playing: get("dynamic_playing").is_some_and(|v| v == "1"),
             page_arts: HashMap::new(),
@@ -2172,6 +2178,7 @@ impl App {
             disable_blur: get("disable_blur").is_some_and(|v| v == "1"),
             time_left: get("time_left").is_some_and(|v| v == "1"),
             artist_column: artist_column(get("artist_column").as_deref()),
+            hide_covers: get("hide_covers").is_some_and(|v| v == "1"),
             sponsorblock: get("sponsorblock").is_some_and(|v| v == "1"),
             transition: crate::transition::Settings::load(&get),
             handoff: None,
@@ -2293,6 +2300,8 @@ impl App {
         // Dev hooks: YTM_SMOKE="query" searches and plays the first song ("id:<videoId>[,<videoId>…]"
         // plays that video; with YTM_VIDEO, shown as a video); YTM_SEARCH
         // only searches; YTM_PAGE opens a page; YTM_NOWPLAYING opens the overlay.
+        // Before the session's song comes back: its art and media cover follow the flag.
+        crate::covers::set_hidden(app.hide_covers);
         if let Some(s) = get(SESSION_KEY).filter(|_| std::env::var_os("YTM_SMOKE").is_none()) {
             app.restore_session(&s);
             app.resume_on_open_pending = app.resume_on_open && app.resume_at.is_some();
@@ -2744,7 +2753,7 @@ impl App {
     /// canvas for the song where Apple has none. The newest frame of it, started the
     /// first time it's seen; `None` until a source has answered (or if neither has one).
     fn animated_cover(&mut self, ctx: &egui::Context, track: &crate::model::Track, max_width: u32) -> Option<widgets::MotionSprite> {
-        if !self.animated_covers || track.id.is_empty() {
+        if !self.animated_covers || crate::covers::hidden() || track.id.is_empty() {
             return None;
         }
         // Borrowed for the lookups: this runs every frame, and the id only needs
@@ -3028,6 +3037,11 @@ impl App {
     /// [`Self::page_art_request`] asks under, read by the worn selection so a cached
     /// palette wears only the cover the page shows now.
     fn page_cover(&self, id: &str) -> Option<String> {
+        // With covers hidden there's none to wear or ask for: the pages fall to the idle
+        // backdrop, and nothing is fetched for them.
+        if crate::covers::hidden() {
+            return None;
+        }
         match &self.page {
             Page::Artist(_) => self.artist.as_ref().filter(|a| &a.id == id).and_then(|a| {
                 crate::model::pick(&a.banner, 544).or_else(|| crate::model::pick(&a.avatar, 544)).map(str::to_owned)
@@ -3558,7 +3572,7 @@ impl eframe::App for App {
         let now = ctx.input(|i| i.time);
         let wall = clock();
         let focused = ctx.input(|i| i.focused);
-        let pointer_over = ctx.input(|i| i.pointer.hover_pos()).is_some();
+        let pointer_over = self.mini.clicks_activate() && ctx.input(|i| i.pointer.hover_pos()).is_some();
         let lost_focus = self.was_focused && !focused;
         let refocused = focused && !self.was_focused;
         self.was_focused = focused;
@@ -4218,6 +4232,7 @@ impl eframe::App for App {
         self.zoom = ctx.zoom_factor();
         dev_script(ctx, raw);
         if self.focus_mini_active
+            && self.mini.clicks_activate()
             && raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }))
         {
             self.focus_mini_interacted = true;
@@ -4507,6 +4522,7 @@ impl App {
         storage.set_string("sponsorblock", b(self.sponsorblock));
         storage.set_string("time_left", b(self.time_left));
         storage.set_string("artist_column", b(self.artist_column));
+        storage.set_string("hide_covers", b(self.hide_covers));
         self.transition.save(storage);
         // Not a remembered song's, when one is playing.
         let usual = self.usual_sound();
@@ -4882,8 +4898,9 @@ pub fn fmt_end(pos: f32, total: f32, left: bool) -> String {
 /// A running time as one label: "0:36 / 1:27", or with `left` the time still to go of
 /// the length ("-0:51 / 1:27"), so one side runs and the other stays put either way.
 /// `msg` without the request URLs reqwest's errors name ("… for url (https://…)"), which
-/// tell a listener nothing and run a toast across the window (#361). The log keeps them.
-fn without_urls(mut msg: String) -> String {
+/// tell a listener nothing, run a toast across the window (#361), and name the song a lyrics
+/// search was for. The log leaves them out too now (see `logging::Private`).
+pub(crate) fn without_urls(mut msg: String) -> String {
     const AT: &str = " for url (";
     while let Some(start) = msg.find(AT) {
         // Up to the bracket that closes it.
