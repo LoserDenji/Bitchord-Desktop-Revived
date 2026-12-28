@@ -92,6 +92,8 @@ sha2 = "0.10.9"
 hmac = "0.12.1"
 httpdate = "1.0.3"
 serde_json = "1.0.157"
+# The listening history (history.rs): SQLite, built in (no system library).
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 souvlaki = "0.8.3"
 tao = "0.37.2"
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }

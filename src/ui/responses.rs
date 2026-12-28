@@ -116,6 +116,7 @@ impl App {
         }
         while let Ok(ev) = self.ch.audio_rx.try_recv() {
             match ev {
+                AudioEvent::Finished { generation } if generation == self.generation && self.jam.follows() => self.history.end(crate::history::End::Done),
                 AudioEvent::Finished { generation } if generation == self.generation => {
                     // The queue keeps the last song selected even when its stream has ended.
                     self.finished_generation = Some(generation);
@@ -170,11 +171,7 @@ impl App {
                     }
                     let before = self.playing_id().map(str::to_owned);
                     self.handoff = Some(blend);
-                    if self.repeats_one() {
-                        self.play_current();
-                    } else {
-                        self.next();
-                    }
+                    self.go_on_from_end();
                     self.handoff = None;
                     if self.playing_id().map(str::to_owned) != before {
                         self.mix_from = self.pending_mix.take();
@@ -1569,9 +1566,15 @@ impl App {
             if super::connect::handle_local_play_error(self, generation) {
                 return;
             }
+            // A preview it was to take over doesn't play on without it.
+            if self.audio.status.carried_at(generation).is_some() {
+                self.audio.send(AudioCmd::EndPreview);
+            }
             if offer_backup_at.is_some_and(|at| self.offer_backup_stream(at)) {
                 return;
             }
+            // Broken off, not moved on from, when it's skipped below.
+            self.history.end(crate::history::End::Stopped);
             self.buffering = false;
             if self.mix_from.take().is_some() {
                 self.pending_mix = None;

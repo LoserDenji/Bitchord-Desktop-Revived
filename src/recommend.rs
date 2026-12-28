@@ -160,7 +160,7 @@ impl TasteLite {
     /// three months, plus the likes.
     pub fn of(l: &Listening, hide_explicit: bool) -> Self {
         let since = crate::unix_secs().saturating_sub(90 * 86_400);
-        let mut heard: Vec<String> = l.events.iter().filter(|e| e.at >= since).map(|e| e.track.id.clone()).collect();
+        let mut heard: Vec<String> = l.recent_plays(90).iter().filter(|e| e.at >= since).map(|e| e.track.id.clone()).collect();
         heard.extend(l.liked.iter().map(|t| t.id.clone()));
         heard.sort();
         heard.dedup();
@@ -201,7 +201,7 @@ impl Taste {
         let now = crate::unix_secs();
         let mut scores: HashMap<String, f64> = HashMap::new();
         let mut songs: HashMap<String, Track> = HashMap::new();
-        for e in &l.events {
+        for e in &l.recent_plays(90) {
             let age_days = now.saturating_sub(e.at) as f64 / 86_400.0;
             if age_days > 90.0 {
                 continue;

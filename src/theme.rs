@@ -469,6 +469,42 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_premultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
 }
 
+/// WCAG relative luminance.
+fn luminance(c: Color32) -> f32 {
+    let lin = |v: u8| {
+        let s = v as f32 / 255.0;
+        if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// WCAG contrast between two opaque colours.
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `c`, with only as much black mixed in as it takes to reach this contrast on a light `bg`.
+pub fn deepen(c: Color32, bg: Color32, ratio: f32) -> Color32 {
+    toward(c, Color32::BLACK, bg, ratio)
+}
+
+fn toward(c: Color32, end: Color32, bg: Color32, ratio: f32) -> Color32 {
+    if contrast(c, bg) >= ratio {
+        return c;
+    }
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..8 {
+        let mid = (lo + hi) / 2.0;
+        if contrast(lerp_color(c, end, mid), bg) >= ratio {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    lerp_color(c, end, hi)
+}
+
 // ------------------------------------------------------------------ motion
 
 pub fn ease_out(t: f32) -> f32 {
@@ -612,6 +648,8 @@ pub mod icon {
     pub const SHRINK: char = '\u{e220}';
     pub const UPLOAD: char = '\u{e19e}';
     pub const USERS: char = '\u{e1a4}';
+    /// Not in the icon font: `icon_at` draws Lucide's chart-no-axes-column for it.
+    pub const CHART: char = '\u{f0000}';
     pub const DISC_3: char = '\u{e494}';
     pub const COPY: char = '\u{e09e}';
     pub const LINK: char = '\u{e102}';

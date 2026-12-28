@@ -11,7 +11,7 @@ use crate::link::Link;
 use crate::lyrics::Lyrics;
 use crate::model::Track;
 
-use super::queue::{Entry, QueueFill};
+use super::queue::{Entry, QueueFill, QueueList};
 use super::{App, MixFrom, PlayingAs, QualitySwap, Repeat, Session, Sleep, StagedNext, VideoChoice, Watched, lyric_prefs, widgets};
 
 /// Where in the blend the two songs trade places: the outgoing one holds its level for
@@ -464,6 +464,14 @@ impl App {
         self.play_list_filling_marked(tracks, start, fill, None);
     }
 
+    /// `tracks`, whose first song the hook preview is playing, at `at`: it goes on without a break.
+    pub(super) fn play_list_carrying(&mut self, tracks: Vec<Track>, at: Duration) {
+        // What the queue before played as another version of itself doesn't matter now.
+        self.playing_as = None;
+        self.carry_from = Some(at);
+        self.play_list_filling_marked(tracks, 0, None, None);
+    }
+
     /// Like `play_list_filling`, for a list deliberately shuffled before playing:
     /// `original` is its unshuffled song order.
     pub(super) fn play_list_shuffled(&mut self, tracks: Vec<Entry>, start: usize, fill: Option<QueueFill>, original: Vec<Track>) {
@@ -860,6 +868,8 @@ impl App {
     fn start_current(&mut self, at: Duration, report: bool, as_song: bool, resume_held: bool, swap: QualitySwap) {
         let as_song = std::mem::take(&mut self.resume_as_song) || as_song;
         let picked = std::mem::take(&mut self.picked) && std::env::var_os("YTM_SMOKE").is_none();
+        // The Recap's story ended on this song: the preview playing is where its play starts.
+        let carry = std::mem::take(&mut self.carry_from);
         self.note_where_left();
         // Noted again once it's playing: one that fails to start has got nowhere.
         self.left_from = None;
@@ -881,7 +891,7 @@ impl App {
         // A mid-song restart uses the upload whose timeline the position refers to.
         let carried = if !at.is_zero() || (resume_held && !as_song) { self.playing_as().cloned() } else { None };
         // A link's time is a new play starting partway in: no picking up, as from 0:00.
-        let from = linked.unwrap_or(at);
+        let from = carry.or(linked).unwrap_or(at);
         self.queue.started();
         self.clear_staged();
         self.resume_at = None;
@@ -910,9 +920,18 @@ impl App {
         // replacement in instead, which the engine reads on the replacement's start.
         let swapping = swap == QualitySwap::Merge;
         let blend = !self.bit_perfect_active() && (swapping || ((self.handoff.is_some() || self.transition.blend_skips) && from.is_zero()) || mid_song);
-        self.audio.send(if blend { AudioCmd::Handoff { natural: if swapping {
-            Some(crate::audio::Blend { ms: crate::audio::QUALITY_XFADE_MS, automix: false, merge: true })
-        } else { self.handoff } } } else { AudioCmd::Stop });
+        // `Stop` would end the preview the story left playing, which goes on till its song
+        // has loaded: only the play that takes a preview over carries it on.
+        let carried_before = self.audio.status.carry_gen.swap(if carry.is_some() { self.generation } else { 0 }, Ordering::AcqRel) != 0;
+        if carried_before && carry.is_none() {
+            // Skipped before it took over: nothing else would end the preview if this one fails.
+            self.audio.send(AudioCmd::EndPreview);
+        }
+        self.audio.send(if blend {
+            AudioCmd::Handoff { natural: if swapping {
+                Some(crate::audio::Blend { ms: crate::audio::QUALITY_XFADE_MS, automix: false, merge: true })
+            } else { self.handoff } }
+        } else if carry.is_some() { AudioCmd::Handoff { natural: None } } else { AudioCmd::Stop });
         if swap == QualitySwap::Recover && !self.bit_perfect_active() {
             self.audio.status.ease_gen.store(self.generation, Ordering::Relaxed);
         }
@@ -926,6 +945,7 @@ impl App {
         self.song_lookup = song_of.is_some().then_some(self.generation);
         self.start_sound(std::sync::Arc::default());
         self.backend.request(Req::Play { video_id: track.id.clone(), generation: self.generation, at: from, report, song_of, song: carried, track: Some(track.clone()), swap: swapping });
+        self.note_play(report);
         if mixing {
             // The outgoing song keeps the art, lyrics and media info it still deserves.
         } else {
@@ -959,9 +979,110 @@ impl App {
 
     /// The track playing played to its end: it starts from the top next time.
     pub(super) fn left_at_end(&mut self) {
+        self.history.end(crate::history::End::Done);
         if let Some(id) = self.left_from.take() {
             self.resume.forget(&id);
         }
+    }
+
+    /// The track playing is as good as over: on to the next, or to it again on Repeat one.
+    /// With nothing to go on to, it plays on.
+    pub(super) fn go_on_from_end(&mut self) {
+        let before = self.generation;
+        self.history.played_out();
+        if self.repeats_one() {
+            self.play_current();
+        } else {
+            self.next();
+        }
+        if self.generation == before {
+            self.history.plays_on();
+        }
+    }
+
+    /// The listening history: a new play starts as `self.generation` (`!report`: the same
+    /// one goes on, unless none is).
+    fn note_play(&mut self, report: bool) {
+        if !report && self.history.carry_on(self.generation) {
+            return;
+        }
+        let Some(song) = self.heard_song().map(crate::history::Song::of) else { return };
+        let context = self.play_context();
+        let account = self.backend.history_account();
+        self.history.begin(self.generation, song, account, context);
+    }
+
+    /// Where the playing song came from, for the listening history.
+    fn play_context(&self) -> Option<crate::history::Context> {
+        let (kind, id) = if self.queue.plays_elsewhere() {
+            // Autoplay, radio, or added to the queue.
+            ("queue", None)
+        } else {
+            match self.queue_list.as_ref()? {
+                QueueList::Album(id) => ("album", Some(id)),
+                QueueList::Playlist(id) => ("playlist", Some(id)),
+                QueueList::Artist(id) => ("artist", Some(id)),
+                QueueList::History => ("history", None),
+                QueueList::Uploads => ("uploads", None),
+                QueueList::Downloads => ("downloads", None),
+            }
+        };
+        Some(crate::history::Context { kind, id: id.cloned() })
+    }
+
+    /// Every frame: the listening history notes a stop and the song version a music
+    /// video turned out to play as, and what it has to say is shown. The listening
+    /// store's queries follow the account, and a store from before the history was
+    /// SQLite is brought into it once its account is known.
+    pub(super) fn sync_history(&mut self) {
+        let note = self.history.frame(self.generation);
+        let song = self.playing_as.as_ref().filter(|p| p.generation == self.generation && !p.song.has_video()).map(|p| &p.song);
+        if self.history.wants_song(song)
+            && let Some(song) = song.map(crate::history::Song::of)
+        {
+            self.history.retag(song);
+        }
+        let account = self.backend.history_account();
+        self.listening.set_account(self.backend.data_dir(), account.clone());
+        self.import_listening();
+        match note {
+            Some(crate::history::Note::Cleared) => {
+                self.recap.forget();
+                self.toast(tr!("settings-history-cleared"));
+            }
+            Some(crate::history::Note::Exported(n)) => self.toast(tr!("settings-history-exported", count = n)),
+            Some(crate::history::Note::Failed(e)) => self.toast(e),
+            None => {}
+        }
+    }
+
+    /// The store from before the history was SQLite still carries its plays: once the
+    /// account they belong to is known (a signed-out store's is), they move over.
+    fn import_listening(&mut self) {
+        if self.listening.events.is_empty() && self.listening.skips.is_empty() {
+            return;
+        }
+        let scope = self.listening_scope.clone();
+        let account = if scope.is_some() { self.backend.history_account() } else { None };
+        if scope.is_some() && account.is_none() {
+            // The session hasn't said whose key the plays go under yet; nothing is lost
+            // by waiting.
+            return;
+        }
+        let rows = self.listening.pending_import(account.as_deref());
+        if !rows.is_empty() {
+            match crate::history::import(self.backend.data_dir(), &rows) {
+                Ok(n) => log::info!("listening: imported {n} plays into the history"),
+                Err(e) => log::warn!("listening: couldn't import into the history: {e:#}"),
+            }
+        }
+        self.listening.clear_imported();
+        self.listening.store(self.backend.data_dir(), scope.as_deref());
+    }
+
+    /// Something the listener asked for is still being looked up, and plays once it's found.
+    pub(super) fn play_on_its_way(&self) -> bool {
+        self.play_pending.is_some() || self.link_pending.as_ref().is_some_and(plays)
     }
 
     /// The playing track's title, artist and length for the system's media controls,
@@ -1388,6 +1509,7 @@ impl App {
         // sound going in around it.
         self.start_sound(staged.speed);
         self.backend.request(Req::GaplessStarted { track: shown.clone(), generation });
+        self.note_play(true);
         self.show_in_media(&shown);
         if let Some(m) = &mut self.media {
             m.start(Duration::ZERO);
@@ -1605,11 +1727,7 @@ impl App {
         if segment_holds_for_sleep(seg.end, duration, self.sleep) {
             self.sleep_at_song_end();
         } else if seg.end >= duration - 1.0 {
-            if self.repeats_one() {
-                self.play_current();
-            } else {
-                self.next();
-            }
+            self.go_on_from_end();
         } else {
             self.audio.send(AudioCmd::Seek(Duration::from_secs_f64(seg.end)));
         }

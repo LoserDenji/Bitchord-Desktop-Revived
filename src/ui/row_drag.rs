@@ -360,6 +360,8 @@ mod tests {
                             number: None,
                             rank: false,
                             show_album: false,
+                            plays_col: false,
+                            plays: None,
                             current: false,
                             playing: false,
                             accent: egui::Color32::RED,

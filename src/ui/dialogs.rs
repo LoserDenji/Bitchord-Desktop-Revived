@@ -97,6 +97,17 @@ impl App {
             }
             return;
         }
+        if let Some(Dialog::ConfirmClearHistory) = &self.dialog {
+            match confirm(ctx, tr!("dialog-clear-history-title"), tr!("dialog-clear-history-body"), tr!("settings-clear-history"), tr!("settings-clear-history")) {
+                Some(true) => {
+                    self.history.clear();
+                    self.dialog = None;
+                }
+                Some(false) => self.dialog = None,
+                None => {}
+            }
+            return;
+        }
         if let Some(Dialog::ConfirmRemoveDownloads) = &self.dialog {
             let mut body = "Every downloaded song is deleted. They stay in your library and stream again when you play them, so they'll need a connection.".to_owned();
             if let Some(n) = self.storage.known().map(|u| u.downloads).filter(|n| *n > 0) {
@@ -183,6 +194,7 @@ impl App {
             Dialog::EditPlaylist { .. } => tr!("dialog-edit-playlist"),
             Dialog::ConfirmDelete { .. } => tr!("dialog-delete-playlist"),
             Dialog::ConfirmClearCache => tr!("settings-clear-cache"),
+            Dialog::ConfirmClearHistory => tr!("settings-clear-history"),
             Dialog::ConfirmRemoveDownloads => "Remove all downloads",
             Dialog::ConfirmDownload { .. } => tr!("settings-download"),
             Dialog::ConfirmAddDuplicates { .. } => tr!("dialog-add-duplicates-title"),
@@ -204,7 +216,7 @@ impl App {
                 Dialog::ConfirmAddDuplicates { .. } => 3,
                 Dialog::ConfirmDownload { .. } => 4,
                 Dialog::Collaborate { .. } => 5,
-                Dialog::ConfirmDelete { .. } | Dialog::ConfirmClearCache | Dialog::ConfirmRemoveDownloads | Dialog::ArtistAbout { .. } | Dialog::ManualLyrics(_) | Dialog::AlbumCover(_) => 6,
+                Dialog::ConfirmDelete { .. } | Dialog::ConfirmClearCache | Dialog::ConfirmClearHistory | Dialog::ConfirmRemoveDownloads | Dialog::ArtistAbout { .. } | Dialog::ManualLyrics(_) | Dialog::AlbumCover(_) => 6,
             },
         ));
         // The same modal card as "Delete playlist?" and the update dialog.
@@ -362,7 +374,7 @@ impl App {
                         done = add || skip || cancel;
                     }
                     Dialog::Collaborate { info, busy, confirm_off, .. } => done = self.collaborate_dialog(ui, info, busy, confirm_off, accent),
-                    Dialog::ConfirmDelete { .. } | Dialog::ConfirmClearCache | Dialog::ConfirmRemoveDownloads | Dialog::ArtistAbout { .. } | Dialog::ManualLyrics(_) | Dialog::AlbumCover(_) => unreachable!("drawn by their own cards"),
+                    Dialog::ConfirmDelete { .. } | Dialog::ConfirmClearCache | Dialog::ConfirmClearHistory | Dialog::ConfirmRemoveDownloads | Dialog::ArtistAbout { .. } | Dialog::ManualLyrics(_) | Dialog::AlbumCover(_) => unreachable!("drawn by their own cards"),
                 }
             });
         });

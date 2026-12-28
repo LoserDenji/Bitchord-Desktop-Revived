@@ -36,6 +36,9 @@ mod pointer_hide;
 mod presence;
 mod queue;
 mod ratings;
+mod recap;
+mod recap_cards;
+mod recap_share;
 mod responses;
 mod resume;
 mod row_drag;
@@ -117,6 +120,8 @@ pub enum Page {
     Transfer,
     /// Listen together.
     Jam,
+    /// Recap: listening stats from the history on this computer.
+    Recap,
     /// Mochy Link device integration.
     Connect,
     /// BitChord Connect to Phone (v1.11+ encrypted two-way handoff).
@@ -313,6 +318,8 @@ enum Dialog {
     ConfirmDelete { id: String, title: String },
     /// Clearing the cache (Settings › Storage), asked about first.
     ConfirmClearCache,
+    /// Clearing the listening history (Settings › Storage), asked about first.
+    ConfirmClearHistory,
     /// Removing every download (Settings › Storage), asked about first.
     ConfirmRemoveDownloads,
     /// A large download (`count` songs to go) asked about before it starts.
@@ -915,6 +922,9 @@ pub struct App {
     /// Settings › Storage › Keep played songs on disk, and the size it's kept to (GB).
     audio_cache: bool,
     audio_cache_gb: u32,
+    /// Settings › Storage › Keep listening history, and the history itself.
+    listening_on: bool,
+    history: crate::history::History,
     /// Settings › Playback › Find speakers on your network, which network speakers need.
     local_network: bool,
     backup_prompt: BackupPrompt,
@@ -1327,6 +1337,11 @@ pub struct App {
     recognizing: recognize::Recognizing,
     /// Alt over a song row: the preview of its hook it's playing.
     hook_preview: hook_preview::HookPreview,
+    /// The Recap page, its story and share cards.
+    recap: recap::Recap,
+    /// The song the Recap's story preview plays, once its play takes the preview over:
+    /// where in it that starts (`start_current` reads it once).
+    carry_from: Option<std::time::Duration>,
     /// Whether the window runs under Wayland, refreshed each frame (it can't be raised
     /// or focused there; the recognize card brings the app back without a frame at hand).
     wayland: bool,
@@ -1816,6 +1831,10 @@ impl App {
         // worker is never brought up, not even to be taken down by the first sync.
         let token_carries = discord_link_preferred && discord_link_token.is_some();
         let discord = (discord_enabled && !token_carries).then(|| integrations::spawn_discord_ipc(&backend)).flatten();
+        // On unless turned off: it stays on this computer. Test instances keep nothing.
+        let listening_on = get("listening_history").is_none_or(|v| v == "1");
+        let history = crate::history::History::start(backend.data_dir(), audio.status.clone(), listening_on && crate::backend::reports_plays());
+        let recap = recap::Recap::new(backend.data_dir());
         let mut app = Self {
             song_sound: song_sound::SongSound::load(backend.data_dir()),
             backend,
@@ -1989,6 +2008,8 @@ impl App {
             music_premium,
             audio_cache,
             audio_cache_gb,
+            listening_on,
+            history,
             local_network: get("local_network").is_some_and(|v| v == "1"),
             backup_prompt: BackupPrompt::default(),
             reveal_backup_setting: false,
@@ -2257,6 +2278,8 @@ impl App {
             recognize: crate::recognize::Recognizer::new(),
             recognizing: Default::default(),
             hook_preview: Default::default(),
+            recap,
+            carry_from: None,
             wayland: false,
             jam: Default::default(),
             connect,
@@ -2282,6 +2305,8 @@ impl App {
             smoke: None,
         };
         app.request_liked(false);
+        // The listening store's queries read the account's plays out of the history.
+        app.listening.set_account(app.backend.data_dir(), app.backend.history_account());
         // The transitions multiplier, before the first frame styles its animation time.
         theme::set_motion(!app.reduce_motion);
         // A saved bundle re-asserts itself at launch, so a setting it came to own since
@@ -2329,6 +2354,7 @@ impl App {
             Ok("settings") => app.go(Page::Settings),
             Ok("transfer") => app.go(Page::Transfer),
             Ok("jam") => app.go(Page::Jam),
+            Ok("recap") => app.go(Page::Recap),
             Ok("connect") => app.go(Page::Connect),
             Ok("phone") | Ok("phone-connect") => {
                 app.connect.on_open_phone_page();
@@ -3780,6 +3806,10 @@ impl eframe::App for App {
         #[cfg(windows)]
         self.mini.sync_spaces(ctx, frame);
         recognize::tick(self, ctx);
+        self.sync_history();
+        if self.page != Page::Recap || self.mini.busy() {
+            recap::leave(self);
+        }
         hook_preview::tick(self, ctx);
         self.tray_window(ctx, frame);
         crate::tray::finish_interaction();
@@ -4197,6 +4227,7 @@ impl eframe::App for App {
             theme::set_mode(&ctx, pages);
         }
         self.draw_dialog(&ctx);
+        recap::overlays(self, &ctx);
         palette::show(self, &ctx);
         notes::card(self, &ctx);
         notes::dialog(self, &ctx);
@@ -4295,6 +4326,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.connect.manager.stop();
         self.settle_now();
+        self.history.quit();
         if let (Some(bg), Some(gl)) = (&self.bg, gl) {
             bg.destroy(gl);
         }
@@ -4370,6 +4402,7 @@ impl App {
         storage.set_string("music_premium", b(self.music_premium));
         storage.set_string("audio_cache", b(self.audio_cache));
         storage.set_string("audio_cache_gb", self.audio_cache_gb.to_string());
+        storage.set_string("listening_history", b(self.listening_on));
         storage.set_string("local_network", b(self.local_network));
         storage.set_string("play_songs", b(self.play_songs));
         storage.set_string("show_video", b(self.show_video));

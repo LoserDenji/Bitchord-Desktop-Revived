@@ -50,7 +50,7 @@ pub(super) fn settings_section(app: &mut App, ui: &mut Ui) {
     if let Some((songs, bytes)) = app.storage.take_removed() {
         app.toast(format!("Removed {songs} songs, {} freed", cache::format_size(bytes)));
     }
-    if !pages::filter_show(ui, "Storage cache disk space covers lyrics downloads remove clear junk folder keep played songs on disk for") {
+    if !pages::filter_show(ui, "Storage cache disk space covers lyrics downloads remove clear junk folder keep played songs on disk history listen stats for") {
         return;
     }
     let now = ui.input(|i| i.time);
@@ -146,6 +146,27 @@ pub(super) fn settings_section(app: &mut App, ui: &mut Ui) {
                     ui.add_space(4.0);
                 });
             });
+        });
+        pages::divider(ui);
+        let label = tr!("settings-history");
+        pages::setting_row(ui, label, Some(tr!("settings-history-desc")), |ui| {
+            if pages::toggle(ui, &mut app.listening_on, label).changed() {
+                app.history.set_on(app.listening_on && crate::backend::reports_plays());
+            }
+        });
+        pages::divider(ui);
+        pages::setting_row(ui, tr!("settings-history-data"), None, |ui| {
+            if widgets::pill(ui, tr!("settings-clear-history"), None, false).clicked() {
+                app.dialog = Some(Dialog::ConfirmClearHistory);
+            }
+            if widgets::pill(ui, tr!("settings-export-history"), None, false).clicked() {
+                let path = super::picking(|| {
+                    rfd::FileDialog::new().set_title(tr!("settings-export-history")).add_filter("JSON Lines", &["jsonl"]).set_file_name("listening history.jsonl").save_file()
+                });
+                if let Some(path) = path {
+                    app.history.export(path);
+                }
+            }
         });
     });
 

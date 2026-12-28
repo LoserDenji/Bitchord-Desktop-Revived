@@ -35,6 +35,11 @@ pub struct Session {
     /// not an anonymous visitor's.
     #[serde(default)]
     pub visitor_data: Option<String>,
+    /// The Google account's own ID (from `datasyncId`), the same across sign-ins: what
+    /// the local listening history tells accounts apart by. Sessions saved before it
+    /// was kept get it on their next check.
+    #[serde(default)]
+    pub user: Option<String>,
     /// Cookies Google replaced while answering a request made from here (the Premium
     /// check, the web player), for the API to take into the session.
     #[serde(skip)]
@@ -75,7 +80,7 @@ const LEGACY: &str = "rustypipe_cache.json";
 
 impl Session {
     pub fn new(cookie: String, session_index: u32, page_id: Option<String>) -> Self {
-        let mut session = Self { cookie, listening_key: None, session_index, page_id, visitor_data: None, replaced: Default::default(), login: new_login() };
+        let mut session = Self { cookie, listening_key: None, session_index, page_id, visitor_data: None, user: None, replaced: Default::default(), login: new_login() };
         session.listening_key = session.listening_digest();
         session
     }
@@ -280,6 +285,15 @@ impl Session {
 
     pub fn scope_key(&self) -> Option<String> {
         Some(self.listening_digest()?.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// Which account and channel the local listening history files plays under: a short
+    /// hash, never the IDs themselves. `None` until the account's ID is known.
+    pub fn history_key(&self) -> Option<String> {
+        use sha2::Digest;
+        let user = self.user.as_deref()?;
+        let hash = sha2::Sha256::digest(format!("{user}|{}", self.page_id.as_deref().unwrap_or("")));
+        Some(hash[..8].iter().map(|b| format!("{b:02x}")).collect())
     }
 
     async fn post(&self, http: &reqwest::Client, origin: &str, endpoint: &str, client: (&str, &str, &str), body: Value) -> anyhow::Result<Value> {

@@ -280,3 +280,17 @@ settings-export-settings = Export…
 settings-import-settings = Import…
 settings-export-settings-title = Export settings
 settings-import-settings-title = Import settings
+
+## Listening history
+
+settings-history = Keep listening history
+settings-history-desc = Notes what you play and how much of it you hear, for your listening stats. It stays on this computer and isn't sent anywhere. Turned off, nothing new is noted.
+settings-history-data = Listening history
+settings-clear-history = Clear history
+settings-export-history = Export history
+settings-history-cleared = Listening history cleared
+# { $count } is how many plays were written to the file.
+settings-history-exported = { $count ->
+    [one] Exported { $count } play
+   *[other] Exported { $count } plays
+}

@@ -55,8 +55,13 @@
   hand-off and `bitchord://` links; `src/i18n.rs` + `locales/` the
   interface's languages (below); `src/transfer/` the Spotify transfer;
   `src/update/` the updater; `src/downloads.rs`, `src/cache.rs`,
-  `src/local.rs`, `src/listening.rs` (with `src/recommend.rs`'s Home rows)
-  the local data.
+  `src/local.rs`, `src/history.rs` (the listening history every play is
+  noted in, SQLite, also what the Recap reads) with `src/listening.rs`
+  (Home's queries and recommendation signals over that history, plus the
+  per-account signal files) and `src/recommend.rs`'s Home rows the local
+  data; `src/recap.rs` the Recap's stats (worked out on its own thread,
+  `src/ui/recap*.rs` the page, story and share cards, `src/raster.rs`
+  the software rasterizer the saved pictures go through).
 - `server/` the jam relay — a separate crate with its own workspace and
   lock, a Cloudflare Worker (`npx wrangler deploy`); audio never passes
   through it, only small JSON control messages do. Its end-to-end smoke
