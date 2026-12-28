@@ -535,9 +535,7 @@ enum Step {
     /// Waiting for the window to reach its new size (None: to be maximized) before the
     /// new layout shows.
     Settle(Option<Vec2>),
-    /// macOS: the pill's decorations are back; size the full window once its title bar is
-    /// under the content again.
-    #[cfg(target_os = "macos")]
+    /// Waiting for the pill's window decorations to return before maximizing/sizing.
     Restore,
 }
 
@@ -1289,8 +1287,8 @@ impl Mini {
                 (down || waited > 0.5).then_some(Step::Resize)
             }
             Step::Resize => Some(self.resize(ctx, to_mini)),
-            #[cfg(target_os = "macos")]
             Step::Restore => {
+                #[cfg(target_os = "macos")]
                 titlebar::set_mini(false);
                 let now_place = Place::current(ctx);
                 Some(self.restore_full(ctx, now_place, frame(ctx)))
@@ -1306,11 +1304,20 @@ impl Mini {
                     Some(size) => (ctx.content_rect().size() - size).length() < 2.0,
                     None => ctx.input(|i| i.viewport().maximized == Some(true)),
                 };
-                if done || waited > 0.4 {
+                // On Wayland, a Maximized(true) sent right after restoring decorations can
+                // occasionally be ignored; retry once after a short beat so it reliably maximizes.
+                if size.is_none() && !done && waited > 0.15 && waited < 0.25 {
+                    ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+                }
+                let timeout = if size.is_none() { 1.2 } else { 0.4 };
+                if done || waited > timeout {
                     log::info!("{}: {:?}{}", if to_mini { "mini player" } else { "full window" }, Place::current(ctx), if done { "" } else { " (timed out)" });
                     self.on = to_mini;
                     if !to_mini {
-                        self.restored_max = self.full.take().filter(|(_, max)| *max).map(|(p, _)| p);
+                        self.restored_max = self.full.take().map(|(p, _)| p);
+                        if ctx.input(|i| i.viewport().maximized != Some(true)) {
+                            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+                        }
                     }
                     self.switch = None;
                     self.shown_at = now;
@@ -1469,10 +1476,9 @@ impl Mini {
             self.up_next_lift = None;
             self.card = false;
             set_level(ctx, false);
-            #[cfg(target_os = "macos")]
             if pill_now() {
-                // Wait a frame: the decorations the pill took off have to be back, with the
-                // title bar under the content, before the window is sized and maximized.
+                // Wait a frame: the decorations the pill took off have to be back
+                // before the window is maximized, avoiding a small intermediate popup.
                 return Step::Restore;
             }
             self.restore_full(ctx, now_place, full_frame)
@@ -1483,23 +1489,22 @@ impl Mini {
     fn restore_full(&mut self, ctx: &egui::Context, now_place: Option<Place>, frame: Vec2) -> Step {
         // Kept until the window has settled: a save meanwhile still writes it.
         match self.full {
-            Some((p, max)) if self.visible(p, frame, 0.0) => self.go(ctx, p, max, false),
+            Some((p, _)) if self.visible(p, frame, 0.0) => self.go(ctx, p, true, false),
             // Its monitor is gone: its size, in the middle of the strip's monitor.
             full => {
                 let zoom = ctx.zoom_factor();
                 let size = full.map_or(Vec2::from(crate::DEFAULT_SIZE), |(p, _)| p.size_at(zoom));
-                let max = full.is_some_and(|(_, max)| max);
                 match ((self.screens.work_area)(), now_place) {
                     (Some(area), Some(here)) => {
                         // Its new place is the one to save (and restore down to).
                         let target = centered(area, size, frame, here.scale, zoom);
-                        self.full = Some((target, max));
-                        self.go(ctx, target, max, false)
+                        self.full = Some((target, true));
+                        self.go(ctx, target, true, false)
                     }
                     _ => {
                         self.limits(ctx, false);
-                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
-                        Step::Settle(Some(size))
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+                        Step::Settle(None)
                     }
                 }
             }
@@ -1507,8 +1512,15 @@ impl Mini {
     }
 
     /// Move first, then the limits (changing them can resize the window at once, which
-    /// could carry it onto another monitor before the move), then the size.
+    /// could carry it onto another monitor before the move), then the size. When maximizing
+    /// back from the mini player, skip OuterPosition/InnerSize so the compositor goes
+    /// straight to maximized without flashing a small popup window first.
     fn go(&mut self, ctx: &egui::Context, target: Place, maximize: bool, mini: bool) -> Step {
+        if maximize && !mini {
+            self.limits(ctx, false);
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            return Step::Settle(None);
+        }
         let ppp = ctx.pixels_per_point();
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(target.x, target.y) / ppp));
         self.limits(ctx, mini);
