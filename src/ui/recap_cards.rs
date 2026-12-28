@@ -679,7 +679,9 @@ pub fn tinted(s: &Stats) -> Vec<String> {
 /// The color the pictures wear: the most heard cover's that has one.
 pub fn lead_tint(s: &Stats, tints: &Tints) -> Option<Color32> {
     let of = |u: Option<&str>| u.and_then(|u| tints.get(u)).copied();
-    let colors: Vec<Color32> = shares(s).into_iter().take(8).filter_map(|c| of(c.0)).collect();
+    // Artless ones are dropped before the eight, not after: a run of songs without
+    // covers must not eat the limit and leave a covered one out of the palette.
+    let colors: Vec<Color32> = shares(s).into_iter().filter(|c| c.0.is_some()).take(8).filter_map(|c| of(c.0)).collect();
     let colorful = |c: &&Color32| {
         let (max, min) = (c.r().max(c.g()).max(c.b()), c.r().min(c.g()).min(c.b()));
         f32::from(max - min) > 0.28 * f32::from(max)

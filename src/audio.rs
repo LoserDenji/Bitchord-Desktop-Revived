@@ -298,6 +298,10 @@ pub struct AudioStatus {
     /// Generation of the play that takes the preview's song over from wherever it has got to
     /// (0 = none): the preview plays till that one starts.
     pub carry_gen: AtomicU64,
+    /// Where that preview's song got to when it ended (ms into the song, 0 = it plays
+    /// on): the play taking over starts there, not at a place it last placed a decoder
+    /// while it still played.
+    carry_last_ms: AtomicU64,
     /// Generation the engine last started, set once its length is in.
     started_gen: AtomicU64,
     /// How long that one takes to fade in over the song before it (ms), 0 for none.
@@ -470,10 +474,19 @@ impl AudioStatus {
         self.preview_song.lock().unwrap().clone()
     }
 
-    /// Where the preview that play `generation` takes over is by now, while it still plays.
+    /// Where the preview that play `generation` takes over is by now: while it plays,
+    /// its live place; once it's over, where it ended — a decoder still opening then
+    /// starts from there, not from the place it placed while it played.
     pub fn carried_at(&self, generation: u64) -> Option<Duration> {
         // The place is read first: another preview calls the takeover off before it sets its own.
-        self.preview_at_any().filter(|_| self.carry_gen.load(Ordering::Acquire) == generation)
+        if self.carry_gen.load(Ordering::Acquire) != generation {
+            return None;
+        }
+        if self.previewing.load(Ordering::Acquire) {
+            return self.preview_at_any();
+        }
+        let ended = self.carry_last_ms.load(Ordering::Acquire);
+        (ended > 0).then(|| Duration::from_millis(ended))
     }
 
     fn preview_at(&self, of: &str) -> Option<Duration> {
@@ -1624,9 +1637,20 @@ impl Preview {
     }
 }
 
+/// The preview going over to the play that takes it on: where it last got to is where
+/// that play starts from if the decoder is still opening when it ends.
+fn freeze_carry(this: &AudioStatus) {
+    if this.carry_gen.load(Ordering::Acquire) != 0 {
+        let zero = this.preview_zero.load(Ordering::Acquire);
+        let at = (now_ms() as i64 - zero).max(0) as u64;
+        this.carry_last_ms.store(at, Ordering::Release);
+    }
+}
+
 /// Fades out the hook preview, if one's playing. Whether the song it paused is to play on.
 fn end_preview(preview: &mut Option<Preview>, leaving: &mut Vec<(Player, Arc<Shared>)>, status: &AudioStatus) -> bool {
     let Some(p) = preview.take() else { return false };
+    freeze_carry(status);
     status.previewing.store(false, Ordering::Relaxed);
     *status.preview_song.lock().unwrap() = None;
     p.end(leaving)
@@ -1636,6 +1660,7 @@ fn end_preview(preview: &mut Option<Preview>, leaving: &mut Vec<(Player, Arc<Sha
 /// Whether the one playing had paused the song.
 fn drop_previews(preview: &mut Option<Preview>, leaving: &mut Vec<(Player, Arc<Shared>)>, status: &AudioStatus) -> bool {
     let paused_song = preview.as_ref().is_some_and(|p| p.paused_song);
+    freeze_carry(status);
     for (p, s) in preview.take().map(|p| (p.player, p.shared)).into_iter().chain(leaving.drain(..)) {
         p.stop();
         s.cancel();
@@ -5740,6 +5765,20 @@ mod tests {
         assert!(status.preview_alone_at("song").is_some());
         status.preview_paused_song.store(true, Ordering::Relaxed);
         assert_eq!(status.preview_alone_at("song"), None);
+        // The preview ends while the taking-over decoder is still opening: its last
+        // place is where that play starts from, and it stops following the clock.
+        freeze_carry(&status);
+        status.previewing.store(false, Ordering::Release);
+        let ended = status.carried_at(3).unwrap();
+        assert!(ended >= Duration::from_secs(60) && ended < Duration::from_secs(62), "{ended:?}");
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(status.carried_at(3), Some(ended), "the frozen place stands still");
+        // A later preview (the play gave up, another took its carry) clears it.
+        status.set_preview_at(Duration::from_secs(64));
+        freeze_carry(&status);
+        assert_eq!(status.carried_at(3).unwrap(), Duration::from_secs(64));
+        status.carry_gen.store(0, Ordering::Release);
+        assert_eq!(status.carried_at(3), None);
     }
 
     #[test]
