@@ -6002,9 +6002,10 @@ impl Backend {
         // outlive the upgrade it missed.
         let _search_progress = {
             let current = self.current.lock().unwrap();
+            let playing = current.as_ref().filter(|(id, _)| id == video_id);
             // Only a song override (or a Windows route that prefers lossless) can
             // replace Atmos (tier 4) with stereo.
-            let (playing_tier, playing_atmos, playing_lossless) = current.as_ref().filter(|(id, _)| id == video_id)
+            let (playing_tier, playing_atmos, playing_lossless) = playing
                 .map_or((0, false, false), |(_, s)| {
                     let info = s.info.as_ref();
                     (stream::upgrade_tier(info), info.is_some_and(|i| i.atmos), info.is_some_and(|i| i.lossless()))
@@ -6021,7 +6022,8 @@ impl Backend {
             // Periodic background Atmos rechecks stay quiet unless they install a copy.
             // Lossless is asked of the stream itself: a lossy E-AC-3 Atmos stream ranks at
             // the top of the ladder, yet still deserves the progress of a lossless search.
-            let show_search = !recheck && (!playing_lossless || matches!(request, UpgradeRequest::Manual | UpgradeRequest::Song(_)));
+            // A search whose stream is no longer current can't install anything: stay quiet.
+            let show_search = playing.is_some() && !recheck && (!playing_lossless || matches!(request, UpgradeRequest::Manual | UpgradeRequest::Song(_)));
             show_search.then(|| begin_upgrade(&self.upgrading, &self.tx, &self.wake, generation, true))
         };
         // Open each useful answer as it comes in, but keep each source's place in
