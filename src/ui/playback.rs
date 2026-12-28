@@ -451,8 +451,22 @@ impl App {
             return;
         }
         // Asked for without a cover too: the answer takes the song before's colours away.
-        let (key, url) = (track.id.clone(), backend::art_uri(track));
+        // With covers hidden it's asked for without a URL, which answers at once with none,
+        // so the backdrop and accent fall back to the theme's own colours.
+        let url = if crate::covers::hidden() { None } else { backend::art_uri(track) };
+        let key = track.id.clone();
         self.backend.request(Req::Art { key, url });
+    }
+
+    /// Hide cover art was switched: what's playing follows at once. The background and
+    /// accent, and the system's media controls, all lose the cover, or get it back.
+    pub(super) fn covers_switched(&mut self) {
+        crate::covers::set_hidden(self.hide_covers);
+        self.art_key = None;
+        self.request_art();
+        if let Some(shown) = self.playing_track().cloned() {
+            self.show_in_media(&shown);
+        }
     }
 
     pub(super) fn play_list(&mut self, tracks: Vec<Track>, start: usize) {
@@ -972,8 +986,8 @@ impl App {
         // Windows fetches a cover URL on its own, through its own proxy setting only.
         let by_url = matches!(crate::proxy::active(), crate::proxy::Setting::System);
         // A local song's cover is a file already: the OS reads it from where it is.
-        let local = crate::local::cover_file(&track.id).map(|p| format!("file://{}", p.display()));
-        let art = backend::art_url(&track);
+        let local = crate::local::cover_file(&track.id).filter(|_| !crate::covers::hidden()).map(|p| format!("file://{}", p.display()));
+        let art = if crate::covers::hidden() { None } else { backend::art_url(&track) };
         let cover = local.as_deref().or_else(|| art.as_deref().filter(|_| by_url));
         m.set_track(&shown.title, &shown.artist_line(), shown.album.as_ref().map(|a| a.name.as_str()), cover, shown.duration);
         if !by_url && local.is_none() && let Some(url) = art {

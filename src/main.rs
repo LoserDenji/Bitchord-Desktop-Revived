@@ -23,6 +23,7 @@ mod backend;
 mod bidi;
 mod cache;
 mod connect;
+mod covers;
 mod firewall;
 mod deeplink;
 mod destination;

@@ -1744,7 +1744,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     // Apple files the release's clip with its songs, and the canvas finds it there.
     let px = (232.0 * ui.ctx().pixels_per_point()).round().max(256.0) as u32;
     let proxy = app.opened(id).and_then(|o| o.c.tracks.first().cloned());
-    let sprite = proxy.and_then(|t| app.animated_cover(ui.ctx(), &t, px));
+    let sprite = proxy.and_then(|t| app.animated_cover(ui.ctx(), &t, px)).filter(|_| !crate::covers::hidden());
     let Some(o) = app.lists.get(id) else { return };
     let more = app.receiving(id);
     // Sorted once all of it is here: until then it plays as it arrives.
@@ -1767,14 +1767,17 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     ui.add_space(18.0);
     // Your own playlist's cover opens Edit playlist, where its picture changes too.
     let editable = app.logged_in && !is_album && c.owned && !matches!(id, "LM" | "SE");
-    let preview = is_album && !c.thumbs.is_empty();
+    let preview = is_album && !c.thumbs.is_empty() && !crate::covers::hidden();
     ui.horizontal_top(|ui| {
         let (img, img_resp) = ui.allocate_exact_size(Vec2::splat(232.0), if editable || preview { Sense::click() } else { Sense::hover() });
         // A faint close shadow under a wide, light one: the cover sits on the page
         // without a dark halo round it. Lighter still on a pale page.
         let k = if theme::light() { 0.6 } else { 1.0 };
-        widgets::soft_shadow_placed(ui, img.translate(vec2(0.0, 4.0)), 10.0, 12.0, 0.16 * k);
-        widgets::soft_shadow_placed(ui, img.translate(vec2(0.0, 14.0)), 10.0, 44.0, 0.26 * k);
+        // An empty tile is see-through: a shadow would show inside it.
+        if !crate::covers::hidden() {
+            widgets::soft_shadow_placed(ui, img.translate(vec2(0.0, 4.0)), 10.0, 12.0, 0.16 * k);
+            widgets::soft_shadow_placed(ui, img.translate(vec2(0.0, 14.0)), 10.0, 44.0, 0.26 * k);
+        }
         paint_cover(ui, img, &c.thumbs, theme::card_radius() + 2.0, 1.0);
         if let Some(s) = &sprite {
             widgets::paint_motion(ui, img, theme::card_radius() + 2.0, s);
@@ -2178,7 +2181,9 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         // symmetrically at the sides, taller ones keep the top band.
         let uv = banner_cover_uv(img_ratio, bleed.width() / bleed.height().max(1.0));
         ui.painter().rect_filled(bleed, 0.0, theme::glass(0.07));
-        widgets::paint_remote(ui, &t.url, bleed, 0.0, uv, Color32::WHITE);
+        if !crate::covers::hidden() {
+            widgets::paint_remote(ui, &t.url, bleed, 0.0, uv, Color32::WHITE);
+        }
     } else {
         ui.painter().rect_filled(bleed, 0.0, theme::with_alpha(accent, 0.25));
     }
@@ -5181,6 +5186,14 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
         divider(ui);
         setting_row(ui, tr!("settings-artist-column"), Some(tr!("settings-artist-column-desc")), |ui| {
             toggle(ui, &mut app.artist_column, tr!("settings-artist-column"));
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-hide-covers"), Some(tr!("settings-hide-covers-desc")), |ui| {
+            let before = app.hide_covers;
+            toggle(ui, &mut app.hide_covers, tr!("settings-hide-covers"));
+            if app.hide_covers != before {
+                app.covers_switched();
+            }
         });
         divider(ui);
         setting_row(ui, tr!("settings-animated-background"), Some("The album art slowly drifts behind everything."), |ui| {

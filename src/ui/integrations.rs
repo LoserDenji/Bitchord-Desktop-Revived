@@ -254,8 +254,10 @@ impl App {
             cover: None,
         };
         // A local song's cover is a file already; there's nothing to download for it.
-        let local = crate::local::cover_file(&t.id);
-        let (art, id, generation) = (backend::art_url(&t), t.id, self.generation);
+        let local = crate::local::cover_file(&t.id).filter(|_| !crate::covers::hidden());
+        // With covers hidden it's asked for without a URL, so no cover is fetched.
+        let art = if crate::covers::hidden() { None } else { backend::art_url(&t) };
+        let (id, generation) = (t.id, self.generation);
         n.expect(generation);
         let dir = self.backend.data_dir().join("notification-cover");
         let http = self.backend.http();
@@ -278,6 +280,8 @@ impl App {
                     None => None,
                 },
             };
+            // Covers may have been hidden while it downloaded.
+            let cover = cover.filter(|_| !crate::covers::hidden());
             n.show(generation, crate::notify::Song { cover, ..song });
         });
     }

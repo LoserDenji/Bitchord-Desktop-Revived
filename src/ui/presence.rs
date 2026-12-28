@@ -754,7 +754,11 @@ fn profile_card(ui: &mut Ui, c: &Card, width: f32, animate: bool) {
     if let Some(art) = &c.art {
         let r = Rect::from_min_size(pos2(x, y), Vec2::splat(ART));
         ui.painter().rect_filled(r, 8.0, theme::glass(0.08));
-        paint_picture(ui, r, art, 8.0, "large", animate);
+        if crate::covers::hidden() {
+            widgets::cover_note(ui, r);
+        } else {
+            paint_picture(ui, r, art, 8.0, "large", animate);
+        }
         let mut over_badge = false;
         if let Some(small) = &c.small_art {
             let badge = Rect::from_center_size(r.right_bottom() - vec2(8.0, 8.0), Vec2::splat(30.0));

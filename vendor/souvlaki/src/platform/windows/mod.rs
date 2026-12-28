@@ -187,6 +187,11 @@ impl MediaControls {
 
     /// Set the metadata of the currently playing media item.
     pub fn set_metadata(&mut self, metadata: MediaMetadata) -> Result<(), Error> {
+        // ytm-rs: without a cover the last one stayed, on this song and the next. There's
+        // no unsetting only that, so everything goes, and the rest is set again below.
+        if metadata.cover_url.is_none() {
+            self.display_updater.ClearAll()?;
+        }
         let properties = self.display_updater.MusicProperties()?;
 
         if let Some(title) = metadata.title {

@@ -1167,6 +1167,8 @@ pub struct App {
     time_left: bool,
     /// On a wide song list, the artists in a column of their own instead of under the title.
     artist_column: bool,
+    /// Leave every cover as the neutral tile and fetch none (see `crate::covers`).
+    hide_covers: bool,
     /// Skip the parts of music videos SponsorBlock marks as not music.
     sponsorblock: bool,
     /// How songs run into each other, and how pausing, playing and skipping fade
@@ -2172,6 +2174,7 @@ impl App {
             disable_blur: get("disable_blur").is_some_and(|v| v == "1"),
             time_left: get("time_left").is_some_and(|v| v == "1"),
             artist_column: artist_column(get("artist_column").as_deref()),
+            hide_covers: get("hide_covers").is_some_and(|v| v == "1"),
             sponsorblock: get("sponsorblock").is_some_and(|v| v == "1"),
             transition: crate::transition::Settings::load(&get),
             handoff: None,
@@ -2403,6 +2406,7 @@ impl App {
         }
         app.rebuild_home_rows();
         app.audio.set_normalize(app.normalize);
+        crate::covers::set_hidden(app.hide_covers);
         app.set_transition();
         app.audio.set_skip_silence(app.skip_silence);
         app.set_eq();
@@ -4507,6 +4511,7 @@ impl App {
         storage.set_string("sponsorblock", b(self.sponsorblock));
         storage.set_string("time_left", b(self.time_left));
         storage.set_string("artist_column", b(self.artist_column));
+        storage.set_string("hide_covers", b(self.hide_covers));
         self.transition.save(storage);
         // Not a remembered song's, when one is playing.
         let usual = self.usual_sound();
