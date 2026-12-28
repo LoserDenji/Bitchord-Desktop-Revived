@@ -545,7 +545,8 @@ impl Listening {
                 crate::history::upsert_song(&tx, &song)?;
                 tx.execute("INSERT INTO listening_signals (scope, kind, ord, value) VALUES (?1, 'liked', ?2, ?3)", params![self.scope, i as i64, song.id])?;
             }
-            tx.commit()
+            tx.commit()?;
+            Ok(())
         })()
         .is_err()
         {
