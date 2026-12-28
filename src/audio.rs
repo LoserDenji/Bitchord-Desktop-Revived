@@ -2571,6 +2571,12 @@ impl Output {
         }
     }
 
+    fn defer_play(&self, player: &Player, resume_after_seek: bool) -> bool {
+        // Once Play is waiting, switching to a speaker can't unpause the old decoder.
+        cfg!(target_os = "macos") && self.seeking
+            && (resume_after_seek || (player.is_paused() && self.remote.is_none() && self.connecting.is_none()))
+    }
+
     /// The network speakers picked, if they're all on the network and worth trying: what
     /// to call them, and the way to play them together.
     fn remote_target(&self) -> Option<(String, Kind, Vec<destination::Receiver>)> {
@@ -3976,8 +3982,7 @@ fn run(
         // reopen CoreAudio, even when the song is held without a decoder.
         let idle_without_output = cfg!(target_os = "macos") && !output.is_open() && !playing && !resume_after_seek
             && preview.is_none() && leaving.is_empty();
-        let paused_local_seek = cfg!(target_os = "macos") && output.seeking && player.is_paused()
-            && output.remote.is_none() && output.connecting.is_none();
+        let paused_seek = output.defer_play(&player, resume_after_seek);
         match command {
             Ok(AudioCmd::Start { generation, decoder, shared: s, at }) => {
                 // Taken before looking whether the song's still wanted: the app moves on to
@@ -4332,7 +4337,7 @@ fn run(
                 }
                 // With CoreAudio closed even a seekable file needs a worker.
                 // Replacing its source before the revision changes loses the seek.
-                if paused_local_seek || seek != status.seek_revision.load(Ordering::Acquire) {
+                if paused_seek || seek != status.seek_revision.load(Ordering::Acquire) {
                     log::debug!("audio: dropping upgrade generation {generation}: the listener seeked");
                     s.cancel();
                     continue;
@@ -4519,7 +4524,7 @@ fn run(
                     Some(p) => p.end(&mut leaving),
                     // Play is waiting for a decoder. Let the preview resume it
                     // when it ends, even if the seek lands under the hook.
-                    None if paused_local_seek && resume_after_seek => {
+                    None if paused_seek && resume_after_seek => {
                         resume_after_seek = false;
                         status.hushed.store(true, Ordering::Relaxed);
                         status.playing.store(false, Ordering::Relaxed);
@@ -4769,7 +4774,7 @@ fn run(
                         let Some(pos) = rewind else {
                             // Play can follow a paused seek before its decoder
                             // arrives. Don't play the old position in between.
-                            if paused_local_seek {
+                            if paused_seek {
                                 resume_after_seek = true;
                             } else {
                                 resume_players(&mut output, &status, &player, &fading, sleep_vol);
@@ -4922,7 +4927,7 @@ fn run(
                 wake();
                 // The device itself went away, not a hiccup on the same one: pause, as
                 // unplugging headphones does, rather than carry on out of the speakers.
-                let resuming = paused_local_seek && resume_after_seek;
+                let resuming = paused_seek && resume_after_seek;
                 if output.device != was && (!player.is_paused() || resuming) && (current != 0 || !fading.is_empty()) {
                     log::info!("audio: output device gone, pausing");
                     clear_queued(&mut queued, &mut prepare_sent, false);
@@ -5340,8 +5345,8 @@ fn run(
             status.outgoing_playing.store(false, Ordering::Relaxed);
         }
         // The old decoder can be in the crossfade window or even at EOF.
-        // It can't advance the queue while Play waits for the new position.
-        if current != 0 && !(paused_local_seek && resume_after_seek) {
+        // Play waits for the new position even if the output changed meanwhile.
+        if current != 0 && !(cfg!(target_os = "macos") && output.seeking && resume_after_seek) {
             let pos = song_pos(&song_ms);
             let reported = if player.is_paused() { held_position.or(rewind).unwrap_or(pos) } else { pos };
             status.set_position(reported.as_millis() as u64);
@@ -6065,6 +6070,24 @@ mod tests {
             watch.progress.store(2 * tick, Ordering::Relaxed);
             assert!(!watch.stalled(start + Duration::from_secs(30 + tick * 3)));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_deferred_play_survives_switching_to_airplay() {
+        use std::num::NonZero;
+        let (mixer, source) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
+        let mut output = Output::for_test(mixer, Arc::new(std::sync::Mutex::new(Some(source))));
+        let player = Player::connect_new(&output.mixer);
+        player.pause();
+        output.seek_hold(true);
+        let resuming = output.defer_play(&player, false);
+        assert!(resuming);
+        output.connecting = Some(("remote:airplay:test".into(), 1));
+        assert!(output.defer_play(&player, resuming));
+        assert!(!output.defer_play(&player, false));
+        output.seek_hold(false);
+        assert!(!output.defer_play(&player, resuming));
     }
 
     #[cfg(target_os = "macos")]
