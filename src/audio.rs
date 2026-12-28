@@ -4781,8 +4781,11 @@ fn run(
                             let was_bp = status.bit_perfect();
                             #[cfg(windows)]
                             dolby.reset_for(&status);
-                            if !output.open(tx.clone(), &status) && idle_without_output {
-                                // Stay paused so Play can retry from the same spot.
+                            if !output.open(tx.clone(), &status) && cfg!(target_os = "macos") {
+                                // A preview can hand Play back after the seek landed.
+                                // Without a device its fade can't drain, either.
+                                drop_previews(&mut preview, &mut leaving, &status);
+                                reported_loss = true;
                                 let _ = events.send(AudioEvent::Error(tr!("audio-no-device").into()));
                                 wake();
                                 break 'seek;
