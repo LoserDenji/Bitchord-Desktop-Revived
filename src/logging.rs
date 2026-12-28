@@ -166,7 +166,7 @@ impl<W: std::io::Write> std::io::Write for Private<W> {
             // As it is, as a file's address has it, and as `{:?}` writes it — quotes off.
             let escaped = format!("{:?}", self.home);
             for home in [self.home.replace('\\', "\\\\"), self.home.replace('\\', "/"), self.home.clone(), escaped[1..escaped.len() - 1].to_owned()] {
-                line = line.replace(&home, "~");
+                swap_home(&mut line, &home);
             }
         }
         self.to.write_all(line.as_bytes())?;
@@ -175,6 +175,21 @@ impl<W: std::io::Write> std::io::Write for Private<W> {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.to.flush()
+    }
+}
+
+/// `home` becomes `~` wherever it names a whole path part, never the start of a longer
+/// one: `/home/zoe` must not eat `/home/zoe2`.
+fn swap_home(line: &mut String, home: &str) {
+    let mut at = 0;
+    while let Some(found) = line[at..].find(home) {
+        let i = at + found;
+        let after = &line[i + home.len()..];
+        // A part ends at a separator (or a Debug-written path's closing quote).
+        if after.is_empty() || matches!(after.chars().next(), Some('/' | '\\' | '"')) {
+            line.replace_range(i..i + home.len(), "~");
+        }
+        at = i + 1;
     }
 }
 
@@ -235,6 +250,8 @@ mod tests {
         // is what a logged path carries.
         assert_eq!(logged("/home/zo\"e", "open /home/zo\"e/x: denied"), "open ~/x: denied");
         assert_eq!(logged("/home/zo\"e", &format!("{:?}", Path::new("/home/zo\"e/x"))), "\"~/x\"");
+        // A home is a whole path part: /home/zoe2 is not /home/zoe's.
+        assert_eq!(logged("/home/zoe", "open /home/zoe2/x: denied"), "open /home/zoe2/x: denied");
         assert_eq!(logged("/", "a/b"), "a/b");
         assert_eq!(logged("", "a/b"), "a/b");
     }

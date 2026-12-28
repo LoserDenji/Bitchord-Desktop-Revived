@@ -1123,6 +1123,9 @@ pub struct App {
     /// The still cover of the song playing, as the accent and background were last set
     /// from it (`art_key` says whose it is).
     track_art: Option<crate::art::Art>,
+    /// The palette `track_art` wore before the covers were hidden mid-play: it comes
+    /// back when they are, while a handoff still owes its own answer.
+    hidden_art: Option<crate::art::Art>,
     /// Settings › Appearance: pages take their background and accent colours from
     /// artwork. Off (the default) nothing adapts; on, an artist, album or playlist
     /// page wears its own artwork's colours, and every other page stays as it stands.
@@ -2103,6 +2106,7 @@ impl App {
             art_key: None,
             art_uncovered: false,
             track_art: None,
+            hidden_art: None,
             dynamic_colours: get("dynamic_colours").map_or(true, |v| v == "1"),
             dynamic_playing: get("dynamic_playing").is_some_and(|v| v == "1"),
             page_arts: HashMap::new(),

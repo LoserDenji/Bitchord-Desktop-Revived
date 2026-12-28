@@ -104,10 +104,11 @@ impl App {
             self.load_list(&id, false, true);
         }
         let cover = self.media_cover.lock().unwrap().take();
-        // The listed track's art.
+        // The cover's song is the one the card names (the shown track), and it arrives
+        // for whatever was shown when it was asked for.
         if let Some((id, file)) = cover
             && !crate::covers::hidden()
-            && self.current().is_some_and(|t| t.id == id)
+            && self.shown().is_some_and(|t| t.id == id)
             && let Some(m) = &mut self.media
         {
             m.set_cover(&file);

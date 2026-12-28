@@ -465,11 +465,15 @@ impl App {
         self.art_key = None;
         if crate::covers::hidden() {
             // An Automix hold discards the art answer: the hidden state's colours apply
-            // now, not once a handoff lets one through.
+            // now, and the palette it replaces is kept for the toggle back.
+            self.hidden_art = self.track_art.take();
             self.track_art = Some(crate::art::idle().clone());
             // A clip cancelled mid-download leaves its view behind: ask for it again
             // once covers come back, instead of a view that never loads.
             self.motion_views.clear();
+        } else if let Some(art) = self.hidden_art.take() {
+            // A hold still discards fresh answers: the palette as it was comes back.
+            self.track_art = Some(art);
         }
         self.request_art();
         // The hold still owns the outgoing song's words: only the cover changes, not
