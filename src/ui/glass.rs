@@ -200,6 +200,20 @@ impl Material {
         }
     }
 
+    /// The selection pill's own disc — a circle of glass riding the page it sits on
+    /// (the now-playing corner toggles'): light enough that the page reads through it,
+    /// where the card's weight would stand a dark disc on the artwork.
+    pub fn pill(ambient: Color32, radius: f32) -> Self {
+        Self {
+            blur: 18.0,
+            tint: tint(0.20),
+            radius,
+            ambient,
+            sheen: 0.5,
+            over_page: false,
+        }
+    }
+
     /// Menus — the right-click ones and the button popups that open the same rows: a
     /// card's quiet frost, at the corner radius egui's menus wear (the preset's panel
     /// radius, floored at 12, as the dialogs').
@@ -885,6 +899,7 @@ mod tests {
             Material::panel(ambient, 0.5, 0.0),
             Material::dialog(ambient),
             Material::card(ambient),
+            Material::pill(ambient, 17.0),
             Material::menu(ambient),
         ] {
             assert_eq!(tokens(&m).edge, EdgeStyle::Beveled);

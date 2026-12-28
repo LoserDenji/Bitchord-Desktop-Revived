@@ -29,9 +29,9 @@ the truth.
 - Rust via rustup, `--profile minimal`, into `~/.cargo`, plus the `clippy`
   component (the lint gate is part of every hand-over; the minimal profile
   alone doesn't carry it — a missing-component `cargo clippy` has stalled a
-  session before). A pinned toolchain (rust-toolchain.toml) is fetched by
-  rustup on first use, after which
-  `cargo clippy --locked --all-targets -- -D warnings` runs like a check.
+  session before). There is no `rust-toolchain.toml` pin in the repo — an
+  earlier draft of this file said there was, and a session spent time
+  looking for it — rustup's default stable is what CI and the gates run on.
 - `gh` into `~/.local/bin` (env.sh puts it on PATH). There is no GitHub
   token in the sandbox **unless the user's message hands one over** — a
   session asked to push a PR comes with one (the PR flow at the top of
@@ -113,6 +113,18 @@ the truth.
   and the test profile leave their own once both have run, so pick the
   freshest of those (the profile whose link just failed) — then
   `cargo clean -p openssl-sys` and rerun.
+
+  On the current image the hijack is not hypothetical: `/usr/lib/x86_64-linux-gnu`
+  ships `libcrypto.a`, so the first `cargo test` of a session hits it. Copy
+  the archives as soon as the first build has produced them (the `cargo
+  check` of a clippy gate is enough — the build script's `out` is there) and
+  before the test profile reaches `openssl-sys`; started early enough, the
+  test run embeds the vendored lib first time and no `cargo clean -p
+  openssl-sys` is needed. Two traps: a `cargo clean`/build command that
+  hangs on "Blocking waiting for file lock" is waiting on another cargo
+  running — kill the waiting one, not the build; and a bootstrap rerun
+  repairs `~/gtk-local` with `rm -f ./*.a`, deleting the copied archives —
+  re-copy them after any bootstrap run that follows an openssl build.
 - **The workspace filesystem is 9p.** File leases don't work on it, so the
   AppImage file-lease test can never pass here. That failure is the
   environment, not the code — skip it and note that in the PR.
@@ -247,7 +259,12 @@ the truth.
   is still on in both profiles, so the next workspace rebuild grows the
   cache right back — `CARGO_INCREMENTAL=0` on the later commands is what
   keeps the space reclaimed. Never free space by deleting `target/`
-  mid-session: the rebuild costs more time than the space it frees.
+  mid-session: the rebuild costs more time than the space it frees. When
+  the disk does fill, the test link can die before the OOM story even
+  starts — `collect2: fatal error: ld terminated with signal 7 [Bus
+  error]` is the linker's mmap failing on a full filesystem, not memory
+  and not a broken binary: free the incremental cache and rerun with
+  `CARGO_INCREMENTAL=0`.
 - Running the app for real (docs/headless.md) needs Xvfb, which isn't
   preinstalled either — fetch it the same way (apt-get download xvfb, its
   missing .so deps by `ldd`, into ~/gtk-local) or stick to
