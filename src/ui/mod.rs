@@ -3033,6 +3033,11 @@ impl App {
     /// [`Self::page_art_request`] asks under, read by the worn selection so a cached
     /// palette wears only the cover the page shows now.
     fn page_cover(&self, id: &str) -> Option<String> {
+        // With covers hidden there's none to wear or ask for: the pages fall to the idle
+        // backdrop, and nothing is fetched for them.
+        if crate::covers::hidden() {
+            return None;
+        }
         match &self.page {
             Page::Artist(_) => self.artist.as_ref().filter(|a| &a.id == id).and_then(|a| {
                 crate::model::pick(&a.banner, 544).or_else(|| crate::model::pick(&a.avatar, 544)).map(str::to_owned)

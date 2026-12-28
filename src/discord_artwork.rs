@@ -249,6 +249,17 @@ impl Artwork {
         // Only the playback path sends bytes to a host; previews stay local.
         let host = track.is_some() && !preview;
         let logo = || Some(Picture { url: Some(ICON.into()), fallback: Some(ICON_SOURCE.into()), ..Default::default() });
+        // The settings preview while covers are hidden: no cover is looked up or
+        // generated for it (the card's own slot shows the note instead), so a canvas
+        // job never starts behind one. The app's own marks — Logo, Status, a Custom
+        // picture — keep theirs, and what Discord itself is sent goes on untouched:
+        // only the preview is gated.
+        if preview
+            && crate::covers::hidden()
+            && matches!(img.mode, Mode::Album | Mode::Artist | Mode::SpinAlbum | Mode::SpinArtist | Mode::Spotify | Mode::Apple | Mode::Either)
+        {
+            return logo();
+        }
         let album = p.art.as_deref().and_then(Picture::web);
         let mut source = p.art.as_deref().and_then(|url| web_url(url, 2048));
         if (host || preview) && source.is_none() {

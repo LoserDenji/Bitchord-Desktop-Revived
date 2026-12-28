@@ -991,13 +991,15 @@ impl App {
     /// The playing track's title, artist and length for the system's media controls,
     /// with the listed track's art (what the app shows too).
     pub(super) fn show_in_media(&mut self, shown: &Track) {
-        let Some(track) = self.current().cloned() else { return };
         let Some(m) = &mut self.media else { return };
         // Windows fetches a cover URL on its own, through its own proxy setting only.
         let by_url = matches!(crate::proxy::active(), crate::proxy::Setting::System);
+        // The card's cover is the song it names: a handoff's outgoing song keeps its
+        // cover while it still owns the title, artist and length.
+        let track = shown;
         // A local song's cover is a file already: the OS reads it from where it is.
         let local = crate::local::cover_file(&track.id).filter(|_| !crate::covers::hidden()).map(|p| format!("file://{}", p.display()));
-        let art = if crate::covers::hidden() { None } else { backend::art_url(&track) };
+        let art = if crate::covers::hidden() { None } else { backend::art_url(track) };
         let cover = local.as_deref().or_else(|| art.as_deref().filter(|_| by_url));
         m.set_track(&shown.title, &shown.artist_line(), shown.album.as_ref().map(|a| a.name.as_str()), cover, shown.duration);
         if !by_url && local.is_none() && let Some(url) = art {

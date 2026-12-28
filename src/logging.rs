@@ -231,8 +231,10 @@ mod tests {
         assert_eq!(logged(home, "file:///C:/Users/Zoë/a"), "file:///~/a");
         assert_eq!(logged("/home/zoe", "open /home/zoe/.local/share: denied"), "open ~/.local/share: denied");
         assert_eq!(logged("/home/zoe", "lrclib: timed out for url (https://a.example/s?track_name=Song)\n"), "lrclib: timed out\n");
-        // A home with a quote in it: `{:?}` spells it out escaped.
+        // A home with a quote in it: `{:?}` spells it out escaped, and that spelling
+        // is what a logged path carries.
         assert_eq!(logged("/home/zo\"e", "open /home/zo\"e/x: denied"), "open ~/x: denied");
+        assert_eq!(logged("/home/zo\"e", &format!("{:?}", Path::new("/home/zo\"e/x"))), "\"~/x\"");
         assert_eq!(logged("/", "a/b"), "a/b");
         assert_eq!(logged("", "a/b"), "a/b");
     }
