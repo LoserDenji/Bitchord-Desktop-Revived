@@ -2170,6 +2170,8 @@ struct Output {
     attempt: u64,
     /// A decoder is being built; no speaker should take samples until it lands.
     seeking: bool,
+    /// A local seek may still be pending when the listener picks a speaker.
+    seek_from_local: bool,
     /// Whether to try the network speakers picked. Off once they failed or hung up, so the
     /// check for a new device doesn't keep taking them back (from another device playing
     /// on them); on again when the music's asked for.
@@ -2249,6 +2251,7 @@ impl Output {
             handshake: None,
             attempt: 0,
             seeking: false,
+            seek_from_local: false,
             remote_retry: true,
             notice: None,
             speaker_level: None,
@@ -2300,6 +2303,7 @@ impl Output {
             handshake: None,
             attempt: 0,
             seeking: false,
+            seek_from_local: false,
             remote_retry: true,
             notice: None,
             speaker_level: None,
@@ -2564,6 +2568,7 @@ impl Output {
 
     fn seek_hold(&mut self, hold: bool) {
         if self.seeking != hold {
+            self.seek_from_local = hold && self.remote.is_none() && self.connecting.is_none();
             self.seeking = hold;
             if let Some(a) = &self.remote {
                 a.seek_hold(hold);
@@ -2572,9 +2577,11 @@ impl Output {
     }
 
     fn defer_play(&self, player: &Player, resume_after_seek: bool) -> bool {
-        // Once Play is waiting, switching to a speaker can't unpause the old decoder.
+        // The speaker can be picked on either side of Play. Neither order
+        // should let the old decoder advance the queue during a local seek.
+        let local = self.seek_from_local || (self.remote.is_none() && self.connecting.is_none());
         cfg!(target_os = "macos") && self.seeking
-            && (resume_after_seek || (player.is_paused() && self.remote.is_none() && self.connecting.is_none()))
+            && (resume_after_seek || (player.is_paused() && local))
     }
 
     /// The network speakers picked, if they're all on the network and worth trying: what
@@ -6085,9 +6092,13 @@ mod tests {
         assert!(resuming);
         output.connecting = Some(("remote:airplay:test".into(), 1));
         assert!(output.defer_play(&player, resuming));
-        assert!(!output.defer_play(&player, false));
+        // The listener can pick the speaker before pressing Play, too.
+        assert!(output.defer_play(&player, false));
         output.seek_hold(false);
         assert!(!output.defer_play(&player, resuming));
+        // A new seek on the speaker still follows the speaker's own pause.
+        output.seek_hold(true);
+        assert!(!output.defer_play(&player, false));
     }
 
     #[cfg(target_os = "macos")]
