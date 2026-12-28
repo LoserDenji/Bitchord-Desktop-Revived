@@ -186,6 +186,10 @@ pub enum Action {
     PlayRows(Vec<queue::Entry>, usize, Option<Vec<Track>>),
     /// Start the found songs as the whole queue, even if the first is already playing.
     PlayFound(Vec<Track>),
+    /// A Shuffle button's songs: the list already shuffled, replacing the queue from its
+    /// first song — a click on the song playing pauses it, but this isn't a click on a
+    /// row, and the list mustn't be discarded for one.
+    Shuffle(Vec<Track>),
     /// A song shelf's Play all button: its visible songs in order, replacing the queue.
     PlayAll(Vec<Track>),
     PlayCollection(Target, bool),

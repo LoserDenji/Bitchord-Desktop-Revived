@@ -708,7 +708,7 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
                             let mut t = speed_dial_songs(&cards);
                             super::shuffle(&mut t);
                             if !t.is_empty() {
-                                app.actions.push(Action::Play(t, 0));
+                                app.actions.push(Action::Shuffle(t));
                             }
                         }
                         Some(1) => app.actions.push(Action::Go(Page::Library(LibTab::History))),
@@ -2243,7 +2243,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     if sresp.clicked() && first.is_some() {
         let mut t = queue();
         super::shuffle(&mut t);
-        acts.push(Action::Play(t, 0));
+        acts.push(Action::Shuffle(t));
     }
     // The subscribe, the songs' star over the transparent disc: filled in the cover's
     // accent while subscribed, with the little pop the player bar's star turns with.
@@ -2421,11 +2421,11 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             (Some(0), Some(list)) => acts.push(Action::PlayCollection(list, false)),
             (Some(0), None) => acts.push(Action::Play(songs, 0)),
             (Some(1), Some(list)) => acts.push(Action::PlayCollection(list, true)),
-            // The fork has no Shuffle action: its shuffle is the shuffled queue.
+            // The fork's Shuffle is the shuffled queue, not a shuffle mode.
             (Some(1), None) => {
                 let mut t = songs;
                 super::shuffle(&mut t);
-                acts.push(Action::Play(t, 0));
+                acts.push(Action::Shuffle(t));
             }
             (Some(_), Some(list)) => acts.push(Action::Open(list)),
             _ => {}
@@ -2477,7 +2477,7 @@ fn artist_shelf(app: &mut App, ui: &mut Ui, artist: &str, title: &str, now: f64)
                 if pill(ui, tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
                     let mut t = tracks.clone();
                     super::shuffle(&mut t);
-                    acts.push(Action::Play(t, 0));
+                    acts.push(Action::Shuffle(t));
                 }
             });
             ui.add_space(14.0);
@@ -2558,10 +2558,10 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             let Some(h) = &app.history else { return };
             ui.horizontal(|ui| {
                 if !h.is_empty() && pill(ui, tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
-                    // The fork has no Shuffle action: its shuffle is the shuffled queue.
+                    // The fork's Shuffle is the shuffled queue, not a shuffle mode.
                     let mut t = h.clone();
                     super::shuffle(&mut t);
-                    app.actions.push(Action::Play(t, 0));
+                    app.actions.push(Action::Shuffle(t));
                 }
                 sort_pill(ui, &mut app.sorts, &app.page, false);
             });
@@ -2599,7 +2599,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                     if pill(ui, tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
                         let mut t = liked.clone();
                         super::shuffle(&mut t);
-                        app.actions.push(Action::Play(t, 0));
+                        app.actions.push(Action::Shuffle(t));
                     }
                     select_pill(ui, &mut app.selection, &app.page);
                     sort_pill(ui, &mut app.sorts, &app.page, more);
@@ -2683,7 +2683,7 @@ fn uploads_tab(app: &mut App, ui: &mut Ui, now: f64, rows: &Rows) {
             if pill(ui, tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
                 let mut t = app.uploads.clone().unwrap_or_default();
                 super::shuffle(&mut t);
-                app.actions.push(Action::Play(t, 0));
+                app.actions.push(Action::Shuffle(t));
             }
             // Picked songs download together from the selection bar.
             select_pill(ui, &mut app.selection, &app.page);
@@ -2733,7 +2733,7 @@ fn uploads_tab(app: &mut App, ui: &mut Ui, now: f64, rows: &Rows) {
             if pill(ui, tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
                 let mut t = app.local.clone();
                 super::shuffle(&mut t);
-                app.actions.push(Action::Play(t, 0));
+                app.actions.push(Action::Shuffle(t));
             }
             sort_pill_list(ui, &mut app.sorts, &app.page, "local", false);
         }
@@ -2805,7 +2805,7 @@ fn downloads(app: &mut App, ui: &mut Ui, now: f64) {
         if pill(ui, tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
             let mut t = songs.clone();
             super::shuffle(&mut t);
-            app.actions.push(Action::Play(t, 0));
+            app.actions.push(Action::Shuffle(t));
         }
         if pill(ui, tr!("nav-open-folder"), Some(icon::FOLDER_OPEN), false).clicked() {
             crate::downloads::open_folder();
