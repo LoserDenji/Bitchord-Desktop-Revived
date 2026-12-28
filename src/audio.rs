@@ -6097,13 +6097,16 @@ mod tests {
         let audio = spawn(0.0, false, Destination::default(), events, || {});
         let wait = |what: &str, ready: &dyn Fn() -> bool| {
             let until = Instant::now() + Duration::from_secs(4);
-            while !ready() {
+            loop {
                 for event in rx.try_iter() {
                     match event {
                         AudioEvent::Error(e) => panic!("{what}: {e}"),
                         AudioEvent::Ending { .. } | AudioEvent::Finished { .. } => panic!("{what}: advanced the queue"),
                         _ => {}
                     }
+                }
+                if ready() {
+                    break;
                 }
                 assert!(Instant::now() < until, "{what}: timed out at {:?}", audio.status.position());
                 std::thread::sleep(Duration::from_millis(10));
