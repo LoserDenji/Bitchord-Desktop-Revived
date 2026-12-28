@@ -160,6 +160,18 @@ impl Solver {
         res
     }
 
+    /// The player to solve a song's request with, at once: the one prepared last,
+    /// however due a re-check (`ready` says it's good to play on while one runs in the
+    /// background) — playback must not wait for the check that decided it could. With
+    /// nothing prepared (a new install), it still waits for and runs the preparation,
+    /// as [`Solver::player`] does.
+    pub async fn player_cached(&self, http: &reqwest::Client, script: Script) -> anyhow::Result<Player> {
+        if let Some(p) = self.slot(script).player.lock().unwrap().as_ref().map(|(p, _)| p.clone()) {
+            return Ok(p);
+        }
+        self.player(http, script).await
+    }
+
     async fn prepare(&self, http: &reqwest::Client, script: Script) -> anyhow::Result<Player> {
         let iframe = http.get("https://www.youtube.com/iframe_api").send().await?.error_for_status()?.text().await?;
         let id = player_id(&iframe).ok_or_else(|| anyhow::anyhow!("no player version in iframe_api"))?;
@@ -619,6 +631,13 @@ mod tests {
         };
         assert!(s.web.preparing.try_lock().is_err());
         assert!(s.ready(Script::Web));
+        // And the song it admits doesn't wait for the check: the prepared player is
+        // taken at once, not waited into freshness (the check holds `preparing` above).
+        let got = tokio::select! {
+            p = s.player_cached(&http, Script::Web) => p.unwrap(),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => panic!("player_cached waited for the version check"),
+        };
+        assert_eq!(got.sts, 20802001);
     }
 
     /// The core finds its libraries and they run in QuickJS: it gets as far as telling that

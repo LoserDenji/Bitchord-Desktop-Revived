@@ -446,8 +446,10 @@ impl Session {
     }
 
     /// `opus`: Premium's Opus (774) first; otherwise AAC, which downloads save as .m4a.
+    /// The solver's player is taken cached if one is prepared: `ready` says this path
+    /// plays while its version is re-checked, and it must not wait for that check.
     pub async fn audio_stream(&self, http: &reqwest::Client, solver: &Solver, video_id: &str, opus: bool) -> anyhow::Result<Audio> {
-        let player = solver.player(http, Script::Web).await?;
+        let player = solver.player_cached(http, Script::Web).await?;
         let resp = self.player(http, video_id, player.sts).await?;
         if let Some(feed) = feed_of(&resp)? {
             return Ok(Audio::Feed(feed));
