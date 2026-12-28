@@ -2657,6 +2657,9 @@ impl<'a> HeaderButton<'a> {
 pub fn shelf_header_buttons(ui: &mut Ui, title: &str, strap: Option<&str>, strap_thumb: Option<&str>, arrows: Option<(bool, bool)>, show_all: bool, buttons: &[HeaderButton], hide: Option<&mut bool>) -> (bool, bool, bool, Option<usize>) {
     let mut res = (false, false, false, None);
     let arrow_size = 18.0;
+    let look = &crate::preset::active().app;
+    // With nowhere to scroll, the arrows leave the edge to the buttons.
+    let arrows = arrows.filter(|&(left, right)| left || right || buttons.is_empty());
     ui.add_space(30.0);
     ui.horizontal(|ui| {
         if let Some(url) = strap_thumb {
@@ -3863,10 +3866,15 @@ mod shelf_header_tests {
     /// `buttons` in the heading of a page `width` wide: which was clicked,
     /// where each is, and where the cards start.
     fn header(ctx: &egui::Context, width: f32, buttons: &[HeaderButton], events: Vec<Event>) -> (Option<usize>, Vec<Rect>, f32) {
+        header_scrolling(ctx, width, (false, true), buttons, events)
+    }
+
+    /// [`header`], its shelf scrolling left and right as `arrows` say.
+    fn header_scrolling(ctx: &egui::Context, width: f32, arrows: (bool, bool), buttons: &[HeaderButton], events: Vec<Event>) -> (Option<usize>, Vec<Rect>, f32) {
         let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 400.0))), events, ..Default::default() };
         let (mut clicked, mut below) = (None, 0.0);
         let mut out = ctx.run_ui(raw, |ui| {
-            clicked = shelf_header_buttons(ui, "From your library", None, None, Some((false, true)), false, buttons, None).3;
+            clicked = shelf_header_buttons(ui, "From your library", None, None, Some(arrows), false, buttons, None).3;
             below = ui.cursor().top();
         });
         out.textures_delta.clear();
@@ -3876,6 +3884,19 @@ mod shelf_header_tests {
             Rect::from_min_max(egui::pos2(r.x0 as f32, r.y0 as f32), egui::pos2(r.x1 as f32, r.y1 as f32))
         });
         (clicked, rects.collect(), below)
+    }
+
+    #[test]
+    fn a_shelf_with_nowhere_to_scroll_has_its_button_at_the_edge() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let buttons = [HeaderButton::new("Show all")];
+        let right = |arrows| header_scrolling(&ctx, 900.0, arrows, &buttons, vec![]).1[0].right();
+        let edge = right((false, false));
+        assert!((899.0..=900.0).contains(&edge), "{edge}");
+        // Left of the arrows, once there are any.
+        assert!(right((false, true)) < edge - 60.0);
+        assert_eq!(right((true, false)), right((false, true)));
     }
 
     #[test]

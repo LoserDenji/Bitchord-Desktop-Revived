@@ -1731,6 +1731,18 @@ fn collection_duration(seconds: u64) -> String {
     }
 }
 
+/// The header's line under the byline: how many songs, and how long they are. A playlist's
+/// byline already has YouTube Music's own count, so only the length goes here, and only once
+/// `complete`: until then `seconds` is just the songs that have loaded. The line keeps its
+/// height meanwhile, so the page doesn't move when it comes.
+fn length_line(c: &crate::backend::Collection, seconds: u64, complete: bool, shown: u64) -> String {
+    match (c.count, complete) {
+        (Some(_), true) => collection_duration(seconds),
+        (Some(_), false) => " ".to_owned(),
+        (None, _) => format!("{} {} • {}", shown, c.things(), collection_duration(seconds)),
+    }
+}
+
 fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     if app.opened(id).is_none() {
         placeholder(app, ui, now, 1, 232.0);
@@ -1820,9 +1832,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             widgets::linked_text(ui, r.min, &c.byline(), &c.artists, theme::regular(15.0), theme::text_dim(), r.width(), acts);
             let total_seconds: u64 = tracks.iter().filter_map(|t| t.duration).map(u64::from).sum();
             if total_seconds > 0 {
-                ui.label(
-                    RichText::new(format!("{} {} • {}", tracks.len(), c.things(), collection_duration(total_seconds))).font(theme::regular(13.5)).color(theme::text_faint()),
-                );
+                ui.label(RichText::new(length_line(c, total_seconds, o.complete, tracks.len() as u64)).font(theme::regular(13.5)).color(theme::text_faint()));
             }
             if let Some(d) = c.description.as_deref().filter(|d| !d.trim().is_empty()) {
                 ui.add_space(6.0);
@@ -7137,7 +7147,19 @@ mod transfer_pick_tests {
 
 #[cfg(test)]
 mod collection_duration_tests {
-    use super::collection_duration;
+    use super::{collection_duration, length_line};
+    use crate::backend::Collection;
+
+    #[test]
+    fn a_playlist_s_count_shows_once_and_its_length_when_all_of_it_is_here() {
+        let tracks = vec![crate::model::Track::default(); 2];
+        let playlist = Collection { count: Some(300), tracks: tracks.clone(), ..Default::default() };
+        assert_eq!(length_line(&playlist, 256, false, 2).trim(), "");
+        assert_eq!(length_line(&playlist, 256, true, 2), "4 min, 16 sec");
+        // An album's byline has no count.
+        let album = Collection { is_album: true, tracks, ..Default::default() };
+        assert_eq!(length_line(&album, 256, true, 2), "2 songs • 4 min, 16 sec");
+    }
 
     #[test]
     fn uses_seconds_and_minutes_below_an_hour() {
