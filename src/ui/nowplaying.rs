@@ -57,7 +57,13 @@ pub(super) fn open_progress(ctx: &egui::Context, on: bool) -> f32 {
     // where every frame passes — a reduce-motion close skips the overlay outright,
     // so a reset left to the bar would never run and the reopen would go ungreeted.
     if on && !ctx.data(|d| d.get_temp::<NpOpen>(id).is_some_and(|a| a.on)) {
-        ctx.data_mut(|d| d.insert_temp(greeted_id(), false));
+        ctx.data_mut(|d| {
+            d.insert_temp(greeted_id(), false);
+            // The capsule grows out of the dot again on every open, whatever the
+            // close skipped: a reduce-motion close leaves the bar unread, and a
+            // ramp left to the bar would start grown on the reopen.
+            d.insert_temp(Spawn::id(), Spawn::default());
+        });
     }
     // Reduce motion lands the flight at once.
     if theme::speed() <= 0.0 {
@@ -713,7 +719,7 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     }
     // The capsule grows in out of the edge as a tiny circle — no fade — and shrinks
     // back into it on the way out: the edge it lives on is where it spawns.
-    let spawn_id = egui::Id::unique("np-vol-spawn");
+    let spawn_id = Spawn::id();
     let mut grow = ui.ctx().data(|d| d.get_temp::<Spawn>(spawn_id)).unwrap_or_default();
     let spawn = grow.tick(open, now, reduce);
     let growing = grow.live(open);
@@ -771,7 +777,9 @@ fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     let now = super::shell::volume_now(app);
     let fill_col = if locked { theme::text_faint() } else { app.accent_color() };
     let fill = Rect::from_min_max(pos2(capsule.left(), capsule.bottom() - capsule.height() * now), capsule.max);
-    ui.painter().rect_filled(fill, capsule.width() / 2.0, fill_col);
+    // The whole capsule under a clip at the level, so the fill keeps the foot's
+    // curve at low volume instead of a short pill of its own.
+    ui.painter().with_clip_rect(fill).rect_filled(capsule, capsule.width() / 2.0, fill_col);
     if vh > 0.0 && formed > 0.001 {
         // How loud it stands, said while the bar is being held: above the capsule
         // past half, sliding under its foot below — up from beneath the bar as the
@@ -860,6 +868,14 @@ impl Impact {
     /// A crossing fired the bounce: `up` stands the top past the capsule, a mute
     /// drops the foot below it.
     fn fire(&mut self, up: bool) {
+        // A crossing to the other end while this bounce still moves drops the old
+        // end's spring instead of flipping its stretch across in one frame: the
+        // new end starts from rest and gets its own visible bounce.
+        if self.up != up && self.live() {
+            self.value = 0.0;
+            self.vel = 0.0;
+            self.target = 0.0;
+        }
         self.up = up;
         self.target = 1.0;
         if self.vel < 0.0 {
@@ -901,6 +917,10 @@ struct Spawn {
 impl Spawn {
     /// The dot-to-capsule trip, there and back, in seconds.
     const SECS: f32 = 0.22;
+
+    fn id() -> egui::Id {
+        egui::Id::unique("np-vol-spawn")
+    }
 
     /// One frame of the ramp: a fixed rate, so neither end lingers. Reduce motion
     /// lands at once, from either end, and never stalls.
@@ -4790,6 +4810,20 @@ mod tests {
             assert!(second_peak > 1.0, "the second bounce overshoots its crest: {second_peak}");
             assert!(!imp.live(), "and comes home");
         }
+
+        // A crossing to the other end while the bounce still moves drops the old
+        // stretch and starts the new end from rest.
+        let mut imp = Impact::default();
+        imp.fire(true);
+        imp.tick(0.0);
+        imp.tick(0.05);
+        assert!(imp.value > 0.0, "the top's bounce is live");
+        imp.fire(false);
+        assert!(!imp.up, "the crossing flips to the foot");
+        assert!(imp.value.abs() < 0.001 && imp.vel.abs() < 0.001, "the new end starts from rest");
+        let peak = (0..600).fold(0.0_f32, |peak, i| peak.max(imp.tick(0.05 + f64::from(i) / 120.0)));
+        assert!(peak > 1.0, "the foot gets its own bounce: {peak}");
+        assert!(!imp.live(), "and comes home");
 
         // The mute lands the bounce at the foot: the same spring, the other end, and
         // a crossing carries its own direction in.
