@@ -759,13 +759,13 @@ mod tests {
         // the JSON version's store, as a version before the move left it
         let old = crate::listening::OldStore { events: [event.clone()].into(), ..Default::default() };
         std::fs::write(dir.path().join("listening.json"), serde_json::to_vec(&old).unwrap()).unwrap();
-        assert_eq!(crate::listening::Listening::load(dir.path(), s.scope_key().as_deref()).events, [event.clone()].into());
+        assert_eq!(crate::listening::Listening::load(dir.path(), s.scope_key().as_deref()).events, std::collections::VecDeque::from([event.clone()]));
         let replaced = brand.updated(["SAPISID=new; Domain=.youtube.com"]).unwrap();
         assert!(replaced.same_login(&s));
         let restored: Session = serde_json::from_slice(&serde_json::to_vec(&replaced).unwrap()).unwrap();
         for session in [&replaced, &restored] {
             assert_eq!(session.scope_key(), s.scope_key());
-            assert_eq!(crate::listening::Listening::load(dir.path(), session.scope_key().as_deref()).events, [event.clone()].into());
+            assert_eq!(crate::listening::Listening::load(dir.path(), session.scope_key().as_deref()).events, std::collections::VecDeque::from([event.clone()]));
         }
         // Another sign-in isn't, even with the same cookies (or none of the ones compared).
         assert!(!Session::new("SID=a; SAPISID=k".into(), 0, None).same_login(&s));

@@ -520,10 +520,10 @@ impl Listening {
     /// gone — the in-memory signals are the record).
     fn write_signals(&self) {
         let Some(db) = &self.db else { return };
-        if (|| {
+        if (|| -> anyhow::Result<()> {
             let tx = db.unchecked_transaction()?;
             tx.execute("DELETE FROM listening_signals WHERE scope = ?1", [&self.scope])?;
-            let mut add = |kind: &str, ord: i64, value: &str| -> rusqlite::Result<()> {
+            let mut add = |kind: &str, ord: i64, value: &str| -> anyhow::Result<()> {
                 tx.execute("INSERT INTO listening_signals (scope, kind, ord, value) VALUES (?1, ?2, ?3, ?4)", params![self.scope, kind, ord, value])?;
                 Ok(())
             };
