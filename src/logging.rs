@@ -162,9 +162,10 @@ impl<W: std::io::Write> std::io::Write for Private<W> {
     /// The logger hands over a whole line at a time.
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let mut line = crate::ui::without_urls(String::from_utf8_lossy(buf).into_owned());
-        // As it is, as `{:?}` writes it, and as a file's address has it. (`/` is no one's.)
         if self.home.len() > 1 {
-            for home in [self.home.replace('\\', "\\\\"), self.home.replace('\\', "/"), self.home.clone()] {
+            // As it is, as a file's address has it, and as `{:?}` writes it — quotes off.
+            let escaped = format!("{:?}", self.home);
+            for home in [self.home.replace('\\', "\\\\"), self.home.replace('\\', "/"), self.home.clone(), escaped[1..escaped.len() - 1].to_owned()] {
                 line = line.replace(&home, "~");
             }
         }
@@ -230,6 +231,8 @@ mod tests {
         assert_eq!(logged(home, "file:///C:/Users/Zoë/a"), "file:///~/a");
         assert_eq!(logged("/home/zoe", "open /home/zoe/.local/share: denied"), "open ~/.local/share: denied");
         assert_eq!(logged("/home/zoe", "lrclib: timed out for url (https://a.example/s?track_name=Song)\n"), "lrclib: timed out\n");
+        // A home with a quote in it: `{:?}` spells it out escaped.
+        assert_eq!(logged("/home/zo\"e", "open /home/zo\"e/x: denied"), "open ~/x: denied");
         assert_eq!(logged("/", "a/b"), "a/b");
         assert_eq!(logged("", "a/b"), "a/b");
     }
