@@ -920,8 +920,10 @@ pub struct View {
     page: Option<(usize, i32)>,
     /// The upcoming line, if the mini player has room to preview it.
     preview: Option<usize>,
-    /// First and last of the lines the mini player's next-line view shows whole.
-    shown: Option<(usize, usize)>,
+    /// First and last of the lines the mini player's next-line view shows, with their
+    /// height: it alone can grow (a translation landing on the preview), and the view
+    /// re-centres on that as it would on a new pair.
+    shown: Option<(usize, usize, f32)>,
     last_t: f64,
     last_wall: f64,
     user_until: f64,
@@ -1332,7 +1334,7 @@ impl View {
         };
         self.preview = shown.and_then(|(.., next)| next);
         // The card can gain or lose room as its controls slide away mid-line.
-        let lines = shown.map(|(a, b, ..)| (a, b));
+        let lines = shown.map(|(a, b, height, _)| (a, b, height));
         new_lyric |= self.shown != lines;
         self.shown = lines;
         let max_scroll = (layout.content_h - view_h).max(0.0);
@@ -4171,10 +4173,10 @@ mod tests {
             });
             out.textures_delta.clear();
             let b = &view.layout.as_ref().unwrap().blocks;
-            if let Some((first, last)) = view.shown {
+            if let Some((first, last, _)) = view.shown {
                 assert!((active_h - b[first..=last].iter().map(|b| b.height).sum::<f32>()).abs() < 0.5);
             }
-            (view.shown, view.preview)
+            (view.shown.map(|(a, b, _)| (a, b)), view.preview)
         };
         let song = || vec![line(1000, 5000, "Hold on"), line(3000, 2000, "Oh oh"), line(7000, 1000, "Let go")];
         assert_eq!(at(song(), 3.0, own, 1.5), (Some((0, 1)), Some(1)));
