@@ -479,14 +479,14 @@ impl AudioStatus {
     /// starts from there, not from the place it placed while it played.
     pub fn carried_at(&self, generation: u64) -> Option<Duration> {
         // The place is read first: another preview calls the takeover off before it sets its own.
+        let at = self.preview_at_any();
         if self.carry_gen.load(Ordering::Acquire) != generation {
             return None;
         }
-        if self.previewing.load(Ordering::Acquire) {
-            return self.preview_at_any();
-        }
-        let ended = self.carry_last_ms.load(Ordering::Acquire);
-        (ended > 0).then(|| Duration::from_millis(ended))
+        at.or_else(|| {
+            let ended = self.carry_last_ms.load(Ordering::Acquire);
+            (ended > 0).then(|| Duration::from_millis(ended))
+        })
     }
 
     fn preview_at(&self, of: &str) -> Option<Duration> {
@@ -1638,9 +1638,11 @@ impl Preview {
 }
 
 /// The preview going over to the play that takes it on: where it last got to is where
-/// that play starts from if the decoder is still opening when it ends.
+/// that play starts from if the decoder is still opening when it ends. Only while its
+/// preview is still playing — once it's over, the place set as it ended is the truth,
+/// and the wall clock has run on past it.
 fn freeze_carry(this: &AudioStatus) {
-    if this.carry_gen.load(Ordering::Acquire) != 0 {
+    if this.carry_gen.load(Ordering::Acquire) != 0 && this.previewing.load(Ordering::Acquire) {
         let zero = this.preview_zero.load(Ordering::Acquire);
         let at = (now_ms() as i64 - zero).max(0) as u64;
         this.carry_last_ms.store(at, Ordering::Release);

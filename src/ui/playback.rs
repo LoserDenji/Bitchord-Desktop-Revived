@@ -1050,7 +1050,8 @@ impl App {
             self.listening_history.retag(song);
         }
         let account = self.backend.history_account();
-        self.listening.set_account(account.clone());
+        let pending = self.backend.is_logged_in() && account.is_none();
+        self.listening.set_account(account.clone(), pending);
         // A play that waited for the account key starts now that it's here — but only
         // on the account the store is still for: a sign-in in flight swaps both on the
         // next frame, and the waiting play goes with its own.
@@ -1061,10 +1062,24 @@ impl App {
         if let Some(path) = self.history_export_pending.lock().unwrap().take() {
             self.listening_history.export(path);
         }
+        // A seed that waited for the account's key lands now that it's said.
+        if let Some((history, liked)) = self.seed_pending.take()
+            && !(self.backend.is_logged_in() && self.backend.history_account().is_none())
+        {
+            self.listening.seed_from(self.listening_on, history, liked);
+            self.store_listening();
+            self.rebuild_home_rows();
+        }
         self.import_listening();
         match note {
             Some(crate::history::Note::Cleared) => {
                 self.recap.forget();
+                // The account's seeding is settled too: a first sign-in's seed reply
+                // still on its way lands on cleared ground and must not put what was
+                // just cleared back (the taste grows from here, not from the remote
+                // history again).
+                self.listening.seeded = true;
+                self.listening.store();
                 // Home's rows grew from the history that's gone now.
                 self.rebuild_home_rows();
                 self.toast(tr!("settings-history-cleared"));

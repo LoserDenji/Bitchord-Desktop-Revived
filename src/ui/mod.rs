@@ -928,6 +928,9 @@ pub struct App {
     /// Where to export the history, picked on its own thread (a save dialog blocks):
     /// sent by `sync_history` once the pick has landed.
     history_export_pending: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    /// A first sign-in's history and likes, arrived before the account's key was said:
+    /// seeded once `sync_history` has the key (like live recording, deferred).
+    seed_pending: Option<(Vec<crate::model::Track>, Vec<crate::model::Track>)>,
     /// Settings › Playback › Find speakers on your network, which network speakers need.
     local_network: bool,
     backup_prompt: BackupPrompt,
@@ -2014,6 +2017,7 @@ impl App {
             listening_on,
             listening_history,
             history_export_pending: Default::default(),
+            seed_pending: None,
             local_network: get("local_network").is_some_and(|v| v == "1"),
             backup_prompt: BackupPrompt::default(),
             reveal_backup_setting: false,
@@ -2310,7 +2314,7 @@ impl App {
         };
         app.request_liked(false);
         // The listening store's queries read the account's plays out of the history.
-        app.listening.set_account(app.backend.history_account());
+        app.listening.set_account(app.backend.history_account(), app.backend.is_logged_in() && app.backend.history_account().is_none());
         // The transitions multiplier, before the first frame styles its animation time.
         theme::set_motion(!app.reduce_motion);
         // A saved bundle re-asserts itself at launch, so a setting it came to own since

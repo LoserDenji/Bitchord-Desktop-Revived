@@ -539,7 +539,7 @@ pub fn import(dir: &Path, key: &str, rows: &[ImportRow]) -> anyhow::Result<usize
     let mut db = open_without_recovery(dir)?;
     // The marker rides the same transaction as the rows: an import either lands whole
     // or leaves no trace, and a replay of a landed one is a no-op.
-    db.execute_batch("CREATE TABLE IF NOT EXISTS listening_imported (key TEXT PRIMARY KEY, at_ms INTEGER NOT NULL)")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS listening_imported (key TEXT PRIMARY KEY, at_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS listening_migrated (scope TEXT PRIMARY KEY)")?;
     if db.query_row("SELECT 1 FROM listening_imported WHERE key = ?1", [key], |_| Ok(())).optional()?.is_some() {
         return Ok(0);
     }
@@ -701,11 +701,15 @@ fn clear(db: &Connection, dir: &Path) -> anyhow::Result<()> {
     // metadata stays, or the store could no longer reconstruct it (a play later fills
     // the rest back in).
     db.execute_batch("CREATE TABLE IF NOT EXISTS listening_signals (scope TEXT NOT NULL, kind TEXT NOT NULL, ord INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, kind, ord));")?;
+    // The migration markers go too: a store's old JSON file, should one appear again,
+    // may bring its signals back over (its plays' pending file is deleted by the
+    // clear, so only preferences could return — the newer of the two records wins).
     db.execute_batch(
         "BEGIN;
         DELETE FROM plays;
         DELETE FROM song_artists WHERE song_id NOT IN (SELECT value FROM listening_signals WHERE kind = 'liked');
         DELETE FROM songs WHERE id NOT IN (SELECT value FROM listening_signals WHERE kind = 'liked');
+        DELETE FROM listening_migrated;
         COMMIT;",
     )?;
     // Nothing of it stays behind in free pages, the journal, the backup, or damaged files

@@ -74,6 +74,9 @@ pub struct Listening {
     /// Whose plays the queries read: the signed-in account's history key, None signed
     /// out — the same account the plays themselves are written under.
     account: Option<String>,
+    /// Signed in, and the session hasn't said its key yet: the queries read nothing
+    /// until it does, not the signed-out half of the history.
+    account_pending: bool,
     /// This store's own key ("" signed out): whose signals are read and written, one
     /// set per signed-in account beside the signed-out one.
     scope: String,
@@ -129,7 +132,7 @@ impl Listening {
         }
         drop(db);
         let mut l = Self::load(dir, Some("scope"));
-        l.set_account(Some("acct".into()));
+        l.set_account(Some("acct".into()), false);
         l
     }
 
@@ -145,15 +148,20 @@ impl Listening {
     }
 
     /// Whose plays the queries read (the same account `history.rs` writes under);
-    /// None signed out.
-    pub fn set_account(&mut self, account: Option<String>) {
+    /// None signed out. `pending`: signed in and the key not said yet — nothing reads
+    /// until it is.
+    pub fn set_account(&mut self, account: Option<String>, pending: bool) {
         self.account = account;
+        self.account_pending = pending;
     }
 
     /// The plays of the listening's account, from `since_ms` on (0 for all of them),
     /// oldest first. Nothing while there's no history file yet.
     fn plays_since(&self, since_ms: i64) -> Vec<Event> {
         let mut out = Vec::new();
+        if self.account_pending {
+            return out;
+        }
         let Some(db) = &self.db else { return out };
         let Ok(mut q) = db.prepare(
             "SELECT p.song_id, s.title, s.album_id, s.album, coalesce(p.length_ms, s.length_ms), s.art,
@@ -201,6 +209,9 @@ impl Listening {
     /// a song moved on from in its first half and half a minute.
     fn skips(&self) -> Vec<Skip> {
         let mut out = Vec::new();
+        if self.account_pending {
+            return out;
+        }
         let Some(db) = &self.db else { return out };
         let since = crate::unix_ms() as i64 - (SKIP_DAYS * 86_400_000) as i64;
         let Ok(mut q) = db.prepare(
@@ -520,8 +531,17 @@ impl Listening {
         l.read_signals();
         // A store from before the move, seen for the first time: its signals are
         // brought over now, and its plays wait in a `.pending.json` for the account
-        // they belong to.
-        if let Ok(bytes) = std::fs::read(file(dir, scope)) {
+        // they belong to. Once migrated, the SQLite side owns the signals — a JSON
+        // file a pre-SQLite version wrote afterwards (a downgrade, then back) is
+        // stale, not a record to come back over, and goes.
+        let migrated = l
+            .db
+            .as_ref()
+            .map(|db| db.query_row("SELECT 1 FROM listening_migrated WHERE scope = ?1", [&l.scope], |_| Ok(())).is_ok())
+            .unwrap_or(false);
+        if migrated {
+            let _ = std::fs::remove_file(file(dir, scope));
+        } else if let Ok(bytes) = std::fs::read(file(dir, scope)) {
             let landed = serde_json::from_slice::<OldStore>(&bytes).is_ok_and(|old| {
                 l.take_signals_of(old);
                 l.write_signals()
@@ -530,6 +550,9 @@ impl Listening {
             // it (nothing is lost by trying again), and its plays wait in the pending
             // one beside it for their account.
             if landed {
+                if let Some(db) = &l.db {
+                    let _ = db.execute("INSERT OR IGNORE INTO listening_migrated (scope) VALUES (?1)", [&l.scope]);
+                }
                 if l.events.is_empty() && l.skips.is_empty() {
                     let _ = std::fs::remove_file(file(dir, scope));
                 } else {
@@ -547,6 +570,7 @@ impl Listening {
         }
         l
     }
+
 
     /// Write the signals in place: a few rows in one transaction, a sub-millisecond
     /// WAL write. (A store from before the move is never written back — the
@@ -841,10 +865,10 @@ mod tests {
     fn seeding_grows_rows_over_the_history_and_only_once() {
         let dir = tempfile::tempdir().unwrap();
         let mut l = Listening::load(dir.path(), Some("scope"));
-        l.set_account(Some("acct".into()));
+        l.set_account(Some("acct".into()), false);
         l.seed_from(true, vec![song("h1", "X", None), song("h2", "X", None)], vec![song("l1", "X", None)]);
         assert!(l.seeded);
-        l.set_account(Some("acct".into()));
+        l.set_account(Some("acct".into()), false);
         assert_eq!(l.most_played(30, 0, 3).len(), 2, "the seeded plays read back");
         // a second seed adds nothing
         l.seed_from(true, vec![song("h3", "X", None)], vec![]);
@@ -957,6 +981,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+#[test]
+fn a_downgraded_stores_file_does_not_come_back_over_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    // the first run: the old file is brought over, the marker written
+    let old = OldStore { banned: vec!["kept".into()], ..Default::default() };
+    std::fs::create_dir_all(dir.path().join(DIR)).unwrap();
+    std::fs::write(file(dir.path(), Some("scope")), serde_json::to_vec(&old).unwrap()).unwrap();
+    let l = Listening::load(dir.path(), Some("scope"));
+    assert_eq!(l.banned, vec!["kept".to_owned()]);
+    assert!(!file(dir.path(), Some("scope")).exists());
+    // a later signal of the SQLite era
+    let mut l = l;
+    l.banned = vec!["newer".into()];
+    l.store();
+    // a downgrade writes the old shape back; the re-upgrade ignores it: SQLite owns
+    // the record now
+    let stale = OldStore { banned: vec!["stale".into()], ..Default::default() };
+    std::fs::write(file(dir.path(), Some("scope")), serde_json::to_vec(&stale).unwrap()).unwrap();
+    let back = Listening::load(dir.path(), Some("scope"));
+    assert_eq!(back.banned, vec!["newer".to_owned()], "the SQLite signals win");
+    assert!(!file(dir.path(), Some("scope")).exists(), "the stale file goes");
+}
+
     #[test]
     fn old_plays_wait_in_the_pending_file_until_their_account_is_known() {
         let dir = tempfile::tempdir().unwrap();
@@ -985,7 +1032,7 @@ mod tests {
         let again = Listening::load(dir.path(), Some("scope"));
         assert!(again.pending_import(None).is_empty());
         let mut read = Listening::load(dir.path(), Some("scope"));
-        read.set_account(Some("acct".into()));
+        read.set_account(Some("acct".into()), false);
         assert_eq!(read.recently_played(3).len(), 1, "the imported play reads back");
     }
 }

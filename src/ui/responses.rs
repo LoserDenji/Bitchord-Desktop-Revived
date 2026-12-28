@@ -551,7 +551,13 @@ impl App {
             }
             Resp::SeedTaste { history, liked } => {
                 // Once per account (see `seed_from`); what plays here takes over from
-                // here. No plays are seeded while the setting keeps nothing.
+                // here. No plays are seeded while the setting keeps nothing. The
+                // account's key not said yet: the seed waits for it, so its rows land
+                // under the account they belong to and not under signed-out.
+                if self.backend.is_logged_in() && self.backend.history_account().is_none() {
+                    self.seed_pending = Some((history, liked));
+                    return;
+                }
                 self.listening.seed_from(self.listening_on, history, liked);
                 self.store_listening();
                 self.rebuild_home_rows();
@@ -1628,8 +1634,11 @@ impl App {
             self.settle_listening();
             self.store_listening();
             self.listening = crate::listening::Listening::load(self.backend.data_dir(), scope.as_deref());
-            // Before the rebuild below reads it: Home's rows are this account's now.
-            self.listening.set_account(self.backend.history_account());
+            // Before the rebuild below reads it: Home's rows are this account's now
+            // (nothing read while the account's key hasn't been said).
+            let account = self.backend.history_account();
+            let pending = self.backend.is_logged_in() && account.is_none();
+            self.listening.set_account(account, pending);
             self.listening_scope = scope;
             self.reco = Default::default();
             self.reco_asked = None;
