@@ -2096,6 +2096,12 @@ fn remove_ranges(s: &str, ranges: &[(std::ops::Range<usize>, &str)]) -> String {
     out
 }
 
+/// How much text one line's timestamps may expand into (parse_lrc): a chorus's few
+/// dozen of them are a few KiB, while a file can carry enough of them to be a memory
+/// exhaust — so the copies stop at the size the importer allows the file itself
+/// (`IMPORT_LIMIT`, src/ui/dialogs.rs).
+const EXPANSION: usize = 2 * 1024 * 1024;
+
 /// `parseLRC`: line LRC, enhanced (word-by-word) LRC and `[bg: …]` background vocals.
 pub fn parse_lrc(text: &str, song_ms: i32) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
@@ -2165,7 +2171,16 @@ pub fn parse_lrc(text: &str, song_ms: i32) -> Vec<Line> {
         let line = Line { start: c, dur: u - c, text: b.trim().to_owned(), parts, ..Default::default() };
         if line.parts.is_empty() {
             // Sung at each of its times: a file can write a chorus once, with all of them.
-            lines.extend(times.iter().map(|&start| Line { start, dur: 0, ..line.clone() }));
+            // Every copy carries the whole text, so a set of timestamps out to exhaust
+            // memory is stopped at what the importer allows the file itself.
+            let mut expanded = 0;
+            for &start in &times {
+                expanded += line.text.len();
+                if expanded > EXPANSION {
+                    break;
+                }
+                lines.push(Line { start, dur: 0, ..line.clone() });
+            }
         } else {
             lines.push(line);
         }
@@ -3098,6 +3113,18 @@ mod tests {
         let l = parse_lrc("[00:10.00]Verse\n[01:00.00][00:20.00]Chorus\n[00:30.00]Bridge\n[01:10.00]", 80_000);
         let got: Vec<_> = l.iter().map(|l| (l.start, l.dur, l.text.as_str())).collect();
         assert_eq!(got, [(10_000, 10_000, "Verse"), (20_000, 10_000, "Chorus"), (30_000, 30_000, "Bridge"), (60_000, 10_000, "Chorus"), (70_000, 10_000, "")]);
+    }
+
+    #[test]
+    fn a_line_with_too_many_times_expands_only_so_far() {
+        // Each timestamp carries a whole copy of the text: 40 of a 100 KiB line would
+        // be 4 MiB, and a set of them out to exhaust memory is cut at the file limit.
+        let times: String = (0..40).map(|m| format!("[{m:02}:00.00]")).collect();
+        let text = "a".repeat(100 * 1024);
+        let l = parse_lrc(&format!("{times}{text}"), 3_600_000);
+        let copied = l.iter().filter(|l| l.text == text).count();
+        assert_eq!(copied, EXPANSION / (100 * 1024));
+        assert!(copied < 40);
     }
 
     #[test]
