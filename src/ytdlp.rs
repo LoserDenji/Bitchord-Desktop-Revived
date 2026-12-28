@@ -32,8 +32,15 @@ const ASSET: &str = "yt-dlp.exe";
 const ASSET: &str = "yt-dlp_arm64.exe";
 #[cfg(target_os = "macos")]
 const ASSET: &str = "yt-dlp_macos";
-#[cfg(all(unix, not(target_os = "macos")))]
+// Linux: the platform yt-dlp builds for, ARM included.
+#[cfg(all(unix, not(target_os = "macos"), not(target_env = "musl"), target_arch = "aarch64"))]
+const ASSET: &str = "yt-dlp_linux_aarch64";
+#[cfg(all(unix, not(target_os = "macos"), not(target_env = "musl"), not(target_arch = "aarch64")))]
 const ASSET: &str = "yt-dlp_linux";
+#[cfg(all(unix, not(target_os = "macos"), target_env = "musl", target_arch = "aarch64"))]
+const ASSET: &str = "yt-dlp_musllinux_aarch64";
+#[cfg(all(unix, not(target_os = "macos"), target_env = "musl", not(target_arch = "aarch64")))]
+const ASSET: &str = "yt-dlp_musllinux";
 
 const REPO: &str = "yt-dlp/yt-dlp";
 

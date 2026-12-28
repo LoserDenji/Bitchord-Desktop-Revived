@@ -2047,14 +2047,20 @@ fn word_stamps(s: &str) -> Vec<(std::ops::Range<usize>, &str)> {
 }
 
 fn stamps(s: &str, open: char, close: char) -> Vec<(std::ops::Range<usize>, &str)> {
-    let mut out = Vec::new();
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    let mut out: Vec<(std::ops::Range<usize>, &str)> = Vec::new();
     let mut i = 0;
+    // Nothing but line stamps so far. Further on, "[12:30]" is one of the words.
+    let mut front = open == '[';
     while let Some(o) = s[i..].find(open) {
         let o = i + o;
         let Some(c) = s[o + 1..].find(close) else { break };
         let inner = &s[o + 1..o + 1 + c];
+        // Short-circuited: a rejected tag leaves `front` false, and the same whitespace
+        // prefix needn't be rescanned for every tag after it.
+        front = front && s[out.last().map_or(0, |(r, _)| r.end)..o].trim().is_empty();
         let is_time = inner.split_once(':').is_some_and(|(m, sec)| {
-            !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()) && sec.split_once('.').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|b| b.is_ascii_digit()))
+            digits(m) && sec.split_once('.').map_or(front && digits(sec), |(a, b)| digits(a) && digits(b))
         });
         if is_time {
             out.push((o..o + c + 2, inner));
@@ -2089,6 +2095,12 @@ fn remove_ranges(s: &str, ranges: &[(std::ops::Range<usize>, &str)]) -> String {
     out.push_str(&s[at..]);
     out
 }
+
+/// How much text one line's timestamps may expand into (parse_lrc): a chorus's few
+/// dozen of them are a few KiB, while a file can carry enough of them to be a memory
+/// exhaust — so the copies stop at the size the importer allows the file itself
+/// (`IMPORT_LIMIT`, src/ui/dialogs.rs).
+const EXPANSION: usize = 2 * 1024 * 1024;
 
 /// `parseLRC`: line LRC, enhanced (word-by-word) LRC and `[bg: …]` background vocals.
 pub fn parse_lrc(text: &str, song_ms: i32) -> Vec<Line> {
@@ -2156,8 +2168,25 @@ pub fn parse_lrc(text: &str, song_ms: i32) -> Vec<Line> {
         if is_credit_line(&plain) {
             continue;
         }
-        lines.push(Line { start: c, dur: u - c, text: b.trim().to_owned(), parts, ..Default::default() });
+        let line = Line { start: c, dur: u - c, text: b.trim().to_owned(), parts, ..Default::default() };
+        if line.parts.is_empty() {
+            // Sung at each of its times: a file can write a chorus once, with all of them.
+            // Every copy carries the whole text, so a set of timestamps out to exhaust
+            // memory is stopped at what the importer allows the file itself.
+            let mut expanded = 0;
+            for &start in &times {
+                expanded += line.text.len();
+                if expanded > EXPANSION {
+                    break;
+                }
+                lines.push(Line { start, dur: 0, ..line.clone() });
+            }
+        } else {
+            lines.push(line);
+        }
     }
+    // Repeats belong further down, and files have the odd time out of order.
+    lines.sort_by_key(|l| l.start);
     let n = lines.len();
     for l in 0..n {
         if l + 1 < n {
@@ -2191,8 +2220,12 @@ pub fn parse_lrc(text: &str, song_ms: i32) -> Vec<Line> {
     }
     if let Some(off) = meta.get("offset") {
         // A cast that saturates and a subtraction that does: a file's offset can be any
-        // number, and an absurd one mustn't overflow.
-        let off = (off.trim().parse::<f64>().unwrap_or(0.0) * 1000.0) as i32;
+        // number, and an absurd one mustn't overflow. A whole number is milliseconds, the
+        // tag's own unit; a decimal one is seconds.
+        let off = match off.trim().parse::<i64>() {
+            Ok(ms) => ms.clamp(i32::MIN.into(), i32::MAX.into()) as i32,
+            Err(_) => (off.trim().parse::<f64>().unwrap_or(0.0) * 1000.0) as i32,
+        };
         for a in &mut lines {
             a.start = a.start.saturating_sub(off);
             for p in &mut a.parts {
@@ -3064,6 +3097,55 @@ mod tests {
         assert_eq!(l[1].start, 40000);
         // Last line runs to the end of the song.
         assert_eq!(l[1].dur, 20000);
+    }
+
+    #[test]
+    fn a_whole_number_lrc_offset_is_milliseconds() {
+        // The LRC tag's own unit, as `.lrc` files write it; positive shows the words sooner.
+        for (off, start) in [("+500", 4500), ("-500", 5500), ("250", 4750), ("0.5", 4500)] {
+            let l = from_local_file(&format!("[offset:{off}]\n[00:05.00]Hello\n[00:07.00]World"), 10_000).unwrap();
+            assert_eq!(l.lines[0].start, start, "{off}");
+        }
+    }
+
+    #[test]
+    fn an_lrc_line_with_several_times_is_sung_at_each() {
+        let l = parse_lrc("[00:10.00]Verse\n[01:00.00][00:20.00]Chorus\n[00:30.00]Bridge\n[01:10.00]", 80_000);
+        let got: Vec<_> = l.iter().map(|l| (l.start, l.dur, l.text.as_str())).collect();
+        assert_eq!(got, [(10_000, 10_000, "Verse"), (20_000, 10_000, "Chorus"), (30_000, 30_000, "Bridge"), (60_000, 10_000, "Chorus"), (70_000, 10_000, "")]);
+    }
+
+    #[test]
+    fn a_line_with_too_many_times_expands_only_so_far() {
+        // Each timestamp carries a whole copy of the text: 40 of a 100 KiB line would
+        // be 4 MiB, and a set of them out to exhaust memory is cut at the file limit.
+        let times: String = (0..40).map(|m| format!("[{m:02}:00.00]")).collect();
+        let text = "a".repeat(100 * 1024);
+        let l = parse_lrc(&format!("{times}{text}"), 3_600_000);
+        let copied = l.iter().filter(|l| l.text == text).count();
+        assert_eq!(copied, EXPANSION / (100 * 1024));
+        assert!(copied < 40);
+    }
+
+    #[test]
+    fn an_lrc_time_out_of_order_does_not_cut_the_line_before_it() {
+        // A blank line stamped 3 s in the middle of a song, as NetEase has them.
+        let l = parse_lrc("[00:01.00]One\n[01:27.44]Two\n[00:03.00]\n[01:30.76]Three", 100_000);
+        let two = l.iter().find(|l| l.text == "Two").unwrap();
+        assert_eq!((two.start, two.dur), (87_440, 3_320));
+        // Lines at one time stay as the file has them.
+        let l = parse_lrc("[00:05.00]Hello\n[00:05.00]你好\n[00:01.00]Before", 10_000);
+        assert_eq!(l.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Before", "Hello", "你好"]);
+    }
+
+    #[test]
+    fn an_lrc_time_without_hundredths_is_a_time() {
+        let l = from_local_file("[00:05]Hello\n[00:07][00:12]World", 15_000).unwrap();
+        assert_eq!(l.provider, Provider::LocalSynced);
+        assert_eq!(l.lines.iter().map(|l| (l.start, l.text.as_str())).collect::<Vec<_>>(), [(5000, "Hello"), (7000, "World"), (12_000, "World")]);
+        // Only in front of a line: a time of day in the words is one of the words.
+        let l = parse_lrc("[00:05.00]Meet me at [12:30] sharp", 10_000);
+        assert_eq!((l.len(), l[0].start, l[0].text.as_str()), (1, 5000, "Meet me at [12:30] sharp"));
     }
 
     #[test]

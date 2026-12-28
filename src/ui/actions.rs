@@ -117,6 +117,23 @@ impl App {
                 self.play_list_filling(self.listed(tracks), i, fill);
             }
             Action::TogglePlay => self.toggle(),
+            Action::Shuffle(tracks) => {
+                // The shuffle of a page's or shelf's songs, not a click on the song
+                // playing (which pauses): the list replaces the queue from its first
+                // song, whatever that turns out to be.
+                let fill = self.page_list().filter(|id| self.receiving(id)).and_then(|id| {
+                    let o = self.opened(id)?;
+                    let shuffled = playlist_fill_order(&o.c.tracks, &tracks)?;
+                    Some(QueueFill { id: id.to_owned(), load: o.load, shuffled, ran_out: false })
+                });
+                if self.steered().is_some() {
+                    self.play_remote(tracks, 0, fill);
+                    return;
+                }
+                self.queue_source = self.page_source();
+                self.queue_list = self.page_queue_list();
+                self.play_list_filling(self.listed(tracks), 0, fill);
+            }
             Action::TransferPick(t) => transfer::use_pick(self, t),
             // Kept already: at once. A playlist that isn't starts with its first page.
             Action::PlayCollection(Target::Album(id) | Target::Playlist(id), shuffle) if self.opened(&id).is_some() => self.play_opened(id, shuffle),

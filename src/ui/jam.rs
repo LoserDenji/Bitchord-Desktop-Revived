@@ -884,6 +884,7 @@ pub fn refused(app: &App, a: &Action) -> bool {
         Action::PlayCollection(..)
         | Action::QueueCollection(..)
         | Action::PlayFound(_)
+        | Action::Shuffle(_)
         | Action::PlayAll(_)
         | Action::PlayNext(_)
         | Action::Enqueue(_)

@@ -53,6 +53,11 @@ scripts/bootstrap.sh   # once per session, ~3–5 min: Rust (+ clippy), gh, ~/gt
 . scripts/env.sh       # in EVERY shell that builds or runs the app
 ```
 
+`bootstrap.sh` runs in the foreground of its own command. Backgrounding it —
+`nohup` or `&`, especially behind a `&&` chain — kills it with the tool
+window and installs nothing (the backgrounding rule in docs/sandbox.md); a
+half-installed toolchain is what a stalled session looks like.
+
 Source `. scripts/env.sh` in **every** shell before building or testing, including
 one-off commands; the disk is wiped, so a fresh shell has no toolchain or
 `~/gtk-local`. Each shell also starts **outside the repo** (the workspace root),

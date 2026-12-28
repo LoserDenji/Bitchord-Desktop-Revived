@@ -86,6 +86,9 @@ struct Job {
 struct Slot {
     /// Held while the version is checked and prepared, which is so done once for all.
     preparing: tokio::sync::Mutex<()>,
+    /// Set meanwhile once the version turns out to be a new one, which is downloaded and
+    /// preprocessed: seconds, where the check alone is a moment.
+    new_version: AtomicBool,
     player: Mutex<Option<(Player, Instant)>>,
     /// When preparing a player last failed: each song would otherwise download
     /// base.js (~2.5 MB) and preprocess it again.
@@ -95,6 +98,22 @@ struct Slot {
 impl Slot {
     fn fresh(&self) -> Option<Player> {
         self.player.lock().unwrap().as_ref().filter(|(_, at)| at.elapsed() < PLAYER_TTL).map(|(p, _)| p.clone())
+    }
+}
+
+/// `Slot::new_version` set, until dropped: whoever asked for the player may stop waiting.
+struct NewVersion<'a>(&'a AtomicBool);
+
+impl<'a> NewVersion<'a> {
+    fn of(slot: &'a Slot) -> Self {
+        slot.new_version.store(true, Ordering::Relaxed);
+        Self(&slot.new_version)
+    }
+}
+
+impl Drop for NewVersion<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
     }
 }
 
@@ -141,6 +160,25 @@ impl Solver {
         res
     }
 
+    /// The player to solve a song's request with, at once: the one prepared last,
+    /// however due a re-check (`ready` says it's good to play on while one runs in the
+    /// background) — playback must not wait for the check that decided it could. An
+    /// expired one plays on while its version is re-checked in the background, so even
+    /// a session that only downloads keeps up with new versions. With nothing prepared
+    /// (a new install), it still waits for and runs the preparation, as
+    /// [`Solver::player`] does.
+    pub async fn player_cached(self: &Arc<Self>, http: &reqwest::Client, script: Script) -> anyhow::Result<Player> {
+        let (p, due) = self.slot(script).player.lock().unwrap().as_ref().map_or((None, false), |(p, at)| (Some(p.clone()), at.elapsed() >= PLAYER_TTL));
+        if let Some(p) = p {
+            if due {
+                let (solver, http) = (Arc::clone(self), http.clone());
+                tokio::spawn(async move { let _ = solver.player(&http, script).await; });
+            }
+            return Ok(p);
+        }
+        self.player(http, script).await
+    }
+
     async fn prepare(&self, http: &reqwest::Client, script: Script) -> anyhow::Result<Player> {
         let iframe = http.get("https://www.youtube.com/iframe_api").send().await?.error_for_status()?.text().await?;
         let id = player_id(&iframe).ok_or_else(|| anyhow::anyhow!("no player version in iframe_api"))?;
@@ -153,6 +191,7 @@ impl Solver {
                 sts
             }
             None => {
+                let _new = NewVersion::of(self.slot(script));
                 let t = Instant::now();
                 let url = format!("https://www.youtube.com/s/player/{id}/{}", script.path());
                 let base = http.get(url).send().await?.error_for_status()?.text().await?;
@@ -168,9 +207,11 @@ impl Solver {
     }
 
     /// A player has been prepared, so solving won't wait for a download and preprocess
-    /// (an expired one only re-checks the version; a new version is rare).
+    /// (an expired one only re-checks the version; a new version is rare). Still so while
+    /// its version is being checked, but not while a new one is prepared.
     pub fn ready(&self, script: Script) -> bool {
-        self.slot(script).preparing.try_lock().is_ok() && self.slot(script).player.lock().unwrap().is_some()
+        let slot = self.slot(script);
+        !slot.new_version.load(Ordering::Relaxed) && slot.player.lock().unwrap().is_some()
     }
 
     /// The player prepared last, at once, and whether its version is due a check. One a
@@ -564,7 +605,12 @@ mod tests {
         assert_eq!(s.prepared(Script::Tv), Some((p.clone(), false)));
         assert!(s.ready(Script::Tv) && !s.ready(Script::Web) && s.prepared(Script::Web).is_none());
         let checking = s.tv.preparing.try_lock().unwrap();
+        assert!(s.prepared(Script::Tv).is_some() && s.ready(Script::Tv));
+        // Not once it's found to be a new one, which takes seconds.
+        let new = NewVersion::of(&s.tv);
         assert!(s.prepared(Script::Tv).is_some() && !s.ready(Script::Tv));
+        drop(new);
+        assert!(s.ready(Script::Tv));
         drop(checking);
         // (A PC started less than an hour ago has no such time.)
         if let Some(old) = Instant::now().checked_sub(PLAYER_TTL) {
@@ -572,6 +618,33 @@ mod tests {
             assert_eq!(s.prepared(Script::Tv), Some((p, true)));
             assert!(s.tv.fresh().is_none());
         }
+    }
+
+    /// The hourly version check, here one that gets no answer, doesn't hold up high quality:
+    /// the next song is fetched ahead just as the play that starts the check is reported.
+    #[tokio::test]
+    async fn a_prepared_player_is_ready_while_its_version_is_checked() {
+        // (A PC started less than an hour ago has no such time.)
+        let Some(old) = Instant::now().checked_sub(PLAYER_TTL) else { return };
+        let s = Arc::new(Solver::new(Path::new("nowhere")));
+        *s.web.player.lock().unwrap() = Some((Player { id: "0badc0de".into(), sts: 20802001, script: Script::Web }, old));
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = reqwest::Proxy::all(format!("http://{}", silent.local_addr().unwrap())).unwrap();
+        let http = reqwest::Client::builder().proxy(proxy).build().unwrap();
+        let mut check = std::pin::pin!(s.player(&http, Script::Web));
+        let _asked = tokio::select! {
+            _ = &mut check => panic!("the check was answered"),
+            asked = silent.accept() => asked.unwrap(),
+        };
+        assert!(s.web.preparing.try_lock().is_err());
+        assert!(s.ready(Script::Web));
+        // And the song it admits doesn't wait for the check: the prepared player is
+        // taken at once, not waited into freshness (the check holds `preparing` above).
+        let got = tokio::select! {
+            p = s.player_cached(&http, Script::Web) => p.unwrap(),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => panic!("player_cached waited for the version check"),
+        };
+        assert_eq!(got.sts, 20802001);
     }
 
     /// The core finds its libraries and they run in QuickJS: it gets as far as telling that

@@ -77,6 +77,10 @@ pub struct Media {
     direct: Direct,
     /// What was last sent, so the per-frame sync only reports changes.
     sent: Option<Sent>,
+    /// The positions macOS was sent while playing, most recent last, at most `LATELY` of
+    /// them: it drops a position it counts as having already, so the next has to differ
+    /// from all of them (`anew`).
+    lately: std::collections::VecDeque<Duration>,
     /// The MPRIS widget's clock, which ordinary position refreshes don't reset.
     seek_anchor: Option<Sent>,
     /// New metadata went out, which the position has to follow.
@@ -114,6 +118,7 @@ impl Media {
             wake,
             direct,
             sent: None,
+            lately: std::collections::VecDeque::new(),
             seek_anchor: None,
             resend: false,
             playing: None,
@@ -269,6 +274,19 @@ impl Media {
         if MPRIS {
             self.seek_anchor.get_or_insert(sent).follow_play_state(playing, now);
         }
+        // macOS only: the position it is told is nudged off the true one (`anew`), while
+        // `Sent` keeps the true one — a resend while a song loads nudges from the true
+        // one, not from an already-nudged one, so the nudges don't pile up.
+        let pos = if cfg!(target_os = "macos") && playing {
+            let nudged = anew(pos, &self.lately);
+            if self.lately.len() == LATELY {
+                self.lately.pop_front();
+            }
+            self.lately.push_back(nudged);
+            nudged
+        } else {
+            pos
+        };
         let progress = Some(MediaPosition(pos));
         if let Some(controls) = &mut self.controls {
             let _ = controls.set_playback(if playing { MediaPlayback::Playing { progress } } else { MediaPlayback::Paused { progress } });
@@ -376,7 +394,9 @@ fn takes_length(listed: bool, shown: Option<Duration>, len: Option<Duration>) ->
     !listed && len.is_some_and(|l| shown.is_none_or(|s| s.as_secs() != l.as_secs()))
 }
 
-/// What the OS was told: playing or paused, at `pos`, at `at`.
+/// What the OS was told: playing or paused, at `pos`, at `at`. On macOS `pos` is the
+/// true one, the position sent having been nudged off it (`anew`) — so a resend while
+/// a song loads nudges from the true one, not from an already-nudged one.
 #[derive(Clone, Copy)]
 struct Sent {
     playing: bool,
@@ -396,6 +416,25 @@ impl Sent {
             *self = Self { playing, pos: self.shown(now), at: now };
         }
     }
+}
+
+/// How many recent positions the nudge has to dodge: macOS keeps counting from one it
+/// dropped, so several back can each be in play at once.
+const LATELY: usize = 4;
+
+/// `pos`, or up to 80 ms after it, so it differs from the last few sent to macOS: it
+/// drops a position it has already (10 ms apart is still the same), and with it the time
+/// it was taken — a song sent back to its start would count on from where it was. The
+/// bases differ between sends too (a seek out and back), so it isn't enough to vary by
+/// count: each of the last few is dodged, one grid point more than there are of them.
+fn anew(pos: Duration, lately: &std::collections::VecDeque<Duration>) -> Duration {
+    for n in 0..=(LATELY as u32) {
+        let at = pos + Duration::from_millis(20) * n;
+        if !lately.contains(&at) {
+            return at;
+        }
+    }
+    pos
 }
 
 /// The position to send, if the OS needs telling. `resend`: new metadata went out.
@@ -457,6 +496,41 @@ mod tests {
 
     fn s(secs: u64) -> Duration {
         Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn a_song_sent_back_to_its_start_is_new_to_macos_each_time() {
+        // The same position, sent over and over: each differs from the last few out.
+        let mut lately = std::collections::VecDeque::new();
+        for _ in 0..8 {
+            let at = anew(s(0), &lately);
+            assert!(!lately.contains(&at), "a repeat of {at:?} went out");
+            keep_lately(&mut lately, at);
+        }
+    }
+
+    #[test]
+    fn a_seek_away_and_back_lands_different_to_macos_each_time() {
+        // The song's start, then a seek out and back: the bases repeat with the nudges
+        // between (a seek to 20 ms and back to 0 both land on 0 or 60 ms in the worst
+        // case), so each send dodges what was sent lately, whatever the base.
+        let mut lately: std::collections::VecDeque<_> = [s(0), s(20), s(40), s(60)].into();
+        let again = anew(s(0), &lately);
+        assert!(!lately.contains(&again), "a repeat of {again:?} went out");
+        keep_lately(&mut lately, again);
+        let back = anew(s(20), &lately);
+        assert!(!lately.contains(&back), "a repeat of {back:?} went out");
+        keep_lately(&mut lately, back);
+        let home = anew(s(0), &lately);
+        assert!(!lately.contains(&home), "a repeat of {home:?} went out");
+    }
+
+    /// The window `anew` dodges: the last few positions, as they were sent.
+    fn keep_lately(lately: &mut std::collections::VecDeque<Duration>, at: Duration) {
+        if lately.len() == LATELY {
+            lately.pop_front();
+        }
+        lately.push_back(at);
     }
 
     #[test]
