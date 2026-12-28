@@ -1625,17 +1625,27 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     let x1 = r.right() - 10.0;
     let text_w = (x1 - x0).max(20.0);
     let title_w = if cfg!(target_os = "macos") && reveal > 0.0 { text_w - 30.0 * count } else { text_w };
+    // The quality mark beside the name comes out of its width (Settings › Appearance),
+    // measured before the artist buffer is borrowed — and only where the title keeps
+    // some of its own, as the Now Playing and video views do, with nothing reserved for
+    // a mark too wide to fit.
+    let bw = if app.quality_badge { super::nowplaying::audio_badge_room(ui, app, true) } else { 0.0 };
+    let bw = if title_w > bw + 80.0 { bw } else { 0.0 };
     let (title, artists) = display_text(track.as_ref(), &mut app.mini.artist_buf);
     let explicit = track.as_ref().is_some_and(|t| t.explicit);
-    let tr = super::widgets::title_at(ui, pos2(x0, art.top() + 1.0), title, explicit, theme::semibold(14.5), theme::text(), title_w);
+    let tr = super::widgets::title_at(ui, pos2(x0, art.top() + 1.0), title, explicit, theme::semibold(14.5), theme::text(), (title_w - bw).max(10.0));
     if let Some(t) = &track {
         named(ui.interact(tr, ui.scope_id().with("mini-title"), Sense::hover()), &super::widgets::song_name(&t.title, t.explicit)).on_hover_text(&t.title);
     }
     let ar = text_at(ui, pos2(x0, art.top() + 22.0), artists, theme::regular(12.5), theme::text_dim(), text_w);
-    // The quality glyph follows the artists, centred on their line, when there's room.
-    let bw = super::nowplaying::audio_badge_icon_width(ui, app, true);
-    if bw > 0.0 && ar.right() + 8.0 + bw <= x1 {
-        super::nowplaying::audio_badge_icon(app, ui, pos2(ar.right() + 8.0 + bw / 2.0, ar.center().y), true);
+    if bw > 6.0 {
+        super::nowplaying::audio_badge(app, ui, pos2(tr.right() + 6.0, tr.center().y - 8.0), true);
+    }
+    // The quality glyph follows the artists, centred on their line, when there's room —
+    // unless the mark has moved beside the song's name (Settings › Appearance).
+    let gw = if !app.quality_badge { super::nowplaying::audio_badge_icon_width(ui, app, true) } else { 0.0 };
+    if gw > 0.0 && ar.right() + 8.0 + gw <= x1 {
+        super::nowplaying::audio_badge_icon(app, ui, pos2(ar.right() + 8.0 + gw / 2.0, ar.center().y), true);
     }
 
     // Top right: pin, full window, close. They show while the pointer is on the strip
@@ -2323,7 +2333,7 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
     // line (#769) — and, with translation on, it replaces it line by line.
     let extras = app.lyrics_extras.clone();
     let translate = mini_translates(app, lyrics);
-    let (mut roman, trans) = super::nowplaying::decorations(app.show_roman, translate, &app.lyric_prefs.target, extras.as_deref(), id, lyrics);
+    let (mut roman, trans) = super::nowplaying::decorations(app.show_roman, translate, app.lyric_prefs.target_for(lyrics.language.as_deref()), extras.as_deref(), id, lyrics);
     if translate {
         pill_lines(&mut roman, &trans);
     }
@@ -2446,7 +2456,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     let extras = app.lyrics_extras.clone();
     let show_roman = app.show_roman;
     let show_trans = mini_translates(app, lyrics);
-    let target_lang = app.lyric_prefs.target.clone();
+    let target_lang = app.lyric_prefs.target_for(lyrics.language.as_deref()).to_owned();
     // Unison's credit gets its turn before a crossfade can take the song away.
     let t = credit_due(app, lyrics, t, off).map_or(t, |end| t.max(end + 0.05));
     let (roman, trans) = super::nowplaying::decorations(show_roman, show_trans, &target_lang, extras.as_deref(), &id, lyrics);

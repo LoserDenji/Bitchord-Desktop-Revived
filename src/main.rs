@@ -166,6 +166,11 @@ fn main() -> eframe::Result {
             return Ok(());
         }
     }
+    // A folder the user chose is theirs to share.
+    #[cfg(unix)]
+    if std::env::var_os("YTM_DATA_DIR").is_none() && update::portable_dir().is_none() {
+        keep_private(&data_dir());
+    }
     let x11 = settle_window_system();
     // The single-instance hand-off, before anything slow: the first launch takes the
     // per-user channel and serves it; a later one (the shortcut clicked again, a jam
@@ -626,6 +631,17 @@ fn settle_window_system() -> bool {
     x11
 }
 
+/// Only the user gets into `dir`, the app's own data folder: the listening history, the
+/// settings and the log are in it, and a home folder may be open to the computer's others.
+#[cfg(unix)]
+fn keep_private(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let set = std::fs::create_dir_all(dir).and_then(|()| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)));
+    if let Err(e) = set {
+        log::warn!("couldn't keep {} from other users: {e}", dir.display());
+    }
+}
+
 fn data_dir() -> std::path::PathBuf {
     if let Some(d) = std::env::var_os("YTM_DATA_DIR") {
         return d.into();
@@ -673,6 +689,21 @@ pub(crate) fn guard_settings(dir: &std::path::Path) {
 mod tests {
     use super::{saved_on, should_show_startup_dialog, startup_error_description, use_x11};
     use std::path::Path;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_data_folder_is_the_users_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bitchord-test-private-{}", std::process::id()));
+        let mode = || std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        // New, and one that was open to others before.
+        super::keep_private(&dir);
+        assert_eq!(mode(), 0o700);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::keep_private(&dir);
+        assert_eq!(mode(), 0o700);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn an_x11_window_on_wayland_only_when_wanted() {

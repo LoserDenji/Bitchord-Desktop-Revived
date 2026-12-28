@@ -186,6 +186,10 @@ pub enum Action {
     PlayRows(Vec<queue::Entry>, usize, Option<Vec<Track>>),
     /// Start the found songs as the whole queue, even if the first is already playing.
     PlayFound(Vec<Track>),
+    /// A Shuffle button's songs: the list already shuffled, replacing the queue from its
+    /// first song — a click on the song playing pauses it, but this isn't a click on a
+    /// row, and the list mustn't be discarded for one.
+    Shuffle(Vec<Track>),
     /// A song shelf's Play all button: its visible songs in order, replacing the queue.
     PlayAll(Vec<Track>),
     PlayCollection(Target, bool),
@@ -1257,6 +1261,9 @@ pub struct App {
     rubber_band: bool,
     /// Settings › Appearance: the shadow and glow under the cover in Now playing.
     cover_fx: bool,
+    /// Settings › Appearance: the quality mark beside the playing song's name — in Now
+    /// playing, the player bar and the mini player — rather than in Now playing's seek row.
+    quality_badge: bool,
     /// Settings › Appearance: the theme's blur and glow on the lyrics in Now playing.
     lyric_fx: bool,
     /// Settings › Appearance: the light lyrics renderer (Sonora's) — whole words, a
@@ -1288,7 +1295,7 @@ pub struct App {
     /// Custom-lyrics saves and resets per song, so a late answer doesn't undo a newer one.
     lyric_edits: lyrics_ask::LyricEdits,
     /// Romanization/translation for one source's lines: (video ID, source key, language, extras).
-    lyrics_extras: Option<Arc<(String, String, String, crate::translate::Extras)>>,
+    lyrics_extras: Option<std::sync::Arc<LyricsExtras>>,
     /// The lyrics' decoration key with the identity it was hashed at (see `synced`).
     decorations_key: Option<(u64, u64)>,
     /// Which extras are in hand or not needed for the shown lyrics, so each is requested once.
@@ -1653,6 +1660,17 @@ pub(super) struct MixFrom {
     /// The player has handed the screen to the next song. The mix keeps running after
     /// that, with this song's tail under it, so the "Mixing" caption stays until its end.
     pub(super) released: bool,
+}
+
+/// Romanization/translation for one source's lines: which song and source they're for,
+/// the language asked for and the one actually used (the fallback, when the lyrics
+/// turned out to already be in the asked-for one), and the extras themselves.
+pub(super) struct LyricsExtras {
+    pub(super) video_id: String,
+    pub(super) source: String,
+    pub(super) asked_target: String,
+    pub(super) target: String,
+    pub(super) extras: crate::translate::Extras,
 }
 
 impl App {
@@ -2196,6 +2214,7 @@ impl App {
             reduce_motion: get("reduce_motion").is_some_and(|v| v == "1"),
             rubber_band: get("rubber_band").is_none_or(|v| v == "1"),
             cover_fx: get("cover_fx").is_none_or(|v| v == "1"),
+            quality_badge: get("quality_badge").is_some_and(|v| v == "1"),
             lyric_fx: get("lyric_fx").is_none_or(|v| v == "1"),
             lyric_light: get("lyric_light").is_some_and(|v| v == "1"),
             // Older versions saved only whether the Light engine was on; without an
@@ -4521,6 +4540,7 @@ impl App {
         storage.set_string("reduce_motion", b(self.reduce_motion));
         storage.set_string("rubber_band", b(self.rubber_band));
         storage.set_string("cover_fx", b(self.cover_fx));
+        storage.set_string("quality_badge", b(self.quality_badge));
         storage.set_string("lyric_fx", b(self.lyric_fx));
         storage.set_string("lyric_light", b(self.lyric_light));
         storage.set_string("lyric_look", self.lyric_look.clone());

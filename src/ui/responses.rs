@@ -738,11 +738,11 @@ impl App {
                     }
                 }
             }
-            Resp::LyricsExtras { video_id, source, target, extras, generation } => {
+            Resp::LyricsExtras { video_id, source, asked_target, target, extras, generation } => {
                 // The lyrics may have been picked anew (or reset) while this was on its
                 // way, so an answer about the ones shown before is dropped.
                 if self.shown().is_some_and(|t| t.id == video_id) && generation == self.lyrics_extras_gen {
-                    self.lyrics_extras = Some(std::sync::Arc::new((video_id, source, target, extras)));
+                    self.lyrics_extras = Some(std::sync::Arc::new(super::LyricsExtras { video_id, source, asked_target, target, extras }));
                 }
             }
             // A page's artwork colours, for Settings › Appearance's dynamic background:

@@ -690,13 +690,29 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
                 let g = arrive::group(ui, &id);
                 if s.speed_dial {
                     // The speed dial: the same cards in two rows, so a page shows twice
-                    // as many, paging whole columns so both rows fill together. Its History
-                    // opens Library › History; its ⋮ hides the section like any other shelf.
+                    // as many, paging whole columns so both rows fill together. Its Shuffle
+                    // plays the shelf's songs in random order, its History opens
+                    // Library › History; its ⋮ hides the section like any other shelf.
                     // On a page too wide for two rows to reach its edge the cards go in one
                     // row instead.
-                    let (l, r, _, history) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header_ext(ui, &s.title, strap, thumb, Some(widgets::shelf_arrows(ui, &id, false)), false, Some(tr!("nav-history")), Some(&mut hide)));
-                    if history {
-                        app.actions.push(Action::Go(Page::Library(LibTab::History)));
+                    let buttons = [
+                        widgets::HeaderButton { glyph: Some(icon::SHUFFLE), ..widgets::HeaderButton::new(tr!("ui-shuffle")) },
+                        widgets::HeaderButton::new(tr!("nav-history")),
+                    ];
+                    // No songs on the shelf, no Shuffle either: only the songs play, none
+                    // of its artists, albums and playlists.
+                    let start = usize::from(!cards.iter().any(|c| matches!(c.target, Target::Song(_))));
+                    let (l, r, _, clicked) = arrive::item(ui, g, 0, 10.0, |ui| widgets::shelf_header_buttons(ui, &s.title, strap, thumb, Some(widgets::shelf_arrows(ui, &id, false)), false, &buttons[start..], Some(&mut hide)));
+                    match clicked.map(|i| i + start) {
+                        Some(0) => {
+                            let mut t = speed_dial_songs(&cards);
+                            super::shuffle(&mut t);
+                            if !t.is_empty() {
+                                app.actions.push(Action::Shuffle(t));
+                            }
+                        }
+                        Some(1) => app.actions.push(Action::Go(Page::Library(LibTab::History))),
+                        _ => {}
                     }
                     let nudge = r as i32 - l as i32;
                     let tile = feed_tile(ui, true);
@@ -818,6 +834,15 @@ fn draw_card_row(ui: &mut Ui, liked: &HashSet<String>, acts: &mut Vec<Action>, g
 /// a video among its cards. Otherwise it keeps its square columns.
 fn speed_dial_wide(cards: &[&Card], widescreen: bool, tile: f32) -> bool {
     cards.iter().any(|c| card_width(c, widescreen, tile) > tile)
+}
+
+/// The speed dial's songs — only the songs, none of its artists, albums and playlists —
+/// for its Shuffle to play in random order.
+fn speed_dial_songs(cards: &[&Card]) -> Vec<Track> {
+    cards.iter().filter_map(|c| match &c.target {
+        Target::Song(t) => Some(t.clone()),
+        _ => None,
+    }).collect()
 }
 
 /// The widescreen speed dial's columns, as `(width, card indices)`: two videos stacked in
@@ -1691,16 +1716,13 @@ fn top_result(ui: &mut Ui, c: &Card, pick: bool, liked: bool, acts: &mut Vec<Act
 // ------------------------------------------------------------------ album / playlist
 
 /// A collection's total length in its largest unit plus the next one down when
-/// that is nonzero ("1 day, 3 hr"); smaller units are dropped, so seconds go
-/// from an hour up and minutes from a day up.
+/// that is nonzero ("1 hr, 23 min"), so seconds are dropped from an hour up. Hours
+/// are the largest unit: a day or more keeps its minutes ("24 hr, 45 min").
 fn collection_duration(seconds: u64) -> String {
-    let days = seconds / 86_400;
-    let hours = seconds / 3_600 % 24;
+    let hours = seconds / 3_600;
     let minutes = seconds / 60 % 60;
     let remaining_seconds = seconds % 60;
-    if days > 0 {
-        if hours > 0 { tr!("ui-duration-days-hours", days = days, hours = hours) } else { tr!("ui-duration-days", days = days) }
-    } else if seconds >= 3_600 {
+    if hours > 0 {
         if minutes > 0 { tr!("ui-duration-hours-minutes", hours = hours, minutes = minutes) } else { tr!("ui-duration-hours", hours = hours) }
     } else if seconds >= 60 {
         if remaining_seconds > 0 { tr!("ui-duration-minutes-seconds", minutes = seconds / 60, seconds = remaining_seconds) } else { tr!("ui-duration-minutes", minutes = seconds / 60) }
@@ -2221,7 +2243,7 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     if sresp.clicked() && first.is_some() {
         let mut t = queue();
         super::shuffle(&mut t);
-        acts.push(Action::Play(t, 0));
+        acts.push(Action::Shuffle(t));
     }
     // The subscribe, the songs' star over the transparent disc: filled in the cover's
     // accent while subscribed, with the little pop the player bar's star turns with.
@@ -2399,11 +2421,11 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             (Some(0), Some(list)) => acts.push(Action::PlayCollection(list, false)),
             (Some(0), None) => acts.push(Action::Play(songs, 0)),
             (Some(1), Some(list)) => acts.push(Action::PlayCollection(list, true)),
-            // The fork has no Shuffle action: its shuffle is the shuffled queue.
+            // The fork's Shuffle is the shuffled queue, not a shuffle mode.
             (Some(1), None) => {
                 let mut t = songs;
                 super::shuffle(&mut t);
-                acts.push(Action::Play(t, 0));
+                acts.push(Action::Shuffle(t));
             }
             (Some(_), Some(list)) => acts.push(Action::Open(list)),
             _ => {}
@@ -2455,7 +2477,7 @@ fn artist_shelf(app: &mut App, ui: &mut Ui, artist: &str, title: &str, now: f64)
                 if pill(ui, tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
                     let mut t = tracks.clone();
                     super::shuffle(&mut t);
-                    acts.push(Action::Play(t, 0));
+                    acts.push(Action::Shuffle(t));
                 }
             });
             ui.add_space(14.0);
@@ -2535,6 +2557,12 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             }
             let Some(h) = &app.history else { return };
             ui.horizontal(|ui| {
+                if !h.is_empty() && pill(ui, tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
+                    // The fork's Shuffle is the shuffled queue, not a shuffle mode.
+                    let mut t = h.clone();
+                    super::shuffle(&mut t);
+                    app.actions.push(Action::Shuffle(t));
+                }
                 sort_pill(ui, &mut app.sorts, &app.page, false);
             });
             ui.add_space(10.0);
@@ -2571,7 +2599,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                     if pill(ui, tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
                         let mut t = liked.clone();
                         super::shuffle(&mut t);
-                        app.actions.push(Action::Play(t, 0));
+                        app.actions.push(Action::Shuffle(t));
                     }
                     select_pill(ui, &mut app.selection, &app.page);
                     sort_pill(ui, &mut app.sorts, &app.page, more);
@@ -2655,7 +2683,7 @@ fn uploads_tab(app: &mut App, ui: &mut Ui, now: f64, rows: &Rows) {
             if pill(ui, tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
                 let mut t = app.uploads.clone().unwrap_or_default();
                 super::shuffle(&mut t);
-                app.actions.push(Action::Play(t, 0));
+                app.actions.push(Action::Shuffle(t));
             }
             // Picked songs download together from the selection bar.
             select_pill(ui, &mut app.selection, &app.page);
@@ -2705,7 +2733,7 @@ fn uploads_tab(app: &mut App, ui: &mut Ui, now: f64, rows: &Rows) {
             if pill(ui, tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
                 let mut t = app.local.clone();
                 super::shuffle(&mut t);
-                app.actions.push(Action::Play(t, 0));
+                app.actions.push(Action::Shuffle(t));
             }
             sort_pill_list(ui, &mut app.sorts, &app.page, "local", false);
         }
@@ -2777,7 +2805,7 @@ fn downloads(app: &mut App, ui: &mut Ui, now: f64) {
         if pill(ui, tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
             let mut t = songs.clone();
             super::shuffle(&mut t);
-            app.actions.push(Action::Play(t, 0));
+            app.actions.push(Action::Shuffle(t));
         }
         if pill(ui, tr!("nav-open-folder"), Some(icon::FOLDER_OPEN), false).clicked() {
             crate::downloads::open_folder();
@@ -4945,6 +4973,47 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
             });
         });
         divider(ui);
+        setting_row(ui, tr!("settings-translate-fallback"), Some(tr!("settings-translate-fallback-desc")), |ui| {
+            // The fork's own language list, with a None row at its top: the fork has no
+            // upstream language_picker, and its Translate-into picker is the pattern.
+            let none = tr!("settings-translate-fallback-none");
+            let picked = app.lyric_prefs.fallback_target.as_deref();
+            let current = match picked {
+                None => none.to_owned(),
+                Some(c) => super::lyric_prefs::LANGUAGES.iter().find(|(k, _)| *k == c)
+                    .map_or_else(|| c.to_owned(), |(k, _)| crate::i18n::content_language_name(k)),
+            };
+            let btn = dropdown_button(ui, &current, 200.0, tr!("settings-translate-fallback"));
+            let just_opened = btn.clicked();
+            glass::popup(egui::Popup::menu(&btn), |ui| {
+                ui.set_width(200.0);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    ui.add_space(4.0);
+                    let row = option_row(ui, &none, app.lyric_prefs.fallback_target.is_none());
+                    if app.lyric_prefs.fallback_target.is_none() && just_opened {
+                        row.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if row.clicked() {
+                        app.lyric_prefs.fallback_target = None;
+                        ui.close();
+                    }
+                    for (code, _) in super::lyric_prefs::LANGUAGES {
+                        let on = app.lyric_prefs.fallback_target.as_deref() == Some(*code);
+                        let row = option_row(ui, &crate::i18n::content_language_name(code), on);
+                        if on && just_opened {
+                            row.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        if row.clicked() {
+                            app.lyric_prefs.fallback_target = Some((*code).to_owned());
+                            ui.close();
+                        }
+                    }
+                    ui.add_space(4.0);
+                });
+            });
+        });
+        divider(ui);
         let label = tr!("settings-skip-translation");
         setting_row(ui, label, Some(tr!("settings-skip-translation-desc")), |ui| {
             translation_exceptions(ui, label, &mut app.lyric_prefs);
@@ -5184,6 +5253,10 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             if toggle(ui, &mut app.cover_fx, "Cover shadow and glow").changed() {
                 app.visual = theme::VisualPreset::Custom;
             }
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-quality-beside-name"), Some(tr!("settings-quality-beside-name-desc")), |ui| {
+            toggle(ui, &mut app.quality_badge, tr!("settings-quality-beside-name"));
         });
         divider(ui);
         setting_row(ui, "Lyric blur and glow", Some("The theme's blur on lines still to come and glow on the word being sung, in Now playing. Off leaves every line sharp and plain — much less work per frame."), |ui| {
@@ -6816,10 +6889,18 @@ mod banner_tests {
 
 #[cfg(test)]
 mod speed_dial_tests {
-    use super::{CARD, Card, Target, Track, card_width, same_home_section, speed_dial_columns, speed_dial_rows, speed_dial_two_rows, speed_dial_wide};
+    use super::{CARD, Card, Target, Track, card_width, same_home_section, speed_dial_columns, speed_dial_rows, speed_dial_songs, speed_dial_two_rows, speed_dial_wide};
 
     fn item(video: bool) -> Card {
         Card { title: String::new(), subtitle: String::new(), thumbs: Vec::new(), target: Target::Song(Track { video, ..Default::default() }), round: false, links: Vec::new(), album: None }
+    }
+
+    /// Only the shelf's songs shuffle — none of its artists, albums and playlists.
+    #[test]
+    fn the_shuffles_songs_are_only_the_songs() {
+        let cards = [item(false), Card { title: String::new(), subtitle: String::new(), thumbs: Vec::new(), target: Target::Album(Default::default()), round: false, links: Vec::new(), album: None }];
+        let cards: Vec<&Card> = cards.iter().collect();
+        assert_eq!(speed_dial_songs(&cards).len(), 1);
     }
 
     fn shelf_width(columns: usize) -> f32 {
@@ -7075,10 +7156,11 @@ mod collection_duration_tests {
     }
 
     #[test]
-    fn uses_days_and_hours_without_minutes() {
-        assert_eq!(collection_duration(86_400), "1 day");
-        assert_eq!(collection_duration(86_400 + 3 * 3_600 + 59 * 60 + 59), "1 day, 3 hr");
-        assert_eq!(collection_duration(2 * 86_400 + 3_600), "2 days, 1 hr");
+    fn stays_in_hours_and_minutes_from_a_day_up() {
+        assert_eq!(collection_duration(86_400), "24 hr");
+        assert_eq!(collection_duration(86_400 + 45 * 60), "24 hr, 45 min");
+        assert_eq!(collection_duration(86_400 + 3 * 3_600 + 59 * 60 + 59), "27 hr, 59 min");
+        assert_eq!(collection_duration(5 * 86_400 + 60), "120 hr, 1 min");
     }
 
     #[test]
@@ -7087,7 +7169,7 @@ mod collection_duration_tests {
         assert_eq!(collection_duration(59), "59 sec");
         assert_eq!(collection_duration(3_599), "59 min, 59 sec");
         assert_eq!(collection_duration(86_399), "23 hr, 59 min");
-        assert_eq!(collection_duration(86_400 + 5 * 60), "1 day");
+        assert_eq!(collection_duration(86_400 + 59), "24 hr");
     }
 }
 

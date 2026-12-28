@@ -1734,7 +1734,16 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     let fade = 1.0 - 0.7 * time_focus;
     let afade = 1.0 - time_focus;
     let explicit = track.as_ref().is_some_and(|t| t.explicit);
-    let (tr, _title_elided) = widgets::title_at_elided(ui, pos2(text_l, cy - 15.0), &title, explicit, theme::semibold(13.0), theme::with_alpha(theme::text(), fade), text_w);
+    // The quality mark beside the name comes out of the title's width (Settings ›
+    // Appearance), where the title keeps some of its own. Not while the Automix hold
+    // keeps the outgoing song's title in the bar: the incoming song's audio info has
+    // already landed by then, and its badge doesn't belong beside the outgoing title.
+    let pw = if app.quality_badge && track.is_some() && hold.is_none() { super::nowplaying::audio_badge_room(ui, app, true) } else { 0.0 };
+    let pw = if text_w > pw + 80.0 { pw } else { 0.0 };
+    let (tr, _title_elided) = widgets::title_at_elided(ui, pos2(text_l, cy - 15.0), &title, explicit, theme::semibold(13.0), theme::with_alpha(theme::text(), fade), text_w - pw);
+    if pw > 0.0 {
+        super::nowplaying::audio_badge(app, ui, pos2(tr.right() + 6.0, tr.center().y - 8.0), true);
+    }
     if let Some(t) = &track {
         let tre = ui.interact(tr, ui.scope_id().with("bar-title"), Sense::click());
         if named(tre, &widgets::song_name(&t.title, t.explicit)).on_hover_text(&t.title).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
