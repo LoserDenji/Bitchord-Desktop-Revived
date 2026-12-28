@@ -2140,6 +2140,10 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
         submenu_row(ui, tr!("player-audio-details"), "", None, true, |ui| {
             playing_details_menu(ui, app);
         });
+        if widgets::menu_action(ui, Some(icon::COPY), "Copy logs") {
+            let copied = copy_song_logs(ui.ctx(), app);
+            app.toast(copied);
+        }
         // Quality toggle at the bottom: revert when hi-res is playing, upgrade when not.
         let hires_playing = app.audio_info.as_ref().is_some_and(|(_, i)| i.lossless() || i.atmos);
         // The upgrade button shows whenever an upgrade could come from somewhere —
@@ -2463,9 +2467,19 @@ fn path_mask(name: &'static str, shapes: &[Vec<[f32; 2]>], view: [f32; 4], w: us
     };
     let mask: Vec<u8> = (0..w * h)
         .map(|i| {
-            let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
-            // the mask samples the path's own box, not the stretched canvas
-            inside(view[0] + x / sx, view[1] + y / sy) as u8 * 255
+            let (px, py) = ((i % w) as f32, (i / w) as f32);
+            // 4×4 stratified supersampling: silky anti-aliased edges instead of hard 0/255 steps.
+            let mut hits = 0u32;
+            for sy_i in 0..4 {
+                for sx_i in 0..4 {
+                    let x = px + (sx_i as f32 + 0.5) / 4.0;
+                    let y = py + (sy_i as f32 + 0.5) / 4.0;
+                    if inside(view[0] + x / sx, view[1] + y / sy) {
+                        hits += 1;
+                    }
+                }
+            }
+            ((hits * 255 + 8) / 16) as u8
         })
         .collect();
     let mask = std::sync::Arc::new(mask);
@@ -2513,7 +2527,9 @@ fn paint_segment(alpha: &mut [f32], w: usize, h: usize, a: [f32; 2], b: [f32; 2]
             let p = [x as f32 + 0.5 - a[0], y as f32 + 0.5 - a[1]];
             let t = if len2 > 0.0 { (p[0] * ab[0] + p[1] * ab[1]) / len2 } else { 0.0 }.clamp(0.0, 1.0);
             let d = ((p[0] - ab[0] * t).powi(2) + (p[1] - ab[1] * t).powi(2)).sqrt();
-            let c = 1.0 - d / hw;
+            // Crisp stroke body with a smooth ~1 px anti-aliased edge (instead of a soft linear fade).
+            let aa = (hw * 0.25).max(1.0);
+            let c = ((hw - d) / aa).clamp(0.0, 1.0);
             if c > 0.0 {
                 let i = y as usize * w + x as usize;
                 if alpha[i] < c {
@@ -2619,7 +2635,9 @@ fn wave_anim(app: &App, ui: &Ui) -> Option<WaveAnim> {
 fn draw_lossless_wave(ui: &Ui, center: Pos2, height: f32, anim: WaveAnim, now: f64, tint: Color32) {
     let ctx = ui.ctx();
     let ppp = ctx.pixels_per_point();
-    let h_px = (height * ppp * 2.0).round().max(8.0) as usize;
+    // High-resolution supersampled rasterization (min 48 px tall) so the wave stays sharp
+    // both during the marching/settle animation and at rest on 1× displays.
+    let h_px = (height * ppp * 4.0).round().max(48.0).min(128.0) as usize;
     let w_px = (h_px as f32 * WAVE_ASPECT).round() as usize;
     let (sx, sy) = (w_px as f32 / 100.0, h_px as f32 / 53.36);
     let stroke = (8.5 * sx / 2.0).max(0.75);
@@ -2689,7 +2707,12 @@ fn draw_lossless_wave(ui: &Ui, center: Pos2, height: f32, anim: WaveAnim, now: f
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
     let side = height * bloom;
-    let rect = Rect::from_center_size(center, vec2(side * WAVE_ASPECT, side));
+    let c = if solid {
+        pos2((center.x * ppp).round() / ppp, (center.y * ppp).round() / ppp)
+    } else {
+        center
+    };
+    let rect = Rect::from_center_size(c, vec2(side * WAVE_ASPECT, side));
     let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
     ui.painter().image(tex.id(), rect, uv, tint);
 }
@@ -2698,26 +2721,26 @@ fn draw_lossless_wave(ui: &Ui, center: Pos2, height: f32, anim: WaveAnim, now: f
 fn draw_dolby(ui: &Ui, center: Pos2, height: f32, tint: Color32) {
     let ctx = ui.ctx();
     let ppp = ctx.pixels_per_point();
-    let h_px = (height * ppp * 2.0).round().max(8.0) as usize;
+    let h_px = (height * ppp * 4.0).round().max(48.0).min(128.0) as usize;
     let w_px = (h_px as f32 * DOLBY_ASPECT).round() as usize;
-    let mask = dolby_mask(w_px, h_px);
-    let img = egui::ColorImage {
-        size: [w_px, h_px],
-        source_size: vec2(w_px as f32, h_px as f32),
-        pixels: mask.iter().map(|&m| Color32::from_white_alpha(m)).collect(),
-    };
     let id = egui::Id::unique("quality-dolby");
     let stored = ctx.data(|d| d.get_temp::<(egui::TextureHandle, usize, usize)>(id));
-    let mut tex = match stored {
+    let tex = match stored {
         Some((t, w, h)) if w == w_px && h == h_px => t,
         _ => {
-            let t = ctx.load_texture("quality-dolby", img.clone(), egui::TextureOptions::LINEAR);
+            let mask = dolby_mask(w_px, h_px);
+            let img = egui::ColorImage {
+                size: [w_px, h_px],
+                source_size: vec2(w_px as f32, h_px as f32),
+                pixels: mask.iter().map(|&m| Color32::from_white_alpha(m)).collect(),
+            };
+            let t = ctx.load_texture("quality-dolby", img, egui::TextureOptions::LINEAR);
             ctx.data_mut(|d| d.insert_temp(id, (t.clone(), w_px, h_px)));
             t
         }
     };
-    tex.set(img, egui::TextureOptions::LINEAR);
-    let rect = Rect::from_center_size(center, vec2(height * DOLBY_ASPECT, height));
+    let c = pos2((center.x * ppp).round() / ppp, (center.y * ppp).round() / ppp);
+    let rect = Rect::from_center_size(c, vec2(height * DOLBY_ASPECT, height));
     let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
     ui.painter().image(tex.id(), rect, uv, tint);
 }
@@ -2736,7 +2759,7 @@ fn draw_bitperfect(ui: &Ui, center: Pos2, height: f32, anim: BitPerfectAnim, now
     let ctx = ui.ctx();
     let ppp = ctx.pixels_per_point();
     // the svg fits its 20 × 12 box into 17 × 11: a uniform 0.85, centred
-    let h_px = (height * ppp * 2.0).round().max(8.0) as usize;
+    let h_px = (height * ppp * 4.0).round().max(48.0).min(128.0) as usize;
     let w_px = (h_px as f32 * BITPERFECT_ASPECT).round() as usize;
     let (sx, sy) = (w_px as f32 / 20.0, h_px as f32 / 12.0);
     let stroke = (BITPERFECT_STROKE * sx / 2.0).max(0.75);
@@ -3911,7 +3934,94 @@ fn audio_info_contents(ui: &mut Ui, info: &crate::hires::Info, app: &App) {
             info_row(ui, tr!("player-output-playback"), tr!("player-output-downmix"));
         }
     }
+    menu_divider(ui);
+    let copied_id = egui::Id::unique("audio-details-logs-copied");
+    let now = ui.input(|i| i.time);
+    let copied_at = ui.ctx().data(|d| d.get_temp::<f64>(copied_id));
+    let recently_copied = copied_at.is_some_and(|t| now - t < 2.0);
+    let label = if recently_copied { "Copied logs!" } else { "Copy logs" };
+    if widgets::menu_action(ui, Some(icon::COPY), label) {
+        let _ = copy_song_logs(ui.ctx(), app);
+        ui.ctx().data_mut(|d| d.insert_temp(copied_id, now));
+    }
     ui.add_space(6.0);
+}
+
+/// Build a concise diagnostic log snippet for the current song and copy it to the clipboard,
+/// ready to paste to an addon developer.
+fn copy_song_logs(ctx: &egui::Context, app: &App) -> String {
+    let path = std::env::var_os("YTM_LOG")
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| app.backend.data_dir().join("bitchord.log"));
+    let mut out = String::new();
+    out.push_str(&format!(
+        "BitChord {} ({} {})\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    let track = app.current();
+    let track_id = track.map(|t| t.id.as_str()).unwrap_or("");
+    let track_title = track.map(|t| t.title.as_str()).unwrap_or("");
+    if let Some(t) = track {
+        let artists = t.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+        out.push_str(&format!("Track: {} — {} (id: {})\n", t.title, artists, t.id));
+    }
+    if let Some((_, info)) = &app.audio_info {
+        let src = if info.source.is_empty() { &info.host } else { &info.source };
+        out.push_str(&format!(
+            "Audio: {} | source: {} | codec: {} | rate: {:?} | depth: {:?} | bitrate: {:?}\n",
+            info.badge(),
+            src,
+            info.codec,
+            info.sample_rate,
+            info.bit_depth,
+            info.bitrate_kbps
+        ));
+    }
+    out.push_str(&format!("Log file: {}\n---\n", path.display()));
+    let content = match std::fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(e) => {
+            out.push_str(&format!("(could not read log file: {e})\n"));
+            ctx.copy_text(out);
+            return "No log file found (copied track info)".into();
+        }
+    };
+    let all_lines: Vec<&str> = content
+        .lines()
+        .filter(|l| !l.contains("no application of this project's own"))
+        .collect();
+    let mut matched: Vec<&str> = all_lines
+        .iter()
+        .copied()
+        .filter(|l| {
+            (!track_id.is_empty() && l.contains(track_id))
+                || (!track_title.is_empty() && l.to_ascii_lowercase().contains(&track_title.to_ascii_lowercase()))
+                || l.contains("bitchord::hires")
+                || l.contains("bitchord::stream")
+                || l.contains("bitchord::audio")
+                || l.contains("bitchord::backend")
+                || l.contains(" ERROR ")
+                || l.contains(" WARN ")
+        })
+        .collect();
+    let song_specific = !track_id.is_empty() && matched.iter().any(|l| l.contains(track_id));
+    if matched.is_empty() {
+        matched = all_lines;
+    }
+    let start = matched.len().saturating_sub(120);
+    for line in &matched[start..] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    ctx.copy_text(out);
+    if song_specific {
+        "Copied logs for this song".into()
+    } else {
+        "Copied recent logs".into()
+    }
 }
 
 fn info_row(ui: &mut Ui, label: &str, value: &str) {
