@@ -2056,7 +2056,9 @@ fn stamps(s: &str, open: char, close: char) -> Vec<(std::ops::Range<usize>, &str
         let o = i + o;
         let Some(c) = s[o + 1..].find(close) else { break };
         let inner = &s[o + 1..o + 1 + c];
-        front &= s[out.last().map_or(0, |(r, _)| r.end)..o].trim().is_empty();
+        // Short-circuited: a rejected tag leaves `front` false, and the same whitespace
+        // prefix needn't be rescanned for every tag after it.
+        front = front && s[out.last().map_or(0, |(r, _)| r.end)..o].trim().is_empty();
         let is_time = inner.split_once(':').is_some_and(|(m, sec)| {
             digits(m) && sec.split_once('.').map_or(front && digits(sec), |(a, b)| digits(a) && digits(b))
         });
