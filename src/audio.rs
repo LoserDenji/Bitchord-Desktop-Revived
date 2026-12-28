@@ -2585,6 +2585,27 @@ impl Output {
             && (resume_after_seek || (player.is_paused() && local))
     }
 
+    fn pause_on_loss(&self, reported_loss: bool, status: &AudioStatus, player: &Player, fading: &[Fading], resume_after_seek: &mut bool) -> bool {
+        // Play can be waiting on the seek when the speaker and its fallback
+        // both fail. Keep the seek, but leave the next Play to the listener.
+        let resuming = cfg!(target_os = "macos") && self.seeking && *resume_after_seek;
+        if !reported_loss && (!resuming || self.is_open()) {
+            return false;
+        }
+        if player.is_paused() && !resuming {
+            return false;
+        }
+        if resuming {
+            *resume_after_seek = false;
+        }
+        status.hushed.store(true, Ordering::Relaxed);
+        status.silence();
+        player.pause();
+        fading.iter().for_each(|f| f.player.pause());
+        status.playing.store(false, Ordering::Relaxed);
+        true
+    }
+
     /// The network speakers picked, if they're all on the network and worth trying: what
     /// to call them, and the way to play them together.
     fn remote_target(&self) -> Option<(String, Kind, Vec<destination::Receiver>)> {
@@ -3991,6 +4012,7 @@ fn run(
         let idle_without_output = cfg!(target_os = "macos") && !output.is_open() && !playing && !resume_after_seek
             && preview.is_none() && leaving.is_empty();
         let paused_seek = output.defer_play(&player, resume_after_seek);
+        let mut reported_loss = false;
         match command {
             Ok(AudioCmd::Start { generation, decoder, shared: s, at }) => {
                 // Taken before looking whether the song's still wanted: the app moves on to
@@ -4512,20 +4534,24 @@ fn run(
                 status.set_position(at.as_millis() as u64);
             }
             Ok(AudioCmd::SleepExpired(revision)) if sleep_revision != revision => continue,
-            Ok(AudioCmd::Preview { seq, decoder, shared: s }) => {
+            Ok(AudioCmd::Preview { seq, decoder, shared: s }) => 'preview: {
                 if seq != status.preview_seq.load(Ordering::Relaxed) {
                     s.cancel();
-                    continue;
+                    continue 'commands;
                 }
                 // A speaker plays the song itself (or pauses all it's sent, AirPlay): nothing
                 // to play a preview beside it on.
                 if output.remote.is_some() || output.connecting.is_some() {
                     s.cancel();
-                    continue;
+                    continue 'commands;
                 }
                 if (!output.is_open() || output.default_changed()) && !output.open(tx.clone(), &status) {
                     s.cancel();
-                    continue;
+                    // Reopening for the preview also closed the song's output.
+                    if paused_seek && resume_after_seek {
+                        break 'preview;
+                    }
+                    continue 'commands;
                 }
                 // The song fades out under it; one paused already stays so afterwards.
                 let paused_song = match preview.take() {
@@ -4935,21 +4961,7 @@ fn run(
                 wake();
                 // The device itself went away, not a hiccup on the same one: pause, as
                 // unplugging headphones does, rather than carry on out of the speakers.
-                let resuming = paused_seek && resume_after_seek;
-                if output.device != was && (!player.is_paused() || resuming) && (current != 0 || !fading.is_empty()) {
-                    log::info!("audio: output device gone, pausing");
-                    clear_queued(&mut queued, &mut prepare_sent, false);
-                    if resuming {
-                        resume_after_seek = false;
-                    }
-                    status.hushed.store(true, Ordering::Relaxed);
-                    status.silence();
-                    pause_at = None;
-                    player.pause();
-                    fading.iter().for_each(|f| f.player.pause());
-                    status.playing.store(false, Ordering::Relaxed);
-                    wake();
-                }
+                reported_loss = output.device != was;
             }
             Ok(AudioCmd::SetDestination(to)) => {
                 log::info!("audio: playing on {to:?}");
@@ -5142,6 +5154,7 @@ fn run(
                 #[cfg(windows)]
                 dolby.reset_for(&status);
                 if !output.connected(&name, kind, session, tx.clone(), &status) && !output.open(tx.clone(), &status) {
+                    reported_loss = cfg!(target_os = "macos");
                     let _ = events.send(AudioEvent::Error(tr!("audio-no-device").into()));
                 }
                 sync_players_volume(&player, &fading, &status, &output, sleep_vol);
@@ -5183,6 +5196,18 @@ fn run(
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
         }
 
+        if (current != 0 || !fading.is_empty())
+            && output.pause_on_loss(reported_loss, &status, &player, &fading, &mut resume_after_seek)
+        {
+            log::info!("audio: output device gone, pausing");
+            clear_queued(&mut queued, &mut prepare_sent, false);
+            pause_at = None;
+            if !reported_loss {
+                // A route change failed while Play was waiting for the seek.
+                let _ = events.send(AudioEvent::Error(tr!("audio-no-device").into()));
+            }
+            wake();
+        }
         if preview.as_ref().is_some_and(|p| p.player.empty()) {
             let _ = tx.send(AudioCmd::EndPreview);
         }
@@ -6103,6 +6128,36 @@ mod tests {
         assert!(output.defer_play(&player, false));
         player.play();
         assert!(!output.defer_play(&player, false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_speaker_fallback_cancels_play_but_keeps_the_seek() {
+        use std::num::NonZero;
+        let (mixer, source) = rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap());
+        let mut output = Output::for_test(mixer, Arc::new(std::sync::Mutex::new(Some(source))));
+        let player = Player::connect_new(&output.mixer);
+        let status = AudioStatus::default();
+        player.pause();
+        output.seek_hold(true);
+        let mut resume = output.defer_play(&player, false);
+        status.playing.store(resume, Ordering::Relaxed);
+        output.connecting = Some(("remote:airplay:test".into(), 1));
+        assert!(!output.pause_on_loss(false, &status, &player, &[], &mut resume));
+        assert!(resume);
+
+        output.connecting = None;
+        assert!(output.pause_on_loss(false, &status, &player, &[], &mut resume));
+        assert!(player.is_paused() && !resume && output.seeking);
+        assert!(status.hushed.load(Ordering::Relaxed) && !status.playing.load(Ordering::Relaxed));
+
+        // The decoder can also land first, while a speaker is still connecting.
+        output.seek_hold(false);
+        status.hushed.store(false, Ordering::Relaxed);
+        status.playing.store(true, Ordering::Relaxed);
+        player.play();
+        assert!(output.pause_on_loss(true, &status, &player, &[], &mut resume));
+        assert!(player.is_paused() && !status.playing.load(Ordering::Relaxed));
     }
 
     #[cfg(target_os = "macos")]
