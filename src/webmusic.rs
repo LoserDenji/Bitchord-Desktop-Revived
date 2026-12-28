@@ -755,16 +755,17 @@ mod tests {
         assert_eq!((brand.channel(), brand.on_channel(None).channel()), (Some("42"), None));
         // Still the same once Google replaces cookies, SAPISID included.
         let dir = tempfile::tempdir().unwrap();
-        let mut history = crate::listening::Listening::default();
-        history.note_left(crate::model::Track { id: "song".into(), duration: Some(200), ..Default::default() }, 123, 90.0);
-        std::fs::write(dir.path().join("listening.json"), serde_json::to_vec(&history).unwrap()).unwrap();
-        assert_eq!(crate::listening::Listening::load(dir.path(), s.scope_key().as_deref()).events, history.events);
+        let event = crate::listening::Event { track: crate::model::Track { id: "song".into(), duration: Some(200), ..Default::default() }, at: 123, played: 90 };
+        // the JSON version's store, as a version before the move left it
+        let old = crate::listening::OldStore { events: [event.clone()].into(), ..Default::default() };
+        std::fs::write(dir.path().join("listening.json"), serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(crate::listening::Listening::load(dir.path(), s.scope_key().as_deref()).events, [event.clone()].into());
         let replaced = brand.updated(["SAPISID=new; Domain=.youtube.com"]).unwrap();
         assert!(replaced.same_login(&s));
         let restored: Session = serde_json::from_slice(&serde_json::to_vec(&replaced).unwrap()).unwrap();
         for session in [&replaced, &restored] {
             assert_eq!(session.scope_key(), s.scope_key());
-            assert_eq!(crate::listening::Listening::load(dir.path(), session.scope_key().as_deref()).events, history.events);
+            assert_eq!(crate::listening::Listening::load(dir.path(), session.scope_key().as_deref()).events, [event.clone()].into());
         }
         // Another sign-in isn't, even with the same cookies (or none of the ones compared).
         assert!(!Session::new("SID=a; SAPISID=k".into(), 0, None).same_login(&s));

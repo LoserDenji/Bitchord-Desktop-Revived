@@ -85,14 +85,14 @@ pub struct Listening {
 /// shape of the `listening/<scope>.json` files from before the move.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
-struct OldStore {
-    events: VecDeque<Event>,
-    skips: VecDeque<Skip>,
-    banned: Vec<String>,
-    blocked: Vec<String>,
-    liked: Vec<Track>,
-    seeded: bool,
-    recent_reco: VecDeque<String>,
+pub(crate) struct OldStore {
+    pub(crate) events: VecDeque<Event>,
+    pub(crate) skips: VecDeque<Skip>,
+    pub(crate) banned: Vec<String>,
+    pub(crate) blocked: Vec<String>,
+    pub(crate) liked: Vec<Track>,
+    pub(crate) seeded: bool,
+    pub(crate) recent_reco: VecDeque<String>,
 }
 
 /// A skip older than this is forgotten.
@@ -520,7 +520,7 @@ impl Listening {
     /// gone — the in-memory signals are the record).
     fn write_signals(&self) {
         let Some(db) = &self.db else { return };
-        let Ok(()) = (|| {
+        if (|| {
             let tx = db.unchecked_transaction()?;
             tx.execute("DELETE FROM listening_signals WHERE scope = ?1", [&self.scope])?;
             let mut add = |kind: &str, ord: i64, value: &str| -> rusqlite::Result<()> {
@@ -545,11 +545,12 @@ impl Listening {
                 crate::history::upsert_song(&tx, &song)?;
                 tx.execute("INSERT INTO listening_signals (scope, kind, ord, value) VALUES (?1, 'liked', ?2, ?3)", params![self.scope, i as i64, song.id])?;
             }
-            tx.commit()?;
-            Ok(())
-        })() else {
+            tx.commit()
+        })()
+        .is_err()
+        {
             log::warn!("listening: couldn't save the store's signals");
-        };
+        }
     }
 }
 
@@ -702,7 +703,7 @@ mod tests {
             let id = t.id.clone();
             db.execute(
                 "INSERT INTO songs (id, title, album_id, album, length_ms, art) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                rusqlite::params![t.id, t.title, t.album.as_ref().and_then(|a| a.id.as_deref()), t.album.as_ref().map(|a| a.name.as_str()), t.duration.map(|d| d as i64 * 1000), None],
+                rusqlite::params![t.id, t.title, t.album.as_ref().and_then(|a| a.id.as_deref()), t.album.as_ref().map(|a| a.name.as_str()), t.duration.map(|d| d as i64 * 1000), None::<i64>],
             )
             .unwrap();
             let artists: Vec<(Option<String>, String)> = t.artists.iter().map(|a| (a.id.clone(), a.name.clone())).collect();
