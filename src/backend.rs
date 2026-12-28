@@ -3513,7 +3513,7 @@ impl Backend {
             }
         });
         match playback_decoder(shared.clone(), std::time::Duration::from_millis(at.into())).await {
-            Ok(decoder) if !moot() => self.audio.send(AudioCmd::Preview { seq, decoder, shared }),
+            Ok(decoder) if !moot() => self.audio.send(AudioCmd::Preview { seq, decoder, shared, at: std::time::Duration::from_millis(at.into()), whole }),
             Ok(_) => shared.cancel(),
             Err(e) => {
                 log::info!("hook preview of {}: {e:#}", track.id);
@@ -3818,16 +3818,17 @@ impl Backend {
                 match tokio::task::spawn_blocking(move || -> anyhow::Result<(crate::audio::TrackDecoder, std::time::Duration)> {
                     let mut d = stream::decoder(shared.clone(), true)?;
                     let mut place = |at| rodio::Source::try_seek(&mut d, at).map_err(|e| anyhow::anyhow!("seek: {e}"));
-                    let at = join_preview(now, shared.length_ms(), || status.carried_at(generation), place)?;
+                    let at = join_preview(now, shared.duration_ms, || status.carried_at(generation), place)?;
                     Ok((d, at))
                 })
-                .await?
+                .await
                 {
-                    Ok((d, joined_at)) => {
+                    Ok(Ok((d, joined_at))) => {
                         at = joined_at;
                         Ok(d)
                     }
-                    Err(e) => Err(e),
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(anyhow::anyhow!("joining the preview: {e}")),
                 }
             } else {
                 playback_decoder(shared2.clone(), at).await
@@ -6589,6 +6590,12 @@ impl Backend {
         self.api.account().is_some()
     }
 
+    /// The account and channel the listening history files plays under: a short hash,
+    /// `None` signed out (or before the account's ID is known).
+    pub fn history_account(&self) -> Option<String> {
+        self.api.account().and_then(|s| s.history_key())
+    }
+
     /// Which signed-in Google account the listening store belongs to — the one-way
     /// key of the session's SAPISID cookie, `None` signed out: what was listened to
     /// is kept per account, and signed out has its own store (see `listening.rs`).
@@ -6599,7 +6606,7 @@ impl Backend {
 
 /// Test instances (`YTM_BACKGROUND`) keep plays out of the account's history unless
 /// `YTM_REPORT_PLAYS` is set.
-fn reports_plays() -> bool {
+pub(crate) fn reports_plays() -> bool {
     std::env::var_os("YTM_BACKGROUND").is_none() || std::env::var_os("YTM_REPORT_PLAYS").is_some()
 }
 

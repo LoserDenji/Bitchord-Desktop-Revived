@@ -757,7 +757,7 @@ fn reconcile(app: &mut App, ctx: &egui::Context, party: &Party, head: Option<&Pl
         if !started || app.resume_at.is_some() {
             app.jam.fade_wait = None;
             if ended {
-                app.history.end(crate::history::End::Done);
+                app.listening_history.end(crate::history::End::Done);
             }
             // Opened a little ahead: by the time it starts, the room is there.
             let report = app.jam.reported.as_deref() != Some(head.vid.as_str());
@@ -801,7 +801,7 @@ fn reconcile(app: &mut App, ctx: &egui::Context, party: &Party, head: Option<&Pl
         app.jam.fade_wait = None;
         app.jam.fading = None;
         if ended {
-            app.history.end(crate::history::End::Done);
+            app.listening_history.end(crate::history::End::Done);
         }
         // Paused and never loaded: show the song at the room's position without audio.
         app.audio.send(AudioCmd::Stop);

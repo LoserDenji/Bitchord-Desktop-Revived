@@ -352,6 +352,7 @@ impl<'a> Canvas<'a> {
     /// The texture for a cover drawn at `size`, the part of it that fills that shape (the
     /// middle of its square), and what to color it with: plain while it's on its way, so nothing made up flashes by.
     fn picture(&mut self, size: Vec2, url: Option<&str>) -> Option<(TextureId, Rect, Color32)> {
+        let url = url?;
         match (self.covers)(url, size.max_elem() * self.scale) {
             Cover::Here(id, px) => {
                 let square = crate::model::Thumb { url: String::new(), width: px.x as u32, height: px.y as u32 }.square_uv();

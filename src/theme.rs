@@ -469,21 +469,6 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_premultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
 }
 
-/// WCAG relative luminance.
-fn luminance(c: Color32) -> f32 {
-    let lin = |v: u8| {
-        let s = v as f32 / 255.0;
-        if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
-    };
-    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-}
-
-/// WCAG contrast between two opaque colours.
-fn contrast(a: Color32, b: Color32) -> f32 {
-    let (a, b) = (luminance(a), luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
-}
-
 /// `c`, with only as much black mixed in as it takes to reach this contrast on a light `bg`.
 pub fn deepen(c: Color32, bg: Color32, ratio: f32) -> Color32 {
     toward(c, Color32::BLACK, bg, ratio)

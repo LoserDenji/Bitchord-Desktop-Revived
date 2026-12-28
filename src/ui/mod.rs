@@ -924,7 +924,7 @@ pub struct App {
     audio_cache_gb: u32,
     /// Settings › Storage › Keep listening history, and the history itself.
     listening_on: bool,
-    history: crate::history::History,
+    listening_history: crate::history::History,
     /// Settings › Playback › Find speakers on your network, which network speakers need.
     local_network: bool,
     backup_prompt: BackupPrompt,
@@ -1833,7 +1833,7 @@ impl App {
         let discord = (discord_enabled && !token_carries).then(|| integrations::spawn_discord_ipc(&backend)).flatten();
         // On unless turned off: it stays on this computer. Test instances keep nothing.
         let listening_on = get("listening_history").is_none_or(|v| v == "1");
-        let history = crate::history::History::start(backend.data_dir(), audio.status.clone(), listening_on && crate::backend::reports_plays());
+        let listening_history = crate::history::History::start(backend.data_dir(), audio.status.clone(), listening_on && crate::backend::reports_plays());
         let recap = recap::Recap::new(backend.data_dir());
         let mut app = Self {
             song_sound: song_sound::SongSound::load(backend.data_dir()),
@@ -2009,7 +2009,7 @@ impl App {
             audio_cache,
             audio_cache_gb,
             listening_on,
-            history,
+            listening_history,
             local_network: get("local_network").is_some_and(|v| v == "1"),
             backup_prompt: BackupPrompt::default(),
             reveal_backup_setting: false,
@@ -4326,7 +4326,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.connect.manager.stop();
         self.settle_now();
-        self.history.quit();
+        self.listening_history.quit();
         if let (Some(bg), Some(gl)) = (&self.bg, gl) {
             bg.destroy(gl);
         }

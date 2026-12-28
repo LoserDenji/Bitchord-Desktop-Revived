@@ -151,7 +151,7 @@ pub(super) fn settings_section(app: &mut App, ui: &mut Ui) {
         let label = tr!("settings-history");
         pages::setting_row(ui, label, Some(tr!("settings-history-desc")), |ui| {
             if pages::toggle(ui, &mut app.listening_on, label).changed() {
-                app.history.set_on(app.listening_on && crate::backend::reports_plays());
+                app.listening_history.set_on(app.listening_on && crate::backend::reports_plays());
             }
         });
         pages::divider(ui);
@@ -164,7 +164,7 @@ pub(super) fn settings_section(app: &mut App, ui: &mut Ui) {
                     rfd::FileDialog::new().set_title(tr!("settings-export-history")).add_filter("JSON Lines", &["jsonl"]).set_file_name("listening history.jsonl").save_file()
                 });
                 if let Some(path) = path {
-                    app.history.export(path);
+                    app.listening_history.export(path);
                 }
             }
         });

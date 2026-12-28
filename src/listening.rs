@@ -560,8 +560,9 @@ mod tests {
         crate::unix_secs() - (days_ago * 86_400.0) as u64
     }
 
-    /// A listening over its own history file, with `rows` noted as the plays.
-    fn listening(dir: &std::path::Path, rows: &[(Track, u64, u32, crate::history::End)]) -> Listening {
+    /// A listening over its own history file, with `rows` noted as the plays
+    /// (`ended` is the word the history writes).
+    fn listening(dir: &std::path::Path, rows: &[(Track, u64, u32, &str)]) -> Listening {
         let db = crate::history::open_for_tests(dir);
         for (t, started, played, ended) in rows {
             let id = t.id.clone();
@@ -576,7 +577,7 @@ mod tests {
             }
             db.execute(
                 "INSERT INTO plays (song_id, account, started_ms, utc_offset_min, heard_ms, length_ms, ended) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)",
-                rusqlite::params![id, "acct", *started as i64 * 1000, *played as i64 * 1000, t.duration.map(|d| d as i64 * 1000), ended.word()],
+                rusqlite::params![id, "acct", *started as i64 * 1000, *played as i64 * 1000, t.duration.map(|d| d as i64 * 1000), ended],
             )
             .unwrap();
         }
@@ -590,11 +591,11 @@ mod tests {
     fn most_played_sums_seconds_within_the_window() {
         let dir = tempfile::tempdir().unwrap();
         let rows = vec![
-            (song("old", "X", Some(100)), at(40.0), 90, crate::history::End::Done),
-            (song("new", "X", Some(100)), at(1.0), 60, crate::history::End::Done),
-            (song("new", "X", Some(100)), at(1.0), 60, crate::history::End::Done),
-            (song("new", "X", Some(100)), at(1.0), 60, crate::history::End::Done),
-            (song("newer", "X", Some(100)), at(1.0), 100, crate::history::End::Done),
+            (song("old", "X", Some(100)), at(40.0), 90, "done"),
+            (song("new", "X", Some(100)), at(1.0), 60, "done"),
+            (song("new", "X", Some(100)), at(1.0), 60, "done"),
+            (song("new", "X", Some(100)), at(1.0), 60, "done"),
+            (song("newer", "X", Some(100)), at(1.0), 100, "done"),
         ];
         let l = listening(dir.path(), &rows);
         let ids: Vec<String> = l.most_played(30, 0, 3).into_iter().map(|t| t.id).collect();
@@ -607,9 +608,9 @@ mod tests {
     #[test]
     fn forgotten_favorites_are_the_drifted_from() {
         let dir = tempfile::tempdir().unwrap();
-        let mut rows: Vec<(Track, u64, u32, crate::history::End)> = (0..10).map(|_| (song("fav", "X", Some(100)), at(45.0), 90, crate::history::End::Done)).collect();
-        rows.push((song("fav", "X", Some(100)), at(2.0), 30, crate::history::End::Done));
-        rows.push((song("current", "X", Some(100)), at(2.0), 90, crate::history::End::Done));
+        let mut rows: Vec<(Track, u64, u32, &str)> = (0..10).map(|_| (song("fav", "X", Some(100)), at(45.0), 90, "done")).collect();
+        rows.push((song("fav", "X", Some(100)), at(2.0), 30, "done"));
+        rows.push((song("current", "X", Some(100)), at(2.0), 90, "done"));
         let l = listening(dir.path(), &rows);
         let ids: Vec<String> = l.forgotten_favorites().into_iter().map(|t| t.id).collect();
         assert_eq!(ids, vec!["fav".to_owned()]);
@@ -628,7 +629,7 @@ mod tests {
     fn a_blocked_artist_sits_out_and_an_unblock_only_takes_the_block_back() {
         let dir = tempfile::tempdir().unwrap();
         // three skips of theirs: the skip-derived ruling, beside a block
-        let rows: Vec<(Track, u64, u32, crate::history::End)> = (0..3).map(|i| (song(&format!("s{i}"), "Skip Me", Some(200)), at(0.0), 4, crate::history::End::Changed)).collect();
+        let rows: Vec<(Track, u64, u32, &str)> = (0..3).map(|i| (song(&format!("s{i}"), "Skip Me", Some(200)), at(0.0), 4, "changed")).collect();
         let mut l = listening(dir.path(), &rows);
         // the block, whatever the case of the name they're blocked by
         l.block_artist("Skip Me");
@@ -709,7 +710,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut t = Track { id: "x".into(), title: "X".into(), artists: vec![], duration: Some(100), ..Default::default() };
         t.album = Some(Link { name: "Album".into(), id: Some("MPRx".into()) });
-        let l = listening(dir.path(), &[(t, at(0.0), 100, crate::history::End::Done)]);
+        let l = listening(dir.path(), &[(t, at(0.0), 100, "done")]);
         let played = l.recently_played(5);
         assert_eq!(played.len(), 1);
         assert_eq!(played[0].id, "x");

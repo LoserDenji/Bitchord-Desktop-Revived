@@ -116,7 +116,7 @@ impl App {
         }
         while let Ok(ev) = self.ch.audio_rx.try_recv() {
             match ev {
-                AudioEvent::Finished { generation } if generation == self.generation && self.jam.follows() => self.history.end(crate::history::End::Done),
+                AudioEvent::Finished { generation } if generation == self.generation && self.jam.follows() => self.listening_history.end(crate::history::End::Done),
                 AudioEvent::Finished { generation } if generation == self.generation => {
                     // The queue keeps the last song selected even when its stream has ended.
                     self.finished_generation = Some(generation);
@@ -1574,7 +1574,7 @@ impl App {
                 return;
             }
             // Broken off, not moved on from, when it's skipped below.
-            self.history.end(crate::history::End::Stopped);
+            self.listening_history.end(crate::history::End::Stopped);
             self.buffering = false;
             if self.mix_from.take().is_some() {
                 self.pending_mix = None;

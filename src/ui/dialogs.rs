@@ -100,7 +100,7 @@ impl App {
         if let Some(Dialog::ConfirmClearHistory) = &self.dialog {
             match confirm(ctx, tr!("dialog-clear-history-title"), tr!("dialog-clear-history-body"), tr!("settings-clear-history"), tr!("settings-clear-history")) {
                 Some(true) => {
-                    self.history.clear();
+                    self.listening_history.clear();
                     self.dialog = None;
                 }
                 Some(false) => self.dialog = None,

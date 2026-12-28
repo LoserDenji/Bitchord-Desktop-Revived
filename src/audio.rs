@@ -6483,7 +6483,7 @@ mod tests {
         // A hook can borrow the output while the song stays put.
         let (decoder, shared) = silence(None);
         let seq = audio.status.preview_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        audio.send(AudioCmd::Preview { seq, decoder, shared });
+        audio.send(AudioCmd::Preview { seq, decoder, shared, at: Duration::ZERO, whole: false });
         wait("preview", &|| audio.status.previewing.load(Ordering::Relaxed));
         std::thread::sleep(Duration::from_millis(1300));
         assert!(audio.active_output().sample_rate > 0);

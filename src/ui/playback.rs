@@ -979,7 +979,7 @@ impl App {
 
     /// The track playing played to its end: it starts from the top next time.
     pub(super) fn left_at_end(&mut self) {
-        self.history.end(crate::history::End::Done);
+        self.listening_history.end(crate::history::End::Done);
         if let Some(id) = self.left_from.take() {
             self.resume.forget(&id);
         }
@@ -989,27 +989,27 @@ impl App {
     /// With nothing to go on to, it plays on.
     pub(super) fn go_on_from_end(&mut self) {
         let before = self.generation;
-        self.history.played_out();
+        self.listening_history.played_out();
         if self.repeats_one() {
             self.play_current();
         } else {
             self.next();
         }
         if self.generation == before {
-            self.history.plays_on();
+            self.listening_history.plays_on();
         }
     }
 
     /// The listening history: a new play starts as `self.generation` (`!report`: the same
     /// one goes on, unless none is).
     fn note_play(&mut self, report: bool) {
-        if !report && self.history.carry_on(self.generation) {
+        if !report && self.listening_history.carry_on(self.generation) {
             return;
         }
         let Some(song) = self.heard_song().map(crate::history::Song::of) else { return };
         let context = self.play_context();
         let account = self.backend.history_account();
-        self.history.begin(self.generation, song, account, context);
+        self.listening_history.begin(self.generation, song, account, context);
     }
 
     /// Where the playing song came from, for the listening history.
@@ -1035,12 +1035,12 @@ impl App {
     /// store's queries follow the account, and a store from before the history was
     /// SQLite is brought into it once its account is known.
     pub(super) fn sync_history(&mut self) {
-        let note = self.history.frame(self.generation);
+        let note = self.listening_history.frame(self.generation);
         let song = self.playing_as.as_ref().filter(|p| p.generation == self.generation && !p.song.has_video()).map(|p| &p.song);
-        if self.history.wants_song(song)
+        if self.listening_history.wants_song(song)
             && let Some(song) = song.map(crate::history::Song::of)
         {
-            self.history.retag(song);
+            self.listening_history.retag(song);
         }
         let account = self.backend.history_account();
         self.listening.set_account(self.backend.data_dir(), account.clone());
