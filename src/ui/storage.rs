@@ -155,7 +155,7 @@ pub(super) fn settings_section(app: &mut App, ui: &mut Ui) {
             }
         });
         pages::divider(ui);
-        pages::setting_row(ui, "Listening history Clear history Export history", None, |ui| {
+        pages::setting_row(ui, tr!("settings-history-data"), None, |ui| {
             if widgets::pill(ui, tr!("settings-clear-history"), None, false).clicked() {
                 app.dialog = Some(Dialog::ConfirmClearHistory);
             }

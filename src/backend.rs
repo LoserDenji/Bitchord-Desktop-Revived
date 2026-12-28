@@ -3831,7 +3831,7 @@ impl Backend {
                         Ok((d, at))
                     })
                     .await
-                    .map_err(|e| anyhow::anyhow!("joining the preview: {e}"))
+                    .map_err(|e| anyhow::anyhow!("joining the preview: {e}"))?
                 }
             };
             let mut decoded = open_decoder(shared2.clone(), at).await;
@@ -3844,7 +3844,7 @@ impl Backend {
             if swap && decoded.is_ok() && audio.status.outgoing_playing() {
                 let live = audio.status.outgoing_position();
                 if live.saturating_sub(at) > std::time::Duration::from_millis(250)
-                    && rodio::Source::try_seek(decoded.as_mut().unwrap().0, live).is_ok()
+                    && rodio::Source::try_seek(&mut decoded.as_mut().unwrap().0, live).is_ok()
                 {
                     at = live;
                 }

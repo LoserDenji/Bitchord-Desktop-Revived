@@ -1105,14 +1105,23 @@ mod tests {
     #[test]
     fn two_acts_greatest_hits_are_two_albums() {
         let today = 20_000;
-        let songs = vec![
-            info("a", &["A"], Some("Greatest Hits"), 200),
-            info("b", &["B"], Some("Greatest Hits"), 200),
-        ];
+        // Tagged local files: the same album name, no browse ids for either.
+        let bare = |id: &str, artist: &str| SongInfo {
+            id: id.into(),
+            title: format!("Song {id}"),
+            artists: vec![(None, artist.to_owned())],
+            album: Some((None, "Greatest Hits".to_owned())),
+            length_ms: Some(200_000),
+            art: None,
+            hidden: false,
+        };
+        let songs = vec![bare("a", "A"), bare("b", "B")];
         let plays = vec![play(0, (today, 12, 0), 120, 200, Ended::Done, Source::Album), play(1, (today, 12, 0), 110, 200, Ended::Done, Source::Album)];
         let s = compute(&songs, &plays, Period::Month, Scope::Account, today);
         // One act's hits don't absorb the other's when no browse ids name the albums.
         assert_eq!(s.top_albums.len(), 2);
+        assert_eq!(s.top_albums[0].name, "Greatest Hits");
+        assert_eq!(s.top_albums[0].artist, "A");
     }
 
     #[test]
