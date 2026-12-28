@@ -728,9 +728,10 @@ pub enum Resp {
     PlayError { generation: u64, msg: String, offer_backup_at: Option<std::time::Duration>, without_premium: bool },
     /// What `generation` is playing from a hi-res source (codec, rate, depth, size).
     AudioInfo { generation: u64, info: crate::hires::Info },
-    /// Whether an upgrade for `generation` is preparing a playable copy, and when it
-    /// stops, whether one actually handed off. Only a verified, worth-swapping copy
-    /// shows it; a search that finds nothing stays silent.
+    /// Whether an upgrade for `generation` is under way, from its search until the
+    /// copy is published, and when it stops, whether one actually handed off. A
+    /// search shows it from the start while the playing copy isn't lossless yet (or
+    /// the listener asked by hand); periodic Atmos rechecks stay silent.
     UpgradingQuality { generation: u64, active: bool, upgraded: bool },
     /// The manual quality ask `ask` for `generation` finished, with its own result:
     /// whether that ask's search handed off a finer copy. Only this close may say
