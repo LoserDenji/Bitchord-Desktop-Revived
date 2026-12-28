@@ -2635,10 +2635,14 @@ impl Output {
     /// Only when replacing every player. Without a device pulling the mixer,
     /// rodio would keep each discarded decoder and its download until Resume.
     fn discard_idle_mixer(&mut self) {
-        use rodio::Source;
-        if let Some(source) = self.slot.lock().unwrap().as_mut() {
-            (self.mixer, *source) = rodio::mixer::mixer(source.channels(), source.sample_rate());
-        }
+        use std::num::NonZero;
+        let channels = NonZero::new(self.mixer_channels).unwrap();
+        let rate = NonZero::new(self.mixer_rate).unwrap();
+        let (mixer, source) = rodio::mixer::mixer(channels, rate);
+        self.mixer = mixer;
+        // CPAL's device monitor can outlive the sink. A late Bridge::drop
+        // must return the discarded mixer to its own slot.
+        self.slot = Arc::new(std::sync::Mutex::new(Some(source)));
     }
 
     fn retire_reporter(&mut self) {
@@ -6188,6 +6192,31 @@ mod tests {
         assert!(retry > now);
         watch.progress.store(2, Ordering::Relaxed);
         assert!(watch.release_due(&mut deadline, true, retry));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_late_bridge_return_doesnt_keep_the_replaced_song_until_play() {
+        use std::num::NonZero;
+        let channels = NonZero::new(2).unwrap();
+        let rate = NonZero::new(48_000).unwrap();
+        let (mixer, source) = rodio::mixer::mixer(channels, rate);
+        let mut output = Output::for_test(mixer, Arc::new(std::sync::Mutex::new(None)));
+        let mut player = Player::connect_new(&output.mixer);
+        let (decoder, shared) = silence(None);
+        let old = Arc::downgrade(&shared);
+        drop(shared);
+        player.pause();
+        player.append(decoder);
+        // A device change can keep the render callback alive past sink drop.
+        let bridge = Bridge::new(source, output.slot.clone(), &AudioStatus::default());
+        output.discard_idle_mixer();
+        clear(&mut player, &output);
+        player.append(rodio::buffer::SamplesBuffer::new(channels, rate, vec![0.25; 512]));
+        drop(bridge);
+        assert!(old.upgrade().is_none(), "the idle mixer retained the old decoder");
+        player.play();
+        assert_eq!(output.take_source().unwrap().next(), Some(0.25));
     }
 
     #[test]
