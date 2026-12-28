@@ -352,14 +352,18 @@ exported from Settings › Storage). The Recap page reads it (`src/recap.rs`
 works out the stats off the UI thread; `src/ui/recap*.rs` the page, its
 four-slide story and the share cards; `src/raster.rs` turns the cards into
 PNGs). The fork's own Home rows and recommendation signals
-(`src/listening.rs`) read the same history through a read connection:
-the store's JSON file (`listening/<scope>.json`) is only the signals
-(banned, blocked, liked, seeded, autoplay-served) plus, until the one-time
-import has run, the plays from before the history was SQLite — a port
-here must not quietly take the queries back into the file, nor the
-recording out of `history.rs`. An account's plays carry its `history_key`
-(`webmusic::Session::history_key`, a hash of the account's datasyncId),
-`NULL` signed out; the queries filter by the same value.
+(`src/listening.rs`) are rows of the same file: plays and skips live only
+there (`listening_signals` is the signals table, the liked songs through
+the `songs` table), so nothing of the listening feature is stored as JSON —
+a store from before the move is brought over on its first load, its plays
+waiting in a `<scope>.pending.json` until their account is known and then
+imported once. A change here must not quietly take the queries back into a
+file, nor the recording out of `history.rs`. An account's plays carry its
+`history_key` (`webmusic::Session::history_key`, a hash of the account's
+datasyncId), `NULL` signed out; the queries filter by the same value. The
+signals are keyed by the store's own scope (the SAPISID `scope_key`, `""`
+signed out), which is what the files were named for — switching accounts
+switches both.
 
 ---
 

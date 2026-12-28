@@ -2306,7 +2306,7 @@ impl App {
         };
         app.request_liked(false);
         // The listening store's queries read the account's plays out of the history.
-        app.listening.set_account(app.backend.data_dir(), app.backend.history_account());
+        app.listening.set_account(app.backend.history_account());
         // The transitions multiplier, before the first frame styles its animation time.
         theme::set_motion(!app.reduce_motion);
         // A saved bundle re-asserts itself at launch, so a setting it came to own since
@@ -2450,7 +2450,7 @@ impl App {
     /// `listening_scope`): every place the store changes calls this, so none has to
     /// know which account's file is current.
     fn store_listening(&self) {
-        self.listening.store(self.backend.data_dir(), self.listening_scope.as_deref());
+        self.listening.store();
     }
 
     fn request_for_listening(&self, req: Req) {

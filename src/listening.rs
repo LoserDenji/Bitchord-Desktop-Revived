@@ -5,19 +5,19 @@
 //! over that store — the port of Mochy's listening history (its `event` table and
 //! `ListeningSignals`), which the fork first kept as JSON and now shares with the Recap.
 //!
-//! A store's own file (`listening/<scope>.json`) is the signals only: what's banned,
-//! blocked, liked, seeded and what autoplay last served. A store from before the
-//! history moved to SQLite still carries its plays, which are imported into it once
-//! (see `pending_import`).
+//! A store's own signals live in the same SQLite file (`history.db`'s
+//! `listening_signals` table, one scope's rows each; the liked songs through its
+//! `songs` table), written in place — a few rows is a sub-millisecond WAL write. A
+//! store from before the move still carries everything in its `listening/<scope>.json`
+//! file: on load its signals are brought over and the file is gone, while its plays
+//! wait in a `<scope>.pending.json` until their account is known, then are imported
+//! once (see `pending_import`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::model::Track;
-
-// Each occupied path has one writer, and holds its latest requested snapshot.
-static PENDING: LazyLock<Mutex<HashMap<PathBuf, Arc<Vec<u8>>>>> = LazyLock::new(Default::default);
+use rusqlite::params;
 
 /// One song played, as the history keeps it: what played, when it started, and how much
 /// of it actually did. `history.rs` records the plays; this shape is what its rows read
@@ -39,54 +39,60 @@ pub struct Skip {
     pub at: u64,
 }
 
-/// The fork's own recommendation signals, kept per account in the data dir's
-/// `listening/`, and one for signed-out listening, written off the UI thread the way
-/// `HomeCache` is. The plays and skips themselves are the history's (`history.rs`).
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+/// The fork's own recommendation signals, kept per account as rows of the listening
+/// history's own SQLite store (`listening_signals`), and one set for signed-out
+/// listening. The plays and skips themselves are the history's (`history.rs`).
+#[derive(Debug, Default)]
 pub struct Listening {
     /// Plays and skips from before the history moved to SQLite, imported into it once
-    /// (the file's own part in that is keeping them until the import runs).
-    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    /// (the `.pending.json` keeps them until the import runs).
     pub events: VecDeque<Event>,
-    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub skips: VecDeque<Skip>,
     /// Songs named "Not recommended" from a song's menu; they never come back.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub banned: Vec<String>,
     /// Artists blocked from a song's menu, lowercased, beside the skip-derived ones:
     /// nothing of theirs grows a row or lines a radio up.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked: Vec<String>,
     /// Liked songs, newest first (the taste counts only the newest fifty).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub liked: Vec<Track>,
     /// Whether this account's history and likes were pulled in once, on its first
     /// sign-in here — the store is the account's own, so a different one seeds its
     /// own store, never blocked by this.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub seeded: bool,
     /// What autoplay last served, newest last, kept so fresh recommendations don't
     /// hand the same songs straight back. A played one leaves by becoming heard, a
     /// skipped one by its skip; the rest age out of the cap.
-    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub recent_reco: VecDeque<String>,
     /// Plays and skips since Home's recommendation rows were last rebuilt; crossing
     /// either threshold refreshes them (see `refresh_due`).
-    #[serde(skip)]
     plays_since_refresh: u32,
-    #[serde(skip)]
     skips_since_refresh: u32,
-    /// The history read for the queries (it's in WAL mode, so the writer never waits
-    /// on it). None while there's no history file yet.
-    #[serde(skip)]
+    /// The history's own file, read for the queries and written for the signals (it's
+    /// in WAL mode, so the history's writer thread never waits on it). None only when
+    /// it couldn't be opened at all.
     db: Option<rusqlite::Connection>,
     /// Whose plays the queries read: the signed-in account's history key, None signed
     /// out — the same account the plays themselves are written under.
-    #[serde(skip)]
     account: Option<String>,
+    /// This store's own key ("" signed out): whose signals are read and written, one
+    /// set per signed-in account beside the signed-out one.
+    scope: String,
     /// Where the history lives, for the import and the seeding.
-    #[serde(skip)]
     dir: Option<PathBuf>,
+}
+
+/// A store as the JSON version kept it whole: what `load` reads one last time, the
+/// shape of the `listening/<scope>.json` files from before the move.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct OldStore {
+    events: VecDeque<Event>,
+    skips: VecDeque<Skip>,
+    banned: Vec<String>,
+    blocked: Vec<String>,
+    liked: Vec<Track>,
+    seeded: bool,
+    recent_reco: VecDeque<String>,
 }
 
 /// A skip older than this is forgotten.
@@ -120,11 +126,8 @@ impl Listening {
 
     /// Whose plays the queries read (the same account `history.rs` writes under);
     /// None signed out.
-    pub fn set_account(&mut self, dir: &Path, account: Option<String>) {
-        if self.account != account || self.db.is_none() {
-            self.account = account;
-            self.db = crate::history::open_read(dir).ok().flatten();
-        }
+    pub fn set_account(&mut self, account: Option<String>) {
+        self.account = account;
     }
 
     /// The plays of the listening's account, from `since_ms` on (0 for all of them),
@@ -399,12 +402,14 @@ impl Listening {
     }
 
     /// Plays and skips from before the history moved to SQLite, as rows to import into
-    /// it under `account`: once imported (see `clear_imported`) the file never carries
-    /// them again.
+    /// it under `account`: once imported (see `import_done`) the hand-off file is gone.
+    /// A banned song's plays don't come with it — it was asked out of recommendations,
+    /// and its old plays don't line any radio up.
     pub fn pending_import(&self, account: Option<&str>) -> Vec<crate::history::ImportRow> {
         let mut rows: Vec<crate::history::ImportRow> = self
             .events
             .iter()
+            .filter(|e| !self.banned.contains(&e.track.id))
             .map(|e| crate::history::ImportRow {
                 started_ms: e.at * 1000,
                 heard_ms: e.played as u64 * 1000,
@@ -413,7 +418,7 @@ impl Listening {
                 account: account.map(str::to_owned),
             })
             .collect();
-        rows.extend(self.skips.iter().map(|s| crate::history::ImportRow {
+        rows.extend(self.skips.iter().filter(|s| !self.banned.contains(&s.song)).map(|s| crate::history::ImportRow {
             // How much of it was heard isn't in the old store; a skip was moved on
             // from within half a minute, and that's what the history reads it as.
             started_ms: s.at * 1000,
@@ -421,7 +426,7 @@ impl Listening {
             ended: crate::history::End::Changed,
             song: crate::history::Song {
                 id: s.song.clone(),
-                title: String::new(),
+                title: s.song.clone(),
                 artists: s.artists.iter().map(|name| (None, name.clone())).collect(),
                 album: None,
                 length_ms: None,
@@ -432,61 +437,184 @@ impl Listening {
         rows
     }
 
-    /// The import landed: the old plays and skips leave the file, and the signals
-    /// it keeps are what's left.
-    pub fn clear_imported(&mut self) {
+    /// The import landed: the old plays and skips are the history's now, and the
+    /// hand-off file that carried them is gone.
+    pub fn import_done(&mut self, dir: &Path) {
         self.events.clear();
         self.skips.clear();
+        let _ = std::fs::remove_file(pending_file(dir, self.scope_key()));
     }
 
-    /// Read the store for `account` from the data dir; missing or unreadable is an
-    /// empty one (a fresh install, or an older version's file that didn't parse).
-    pub fn load(dir: &Path, account: Option<&str>) -> Self {
-        let path = file(dir, account);
-        let pending = PENDING.lock().unwrap().get(&path).cloned();
-        let mut l: Self = if let Some(json) = pending {
-            serde_json::from_slice(&json).unwrap_or_default()
-        } else {
-            take_over(dir, account);
-            std::fs::read(path)
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_default()
-        };
-        l.dir = Some(dir.to_owned());
+    /// This store's own key, as the file system named it (None: the signed-out store).
+    fn scope_key(&self) -> Option<&str> {
+        (!self.scope.is_empty()).then(|| self.scope.as_str())
+    }
+
+    /// Read the store for `scope` from the data dir: the signals out of the history's
+    /// own table, and — if this store is from before the move — a last look at the old
+    /// JSON file, whose signals are brought over and whose plays are left in a
+    /// `.pending.json` until their account is known. A missing or unreadable store is
+    /// an empty one (a fresh install, or an older version's file that didn't parse).
+    pub fn load(dir: &Path, scope: Option<&str>) -> Self {
+        let mut l = Self { scope: scope.unwrap_or("").to_owned(), db: open_signals(dir), dir: Some(dir.to_owned()), ..Default::default() };
+        take_over(dir, scope);
+        l.read_signals();
+        // A store from before the move, seen for the first time: its signals are
+        // brought over now, and its plays wait in a `.pending.json` for the account
+        // they belong to.
+        if let Ok(bytes) = std::fs::read(file(dir, scope)) {
+            if let Ok(old) = serde_json::from_slice::<OldStore>(&bytes) {
+                l.take_signals_of(old);
+                l.write_signals();
+            }
+            if l.events.is_empty() && l.skips.is_empty() {
+                let _ = std::fs::remove_file(file(dir, scope));
+            } else {
+                let _ = std::fs::rename(file(dir, scope), pending_file(dir, scope));
+            }
+        }
+        // A restart before the import ran: the waiting plays are picked up again.
+        if l.events.is_empty() && l.skips.is_empty()
+            && let Ok(bytes) = std::fs::read(pending_file(dir, scope))
+            && let Ok(old) = serde_json::from_slice::<OldStore>(&bytes)
+        {
+            l.events = old.events;
+            l.skips = old.skips;
+        }
         l
     }
 
-    /// Write it off the UI thread: a later write always lands, and a half-written
-    /// file never shows (the `HomeCache::store` dance).
-    pub fn store(&self, dir: &Path, account: Option<&str>) {
-        let path = file(dir, account);
-        let json = Arc::new(serde_json::to_vec(self).unwrap_or_default());
-        if PENDING.lock().unwrap().insert(path.clone(), json.clone()).is_some() {
-            return;
-        }
-        std::thread::spawn(move || {
-            let _ = std::fs::create_dir_all(path.parent().unwrap());
-            let tmp = path.with_extension("json.tmp");
-            let mut current = json;
-            loop {
-                if let Err(e) = std::fs::write(&tmp, current.as_slice()).and_then(|_| std::fs::rename(&tmp, &path)) {
-                    log::warn!("couldn't save listening history: {e}");
-                }
-                let mut pending = PENDING.lock().unwrap();
-                if Arc::ptr_eq(&current, &pending[&path]) {
-                    pending.remove(&path);
-                    break;
-                }
-                current = pending[&path].clone();
+    /// Write the signals in place: a few rows in one transaction, a sub-millisecond
+    /// WAL write. (A store from before the move is never written back — the
+    /// `.pending.json` is the only file left, and only until the import.)
+    pub fn store(&self) {
+        self.write_signals();
+    }
+
+    /// The signals of a store read from the old JSON file: they're the record's own
+    /// (this run wrote nothing to SQLite before the move), plays and skips kept for
+    /// the import.
+    fn take_signals_of(&mut self, old: OldStore) {
+        self.events = old.events;
+        self.skips = old.skips;
+        self.banned = old.banned;
+        self.blocked = old.blocked;
+        self.liked = old.liked;
+        self.seeded = old.seeded;
+        self.recent_reco = old.recent_reco;
+    }
+
+    /// The signals out of the history's own table, this scope's rows.
+    fn read_signals(&mut self) {
+        let scope = self.scope.clone();
+        let Some(db) = self.db.as_ref() else { return };
+        let Some((banned, blocked, liked, reco, seeded)) = signals_of(db, &scope) else { return };
+        self.banned = banned;
+        self.blocked = blocked;
+        self.liked = liked;
+        self.recent_reco = reco;
+        self.seeded = seeded;
+    }
+
+    /// This scope's signals into the history's own table, whole (the rows before are
+    /// gone — the in-memory signals are the record).
+    fn write_signals(&self) {
+        let Some(db) = &self.db else { return };
+        let Ok(()) = (|| {
+            let tx = db.unchecked_transaction()?;
+            tx.execute("DELETE FROM listening_signals WHERE scope = ?1", [&self.scope])?;
+            let mut add = |kind: &str, ord: i64, value: &str| -> rusqlite::Result<()> {
+                tx.execute("INSERT INTO listening_signals (scope, kind, ord, value) VALUES (?1, ?2, ?3, ?4)", params![self.scope, kind, ord, value])?;
+                Ok(())
+            };
+            for (i, id) in self.banned.iter().enumerate() {
+                add("banned", i as i64, id)?;
             }
-        });
+            for (i, name) in self.blocked.iter().enumerate() {
+                add("blocked", i as i64, name)?;
+            }
+            for (i, id) in self.recent_reco.iter().enumerate() {
+                add("reco", i as i64, id)?;
+            }
+            if self.seeded {
+                add("seeded", 0, "1")?;
+            }
+            drop(add);
+            for (i, t) in self.liked.iter().enumerate() {
+                let song = crate::history::Song::of(t);
+                crate::history::upsert_song(&tx, &song)?;
+                tx.execute("INSERT INTO listening_signals (scope, kind, ord, value) VALUES (?1, 'liked', ?2, ?3)", params![self.scope, i as i64, song.id])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })() else {
+            log::warn!("listening: couldn't save the store's signals");
+        };
     }
 }
 
 /// How long what autoplay served stays out of recommendations; a radio asks far
 /// less often than it plays through its picks, so a handful of landings covers it.
 const MAX_RECENT_RECO: usize = 60;
+
+/// The history's own file, with the fork's signals table in it: created empty on a
+/// fresh install, where the history's writer thread may not have run its own open
+/// yet, so its tables are made here first (its own open finds them and goes on).
+fn open_signals(dir: &Path) -> Option<rusqlite::Connection> {
+    let _ = std::fs::create_dir_all(dir);
+    let db = rusqlite::Connection::open(dir.join(crate::history::FILE)).ok()?;
+    let _ = db.busy_timeout(std::time::Duration::from_secs(2));
+    let _ = db.pragma_update(None, "journal_mode", "WAL");
+    let _ = db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS listening_signals (
+            scope TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            ord INTEGER NOT NULL,
+            value TEXT NOT NULL,
+            PRIMARY KEY (scope, kind, ord)
+        );",
+    );
+    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).ok().unwrap_or(0) < 1 {
+        let _ = crate::history::migrate(&db);
+    }
+    Some(db)
+}
+
+/// One scope's signals out of the table, the liked songs read whole.
+fn signals_of(db: &rusqlite::Connection, scope: &str) -> Option<(Vec<String>, Vec<String>, Vec<Track>, VecDeque<String>, bool)> {
+    let mut q = db.prepare("SELECT kind, ord, value FROM listening_signals WHERE scope = ?1 ORDER BY kind, ord").ok()?;
+    let rows = q.query_map([scope], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))).ok()?;
+    let mut banned = Vec::new();
+    let mut blocked = Vec::new();
+    let mut liked: Vec<(i64, String)> = Vec::new();
+    let mut reco = VecDeque::new();
+    let mut seeded = false;
+    for (kind, ord, value) in rows.flatten() {
+        match kind.as_str() {
+            "banned" => banned.push(value),
+            "blocked" => blocked.push(value),
+            "reco" => reco.push_back(value),
+            "liked" => liked.push((ord, value)),
+            "seeded" => seeded = true,
+            _ => {}
+        }
+    }
+    // Newest first (the taste counts only the newest fifty).
+    liked.sort_by_key(|(ord, _)| *ord);
+    let liked = liked.into_iter().filter_map(|(_, id)| read_liked_song(db, &id)).collect();
+    Some((banned, blocked, liked, reco, seeded))
+}
+
+/// A liked song's whole row, as the taste and the rows read it.
+fn read_liked_song(db: &rusqlite::Connection, id: &str) -> Option<Track> {
+    let (title, album_id, album, length, art) = db.query_row(
+        "SELECT title, album_id, album, length_ms, art FROM songs WHERE id = ?1",
+        [id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, Option<String>>(4)?)),
+    ).ok()?;
+    let artists = song_artists(db, id);
+    Some(track_of(id.to_owned(), title, artists, album_id, album, length, art))
+}
 
 /// A history song's artists, in their order.
 fn song_artists(db: &rusqlite::Connection, id: &str) -> Vec<crate::model::Link> {
@@ -532,6 +660,12 @@ fn file(dir: &Path, account: Option<&str>) -> PathBuf {
         _ => "out.json".to_owned(),
     };
     dir.join(DIR).join(name)
+}
+
+/// Where a store from before the move parks its plays until the import: beside the
+/// old file, gone once they've landed in the history.
+fn pending_file(dir: &Path, account: Option<&str>) -> PathBuf {
+    file(dir, account).with_extension("pending.json")
 }
 
 /// The flat store from before the accounts had their own, moved to where `account`'s
@@ -583,7 +717,7 @@ mod tests {
         }
         drop(db);
         let mut l = Listening::load(dir, Some("scope"));
-        l.set_account(dir, Some("acct".into()));
+        l.set_account(Some("acct".into()));
         l
     }
 
@@ -637,10 +771,11 @@ mod tests {
         // taken back: the skips' own ruling stands
         l.unblock_artist("skip me");
         assert_eq!(l.avoid_artists(), vec!["skip me".to_owned()]);
-        // and the block itself survives the round trip to disk
+        // and the block itself survives the round trip through the store
         l.unblock_artist("skip me");
         l.block_artist("Again");
-        let back: Listening = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
+        l.store();
+        let back = Listening::load(dir.path(), Some("scope"));
         assert_eq!(back.blocked, vec!["again".to_owned()]);
         // an empty name blocks no one
         l.block_artist("");
@@ -651,10 +786,10 @@ mod tests {
     fn seeding_grows_rows_over_the_history_and_only_once() {
         let dir = tempfile::tempdir().unwrap();
         let mut l = Listening::load(dir.path(), Some("scope"));
-        l.set_account(dir.path(), Some("acct".into()));
+        l.set_account(Some("acct".into()));
         l.seed_from(vec![song("h1", "X", None), song("h2", "X", None)], vec![song("l1", "X", None)]);
         assert!(l.seeded);
-        l.set_account(dir.path(), Some("acct".into()));
+        l.set_account(Some("acct".into()));
         assert_eq!(l.most_played(30, 0, 3).len(), 2, "the seeded plays read back");
         // a second seed adds nothing
         l.seed_from(vec![song("h3", "X", None)], vec![]);
@@ -686,9 +821,12 @@ mod tests {
         }
         assert_eq!(l.recent_reco.len(), 60, "the cap holds");
         assert!(!l.recent_reco.contains(&"r1".to_owned()), "the oldest aged out");
-        // what a round trip carries
-        let back: Listening = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
-        assert_eq!(back.recent_reco.len(), 60);
+        // what the store carries
+        let dir = tempfile::tempdir().unwrap();
+        let mut kept = Listening::load(dir.path(), None);
+        kept.recent_reco = l.recent_reco.clone();
+        kept.store();
+        assert_eq!(Listening::load(dir.path(), None).recent_reco.len(), 60);
     }
 
     #[test]
@@ -719,24 +857,17 @@ mod tests {
     }
 
     #[test]
-    fn rapid_scope_switches_keep_the_latest_snapshot_in_memory_and_on_disk() {
+    fn rapid_stores_keep_the_latest_signals() {
         let dir = tempfile::tempdir().unwrap();
-        let mut history = Listening::default();
-        history.seeded = true;
-        std::fs::create_dir_all(dir.path().join(DIR)).unwrap();
-        std::fs::write(dir.path().join(DIR).join("a.json"), serde_json::to_vec(&history).unwrap()).unwrap();
-        std::fs::write(dir.path().join(DIR).join("out.json"), serde_json::to_vec(&Listening::default()).unwrap()).unwrap();
-        for _ in 1..=16 {
-            history.store(dir.path(), Some("a"));
-            assert!(Listening::load(dir.path(), Some("a")).seeded);
-            assert!(!Listening::load(dir.path(), None).seeded);
+        let mut l = Listening::load(dir.path(), Some("a"));
+        for i in 0..16 {
+            l.banned = (0..=i).map(|n| format!("b{n}")).collect();
+            l.store();
         }
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while PENDING.lock().unwrap().keys().any(|p| p.starts_with(dir.path())) {
-            assert!(std::time::Instant::now() < until, "writer did not finish");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert!(Listening::load(dir.path(), Some("a")).seeded);
+        let back = Listening::load(dir.path(), Some("a"));
+        assert_eq!(back.banned.len(), 16, "the last store is what's read back");
+        // each write is whole: a scope's rows are its own
+        assert!(Listening::load(dir.path(), None).banned.is_empty());
     }
 
     #[test]
@@ -749,13 +880,15 @@ mod tests {
         assert_eq!(file(&dir, None), dir.join(DIR).join("out.json"));
         // The flat store from before them is taken over by the first scope with none
         // of its own — here the signed-in account — and by no scope after that.
-        let mut l = Listening::default();
-        l.banned = vec!["a".into()];
-        l.seeded = true;
-        std::fs::write(dir.join(PRE_ACCOUNT), serde_json::to_vec(&l).unwrap()).unwrap();
+        let old = OldStore { banned: vec!["a".into()], seeded: true, ..Default::default() };
+        std::fs::create_dir_all(&dir.join(DIR)).unwrap();
+        std::fs::write(dir.join(PRE_ACCOUNT), serde_json::to_vec(&old).unwrap()).unwrap();
         let a = Listening::load(&dir, Some("a1b2"));
         assert_eq!(a.banned, vec!["a".to_owned()]);
+        assert!(a.seeded);
         assert!(!dir.join(PRE_ACCOUNT).exists());
+        // and brought over, the old file is gone for good
+        assert!(!file(&dir, Some("a1b2")).exists());
         // A different account, and signed out: each starts empty, not seeded by A's.
         assert!(Listening::load(&dir, Some("c3d4")).banned.is_empty());
         let out = Listening::load(&dir, None);
@@ -764,22 +897,32 @@ mod tests {
     }
 
     #[test]
-    fn old_plays_import_under_the_account_and_leave_the_file() {
+    fn old_plays_wait_in_the_pending_file_until_their_account_is_known() {
         let dir = tempfile::tempdir().unwrap();
-        let mut l = Listening::default();
-        // from before the move: the events and skips are still in the store
-        l.events.push_back(Event { track: song("a", "X", Some(200)), at: at(1.0), played: 90 });
-        l.skips.push_back(Skip { song: "b".into(), artists: vec!["X".into()], at: at(0.0) });
+        // a store from before the move: plays and signals in the old file
+        let old = OldStore {
+            events: vec![Event { track: song("a", "X", Some(200)), at: at(1.0), played: 90 }].into(),
+            banned: vec!["gone".into()],
+            ..Default::default()
+        };
+        std::fs::create_dir_all(dir.path().join(DIR)).unwrap();
+        std::fs::write(file(dir.path(), Some("scope")), serde_json::to_vec(&old).unwrap()).unwrap();
+        // load: the signals are the history's own now, the plays wait for the account
+        let mut l = Listening::load(dir.path(), Some("scope"));
+        assert_eq!(l.banned, vec!["gone".to_owned()], "the old signals are brought over");
+        assert!(!file(dir.path(), Some("scope")).exists(), "the old file is gone");
+        assert!(pending_file(dir.path(), Some("scope")).exists(), "its plays wait");
         let rows = l.pending_import(Some("acct"));
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].heard_ms, 90_000);
-        assert_eq!(rows[1].heard_ms, 0, "the old store kept no heard time for a skip");
         crate::history::import(dir.path(), &rows).unwrap();
-        l.clear_imported();
-        assert!(l.pending_import(None).is_empty());
-
+        l.import_done(dir.path());
+        assert!(!pending_file(dir.path(), Some("scope")).exists(), "the hand-off file is gone");
+        // a later load finds nothing left to import, and the play reads back
+        let again = Listening::load(dir.path(), Some("scope"));
+        assert!(again.pending_import(None).is_empty());
         let mut read = Listening::load(dir.path(), Some("scope"));
-        read.set_account(dir.path(), Some("acct".into()));
+        read.set_account(Some("acct".into()));
         assert_eq!(read.recently_played(3).len(), 1, "the imported play reads back");
     }
 }

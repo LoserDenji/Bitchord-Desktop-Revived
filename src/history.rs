@@ -18,7 +18,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::audio::AudioStatus;
 
-const FILE: &str = "history.db";
+pub(crate) const FILE: &str = "history.db";
 const BACKUP: &str = "history-backup.db";
 /// How the files of a damaged history, moved aside, are named.
 const DAMAGED: &str = "history-damaged-";
@@ -508,11 +508,14 @@ fn schema(db: &Connection) -> rusqlite::Result<i32> {
     db.pragma_query_value(None, "user_version", |r| r.get(0))
 }
 
-fn migrate(db: &Connection) -> anyhow::Result<()> {
+pub(crate) fn migrate(db: &Connection) -> anyhow::Result<()> {
     if schema(db)? < 1 {
+        // `IF NOT EXISTS` under an immediate lock: the fork has two openers of a fresh
+        // history (this writer and the signals store, `listening.rs`), and whichever
+        // loses the race finds the other's tables already there and no-ops.
         db.execute_batch(
-            "BEGIN;
-            CREATE TABLE songs (
+            "BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS songs (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
                 album_id TEXT,
@@ -520,14 +523,14 @@ fn migrate(db: &Connection) -> anyhow::Result<()> {
                 length_ms INTEGER,
                 art TEXT
             );
-            CREATE TABLE song_artists (
+            CREATE TABLE IF NOT EXISTS song_artists (
                 song_id TEXT NOT NULL REFERENCES songs(id) ON DELETE CASCADE,
                 pos INTEGER NOT NULL,
                 artist_id TEXT,
                 name TEXT NOT NULL,
                 PRIMARY KEY (song_id, pos)
             );
-            CREATE TABLE plays (
+            CREATE TABLE IF NOT EXISTS plays (
                 id INTEGER PRIMARY KEY,
                 song_id TEXT NOT NULL REFERENCES songs(id),
                 account TEXT,
@@ -540,8 +543,8 @@ fn migrate(db: &Connection) -> anyhow::Result<()> {
                 context TEXT,
                 context_id TEXT
             );
-            CREATE INDEX plays_started ON plays(started_ms);
-            CREATE INDEX plays_song ON plays(song_id);
+            CREATE INDEX IF NOT EXISTS plays_started ON plays(started_ms);
+            CREATE INDEX IF NOT EXISTS plays_song ON plays(song_id);
             PRAGMA user_version = 1;
             COMMIT;",
         )?;
@@ -553,8 +556,9 @@ fn length(song: &Song) -> Option<i64> {
     song.length_ms.map(|l| l as i64)
 }
 
-/// Keep the song's latest name, album and artists.
-fn upsert_song(db: &Connection, song: &Song) -> anyhow::Result<()> {
+/// Keep the song's latest name, album and artists. The fork's own signals store
+/// (`listening.rs`) uses it for its liked songs as well.
+pub(crate) fn upsert_song(db: &Connection, song: &Song) -> anyhow::Result<()> {
     db.execute(
         "INSERT INTO songs (id, title, album_id, album, length_ms, art) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(id) DO UPDATE SET title = excluded.title,

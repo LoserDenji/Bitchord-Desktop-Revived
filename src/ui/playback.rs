@@ -1043,7 +1043,7 @@ impl App {
             self.listening_history.retag(song);
         }
         let account = self.backend.history_account();
-        self.listening.set_account(self.backend.data_dir(), account.clone());
+        self.listening.set_account(account.clone());
         self.import_listening();
         match note {
             Some(crate::history::Note::Cleared) => {
@@ -1076,8 +1076,7 @@ impl App {
                 Err(e) => log::warn!("listening: couldn't import into the history: {e:#}"),
             }
         }
-        self.listening.clear_imported();
-        self.listening.store(self.backend.data_dir(), scope.as_deref());
+        self.listening.import_done(self.backend.data_dir());
     }
 
     /// Something the listener asked for is still being looked up, and plays once it's found.
