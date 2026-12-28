@@ -60,7 +60,7 @@ const NUMBERS: &[&str] = &[
 /// The preferences saved as a word or a short line of text.
 const TEXT: &[&str] = &[
     "normalize", "reverb_room", "jiosaavn_quality", "language", "appearance", "theme", "font",
-    "lyric_providers", "lyric_lang", "lyric_look", "lyric_font", "signature_api", "np_bg", "np_visualizer",
+    "lyric_providers", "lyric_lang", "lyric_fallback_lang", "lyric_look", "lyric_font", "signature_api", "np_bg", "np_visualizer",
     "visual_preset", "update_channel", "download_format",
 ];
 /// No text preference comes close to this long.
@@ -290,6 +290,16 @@ mod tests {
         ];
         for k in KEYS {
             assert!(!never.contains(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn a_fallback_language_round_trips_whatever_it_is() {
+        // `lyric_fallback_lang` saves as an empty string when unset and a language tag
+        // when set; both are text, or the file an export wrote would be refused.
+        for v in ["", "ja"] {
+            let text = export(|key| (key == "lyric_fallback_lang").then_some(v.to_owned()));
+            assert_eq!(parse(&text).unwrap(), BTreeMap::from([("lyric_fallback_lang".to_owned(), v.to_owned())]));
         }
     }
 
