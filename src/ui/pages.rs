@@ -5255,8 +5255,8 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
-        setting_row(ui, "Quality beside the song name", Some("Show the audio quality mark next to the song title — in Now playing, the player bar and the mini player — instead of in Now playing's seek row."), |ui| {
-            toggle(ui, &mut app.quality_badge, "Quality beside the song name");
+        setting_row(ui, tr!("settings-quality-beside-name"), Some(tr!("settings-quality-beside-name-desc")), |ui| {
+            toggle(ui, &mut app.quality_badge, tr!("settings-quality-beside-name"));
         });
         divider(ui);
         setting_row(ui, "Lyric blur and glow", Some("The theme's blur on lines still to come and glow on the word being sung, in Now playing. Off leaves every line sharp and plain — much less work per frame."), |ui| {
