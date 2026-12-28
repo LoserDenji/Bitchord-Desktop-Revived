@@ -113,6 +113,26 @@ fn noted(listened: f32, duration: Option<u32>) -> Option<bool> {
 }
 
 impl Listening {
+    /// A store over its own history file, for tests: `rows` are noted as plays
+    /// (song, when it started, seconds heard, and how it ended — the word the
+    /// history writes, "done"/"changed"/…). What `note_left` used to record.
+    #[cfg(test)]
+    pub(crate) fn with_plays(dir: &Path, rows: &[(Track, u64, u32, &str)]) -> Self {
+        let db = crate::history::open_for_tests(dir);
+        for (t, started, played, ended) in rows {
+            crate::history::upsert_song(&db, &crate::history::Song::of(t)).unwrap();
+            db.execute(
+                "INSERT INTO plays (song_id, account, started_ms, utc_offset_min, heard_ms, length_ms, ended) VALUES (?1, 'acct', ?2, 0, ?3, ?4, ?5)",
+                params![t.id, *started as i64 * 1000, *played as i64 * 1000, t.duration.map(|d| d as i64 * 1000), ended],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let mut l = Self::load(dir, Some("scope"));
+        l.set_account(Some("acct".into()));
+        l
+    }
+
     /// A song stopped being current after `listened` seconds of actual playing. The
     /// history (`history.rs`) notes the play itself; this only keeps Home's
     /// recommendation rows knowing one came in.
@@ -699,28 +719,7 @@ mod tests {
     /// A listening over its own history file, with `rows` noted as the plays
     /// (`ended` is the word the history writes).
     fn listening(dir: &std::path::Path, rows: &[(Track, u64, u32, &str)]) -> Listening {
-        let db = crate::history::open_for_tests(dir);
-        for (t, started, played, ended) in rows {
-            let id = t.id.clone();
-            db.execute(
-                "INSERT INTO songs (id, title, album_id, album, length_ms, art) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                rusqlite::params![t.id, t.title, t.album.as_ref().and_then(|a| a.id.as_deref()), t.album.as_ref().map(|a| a.name.as_str()), t.duration.map(|d| d as i64 * 1000), None::<i64>],
-            )
-            .unwrap();
-            let artists: Vec<(Option<String>, String)> = t.artists.iter().map(|a| (a.id.clone(), a.name.clone())).collect();
-            for (pos, (id, name)) in artists.iter().enumerate() {
-                db.execute("INSERT INTO song_artists (song_id, pos, artist_id, name) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![t.id, pos as i64, id, name]).unwrap();
-            }
-            db.execute(
-                "INSERT INTO plays (song_id, account, started_ms, utc_offset_min, heard_ms, length_ms, ended) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)",
-                rusqlite::params![id, "acct", *started as i64 * 1000, *played as i64 * 1000, t.duration.map(|d| d as i64 * 1000), ended],
-            )
-            .unwrap();
-        }
-        drop(db);
-        let mut l = Listening::load(dir, Some("scope"));
-        l.set_account(Some("acct".into()));
-        l
+        Listening::with_plays(dir, &rows.iter().map(|(t, started, played, ended)| (t.clone(), *started, *played, *ended)).collect::<Vec<_>>())
     }
 
     #[test]
