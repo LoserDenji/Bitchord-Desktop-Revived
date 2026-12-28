@@ -5996,8 +5996,11 @@ impl Backend {
 
         // Only a song override (or a Windows route that prefers lossless) can
         // replace Atmos (tier 4) with stereo.
-        let (playing_tier, playing_atmos) = self.current.lock().unwrap().as_ref().filter(|(id, _)| id == video_id)
-            .map_or((0, false), |(_, s)| (stream::upgrade_tier(s.info.as_ref()), s.info.as_ref().is_some_and(|i| i.atmos)));
+        let (playing_tier, playing_atmos, playing_lossless) = self.current.lock().unwrap().as_ref().filter(|(id, _)| id == video_id)
+            .map_or((0, false, false), |(_, s)| {
+                let info = s.info.as_ref();
+                (stream::upgrade_tier(info), info.is_some_and(|i| i.atmos), info.is_some_and(|i| i.lossless()))
+            });
         let atmos_is_top = match mode {
             UpgradeMode::Windows { prefer_atmos, .. } => prefer_atmos,
             _ => true,
@@ -6010,7 +6013,9 @@ impl Backend {
         // Show the "Upgrading quality" indicator as soon as the upgrade search starts
         // when the song isn't already lossless (or the listener explicitly asked).
         // Periodic background Atmos rechecks stay quiet unless they install a copy.
-        let show_search = !recheck && (playing_tier < 2 || matches!(request, UpgradeRequest::Manual | UpgradeRequest::Song(_)));
+        // Lossless is asked of the stream itself: a lossy E-AC-3 Atmos stream ranks at
+        // the top of the ladder, yet still deserves the progress of a lossless search.
+        let show_search = !recheck && (!playing_lossless || matches!(request, UpgradeRequest::Manual | UpgradeRequest::Song(_)));
         let mut search_progress = show_search.then(|| begin_upgrade(&self.upgrading, &self.tx, &self.wake, generation));
         // Open each useful answer as it comes in, but keep each source's place in
         // Settings' priority order: a lower-priority copy (JioSaavn's 320 kbps AAC)
