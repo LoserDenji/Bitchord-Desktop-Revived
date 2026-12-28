@@ -440,8 +440,11 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
                     options_menu(app, ui, r, &heard, lyrics_menu, false);
                 }
             });
-            ui.set_opacity(header_opacity);
         }
+        // Whichever branch the header went through: back to the caller's own opacity,
+        // or the content after it fades with the header — the notch's return while
+        // fullscreen exits would take it along.
+        ui.set_opacity(header_opacity);
     }
 
     let content = Rect::from_min_max(pos2(area.left(), header.bottom() + 12.0), area.max);
