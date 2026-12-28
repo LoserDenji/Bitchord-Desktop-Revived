@@ -1734,7 +1734,19 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     let fade = 1.0 - 0.7 * time_focus;
     let afade = 1.0 - time_focus;
     let explicit = track.as_ref().is_some_and(|t| t.explicit);
-    let (tr, _title_elided) = widgets::title_at_elided(ui, pos2(text_l, cy - 15.0), &title, explicit, theme::semibold(13.0), theme::with_alpha(theme::text(), fade), text_w);
+    // Compact quality symbol (Lossless/Hi-Res wave, Dolby Atmos double-D, Bit-Perfect, or upgrading)
+    // right in front of the song title in the bottom player bar — no full text, zero clutter.
+    let bw = if track.is_some() { super::nowplaying::audio_badge_icon_width(ui, app, true) } else { 0.0 };
+    let show_icon = bw > 0.0 && text_w > bw + 32.0;
+    let title_x = text_l + if show_icon { bw + 5.0 } else { 0.0 };
+    let title_w = (text_w - if show_icon { bw + 5.0 } else { 0.0 }).max(10.0);
+    let (tr, _title_elided) = widgets::title_at_elided(ui, pos2(title_x, cy - 15.0), &title, explicit, theme::semibold(13.0), theme::with_alpha(theme::text(), fade), title_w);
+    if show_icon {
+        let prev = ui.opacity();
+        ui.multiply_opacity(fade);
+        super::nowplaying::audio_badge_icon_at(app, ui, pos2(text_l + bw / 2.0, tr.center().y), true, "bar");
+        ui.set_opacity(prev);
+    }
     if let Some(t) = &track {
         let tre = ui.interact(tr, ui.scope_id().with("bar-title"), Sense::click());
         if named(tre, &widgets::song_name(&t.title, t.explicit)).on_hover_text(&t.title).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {

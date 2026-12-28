@@ -3472,14 +3472,21 @@ pub(super) fn audio_badge_icon_width(ui: &Ui, app: &App, small: bool) -> f32 {
 }
 
 pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, small: bool) {
+    audio_badge_icon_at(app, ui, center, small, "mini");
+}
+
+/// Draw the compact quality symbol alone (Lossless/Hi-Res wave, Dolby Atmos double-D,
+/// Bit-Perfect waveform, or animated upgrading wave) with a unique site key so multiple
+/// bars/views can never collide on animation or popup state.
+pub(super) fn audio_badge_icon_at(app: &mut App, ui: &mut Ui, center: egui::Pos2, small: bool, site: &'static str) {
     let now = ui.input(|i| i.time);
     let frame = mix_frame(ui.ctx(), app.mixing(), now);
     let bitperfect = bit_perfect(&app.audio.active_output());
     let what = quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality, bitperfect, output_only_label(&app.audio.active_output()));
     let (enter, _) = match &what {
-        QualityBadge::Upgrading => badge_fx(ui, "mini", true, None, now),
-        QualityBadge::BitPerfect | QualityBadge::Info(_) => badge_fx(ui, "mini", !frame.active, None, now),
-        QualityBadge::Lossy(_) | QualityBadge::Output(_) | QualityBadge::None => badge_fx(ui, "mini", false, None, now),
+        QualityBadge::Upgrading => badge_fx(ui, site, true, None, now),
+        QualityBadge::BitPerfect | QualityBadge::Info(_) => badge_fx(ui, site, !frame.active, None, now),
+        QualityBadge::Lossy(_) | QualityBadge::Output(_) | QualityBadge::None => badge_fx(ui, site, false, None, now),
     };
     match what {
         QualityBadge::Upgrading => {
@@ -3488,7 +3495,7 @@ pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, s
             let rect = Rect::from_center_size(center, vec2(WAVE_SIDE * WAVE_ASPECT, WAVE_SIDE));
             // The glyph keeps its details target while the copy is prepared, the
             // same one the full badge's carries.
-            let resp = ui.interact(rect, ui.scope_id().with("audio-badge-upgrading"), Sense::click());
+            let resp = ui.interact(rect, ui.scope_id().with(("audio-badge-upgrading", site)), Sense::click());
             let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("player-quality-preparing"));
             let anim = wave_anim(app, ui).unwrap_or(WaveAnim::Upgrading);
             draw_lossless_wave(ui, center, WAVE_SIDE, anim, now, mark);
@@ -3499,7 +3506,7 @@ pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, s
             // The compact mark: the primary colour at 75% (`text-primary/75`), its
             // entry resolve once per song.
             let rect = Rect::from_center_size(center, vec2(audio_badge_icon_width(ui, app, small), BITPERFECT_SIDE));
-            let resp = ui.interact(rect, ui.scope_id().with("audio-badge"), Sense::click());
+            let resp = ui.interact(rect, ui.scope_id().with(("audio-badge", site)), Sense::click());
             let resp = named(resp, tr!("player-audio-output")).on_hover_cursor(egui::CursorIcon::PointingHand);
             let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
             let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.15);
@@ -3522,8 +3529,8 @@ pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, s
         QualityBadge::Info(info) => {
             let info = info.clone();
             let rect = Rect::from_center_size(center, vec2(audio_badge_icon_width(ui, app, small), WAVE_SIDE));
-            let resp = ui.interact(rect, ui.scope_id().with("audio-badge"), Sense::click());
-            let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let resp = ui.interact(rect, ui.scope_id().with(("audio-badge", site)), Sense::click());
+            let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(info.badge());
             let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
             let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.15);
             let prev = ui.opacity();
