@@ -1424,6 +1424,14 @@ struct SeekJob {
     seek: u64,
 }
 
+/// Whether a seek in the playing decoder won't wait on the download, which would hold up the
+/// device's callback (silence until it's there). A windowed file — and a podcast feed's, which
+/// is one — reads at the new spot, so all of it has to be in memory. A small file was read to
+/// its end to build its seekable decoder, so its seek never waits.
+fn seeks_without_waiting(s: &Shared) -> bool {
+    (!s.feed && !s.windowed()) || s.is_complete()
+}
+
 /// Build a decoder for `j` (it may wait for the download) and hand it to the audio thread.
 /// `pending`: the seek asked for since, if any.
 fn build_seek(mut j: SeekJob, pending: &std::sync::Mutex<Option<SeekJob>>, tx: &Sender<AudioCmd>) {
@@ -1456,6 +1464,8 @@ fn build_seek(mut j: SeekJob, pending: &std::sync::Mutex<Option<SeekJob>>, tx: &
         Err(e) => {
             let event = match shared.failure() {
                 Some(failure) => AudioEvent::Interrupted { generation, at: pos, failure },
+                // Stopped, or skipped, while it waited: nothing to seek in any more.
+                None if shared.cancelled() => return,
                 None => AudioEvent::Error(format!("Seek failed: {e}")),
             };
             let _ = tx.send(AudioCmd::SeekFailed { generation, seek, event });
@@ -4882,7 +4892,7 @@ fn run(
                 // file's seek reads may hit blocks already dropped behind the reader, which
                 // waits the same way. A speaker can stop pulling while doing network I/O.
                 // Those seeks rebuild off-thread too.
-                let in_place = seekable && shared.as_ref().is_none_or(|s| (!s.feed && !s.windowed()) || s.is_complete());
+                let in_place = seekable && shared.as_ref().is_none_or(|s| seeks_without_waiting(s));
                 if in_place && output.has_local_stream() && !output.seeking && player.try_seek(pos).is_ok() {
                     output.flush();
                     #[cfg(windows)]
@@ -6526,6 +6536,26 @@ mod tests {
         status.outgoing_sampled_at.store(0, Ordering::Relaxed);
         assert!(!status.outgoing_playing());
         assert_eq!(status.outgoing_position(), Duration::from_secs(42));
+    }
+
+    #[test]
+    fn a_seek_waits_on_the_download_outside_the_devices_callback() {
+        let block = || bytes::Bytes::from_static(b"x");
+        // A windowed file (and a podcast feed's, which is one) reads at the new spot, so
+        // all of it has to be in memory before its seek can stay in the callback.
+        let big = Shared::new(crate::stream::WINDOWED_FROM + 1, 0, None, crate::stream::Format::Aac, None, false);
+        assert!(big.windowed() && !seeks_without_waiting(&big));
+        let mut i = 0;
+        while !big.is_complete() {
+            big.put_for_test(i, block());
+            i += 1;
+        }
+        assert!(seeks_without_waiting(&big));
+        let feed = Shared::feed(crate::stream::WINDOWED_FROM + 1, 0, false);
+        assert!(feed.windowed() && feed.feed && !seeks_without_waiting(&feed));
+        // A small file is never windowed: its decoder has read all of it already.
+        let small = Shared::new(1, 0, None, crate::stream::Format::Aac, None, false);
+        assert!(!small.windowed() && seeks_without_waiting(&small));
     }
 
     #[test]
