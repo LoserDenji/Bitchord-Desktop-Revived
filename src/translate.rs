@@ -117,6 +117,7 @@ impl Client {
         let suffix = if translate { "" } else { "_roman_only" };
         let file = self.dir.join(format!("{}.json", safe_name(&format!("{cache_key}_{target}{suffix}"))));
         let hash = lines_hash(lines);
+        let mut stale: Option<Extras> = None;
         if let Some(e) = self.load(&file, hash, lines.len(), SystemTime::now()) {
             // Entries cached before detected_lang existed have no way to say whether empty
             // translations meant the lyrics were already in `target`.
@@ -124,6 +125,10 @@ impl Client {
             if !stale_for_fallback {
                 return Some(e);
             }
+            // Kept anyway: the re-ask can come back short (offline, say), and it must not
+            // take away what the cache already had — the disk file only survives because
+            // `store` runs on a complete pass.
+            stale = Some(e);
         }
         // Distinct non-empty lines only; choruses repeat.
         let mut uniq: Vec<&str> = Vec::new();
@@ -198,7 +203,7 @@ impl Client {
         }
 
         let pick = |table: &[Option<String>], l: &str| uniq.iter().position(|u| *u == l.trim()).and_then(|i| table[i].clone());
-        let e = Extras {
+        let mut e = Extras {
             roman: lines.iter().map(|l| pick(&roman, l)).collect(),
             trans: lines.iter().map(|l| pick(&trans, l)).collect(),
             lines_hash: hash,
@@ -206,6 +211,12 @@ impl Client {
         };
         if complete {
             self.store(&file, &e, SystemTime::now());
+        } else if let Some(cached) = stale {
+            // The pass came back short (offline, say): the romanization it did find stays,
+            // and what the cache had fills its gaps — the entry on disk is untouched.
+            for (r, had) in e.roman.iter_mut().zip(cached.roman) {
+                *r = r.take().or(had);
+            }
         }
         Some(e)
     }
@@ -511,6 +522,37 @@ mod fallback_tests {
         let dir = std::env::temp_dir().join(format!("bitchord-translations-test-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         Client { http: reqwest::Client::new(), dir, writes: AtomicU32::new(0) }
+    }
+
+    /// A client whose every request fails at once: a proxy to a port nothing listens
+    /// on, which is offline as far as the passes here are concerned.
+    fn offline_client(name: &str) -> Client {
+        let dir = std::env::temp_dir().join(format!("bitchord-translations-test-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).unwrap();
+        let http = reqwest::Client::builder().proxy(proxy).build().unwrap();
+        Client { http, dir, writes: AtomicU32::new(0) }
+    }
+
+    #[test]
+    fn an_offline_redetection_keeps_what_the_cache_had() {
+        // A fallback is set, and the cached entry is from before detected_lang existed
+        // with no translations: it's re-asked rather than served, and offline the pass
+        // comes back short — the romanization it had isn't lost with it.
+        let c = offline_client("offline-redetect");
+        std::fs::create_dir_all(&c.dir).unwrap();
+        let lines = vec!["さくら".to_owned()];
+        let e = Extras { roman: vec![Some("sakura".into())], trans: vec![None], lines_hash: lines_hash(&lines), detected_lang: None };
+        c.store(&c.dir.join(format!("{}.json", safe_name("s_en"))), &e, SystemTime::now());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (used, got) = rt.block_on(c.extras("s", &lines, Some("ja"), "en", Some("ru"), true)).unwrap();
+        assert_eq!(used.as_str(), "en");
+        assert_eq!(got.roman[0].as_deref(), Some("sakura"));
+        assert!(got.trans.iter().all(Option::is_none));
+        // And the entry on disk is what it was: a short pass stores nothing.
+        assert!(c.load(&c.dir.join(format!("{}.json", safe_name("s_en"))), lines_hash(&lines), 1, SystemTime::now()).is_some());
+        let _ = std::fs::remove_dir_all(&c.dir);
     }
 
     #[test]
