@@ -1736,7 +1736,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     let explicit = track.as_ref().is_some_and(|t| t.explicit);
     // The quality mark beside the name comes out of the title's width (Settings ›
     // Appearance), where the title keeps some of its own.
-    let pw = if app.quality_badge && track.is_some() { super::nowplaying::audio_badge_width(ui, app, true) + 6.0 } else { 0.0 };
+    let pw = if app.quality_badge && track.is_some() { super::nowplaying::audio_badge_room(ui, app, true) } else { 0.0 };
     let pw = if text_w > pw + 80.0 { pw } else { 0.0 };
     let (tr, _title_elided) = widgets::title_at_elided(ui, pos2(text_l, cy - 15.0), &title, explicit, theme::semibold(13.0), theme::with_alpha(theme::text(), fade), text_w - pw);
     if pw > 0.0 {

@@ -1626,8 +1626,11 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     let text_w = (x1 - x0).max(20.0);
     let title_w = if cfg!(target_os = "macos") && reveal > 0.0 { text_w - 30.0 * count } else { text_w };
     // The quality mark beside the name comes out of its width (Settings › Appearance),
-    // measured before the artist buffer is borrowed.
-    let bw = if app.quality_badge { super::nowplaying::audio_badge_width(ui, app, true) + 6.0 } else { 0.0 };
+    // measured before the artist buffer is borrowed — and only where the title keeps
+    // some of its own, as the Now Playing and video views do, with nothing reserved for
+    // a mark too wide to fit.
+    let bw = if app.quality_badge { super::nowplaying::audio_badge_room(ui, app, true) } else { 0.0 };
+    let bw = if title_w > bw + 80.0 { bw } else { 0.0 };
     let (title, artists) = display_text(track.as_ref(), &mut app.mini.artist_buf);
     let explicit = track.as_ref().is_some_and(|t| t.explicit);
     let tr = super::widgets::title_at(ui, pos2(x0, art.top() + 1.0), title, explicit, theme::semibold(14.5), theme::text(), (title_w - bw).max(10.0));

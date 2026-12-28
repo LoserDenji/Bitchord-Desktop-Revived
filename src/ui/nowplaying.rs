@@ -935,7 +935,7 @@ fn video_stage(app: &mut App, ui: &mut Ui, content: Rect, track: &crate::model::
     let y = picture.bottom() + 12.0;
     // The quality mark beside the name takes the title's last room (Settings ›
     // Appearance), where the title keeps some of its own.
-    let pw = if app.quality_badge { audio_badge_width(ui, app, true) + 6.0 } else { 0.0 };
+    let pw = if app.quality_badge { audio_badge_room(ui, app, true) } else { 0.0 };
     let pw = if fit.x > pw + 80.0 { pw } else { 0.0 };
     let title = widgets::title_at(ui, pos2(picture.left(), y), &track.title, track.explicit, theme::bold(20.0), Color32::WHITE, fit.x - pw);
     if pw > 0.0 {
@@ -1396,7 +1396,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     // The quality mark beside the name comes out of the block's width first (Settings ›
     // Appearance), so a long title leaves room for it — but only where the title keeps
     // some of its own.
-    let pw = if app.quality_badge { audio_badge_width(ui, app, true) + 6.0 } else { 0.0 };
+    let pw = if app.quality_badge { audio_badge_room(ui, app, true) } else { 0.0 };
     let pw = if text_w > pw + 80.0 { pw } else { 0.0 };
     let title = widgets::title_at(ui, pos2(x0, info_y), &track.title, track.explicit, theme::semibold(17.0), Color32::WHITE, text_w - pw);
     if pw > 0.0 {
@@ -3252,6 +3252,15 @@ pub(super) fn audio_badge_width(ui: &Ui, app: &App, small: bool) -> f32 {
             mixing
         }
     }
+}
+
+/// The room a title gives up to the quality mark beside it: the mark's own width and
+/// the gap after it — but none at all when there is no mark to draw (a song just
+/// starting, before any audio info and with nothing mixing): a zero-width mark
+/// reserves nothing, or the title is cut for a width nothing draws in.
+pub(super) fn audio_badge_room(ui: &Ui, app: &App, small: bool) -> f32 {
+    let w = audio_badge_width(ui, app, small);
+    (w > 0.0).then(|| w + 6.0).unwrap_or(0.0)
 }
 
 /// The quality mark — BitChord-PC's QualityBadge, 1:1: the tier's own glyph at its
