@@ -2568,7 +2568,8 @@ impl Output {
 
     fn seek_hold(&mut self, hold: bool) {
         if self.seeking != hold {
-            self.seek_from_local = hold && self.remote.is_none() && self.connecting.is_none();
+            // Until the handshake finishes, the speaker doesn't have the mixer.
+            self.seek_from_local = hold && self.remote.is_none();
             self.seeking = hold;
             if let Some(a) = &self.remote {
                 a.seek_hold(hold);
@@ -2579,7 +2580,7 @@ impl Output {
     fn defer_play(&self, player: &Player, resume_after_seek: bool) -> bool {
         // The speaker can be picked on either side of Play. Neither order
         // should let the old decoder advance the queue during a local seek.
-        let local = self.seek_from_local || (self.remote.is_none() && self.connecting.is_none());
+        let local = self.seek_from_local || self.remote.is_none();
         cfg!(target_os = "macos") && self.seeking
             && (resume_after_seek || (player.is_paused() && local))
     }
@@ -6096,8 +6097,11 @@ mod tests {
         assert!(output.defer_play(&player, false));
         output.seek_hold(false);
         assert!(!output.defer_play(&player, resuming));
-        // A new seek on the speaker still follows the speaker's own pause.
+        // If the connection starts before Seek, the speaker still doesn't
+        // own the mixer. The old position mustn't stage the next song.
         output.seek_hold(true);
+        assert!(output.defer_play(&player, false));
+        player.play();
         assert!(!output.defer_play(&player, false));
     }
 
