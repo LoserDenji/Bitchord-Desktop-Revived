@@ -778,10 +778,23 @@ fn axis_label(s: &Stats, i: usize) -> Option<String> {
     }
 }
 
+/// A card's click for an artist: their page, or — with no browse id to open (a tagged
+/// local file's artist) — their most heard song, so the ranking keeps them and the
+/// click still plays their music. None: nowhere to go.
+fn artist_target(a: &crate::recap::ArtistStat, s: &Stats) -> Option<Target> {
+    if a.id.is_some() {
+        return Some(Target::Artist(a.id.clone().unwrap()));
+    }
+    s.top_songs
+        .iter()
+        .find(|t| t.song.artists.iter().any(|(id, name)| id.is_none() && *name == a.name))
+        .map(|t| Target::Song(t.song.track()))
+}
+
 /// The artists played most, each as large as its share of the plays.
 fn artists(ui: &mut Ui, s: &Stats, acts: &mut Vec<Action>) {
     const GAP: f32 = 24.0;
-    let top: Vec<_> = s.top_artists.iter().filter_map(|a| Some((a, a.id.clone()?))).take(8).collect();
+    let top: Vec<_> = s.top_artists.iter().take(8).filter_map(|a| artist_target(a, s).map(|target| (a, target))).collect();
     let Some(most) = top.first().map(|a| a.0.tally.counted.max(1)) else { return };
     heading(ui, tr!("recap-top-artists"));
     let w = ui.available_width();
@@ -798,19 +811,19 @@ fn artists(ui: &mut Ui, s: &Stats, acts: &mut Vec<Action>) {
     let gap = if n > 1 { (GAP + (w - total(n, first)) / (n as f32 - 1.0)).min(widest) } else { GAP };
     ui.allocate_ui_with_layout(vec2(w, first + 58.0), egui::Layout::left_to_right(egui::Align::BOTTOM), |ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        for (a, id) in &top[..n] {
+        for (i, (a, target)) in top[..n].iter().enumerate() {
             // No artist photos without the Discord badge: their most played song's cover.
             let photo: Option<String> = None;
             let c = Card {
                 title: a.name.clone(),
                 subtitle: cards::plays(a.tally.counted),
                 thumbs: thumbs(photo.as_deref().or(a.art.as_deref())),
-                target: Target::Artist(id.clone()),
+                target: target.clone(),
                 round: true,
                 links: Vec::new(),
                 album: None,
             };
-            ui.push_id(id, |ui| widgets::card(ui, &c, size(a, first), false, None, acts));
+            ui.push_id(i, |ui| widgets::card(ui, &c, size(a, first), false, None, acts));
         }
     });
 }

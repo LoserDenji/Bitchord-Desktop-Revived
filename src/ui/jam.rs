@@ -675,7 +675,10 @@ fn reconcile(app: &mut App, ctx: &egui::Context, party: &Party, head: Option<&Pl
     let left = app.audio.status.duration().map(|d| d.saturating_sub(app.audio.status.position()));
     let fading_out = ours && app.transition.blend_secs() > 0 && fades_in(left, app.transition.blend_skips);
     // Ours was ending when the room moved on: for the listening history, it played out.
-    let ended = ours && fades_in(left, false);
+    // Only the last two seconds of it: the fade window is far wider than the difference
+    // between the host's song finishing and the host skipping it a moment early, and a
+    // skip that near the end is still a skip.
+    let ended = ours && left.is_some_and(|l| l <= Duration::from_secs(2));
 
     // 1. The room's song.
     if app.current_id() != Some(head.vid.as_str()) {
@@ -800,9 +803,9 @@ fn reconcile(app: &mut App, ctx: &egui::Context, party: &Party, head: Option<&Pl
     } else if !started {
         app.jam.fade_wait = None;
         app.jam.fading = None;
-        if ended {
-            app.listening_history.end(crate::history::End::Done);
-        }
+        // The room paused: nothing plays here after this one, so its row is closed now
+        // (with Changed as the fallback — the room moved on from it, one way or another).
+        app.listening_history.end(if ended { crate::history::End::Done } else { crate::history::End::Changed });
         // Paused and never loaded: show the song at the room's position without audio.
         app.audio.send(AudioCmd::Stop);
         app.jam.loaded = None;

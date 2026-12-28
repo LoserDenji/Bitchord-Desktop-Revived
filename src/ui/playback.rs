@@ -1008,6 +1008,13 @@ impl App {
         }
         let Some(song) = self.heard_song().map(crate::history::Song::of) else { return };
         let context = self.play_context();
+        // A signed-in session that hasn't said its account key yet (it's looked up on
+        // first use): the play waits for it rather than being filed under signed-out
+        // listening — `sync_history` starts it once the key has arrived.
+        if self.backend.is_logged_in() && self.backend.history_account().is_none() {
+            self.listening_history.defer(self.generation, song, context);
+            return;
+        }
         let account = self.backend.history_account();
         self.listening_history.begin(self.generation, song, account, context);
     }
@@ -1044,10 +1051,22 @@ impl App {
         }
         let account = self.backend.history_account();
         self.listening.set_account(account.clone());
+        // A play that waited for the account key starts now that it's here — but only
+        // on the account the store is still for: a sign-in in flight swaps both on the
+        // next frame, and the waiting play goes with its own.
+        if self.backend.listening_scope() == self.listening_scope {
+            self.listening_history.resume_deferred(account.clone());
+        }
+        // The export's save dialog was picked on its own thread; its answer goes out now.
+        if let Some(path) = self.history_export_pending.lock().unwrap().take() {
+            self.listening_history.export(path);
+        }
         self.import_listening();
         match note {
             Some(crate::history::Note::Cleared) => {
                 self.recap.forget();
+                // Home's rows grew from the history that's gone now.
+                self.rebuild_home_rows();
                 self.toast(tr!("settings-history-cleared"));
             }
             Some(crate::history::Note::Exported(n)) => self.toast(tr!("settings-history-exported", count = n)),
@@ -1063,6 +1082,12 @@ impl App {
             return;
         }
         let scope = self.listening_scope.clone();
+        // The store belongs to the account the backend is on now; a sign-in in flight
+        // swaps it on the next frame, and its plays go with it, not under the new
+        // account's key.
+        if self.backend.listening_scope() != scope {
+            return;
+        }
         let account = if scope.is_some() { self.backend.history_account() } else { None };
         if scope.is_some() && account.is_none() {
             // The session hasn't said whose key the plays go under yet; nothing is lost
@@ -1070,13 +1095,19 @@ impl App {
             return;
         }
         let rows = self.listening.pending_import(account.as_deref());
-        if !rows.is_empty() {
-            match crate::history::import(self.backend.data_dir(), &rows) {
-                Ok(n) => log::info!("listening: imported {n} plays into the history"),
-                Err(e) => log::warn!("listening: couldn't import into the history: {e:#}"),
-            }
+        if rows.is_empty() {
+            self.listening.import_done(self.backend.data_dir());
+            return;
         }
-        self.listening.import_done(self.backend.data_dir());
+        match crate::history::import(self.backend.data_dir(), &format!("store:{}", scope.clone().unwrap_or_default()), &rows) {
+            Ok(n) => {
+                log::info!("listening: imported {n} plays into the history");
+                // Only now are the hand-off's plays the history's: a failed import
+                // keeps them where they are, waiting for the next try.
+                self.listening.import_done(self.backend.data_dir());
+            }
+            Err(e) => log::warn!("listening: couldn't import into the history: {e:#}"),
+        }
     }
 
     /// Something the listener asked for is still being looked up, and plays once it's found.

@@ -211,16 +211,28 @@ pub fn grouped(n: u64) -> String {
     full_in(primary(), n)
 }
 
-/// `n` written in full, its thousands grouped as `language` does: "6,950,622", "6.950.622"
-/// in German.
+/// `n` written in full, its thousands grouped as `language` does: "6,950,622",
+/// "6.950.622" in German, "12.34.567" in Hindi (the groups are 3 then 2 there, and the
+/// mark a period), "2 764" in French (a narrow space).
 fn full_in(language: &str, n: u64) -> String {
-    // "12.345" in Italian, "9,999" in Japanese.
+    // CLDR: how the languages offered group their digits.
+    let (mark, group_3_then_2) = match language {
+        // Hindi and its region: 12,34,567 with a period in this app's own writing of it.
+        "hi" => ('.', true),
+        // French groups with a narrow no-break space, not its decimal comma's neighbour.
+        "fr" => ('\u{202f}', false),
+        _ => (if decimal_in(language, ".") == "," { '.' } else { ',' }, false),
+    };
     let digits = n.to_string();
-    let mark = if decimal_in(language, ".") == "," { '.' } else { ',' };
     let mut s = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            s.push(mark);
+        if i > 0 {
+            // From the right: three, then every two (Hindi), or every three.
+            let from_end = digits.len() - i;
+            let at_group = if group_3_then_2 { from_end >= 3 && from_end % 2 == 1 } else { from_end.is_multiple_of(3) };
+            if at_group {
+                s.push(mark);
+            }
         }
         s.push(c);
     }
@@ -607,5 +619,23 @@ mod tests {
         let p = pseudo("Keep on top");
         assert!(p.starts_with('[') && p.ends_with(']') && p.chars().count() > "Keep on top".len() + 4, "{p}");
         assert!(!p.contains('K'));
+    }
+}
+
+#[cfg(test)]
+mod grouping_tests {
+    use super::full_in;
+
+
+    #[test]
+    fn thousands_are_grouped_the_languages_own_way() {
+        assert_eq!(full_in("en", 6_950_622), "6,950,622");
+        assert_eq!(full_in("de", 6_950_622), "6.950.622");
+        // A narrow no-break space, not the decimal comma's neighbour.
+        assert_eq!(full_in("fr", 2764), "2\u{202f}764");
+        // 3 then 2s from the right.
+        assert_eq!(full_in("hi", 12_345_678), "1.23.45.678");
+        assert_eq!(full_in("hi", 1_234), "1.234");
+        assert_eq!(full_in("hi", 123), "123");
     }
 }

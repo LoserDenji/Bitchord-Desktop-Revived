@@ -628,8 +628,9 @@ fn leads(songs: &[SongInfo], plays: &[&Play], buckets: &[Bucket]) -> Vec<Option<
         let mut at: HashMap<String, usize> = HashMap::new();
         for (i, ms) in by_time {
             let song = &songs[i];
+            let lead_artist = song.artists.first().map(|a| a.1.as_str()).unwrap_or_default();
             let (key, name, album_id) = match &song.album {
-                Some((id, name)) => (artist_key(id, name), name, id.clone()),
+                Some((id, name)) => (album_key(id, name, lead_artist), name, id.clone()),
                 None => (format!("song {}", song.id), &song.title, None),
             };
             match at.entry(key) {
@@ -649,6 +650,12 @@ fn leads(songs: &[SongInfo], plays: &[&Play], buckets: &[Bucket]) -> Vec<Option<
 
 fn artist_key(id: &Option<String>, name: &str) -> String {
     id.clone().unwrap_or_else(|| name.to_lowercase())
+}
+
+/// An album's identity: its browse id, else its lead artist with its name — a tagged
+/// local file names no browse ids, and two acts' "Greatest Hits" are two albums.
+fn album_key(id: &Option<String>, name: &str, artist: &str) -> String {
+    id.clone().unwrap_or_else(|| format!("{artist}\u{0}{name}").to_lowercase())
 }
 
 /// Every artist on a song gets its plays.
@@ -684,7 +691,8 @@ fn albums(songs: &[SongStat]) -> Vec<AlbumStat> {
     let mut by: HashMap<String, AlbumStat> = HashMap::new();
     for s in songs {
         let Some((id, name)) = &s.song.album else { continue };
-        let a = by.entry(artist_key(id, name)).or_insert_with(|| AlbumStat {
+        let artist = s.song.artists.first().map(|a| a.1.as_str()).unwrap_or_default();
+        let a = by.entry(album_key(id, name, artist)).or_insert_with(|| AlbumStat {
             id: id.clone(),
             name: name.clone(),
             artist: s.song.artists.first().map(|a| a.1.clone()).unwrap_or_default(),
@@ -1092,6 +1100,19 @@ mod tests {
         plays.push(on(today - 40, 200));
         let s = compute(&songs, &plays, Period::Week, Scope::Account, today);
         assert_eq!((s.before_ms, s.total.heard_ms), (Some(80_000), 100_000));
+    }
+
+    #[test]
+    fn two_acts_greatest_hits_are_two_albums() {
+        let today = 20_000;
+        let songs = vec![
+            info("a", &["A"], Some("Greatest Hits"), 200),
+            info("b", &["B"], Some("Greatest Hits"), 200),
+        ];
+        let plays = vec![play(0, (today, 12, 0), 120, 200, Ended::Done, Source::Album), play(1, (today, 12, 0), 110, 200, Ended::Done, Source::Album)];
+        let s = compute(&songs, &plays, Period::Month, Scope::Account, today);
+        // One act's hits don't absorb the other's when no browse ids name the albums.
+        assert_eq!(s.top_albums.len(), 2);
     }
 
     #[test]

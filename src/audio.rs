@@ -196,8 +196,9 @@ pub enum AudioCmd {
     Refresh,
     /// Play a song's hook over the paused song, `decoder` placed at it (`at`), for
     /// `hook::PREVIEW_SECS` at most, or to its end (`whole`); the song plays on afterwards.
-    /// Dropped unless `seq` is `preview_seq`.
-    Preview { seq: u64, decoder: TrackDecoder, shared: Arc<Shared>, at: Duration, whole: bool },
+    /// Dropped unless `seq` is `preview_seq`. `id`: the song, so its preview's place is
+    /// only ever read for its own song.
+    Preview { seq: u64, id: String, decoder: TrackDecoder, shared: Arc<Shared>, at: Duration, whole: bool },
     /// Stop the hook preview, and play the song it paused again.
     EndPreview,
     /// The engine's own: a preview is over, so the song it paused plays on. Not `Resume`,
@@ -291,6 +292,9 @@ pub struct AudioStatus {
     preview_paused_song: AtomicBool,
     /// When its song would have been at 0:00 (ms since EPOCH), for where it has got to.
     preview_zero: AtomicI64,
+    /// The song the preview playing is of, as the engine last started one — a preview
+    /// asked for since is not always the one playing yet (the one before it fades out).
+    preview_song: std::sync::Mutex<Option<String>>,
     /// Generation of the play that takes the preview's song over from wherever it has got to
     /// (0 = none): the preview plays till that one starts.
     pub carry_gen: AtomicU64,
@@ -455,18 +459,28 @@ impl AudioStatus {
     }
 
     /// Where the hook preview playing is in its song, if it's all there is to hear: no song
-    /// waits for it to end.
-    pub fn preview_alone_at(&self) -> Option<Duration> {
-        self.preview_at().filter(|_| !self.preview_paused_song.load(Ordering::Relaxed))
+    /// waits for it to end. `of`: the song the caller asked a preview of, so a fading-out
+    /// earlier one is not mistaken for it.
+    pub fn preview_alone_at(&self, of: &str) -> Option<Duration> {
+        self.preview_at(of).filter(|_| !self.preview_paused_song.load(Ordering::Relaxed))
+    }
+
+    /// The song the preview playing is of, as the engine last started one.
+    pub fn previewing_song(&self) -> Option<String> {
+        self.preview_song.lock().unwrap().clone()
     }
 
     /// Where the preview that play `generation` takes over is by now, while it still plays.
     pub fn carried_at(&self, generation: u64) -> Option<Duration> {
         // The place is read first: another preview calls the takeover off before it sets its own.
-        self.preview_at().filter(|_| self.carry_gen.load(Ordering::Acquire) == generation)
+        self.preview_at_any().filter(|_| self.carry_gen.load(Ordering::Acquire) == generation)
     }
 
-    fn preview_at(&self) -> Option<Duration> {
+    fn preview_at(&self, of: &str) -> Option<Duration> {
+        self.preview_at_any().filter(|_| self.preview_song.lock().unwrap().as_deref() == Some(of))
+    }
+
+    fn preview_at_any(&self) -> Option<Duration> {
         let zero = self.preview_zero.load(Ordering::Acquire);
         self.previewing.load(Ordering::Acquire).then(|| Duration::from_millis((now_ms() as i64 - zero).max(0) as u64))
     }
@@ -1614,6 +1628,7 @@ impl Preview {
 fn end_preview(preview: &mut Option<Preview>, leaving: &mut Vec<(Player, Arc<Shared>)>, status: &AudioStatus) -> bool {
     let Some(p) = preview.take() else { return false };
     status.previewing.store(false, Ordering::Relaxed);
+    *status.preview_song.lock().unwrap() = None;
     p.end(leaving)
 }
 
@@ -1626,6 +1641,7 @@ fn drop_previews(preview: &mut Option<Preview>, leaving: &mut Vec<(Player, Arc<S
         s.cancel();
     }
     status.previewing.store(false, Ordering::Relaxed);
+    *status.preview_song.lock().unwrap() = None;
     paused_song
 }
 
@@ -4372,6 +4388,8 @@ fn run(
                     continue;
                 }
                 log::debug!("audio: seek to {at:?} via new decoder (seekable: {s})");
+                // The listening time counts from the new place (see the in-place seek).
+                listened_at = Some((current, at));
                 #[cfg(windows)]
                 { dolby.pcm_from = at; }
                 seekable = s;
@@ -4628,7 +4646,7 @@ fn run(
                 status.set_position(at.as_millis() as u64);
             }
             Ok(AudioCmd::SleepExpired(revision)) if sleep_revision != revision => continue,
-            Ok(AudioCmd::Preview { seq, decoder, shared: s, at: from, whole }) => 'preview: {
+            Ok(AudioCmd::Preview { seq, id, decoder, shared: s, at: from, whole }) => 'preview: {
                 if seq != status.preview_seq.load(Ordering::Relaxed) {
                     s.cancel();
                     continue 'commands;
@@ -4681,6 +4699,7 @@ fn run(
                 p.play();
                 log::info!("audio: hook preview {seq}");
                 preview = Some(Preview { player: p, stop, gain, shared: s, from, paused_song });
+                *status.preview_song.lock().unwrap() = Some(id);
                 status.carry_gen.store(0, Ordering::Release);
                 status.preview_paused_song.store(paused_song, Ordering::Relaxed);
                 status.set_preview_at(from);
@@ -4972,6 +4991,10 @@ fn run(
                     #[cfg(windows)]
                     { dolby.pcm_from = pos; }
                     rewind = None;
+                    // The listening time counts from here now: what the seek skipped
+                    // over was never heard, however short the jump (a sub-two-second
+                    // forward seek would otherwise slip under the check below).
+                    listened_at = Some((current, pos));
                     if std::mem::take(&mut resume_after_seek) && !status.hushed.load(Ordering::Relaxed) {
                         resume_players(&mut output, &status, &player, &fading, sleep_vol);
                     }
@@ -5705,15 +5728,18 @@ mod tests {
         let status = AudioStatus::default();
         status.set_preview_at(Duration::from_secs(60));
         status.carry_gen.store(3, Ordering::Release);
-        assert_eq!((status.carried_at(3), status.preview_alone_at()), (None, None));
+        assert_eq!((status.carried_at(3), status.preview_alone_at("song")), (None, None));
         status.previewing.store(true, Ordering::Release);
+        *status.preview_song.lock().unwrap() = Some("song".into());
         let at = status.carried_at(3).unwrap();
         assert!(at >= Duration::from_secs(60) && at < Duration::from_secs(62), "{at:?}");
         assert_eq!(status.carried_at(4), None);
+        // Another song's preview is not this one's place.
+        assert_eq!(status.preview_alone_at("other"), None);
         // Over a song it paused, that one comes back instead.
-        assert!(status.preview_alone_at().is_some());
+        assert!(status.preview_alone_at("song").is_some());
         status.preview_paused_song.store(true, Ordering::Relaxed);
-        assert_eq!(status.preview_alone_at(), None);
+        assert_eq!(status.preview_alone_at("song"), None);
     }
 
     #[test]
@@ -6483,7 +6509,7 @@ mod tests {
         // A hook can borrow the output while the song stays put.
         let (decoder, shared) = silence(None);
         let seq = audio.status.preview_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        audio.send(AudioCmd::Preview { seq, decoder, shared, at: Duration::ZERO, whole: false });
+        audio.send(AudioCmd::Preview { seq, id: "silence".into(), decoder, shared, at: Duration::ZERO, whole: false });
         wait("preview", &|| audio.status.previewing.load(Ordering::Relaxed));
         std::thread::sleep(Duration::from_millis(1300));
         assert!(audio.active_output().sample_rate > 0);

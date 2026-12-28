@@ -103,13 +103,18 @@ pub struct Context {
 
 enum Msg {
     /// A play starts: its song, the account it's under, where it came from, when it
-    /// started (unix ms), and `listened_us` as it did.
-    Begin { song: Song, account: Option<String>, context: Option<Context>, started_ms: u64, since: u64 },
+    /// started (unix ms), and `listened_us` as it did. `end_heard_us` is the one before
+    /// it, already heard by now — the counter at the moment the play was left, frozen so
+    /// the writer's backlog can't grow it (the next song's progress isn't its own).
+    Begin { song: Song, account: Option<String>, context: Option<Context>, started_ms: u64, since: u64, end_heard_us: u64 },
     /// `listened_us` as the play's song actually started playing.
     Since(u64),
     /// The play turned out to be another song (its song version for a music video).
     Retag(Song),
-    End(End),
+    /// The play is over: how, and the counter as it was left (`since` of the play going
+    /// on is the subtraction's other side; the writer takes the larger of that and what
+    /// its own half-minutely save already wrote).
+    End { end: End, heard_us: u64 },
     /// Forget the play going on, unsaved (it never started, or history was turned off or
     /// cleared).
     Drop,
@@ -131,6 +136,8 @@ struct Open {
     song: String,
     /// The engine's mark for its start has been taken (`Msg::Since`).
     marked: bool,
+    /// `listened_us` as that mark was taken — the play's heard time is counted from here.
+    since: u64,
     /// It played to its end: whatever comes next, it ended `Done`.
     played_out: bool,
 }
@@ -141,6 +148,9 @@ pub struct History {
     notes: Receiver<Note>,
     status: Arc<AudioStatus>,
     open: Option<Open>,
+    /// A play whose account key hadn't arrived when it started (the session looks it
+    /// up on first use): begun once `resume_deferred` has the key.
+    deferred: Option<(u64, Song, Option<Context>)>,
     /// Plays are recorded (the setting, and not a test instance).
     on: bool,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -157,12 +167,14 @@ impl History {
             .spawn(move || run(&dir, &writer_status, &rx, &note_tx))
             .inspect_err(|e| log::warn!("history: couldn't start its thread: {e}"))
             .ok();
-        Self { tx, notes, status, open: None, on, thread }
+        Self { tx, notes, status, open: None, deferred: None, on, thread }
     }
 
     /// Turned off, the play going on isn't kept either.
     pub fn set_on(&mut self, on: bool) {
-        if !on && self.open.take().is_some() {
+        if !on {
+            self.open = None;
+            self.deferred = None;
             let _ = self.tx.send(Msg::Drop);
         }
         self.on = on;
@@ -171,11 +183,29 @@ impl History {
     /// A new play of `song` starts, as `generation`: the one before ends.
     pub fn begin(&mut self, generation: u64, song: Song, account: Option<String>, context: Option<Context>) {
         self.end(End::Changed);
+        self.deferred = None;
         if !self.on {
             return;
         }
-        self.open = Some(Open { generation, song: song.id.clone(), marked: false, played_out: false });
-        let _ = self.tx.send(Msg::Begin { song, account, context, started_ms: crate::unix_ms(), since: self.status.listened_us() });
+        self.open = Some(Open { generation, song: song.id.clone(), marked: false, since: 0, played_out: false });
+        let _ = self.tx.send(Msg::Begin { song, account, context, started_ms: crate::unix_ms(), since: self.status.listened_us(), end_heard_us: self.status.listened_us() });
+    }
+
+    /// A play whose account key hasn't arrived waits rather than being filed under
+    /// signed-out listening (a new play replaces it — its predecessor never began).
+    pub fn defer(&mut self, generation: u64, song: Song, context: Option<Context>) {
+        self.end(End::Changed);
+        if self.on {
+            self.deferred = Some((generation, song, context));
+        }
+    }
+
+    /// [`History::defer`]'s play, begun as soon as its account key is there (`None`
+    /// signed out: the wait was only for a signed-in one's).
+    pub fn resume_deferred(&mut self, account: Option<String>) {
+        if let Some((generation, song, context)) = self.deferred.take() {
+            self.begin(generation, song, account, context);
+        }
     }
 
     /// The same play goes on as `generation` (a jump back in an A-B loop, a download that
@@ -209,8 +239,10 @@ impl History {
         if let Some(o) = self.open.take() {
             let _ = self.tx.send(match (o.marked, o.played_out) {
                 (false, _) => Msg::Drop,
-                (true, true) => Msg::End(End::Done),
-                (true, false) => Msg::End(end),
+                // The counter as it was left: the writer's backlog can't grow the play's
+                // heard time into the next song's.
+                (true, true) => Msg::End { end: End::Done, heard_us: self.status.listened_us().saturating_sub(o.since) },
+                (true, false) => Msg::End { end, heard_us: self.status.listened_us().saturating_sub(o.since) },
             });
         }
     }
@@ -222,6 +254,7 @@ impl History {
             && let Some(at) = self.status.listened_since(o.generation)
         {
             o.marked = true;
+            o.since = at;
             let _ = self.tx.send(Msg::Since(at));
         }
     }
@@ -252,6 +285,7 @@ impl History {
     /// Forget every play kept (the one going on too).
     pub fn clear(&mut self) {
         self.open = None;
+        self.deferred = None;
         let _ = self.tx.send(Msg::Drop);
         let _ = self.tx.send(Msg::Clear);
     }
@@ -264,6 +298,8 @@ impl History {
     /// a little, as everything it wrote is already safe).
     pub fn quit(&mut self) {
         self.end(End::Quit);
+        // A play still waiting for its account key is better signed-out than lost.
+        self.resume_deferred(None);
         let _ = self.tx.send(Msg::Quit);
         if let Some(t) = self.thread.take() {
             let until = std::time::Instant::now() + Duration::from_secs(2);
@@ -302,6 +338,9 @@ fn run(dir: &Path, status: &AudioStatus, rx: &Receiver<Msg>, notes: &Sender<Note
     };
     backup_if_due(&db, dir);
     let mut row: Option<Row> = None;
+    // The counter as the playing song last left it: a message already carries each ending's
+    // own reading, so the backlog (an export, a slow commit) can't grow a play's heard
+    // time into whatever played after it. Still live for the half-minute saves.
     let heard = |r: &Row| status.listened_us().saturating_sub(r.since) / 1000;
     loop {
         let msg = match rx.recv_timeout(TICK) {
@@ -316,9 +355,9 @@ fn run(dir: &Path, status: &AudioStatus, rx: &Receiver<Msg>, notes: &Sender<Note
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         };
         match msg {
-            Msg::Begin { song, account, context, started_ms, since } => {
+            Msg::Begin { song, account, context, started_ms, since, end_heard_us } => {
                 if let Some(r) = row.take() {
-                    log_err(finish(&db, r.id, heard(&r), End::Changed));
+                    log_err(finish(&db, r.id, (end_heard_us.saturating_sub(r.since) / 1000).max(r.saved_ms), End::Changed));
                 }
                 match begin(&mut db, &song, account.as_deref(), context.as_ref(), started_ms) {
                     Ok(id) => row = Some(Row { id, since, saved_ms: 0 }),
@@ -335,9 +374,9 @@ fn run(dir: &Path, status: &AudioStatus, rx: &Receiver<Msg>, notes: &Sender<Note
                     log_err(retag(&mut db, r.id, &song));
                 }
             }
-            Msg::End(end) => {
+            Msg::End { end, heard_us } => {
                 if let Some(r) = row.take() {
-                    log_err(finish(&db, r.id, heard(&r), end));
+                    log_err(finish(&db, r.id, (heard_us / 1000).max(r.saved_ms), end));
                 }
             }
             Msg::Drop => {
@@ -424,6 +463,16 @@ fn open(dir: &Path) -> anyhow::Result<Connection> {
 }
 
 fn open_at(path: &Path) -> anyhow::Result<Connection> {
+    open_with(path, true)
+}
+
+/// The same open, without the launch recovery that relabels every open play `crash`:
+/// an import during playback must not touch the play the writer has going on.
+fn open_at_without_recovery(path: &Path) -> anyhow::Result<Connection> {
+    open_with(path, false)
+}
+
+fn open_with(path: &Path, recovery: bool) -> anyhow::Result<Connection> {
     let db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(2))?;
     let ok: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
@@ -438,8 +487,10 @@ fn open_at(path: &Path) -> anyhow::Result<Connection> {
     db.pragma_update(None, "synchronous", "FULL")?;
     db.pragma_update(None, "foreign_keys", true)?;
     migrate(&db)?;
-    // Plays still going on when the app last stopped: it crashed (or lost power).
-    db.execute("UPDATE plays SET ended = 'crash' WHERE ended = 'open'", [])?;
+    if recovery {
+        // Plays still going on when the app last stopped: it crashed (or lost power).
+        db.execute("UPDATE plays SET ended = 'crash' WHERE ended = 'open'", [])?;
+    }
     Ok(db)
 }
 
@@ -480,28 +531,57 @@ pub struct ImportRow {
 }
 
 /// Bring plays from before the history was SQLite into it, as they were: each one
-/// finished when it was (an old skip is a `changed` play that heard nothing). Returns
-/// how many were written.
-pub fn import(dir: &Path, rows: &[ImportRow]) -> anyhow::Result<usize> {
-    let mut db = open(dir)?;
+/// finished when it was (an old skip is a `changed` play that heard next to nothing).
+/// `key` names what the rows are — the same key arriving twice (a crash between the
+/// commit and the caller's own tidy-up) writes nothing the second time. Returns how
+/// many were written.
+pub fn import(dir: &Path, key: &str, rows: &[ImportRow]) -> anyhow::Result<usize> {
+    let mut db = open_without_recovery(dir)?;
+    // The marker rides the same transaction as the rows: an import either lands whole
+    // or leaves no trace, and a replay of a landed one is a no-op.
+    db.execute_batch("CREATE TABLE IF NOT EXISTS listening_imported (key TEXT PRIMARY KEY, at_ms INTEGER NOT NULL)")?;
+    if db.query_row("SELECT 1 FROM listening_imported WHERE key = ?1", [key], |_| Ok(())).optional()?.is_some() {
+        return Ok(0);
+    }
     let tx = db.transaction()?;
     let mut n = 0;
     for row in rows {
         let mut song = row.song.clone();
         if song.title.is_empty() {
-            // An old skip: named its song and artists only. The next play of it, if any,
-            // fills in the rest.
+            // An old skip: named its song and artists only, so it must not overwrite the
+            // song's own record where a play already put one (the fork's store carried
+            // both). The next play of it, if any, fills in the rest.
             song.title = song.id.clone();
+            tx.execute(
+                "INSERT OR IGNORE INTO songs (id, title, album_id, album, length_ms, art) VALUES (?1, ?1, NULL, NULL, NULL, NULL)",
+                params![song.id],
+            )?;
+            for (pos, (id, name)) in song.artists.iter().enumerate() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO song_artists (song_id, pos, artist_id, name) VALUES (?1, ?2, ?3, ?4)",
+                    params![song.id, pos as i64, id, name],
+                )?;
+            }
+        } else {
+            upsert_song(&tx, &song)?;
         }
-        upsert_song(&tx, &song)?;
         tx.execute(
             "INSERT INTO plays (song_id, account, started_ms, utc_offset_min, heard_ms, length_ms, ended) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![song.id, row.account, row.started_ms as i64, crate::ytmapi::utc_offset_minutes(), row.heard_ms as i64, length(&song), row.ended.word()],
         )?;
         n += 1;
     }
+    tx.execute("INSERT INTO listening_imported (key, at_ms) VALUES (?1, ?2)", params![key, crate::unix_ms() as i64])?;
     tx.commit()?;
     Ok(n)
+}
+
+/// The import's open: the same file and migration, without the launch recovery that
+/// relabels open plays (the writer's play going on is not a crash).
+fn open_without_recovery(dir: &Path) -> anyhow::Result<Connection> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(FILE);
+    open_at_without_recovery(&path)
 }
 
 fn schema(db: &Connection) -> rusqlite::Result<i32> {
@@ -616,7 +696,18 @@ fn finish(db: &Connection, id: i64, heard_ms: u64, end: End) -> anyhow::Result<(
 }
 
 fn clear(db: &Connection, dir: &Path) -> anyhow::Result<()> {
-    db.execute_batch("BEGIN; DELETE FROM plays; DELETE FROM song_artists; DELETE FROM songs; COMMIT;")?;
+    // The fork keeps its recommendation signals (banned, blocked, liked) in this file
+    // beside the plays, and its liked songs are only rows of `songs`: a liked song's
+    // metadata stays, or the store could no longer reconstruct it (a play later fills
+    // the rest back in).
+    db.execute_batch("CREATE TABLE IF NOT EXISTS listening_signals (scope TEXT NOT NULL, kind TEXT NOT NULL, ord INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, kind, ord));")?;
+    db.execute_batch(
+        "BEGIN;
+        DELETE FROM plays;
+        DELETE FROM song_artists WHERE song_id NOT IN (SELECT value FROM listening_signals WHERE kind = 'liked');
+        DELETE FROM songs WHERE id NOT IN (SELECT value FROM listening_signals WHERE kind = 'liked');
+        COMMIT;",
+    )?;
     // Nothing of it stays behind in free pages, the journal, the backup, or damaged files
     // moved aside.
     db.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;

@@ -925,6 +925,9 @@ pub struct App {
     /// Settings › Storage › Keep listening history, and the history itself.
     listening_on: bool,
     listening_history: crate::history::History,
+    /// Where to export the history, picked on its own thread (a save dialog blocks):
+    /// sent by `sync_history` once the pick has landed.
+    history_export_pending: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     /// Settings › Playback › Find speakers on your network, which network speakers need.
     local_network: bool,
     backup_prompt: BackupPrompt,
@@ -2010,6 +2013,7 @@ impl App {
             audio_cache_gb,
             listening_on,
             listening_history,
+            history_export_pending: Default::default(),
             local_network: get("local_network").is_some_and(|v| v == "1"),
             backup_prompt: BackupPrompt::default(),
             reveal_backup_setting: false,

@@ -551,8 +551,8 @@ impl App {
             }
             Resp::SeedTaste { history, liked } => {
                 // Once per account (see `seed_from`); what plays here takes over from
-                // here.
-                self.listening.seed_from(history, liked);
+                // here. No plays are seeded while the setting keeps nothing.
+                self.listening.seed_from(self.listening_on, history, liked);
                 self.store_listening();
                 self.rebuild_home_rows();
             }
@@ -1628,6 +1628,8 @@ impl App {
             self.settle_listening();
             self.store_listening();
             self.listening = crate::listening::Listening::load(self.backend.data_dir(), scope.as_deref());
+            // Before the rebuild below reads it: Home's rows are this account's now.
+            self.listening.set_account(self.backend.history_account());
             self.listening_scope = scope;
             self.reco = Default::default();
             self.reco_asked = None;

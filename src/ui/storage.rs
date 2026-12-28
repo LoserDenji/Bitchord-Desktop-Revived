@@ -50,7 +50,7 @@ pub(super) fn settings_section(app: &mut App, ui: &mut Ui) {
     if let Some((songs, bytes)) = app.storage.take_removed() {
         app.toast(format!("Removed {songs} songs, {} freed", cache::format_size(bytes)));
     }
-    if !pages::filter_show(ui, "Storage cache disk space covers lyrics downloads remove clear junk folder keep played songs on disk history listen stats for") {
+    if !pages::filter_show(ui, "Storage cache disk space covers lyrics downloads remove clear junk folder keep played songs on disk history listen listening export clear stats for") {
         return;
     }
     let now = ui.input(|i| i.time);
@@ -155,17 +155,23 @@ pub(super) fn settings_section(app: &mut App, ui: &mut Ui) {
             }
         });
         pages::divider(ui);
-        pages::setting_row(ui, tr!("settings-history-data"), None, |ui| {
+        pages::setting_row(ui, "Listening history Clear history Export history", None, |ui| {
             if widgets::pill(ui, tr!("settings-clear-history"), None, false).clicked() {
                 app.dialog = Some(Dialog::ConfirmClearHistory);
             }
             if widgets::pill(ui, tr!("settings-export-history"), None, false).clicked() {
-                let path = super::picking(|| {
-                    rfd::FileDialog::new().set_title(tr!("settings-export-history")).add_filter("JSON Lines", &["jsonl"]).set_file_name("listening history.jsonl").save_file()
+                // A system save dialog blocks until it closes: off the UI thread, like
+                // every other picker, and the export asks for the pick's answer on a
+                // later frame (see `App::frame`).
+                let ctx = ui.ctx().clone();
+                let pending = app.history_export_pending.clone();
+                std::thread::spawn(move || {
+                    let dialog = rfd::FileDialog::new().set_title(tr!("settings-export-history")).add_filter("JSON Lines", &["jsonl"]).set_file_name("listening history.jsonl");
+                    if let Some(path) = super::picking(|| dialog.save_file()) {
+                        *pending.lock().unwrap() = Some(path);
+                        ctx.request_repaint();
+                    }
                 });
-                if let Some(path) = path {
-                    app.listening_history.export(path);
-                }
             }
         });
     });

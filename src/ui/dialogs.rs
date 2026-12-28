@@ -101,6 +101,10 @@ impl App {
             match confirm(ctx, tr!("dialog-clear-history-title"), tr!("dialog-clear-history-body"), tr!("settings-clear-history"), tr!("settings-clear-history")) {
                 Some(true) => {
                     self.listening_history.clear();
+                    // The plays still waiting for their import are as much the history
+                    // as the ones already in it: every account's hand-off goes too
+                    // (the signals are no part of the history, and stay).
+                    self.listening.forget_pending_imports(self.backend.data_dir());
                     self.dialog = None;
                 }
                 Some(false) => self.dialog = None,

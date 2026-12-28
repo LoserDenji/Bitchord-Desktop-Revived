@@ -54,9 +54,12 @@ pub(super) fn hand_over(app: &mut App, song: &Track) -> Option<std::time::Durati
         return None;
     }
     let on = app.hook_preview.on.as_ref().is_some_and(|(on, whole)| *whole && *on == song.id);
-    // What the listener asked for since takes over by itself.
+    // What the listener asked for since takes over by itself. And the place is the
+    // story song's own: a preview asked for since can still be the one before, fading
+    // out, and its place is not this song's.
     let asked = app.buffering || app.play_on_its_way();
-    let at = app.audio.status.preview_alone_at().filter(|_| on && app.recap.story_sound && !asked)?;
+    let playing = app.audio.status.previewing_song().as_deref() == Some(song.id.as_str());
+    let at = app.audio.status.preview_alone_at(&song.id).filter(|_| on && playing && app.recap.story_sound && !asked)?;
     if song.duration.is_some_and(|d| d > 0 && at + NEARLY_OVER > std::time::Duration::from_secs(d.into())) {
         return None;
     }

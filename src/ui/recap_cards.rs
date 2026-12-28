@@ -301,7 +301,18 @@ impl<'a> Canvas<'a> {
             line_height: s.line.map(|m| m * s.size * self.scale),
             ..Default::default()
         };
-        let mut job = LayoutJob::single_section(text.to_owned(), format);
+        // Song and artist names go through the bidi helper: a multiword Arabic or
+        // Hebrew name laid out as one piece would come out of a fallback font with its
+        // words in the wrong order — every RTL word is a section of its own.
+        let mut job = if crate::bidi::has_rtl(text) {
+            let mut job = crate::bidi::job_based(text, FontId::new(s.size * self.scale, s.w.family()), s.color, None);
+            for section in &mut job.sections {
+                section.format = format.clone();
+            }
+            job
+        } else {
+            LayoutJob::single_section(text.to_owned(), format)
+        };
         if let Some(width) = s.width {
             job.wrap = TextWrapping { max_width: width * self.scale, max_rows: s.rows, break_anywhere: false, overflow_character: Some('…') };
         }
@@ -1101,6 +1112,10 @@ fn cover_map(c: &mut Canvas, size: Vec2, s: &Stats, pal: &Palette) {
     if r.right() + 200.0 < label.right() - pad {
         // Beside it, on the number's own line.
         c.text(pos2(r.right() + 20.0, top + height + 4.0), Align2::LEFT_BOTTOM, &unit, st(72.0, W::Heavy, pal.accent));
+    } else if r.right() + 90.0 < label.right() - pad {
+        // No room for it beside the number at its own size: beside it smaller, rather
+        // than a total with nothing saying what it counts.
+        c.text(pos2(r.right() + 16.0, top + height + 2.0), Align2::LEFT_BOTTOM, &unit, st(44.0, W::Heavy, pal.accent));
     }
     upper_text(c, pos2(label.right() - pad, label.top() + pad), Align2::RIGHT_TOP, &period_title(s), 26.0, pal.dim);
     let style = st(40.0, W::Semibold, pal.ink).wrap(label.width() - pad * 2.0, 2).leading(1.16);

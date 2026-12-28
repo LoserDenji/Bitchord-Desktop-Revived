@@ -3513,7 +3513,7 @@ impl Backend {
             }
         });
         match playback_decoder(shared.clone(), std::time::Duration::from_millis(at.into())).await {
-            Ok(decoder) if !moot() => self.audio.send(AudioCmd::Preview { seq, decoder, shared, at: std::time::Duration::from_millis(at.into()), whole }),
+            Ok(decoder) if !moot() => self.audio.send(AudioCmd::Preview { seq, id: track.id.clone(), decoder, shared, at: std::time::Duration::from_millis(at.into()), whole }),
             Ok(_) => shared.cancel(),
             Err(e) => {
                 log::info!("hook preview of {}: {e:#}", track.id);
@@ -3810,36 +3810,41 @@ impl Backend {
             // copy has got to now — the way an upgrade's handoff does — or the merge
             // would crossfade two slightly different places in the song.
             let mut at = if swap && audio.status.outgoing_playing() { audio.status.outgoing_position() } else { at };
-            // The play takes over from its preview (the Recap's story): the decoder is
-            // placed where that has got to, so the one goes into the other without a jump.
-            let carried = audio.status.carried_at(generation);
-            let mut decoded = if let Some(now) = carried {
-                let (status, shared) = (audio.status.clone(), shared2.clone());
-                match tokio::task::spawn_blocking(move || -> anyhow::Result<(crate::audio::TrackDecoder, std::time::Duration)> {
-                    let mut d = stream::decoder(shared.clone(), true)?;
-                    let mut place = |at| rodio::Source::try_seek(&mut d, at).map_err(|e| anyhow::anyhow!("seek: {e}"));
-                    let at = join_preview(now, shared.duration_ms, || status.carried_at(generation), place)?;
-                    Ok((d, at))
-                })
-                .await
-                {
-                    Ok(Ok((d, joined_at))) => {
-                        at = joined_at;
-                        Ok(d)
-                    }
-                    Ok(Err(e)) => Err(e),
-                    Err(e) => Err(anyhow::anyhow!("joining the preview: {e}")),
+            // The play takes over from its preview (the Recap's story): every decoder
+            // attempt is placed where that has got to by now — a fallback builds while
+            // the preview keeps playing, and its start place must follow it — so the
+            // one goes into the other without a jump. Not carried: the usual open.
+            let status = audio.status.clone();
+            let carried_from = audio.status.carried_at(generation);
+            // The decoder and the place it starts from: a carried preview's place moves
+            // while the decoder builds, and the caller must start it from the one returned.
+            let mut open_decoder = move |shared: Arc<crate::stream::Shared>, at: std::time::Duration| {
+                let (status, shared) = (status.clone(), shared);
+                async move {
+                    let Some(now) = carried_from else {
+                        return playback_decoder(shared, at).await.map(|d| (d, at));
+                    };
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<(crate::audio::TrackDecoder, std::time::Duration)> {
+                        let mut d = stream::decoder(shared.clone(), true)?;
+                        let mut place = |at| rodio::Source::try_seek(&mut d, at).map_err(|e| anyhow::anyhow!("seek: {e}"));
+                        let at = join_preview(now, shared.duration_ms, || status.carried_at(generation), place)?;
+                        Ok((d, at))
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("joining the preview: {e}"))
                 }
-            } else {
-                playback_decoder(shared2.clone(), at).await
             };
+            let mut decoded = open_decoder(shared2.clone(), at).await;
+            if let Ok((_, opened_at)) = &decoded {
+                at = *opened_at;
+            }
             // The fading copy keeps playing through the decode, which can take
             // seconds on a cold container: catch the replacement up to where it
             // is now, unless it is barely behind (a seek costs a fresh buffer).
             if swap && decoded.is_ok() && audio.status.outgoing_playing() {
                 let live = audio.status.outgoing_position();
                 if live.saturating_sub(at) > std::time::Duration::from_millis(250)
-                    && rodio::Source::try_seek(decoded.as_mut().unwrap(), live).is_ok()
+                    && rodio::Source::try_seek(decoded.as_mut().unwrap().0, live).is_ok()
                 {
                     at = live;
                 }
@@ -3898,7 +3903,10 @@ impl Backend {
                 source2 = source;
                 deferred_addons = deferred;
                 addon_fallback = next_fallback;
-                decoded = playback_decoder(shared2.clone(), at).await;
+                decoded = open_decoder(shared2.clone(), at).await;
+                if let Ok((_, opened_at)) = &decoded {
+                    at = *opened_at;
+                }
             }
             // A deferred DASH rendition is the last copy worth trying after the
             // other sources fail to resolve or decode.
@@ -3922,7 +3930,10 @@ impl Backend {
                         *current = Some((video_id.clone(), retry.clone()));
                     }
                     shared2 = retry;
-                    decoded = playback_decoder(shared2.clone(), at).await;
+                    decoded = open_decoder(shared2.clone(), at).await;
+                    if let Ok((_, opened_at)) = &decoded {
+                        at = *opened_at;
+                    }
                 }
             }
             if audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
@@ -3930,7 +3941,7 @@ impl Backend {
                 return;
             }
             match decoded {
-                Ok(decoder) => {
+                Ok((decoder, _)) => {
                     log::debug!("play gen {generation}: decoder ready at {at:?} in {:?}", t0.elapsed());
                     let _ = tx.send(Resp::StreamStats { generation, stats: stream::Stats::of(&shared2, &decoder) });
                     // What a hi-res stream is, as the decoder actually reads it.
