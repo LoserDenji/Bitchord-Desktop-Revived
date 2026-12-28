@@ -82,7 +82,12 @@ fn setup(dir: &Path, kind: Kind) {
     match file {
         // Debug builds echo to the terminal as well (`cargo run` still talks); release
         // builds have no console on Windows, where writing to stderr just fails quietly.
-        Some(f) => builder.target(env_logger::Target::Pipe(Box::new(Tee { file: f, stderr: cfg!(debug_assertions), complained: false }))),
+        // The file goes through `Private`: the log is attached to bug reports, which
+        // anyone can read.
+        Some(f) => {
+            let home = directories::BaseDirs::new().map(|d| d.home_dir().to_string_lossy().into_owned()).unwrap_or_default();
+            builder.target(env_logger::Target::Pipe(Box::new(Tee { file: Private { to: f, home }, stderr: cfg!(debug_assertions), complained: false })))
+        }
         None => builder.target(env_logger::Target::Stderr),
     };
     // try_init, not init: a second setup in one process (a test, say) must not
@@ -145,16 +150,43 @@ fn log_native_crashes() {
     unsafe { SetUnhandledExceptionFilter(Some(crashed)) };
 }
 
+/// Writes what it's given to `to` without what's the user's own: the log is attached to bug
+/// reports, which anyone can read. The home folder, often named for its owner, is `~`, and the
+/// addresses in network errors, which have the title a lyrics search was for, are left out.
+struct Private<W> {
+    to: W,
+    home: String,
+}
+
+impl<W: std::io::Write> std::io::Write for Private<W> {
+    /// The logger hands over a whole line at a time.
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut line = crate::ui::without_urls(String::from_utf8_lossy(buf).into_owned());
+        // As it is, as `{:?}` writes it, and as a file's address has it. (`/` is no one's.)
+        if self.home.len() > 1 {
+            for home in [self.home.replace('\\', "\\\\"), self.home.replace('\\', "/"), self.home.clone()] {
+                line = line.replace(&home, "~");
+            }
+        }
+        self.to.write_all(line.as_bytes())?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.to.flush()
+    }
+}
+
 /// A log writer that goes to the file, and to stderr as well where that can be seen.
-struct Tee {
-    file: std::fs::File,
+struct Tee<W> {
+    file: W,
     stderr: bool,
     /// Set after the first failed write, so a full disk is complained about once
     /// instead of once per line.
     complained: bool,
 }
 
-impl Write for Tee {
+impl<W: std::io::Write> Write for Tee<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if self.stderr {
             let _ = std::io::stderr().write_all(buf);
@@ -176,5 +208,29 @@ impl Write for Tee {
     fn flush(&mut self) -> std::io::Result<()> {
         let _ = self.file.flush();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Private;
+    use std::path::Path;
+
+    #[test]
+    fn the_log_leaves_out_the_users_home_and_searches() {
+        use std::io::Write;
+        let logged = |home: &str, line: &str| {
+            let mut log = Private { to: Vec::new(), home: home.into() };
+            log.write_all(line.as_bytes()).unwrap();
+            String::from_utf8(log.to).unwrap()
+        };
+        let home = r"C:\Users\Zoë";
+        assert_eq!(logged(home, "saved C:\\Users\\Zoë\\Music\\a.opus, Zoë\n"), "saved ~\\Music\\a.opus, Zoë\n");
+        assert_eq!(logged(home, &format!("{:?}", Path::new(r"C:\Users\Zoë\a"))), r#""~\\a""#);
+        assert_eq!(logged(home, "file:///C:/Users/Zoë/a"), "file:///~/a");
+        assert_eq!(logged("/home/zoe", "open /home/zoe/.local/share: denied"), "open ~/.local/share: denied");
+        assert_eq!(logged("/home/zoe", "lrclib: timed out for url (https://a.example/s?track_name=Song)\n"), "lrclib: timed out\n");
+        assert_eq!(logged("/", "a/b"), "a/b");
+        assert_eq!(logged("", "a/b"), "a/b");
     }
 }

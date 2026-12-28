@@ -159,7 +159,7 @@ pub async fn sign_in_with_token(http: &reqwest::Client, raw_token: &str) -> anyh
     });
     st.session_gen = st.session_gen.wrapping_add(1);
     SESSION_PRESENT.store(true, Ordering::Release);
-    log::info!("listenbrainz: signed in as {name}");
+    log::info!("listenbrainz: signed in");
     Ok(name)
 }
 

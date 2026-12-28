@@ -4887,8 +4887,9 @@ pub fn fmt_end(pos: f32, total: f32, left: bool) -> String {
 /// A running time as one label: "0:36 / 1:27", or with `left` the time still to go of
 /// the length ("-0:51 / 1:27"), so one side runs and the other stays put either way.
 /// `msg` without the request URLs reqwest's errors name ("… for url (https://…)"), which
-/// tell a listener nothing and run a toast across the window (#361). The log keeps them.
-fn without_urls(mut msg: String) -> String {
+/// tell a listener nothing, run a toast across the window (#361), and name the song a lyrics
+/// search was for. The log leaves them out too now (see `logging::Private`).
+pub(crate) fn without_urls(mut msg: String) -> String {
     const AT: &str = " for url (";
     while let Some(start) = msg.find(AT) {
         // Up to the bracket that closes it.
