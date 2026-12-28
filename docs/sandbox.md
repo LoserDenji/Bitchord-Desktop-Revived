@@ -179,6 +179,11 @@ the truth.
   `cd && … && nohup …` chain, not just the `nohup`: the chain dies with the
   command window, half-deleting whatever it was doing. Keep the `nohup sh
   -c` as its own statement, after the synchronous parts have finished.)
+  The last thing the gate runs is build.rs's own smoke binary
+  (`Running macos/native_smoke.rs (target/debug/build/bitchord/<hash>/out/native_atmos-<hash>)`),
+  which prints no `test result:` line of its own: the log ending right
+  there is the run finishing normally, not a truncated one — trust the
+  exit code, don't re-run the gate over it.
 - **`target/debug/` comes without `deps/` and without `.fingerprint/` on
   this toolchain (cargo 1.101).** A finished pass leaves only `build/` and
   `incremental/` there, and unit freshness is tracked through
