@@ -1107,19 +1107,22 @@ fn cover_map(c: &mut Canvas, size: Vec2, s: &Stats, pal: &Palette) {
     let pad = 64.0;
     let (n, unit) = amount(s);
     let number = crate::i18n::grouped(n);
-    // The unit's room is kept out of the fit's width: however large the total grows,
-    // the number gives up that much rather than pushing its unit off the card.
-    let big = c.fit(&number, st(330.0, W::Heavy, pal.ink).spaced(-10.0), label.width() - pad * 2.0 - 96.0, 100.0);
+    // The number's fit keeps the unit's measured room out of its width: however
+    // large the total grows, the number gives the unit its place beside it up
+    // rather than pushing it off the card.
+    let beside = st(44.0, W::Heavy, pal.accent);
+    let unit_room = 16.0 + c.measure(&unit, beside).x;
+    let big = c.fit(&number, st(330.0, W::Heavy, pal.ink).spaced(-10.0), label.width() - pad * 2.0 - unit_room, 100.0);
     let height = big.size * 0.80;
     let top = label.top() + pad - 14.0;
     let r = c.text(pos2(pad - big.size * 0.04, top + height / 2.0), Align2::LEFT_CENTER, &number, big);
     if r.right() + 200.0 < label.right() - pad {
         // Beside it, on the number's own line.
         c.text(pos2(r.right() + 20.0, top + height + 4.0), Align2::LEFT_BOTTOM, &unit, st(72.0, W::Heavy, pal.accent));
-    } else if r.right() + 90.0 < label.right() - pad {
-        // No room for it beside the number at its own size: beside it smaller, rather
-        // than a total with nothing saying what it counts.
-        c.text(pos2(r.right() + 16.0, top + height + 2.0), Align2::LEFT_BOTTOM, &unit, st(44.0, W::Heavy, pal.accent));
+    } else {
+        // No room for it beside the number at its own size: beside it smaller — its
+        // measured room kept out of the number's fit, so it always has it.
+        c.text(pos2(r.right() + 16.0, top + height + 2.0), Align2::LEFT_BOTTOM, &unit, beside);
     }
     upper_text(c, pos2(label.right() - pad, label.top() + pad), Align2::RIGHT_TOP, &period_title(s), 26.0, pal.dim);
     let style = st(40.0, W::Semibold, pal.ink).wrap(label.width() - pad * 2.0, 2).leading(1.16);
