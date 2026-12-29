@@ -1215,6 +1215,13 @@ impl AudioHandle {
         Self { tx, status: Arc::new(AudioStatus::default()) }
     }
 
+    /// One with no player behind it, and what it's sent.
+    #[cfg(test)]
+    pub(crate) fn unplayed() -> (Self, Receiver<AudioCmd>) {
+        let (tx, rx) = unbounded();
+        (Self { tx, status: Arc::new(AudioStatus::default()) }, rx)
+    }
+
     pub fn send(&self, cmd: AudioCmd) {
         let _ = self.tx.send(cmd);
     }
