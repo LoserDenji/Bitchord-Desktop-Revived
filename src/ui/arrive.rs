@@ -11,9 +11,9 @@ use egui::{Id, Rect, Shape, Ui, vec2};
 use crate::theme;
 
 /// One item's own fade, and how far apart two items of a group start, before
-/// [`theme::motion`] (written at the app's usual speed, these run 0.56 s and 45 ms).
-const FADE: f64 = 0.86;
-const STEP: f64 = 0.07;
+/// [`theme::motion`] — tuned brisk and clean so shelves settle smoothly.
+const FADE: f64 = 0.62;
+const STEP: f64 = 0.048;
 /// Past this many, items come in with the last: a long list doesn't keep arriving.
 const MAX_SEQ: usize = 14;
 /// A theme's slow fades slow the cascade, up to this much: a shelf still settles in

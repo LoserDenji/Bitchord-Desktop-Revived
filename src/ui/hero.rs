@@ -1723,28 +1723,21 @@ fn paint_rows(ui: &mut Ui, rows: (&str, &[(Rect, GridRow)]), by: Vec2, op: f32) 
     // page's own shade (white on dark, black on light), so the ink follows it
     let ink = if theme::light() { theme::text() } else { Color32::WHITE };
     for (i, (rect, row)) in row_list.iter().enumerate() {
-        let rect = rect.translate(by);
         let h = ui
             .ctx()
             .read_response(egui::Id::unique(("hero-row", i)))
-            .map(|r| theme::anim_bool(ui.ctx(), r.id.with("h"), r.hovered(), 0.15))
+            .map(|r| theme::anim_bool(ui.ctx(), r.id.with("h"), r.hovered(), 0.16))
             .unwrap_or(0.0);
+        // Gentle tactile lift toward the pointer without disturbing layout spacing.
+        let rect = rect.translate(by + vec2(3.0 * h, -1.0 * h));
 
-        // the pane: a plain translucent fill over the shadow — the glass's grab would
-        // blur the whole stage once per row, and at rest a fill reads the same.
-        // 0.12 lifts the white ink off bright cover art while staying quiet; the
-        // hover's 0.08 rides it just under the rim's 0.2.
-        widgets::soft_shadow(ui, rect, 14.0, 10.0, 0.28 * op);
-        ui.painter().rect_filled(rect, 14.0, theme::with_alpha(theme::glass(0.12), op));
-        // the rim and the hover: one hairline the pill's own, the hover raising it —
-        // both at the card's own rounding, so the rim hugs the fill's corners
-        ui.painter().rect_stroke(rect, 14.0, egui::Stroke::new(1.0, theme::with_alpha(theme::glass(0.2), op)), egui::StrokeKind::Inside);
-        if h > 0.0 {
-            ui.painter().rect_filled(rect, 14.0, theme::with_alpha(theme::glass(0.08 * h), op));
-        }
+        // Clean translucent pane (avoiding heavy per-row blur grabs over the hero stage).
+        widgets::soft_shadow(ui, rect, 14.0, 10.0 + 4.0 * h, (0.24 + 0.12 * h) * op);
+        ui.painter().rect_filled(rect, 14.0, theme::with_alpha(theme::glass(0.11 + 0.08 * h), op));
+        // Hairline rim brightens gently on hover.
+        ui.painter().rect_stroke(rect, 14.0, egui::Stroke::new(1.0, theme::with_alpha(theme::glass(0.18 + 0.18 * h), op)), egui::StrokeKind::Inside);
 
-        // the cover, the title, the sub — the old hero's row, kept; the cover fades
-        // with its row now (at full strength it hung over the art a slide wiped in)
+        // Cover, title, subtitle — cover fades smoothly with row and shows play glyph gracefully on hover.
         let img = Rect::from_center_size(pos2(rect.left() + 26.0, rect.center().y), Vec2::splat(40.0));
         paint_cover_op(ui, img, &row.thumbs, theme::thumb_radius().min(8.0), op);
         let text_w = rect.width() - 62.0;
@@ -1753,9 +1746,9 @@ fn paint_rows(ui: &mut Ui, rows: (&str, &[(Rect, GridRow)]), by: Vec2, op: f32) 
         ui.painter().galley(pos2(rect.left() + 54.0, rect.center().y - th - 1.0), g, theme::with_alpha(ink, op));
         let s = widgets::galley(ui, &row.sub, theme::regular(11.5), theme::with_alpha(ink, 0.72 * op), text_w);
         ui.painter().galley(pos2(rect.left() + 54.0, rect.center().y + 1.0), s, theme::with_alpha(ink, 0.72 * op));
-        if h > 0.5 {
-            ui.painter().rect_filled(img, theme::thumb_radius().min(8.0), theme::with_alpha(Color32::BLACK, 0.5 * h * op));
-            widgets::play_triangle(ui, img.center(), 7.0, theme::with_alpha(Color32::WHITE, h * op));
+        if h > 0.05 {
+            ui.painter().rect_filled(img, theme::thumb_radius().min(8.0), theme::with_alpha(Color32::BLACK, 0.48 * h * op));
+            widgets::play_triangle(ui, img.center(), 6.5 + 0.8 * h, theme::with_alpha(Color32::WHITE, h * op));
         }
     }
 }
