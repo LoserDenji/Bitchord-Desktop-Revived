@@ -1051,6 +1051,8 @@ pub struct App {
     hires_sources: Vec<String>,
     /// Each addon's on/off switch, parallel to [`Self::hires_sources`].
     hires_enabled: Vec<bool>,
+    /// Per-addon quality overrides, keyed by addon link (`"hi_res_lossless"`, `"lossless"`, `"high"`, `"low"`).
+    hires_qualities: HashMap<String, String>,
     /// The "+ Add a source" row is open.
     hires_adding: bool,
     /// What's typed in that row, before it's added.
@@ -1706,6 +1708,7 @@ impl App {
         // gives them now: this keeps them pointed at this exe's icon file (appicon.rs).
         crate::appicon::sync_shortcuts(app_icon, backend.data_dir());
         crate::downloads::init(backend.data_dir(), &get("download_dir").unwrap_or_default(), crate::downloads::FileFormat::from_key(&get("download_format").unwrap_or_default()));
+        crate::downloads::set_allow_addons(get("download_from_addons").as_deref() == Some("1"));
         crate::lastfm::init(backend.data_dir());
         crate::listenbrainz::init(backend.data_dir());
         crate::local::init(backend.data_dir());
@@ -1741,6 +1744,8 @@ impl App {
         let hires_disabled: std::collections::HashSet<String> = hires_disabled_saved.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
         let hires_enabled: Vec<bool> = hires_sources.iter().map(|s| !hires_disabled.contains(s.as_str())).collect();
         let hires_on: Vec<&str> = hires_sources.iter().enumerate().filter(|(i, _)| hires_enabled[*i]).map(|(_, s)| s.as_str()).collect();
+        let hires_qualities: HashMap<String, String> = get("hires_qualities").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        backend.set_hires_qualities(&hires_qualities);
         backend.set_hires_source(&hires_on.join("\n"));
         let saved_prefer_atmos = get("prefer_atmos");
         #[cfg(not(windows))]
@@ -2134,6 +2139,7 @@ impl App {
             signature_waiting: Default::default(),
             hires_sources,
             hires_enabled,
+            hires_qualities,
             hires_adding: false,
             hires_draft: String::new(),
             hires_focus: false,
@@ -4401,6 +4407,7 @@ impl App {
         let folder = crate::downloads::folder();
         storage.set_string("download_dir", if folder == crate::downloads::default_folder() { String::new() } else { folder.display().to_string() });
         storage.set_string("download_format", crate::downloads::format().key().to_owned());
+        storage.set_string("download_from_addons", b(crate::downloads::allow_addons()));
         storage.set_string("output_device", self.destination.key());
         storage.set_string("output_device_name", self.destination_name.clone());
         let (pa, pa_name) = self.pinned_a.clone().unzip();
@@ -4499,6 +4506,7 @@ impl App {
         crate::sources::store(self.backend.data_dir(), &crate::sources::Sources { hires_source: hires_source.clone(), hires_disabled: hires_disabled.clone() });
         storage.set_string("hires_source", hires_source);
         storage.set_string("hires_disabled", hires_disabled);
+        storage.set_string("hires_qualities", serde_json::to_string(&self.hires_qualities).unwrap_or_default());
         storage.set_string("prefer_atmos", b(self.prefer_atmos));
         #[cfg(windows)]
         {

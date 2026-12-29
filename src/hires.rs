@@ -315,6 +315,8 @@ pub struct Client {
     /// asks for fresh URLs), and each re-mint is another session an addon's backend
     /// has to stand up for a link it had already handed out.
     streams: tokio::sync::Mutex<StreamCache>,
+    /// Optional per-addon quality override (`None` or `"auto"` uses the manifest's best).
+    quality_override: std::sync::RwLock<Option<String>>,
 }
 
 // None represents a server delay beyond the range of the platform clock.
@@ -476,7 +478,23 @@ impl Client {
             // The epoch is "never quiet": an addon starts owed its first question.
             quiet_until: tokio::sync::Mutex::new(Some(tokio::time::Instant::now())),
             streams: Default::default(),
+            quality_override: Default::default(),
         })
+    }
+
+    /// Raw normalized link URL, used to match per-addon preferences.
+    pub fn link_key(&self) -> &str {
+        &self.base
+    }
+
+    /// Set a per-addon quality override (`None` / `"auto"` falls back to manifest quality).
+    pub fn set_quality_override(&self, quality: Option<String>) {
+        let q = quality.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty() && s != "auto");
+        *self.quality_override.write().unwrap() = q;
+    }
+
+    fn effective_quality(&self, manifest: &Manifest) -> String {
+        self.quality_override.read().unwrap().clone().unwrap_or_else(|| manifest.quality.clone())
     }
 
     /// The addon's host, for a log line (the link's path may carry a token).
@@ -661,12 +679,13 @@ impl Client {
     }
 
     async fn search(&self, http: &reqwest::Client, manifest: &Manifest, query: &str, atmos: bool, lookup: Lookup) -> anyhow::Result<Vec<Candidate>> {
-        let key = format!("{}|{query}|{atmos}", manifest.quality);
+        let quality = self.effective_quality(manifest);
+        let key = format!("{quality}|{query}|{atmos}");
         if !lookup.refresh_search() && let Some(hit) = self.searches.lock().await.get(&key) {
             return Ok(hit.clone());
         }
         let mut params = manifest.defaults.clone();
-        params.push(("quality".to_owned(), manifest.quality.clone()));
+        params.push(("quality".to_owned(), quality));
         if atmos {
             ask_atmos(&mut params, manifest);
         }
@@ -857,7 +876,7 @@ impl Client {
     /// still carry its own URL, which the caller reads off the candidate.
     async fn mint(&self, http: &reqwest::Client, manifest: &Manifest, candidate: &Candidate, atmos: bool, lookup: Lookup) -> anyhow::Result<Value> {
         let mut params = manifest.defaults.clone();
-        params.push(("quality".to_owned(), manifest.quality.clone()));
+        params.push(("quality".to_owned(), self.effective_quality(manifest)));
         if atmos {
             ask_atmos(&mut params, manifest);
         }
@@ -902,20 +921,26 @@ impl Client {
             let resources: Vec<&str> = json.get("resources").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
             anyhow::ensure!(resources.is_empty() || resources.iter().any(|r| r.eq_ignore_ascii_case("search")), "the addon doesn't offer search");
             let name = json.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-            Ok::<_, anyhow::Error>((name, manifest_auth(&json)))
+            let (_, quality, _) = settings(json.get("settings"));
+            Ok::<_, anyhow::Error>((name, manifest_auth(&json), quality))
         }
         .await;
         match manifest {
-            Ok((name, auth)) => {
+            Ok((name, auth, quality)) => {
                 if auth {
                     return Health::Rejected(AUTH_DESKTOP_MSG.to_owned());
                 }
+                let q_label = quality_display(&quality);
                 // A manifest alone is only half an answer: what the player does with a
                 // source is search it, so the probe asks for one ordinary word.
                 match probe_search(http, &self.base, &self.quiet_until).await {
                     Ok(n) => {
                         let suffix = if n == 1 { "result" } else { "results" };
-                        Health::Ok(format!("{} · search works{}", name.unwrap_or_else(|| self.host()), (n > 0).then(|| format!(" · {n} {suffix}")).unwrap_or_default()))
+                        Health::Ok(format!(
+                            "{} · {q_label} · search works{}",
+                            name.unwrap_or_else(|| self.host()),
+                            (n > 0).then(|| format!(" · {n} {suffix}")).unwrap_or_default()
+                        ))
                     }
                     Err(e) => {
                         let reason = format!("search failed: {e:#}");
@@ -1327,6 +1352,18 @@ pub fn normalize_base(raw: &str) -> String {
         format!("{}{}", head[..head.len() - last.len()].trim_end_matches('/'), tail)
     } else {
         trimmed.to_owned()
+    }
+}
+
+pub fn quality_display(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => "Auto".to_owned(),
+        "max" => "Max".to_owned(),
+        "hi_res_lossless" | "hi-res" | "hires" | "uhd" | "master" => "Hi-Res Lossless".to_owned(),
+        "lossless" | "auto_lossless" | "flac" | "hifi" => "Lossless".to_owned(),
+        "high" => "High".to_owned(),
+        "low" => "Low".to_owned(),
+        other => other.replace('_', " "),
     }
 }
 
