@@ -26,15 +26,35 @@ fn one<'a>(mut boxes: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
     found
 }
 
-fn track(moov: &[u8]) -> Option<&[u8]> {
-    let trak = one(moov, b"trak")?;
+fn track(mut moov: &[u8]) -> Option<&[u8]> {
+    let mut audio_trak = None;
+    while !moov.is_empty() {
+        let (start, end) = bounds(moov, moov.len() as u64)?;
+        if &moov[4..8] == b"trak" {
+            let trak = &moov[start as usize..end as usize];
+            let mdia = one(trak, b"mdia")?;
+            if one(mdia, b"hdlr")?.get(8..12)? == b"soun"
+                && audio_trak.replace(trak).is_some()
+            {
+                return None;
+            }
+        }
+        moov = &moov[end as usize..];
+    }
+    let trak = audio_trak?;
     let mdia = one(trak, b"mdia")?;
-    if one(mdia, b"hdlr")?.get(8..12)? != b"soun" { return None; }
     let stsd = one(one(one(mdia, b"minf")?, b"stbl")?, b"stsd")?;
-    if be32(stsd, 4)? != 1 { return None; }
-    let entry = stsd.get(8..)?;
-    let (_, end) = bounds(entry, entry.len() as u64)?;
-    (end == entry.len() as u64 && matches!(entry.get(4..8), Some(b"ec-3" | b"ac-3"))).then_some(trak)
+    let count = be32(stsd, 4)?;
+    if count == 0 { return None; }
+    let mut entries = stsd.get(8..)?;
+    for _ in 0..count {
+        let (_, end) = bounds(entries, entries.len() as u64)?;
+        if !matches!(entries.get(4..8), Some(b"ec-3" | b"ac-3")) {
+            return None;
+        }
+        entries = &entries[end as usize..];
+    }
+    entries.is_empty().then_some(trak)
 }
 
 pub(crate) fn single_dolby_track(file: &[u8]) -> bool {
@@ -167,6 +187,28 @@ mod tests {
         assert!(!single_dolby_track(&atom(b"moov", &body)));
         body.truncate(body.len() - 1);
         assert!(!single_dolby_track(&atom(b"moov", &body)));
+    }
+
+    #[test]
+    fn multiple_dolby_sample_entries_and_non_audio_tracks_are_accepted() {
+        let entry1 = atom(b"ec-3", &[&[0; 28][..], &atom(b"btrt", &[0; 12])].concat());
+        let entry2 = atom(b"ec-3", &[0; 28]);
+        let stsd = atom(b"stsd", &[&b"\0\0\0\0\0\0\0\x02"[..], &entry1, &entry2].concat());
+        let minf = atom(b"minf", &atom(b"stbl", &stsd));
+        let hdlr = atom(b"hdlr", b"\0\0\0\0\0\0\0\0soun");
+        let mdia = atom(b"mdia", &[atom(b"mdhd", &[0; 20]), hdlr, minf].concat());
+        let dual_ec3 = atom(b"trak", &mdia);
+        let chapter = atom(b"trak", &atom(b"mdia", &atom(b"hdlr", b"\0\0\0\0\0\0\0\0text")));
+        assert!(single_dolby_track(&atom(b"moov", &dual_ec3)));
+        assert!(single_dolby_track(&atom(b"moov", &[dual_ec3.clone(), chapter].concat())));
+        // Mixed codec entries must still be rejected.
+        let mixed_stsd = atom(b"stsd", &[&b"\0\0\0\0\0\0\0\x02"[..], &entry1, &atom(b"mp4a", &[0; 28])].concat());
+        let mixed_trak = atom(b"trak", &atom(b"mdia", &[
+            atom(b"mdhd", &[0; 20]),
+            atom(b"hdlr", b"\0\0\0\0\0\0\0\0soun"),
+            atom(b"minf", &atom(b"stbl", &mixed_stsd)),
+        ].concat()));
+        assert!(!single_dolby_track(&atom(b"moov", &mixed_trak)));
     }
 
     #[test]

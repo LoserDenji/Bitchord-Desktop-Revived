@@ -162,7 +162,13 @@ pub(crate) fn dolby_file(data: Bytes) -> Option<Arc<Shared>> {
 
 fn dolby_file_with_limit(data: Bytes, pcm_limit: usize) -> Option<Arc<Shared>> {
     if !crate::stream::dolby_mp4::single_dolby_track(&data) { return None; }
-    let audio = crate::dash::decode_dolby_track_with_limit(data, 0, pcm_limit).ok()?;
+    let audio = match crate::dash::decode_dolby_track_with_limit(data, 0, pcm_limit) {
+        Ok(audio) => audio,
+        Err(e) => {
+            log::warn!("local dolby decode failed: {e:#}");
+            return None;
+        }
+    };
     let format = Format::Pcm { rate: audio.sample_rate, channels: 2 };
     let info = crate::hires::Info {
         source: tr!("lyrics-source-local-file").to_owned(), host: String::new(), quality: String::new(),
