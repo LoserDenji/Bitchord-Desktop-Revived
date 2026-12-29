@@ -805,10 +805,17 @@ fn clear(db: &mut Connection, dir: &Path) -> anyhow::Result<Clearance> {
     // fails of it leaves something behind on a clear that happened, told as that,
     // not as a clear that didn't. (A backup kept would hand the plays back the
     // next time the file's found damaged; free pages unsqueezed hold them yet.)
-    let mut leftover: Option<anyhow::Error> = db
-        .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
-        .err()
-        .map(Into::into);
+    // The checkpoint's row says whether it could truncate at all — a reader on
+    // the file leaves the journal still holding the deleted pages' images until
+    // a later checkpoint, reported as the leftover it is rather than a done
+    // squeeze.
+    let mut leftover: Option<anyhow::Error> = (|| -> anyhow::Result<()> {
+        db.execute_batch("VACUUM;")?;
+        let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        anyhow::ensure!(busy == 0, "the journal couldn't be truncated yet (a reader holds it)");
+        Ok(())
+    })()
+    .err();
     let mut files = vec![dir.join(BACKUP)];
     let mut result = std::fs::read_dir(dir).and_then(|entries| {
         for entry in entries {
