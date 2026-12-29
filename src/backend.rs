@@ -733,9 +733,10 @@ pub enum Resp {
     PlayError { generation: u64, msg: String, offer_backup_at: Option<std::time::Duration>, without_premium: bool },
     /// What `generation` is playing from a hi-res source (codec, rate, depth, size).
     AudioInfo { generation: u64, info: crate::hires::Info },
-    /// Whether an upgrade for `generation` is preparing a playable copy, and when it
-    /// stops, whether one actually handed off. Only a verified, worth-swapping copy
-    /// shows it; a search that finds nothing stays silent.
+    /// Whether an upgrade for `generation` is under way, from its search until the
+    /// copy is published, and when it stops, whether one actually handed off. A
+    /// search shows it from the start while the playing copy isn't lossless yet (or
+    /// the listener asked by hand); periodic Atmos rechecks stay silent.
     UpgradingQuality { generation: u64, active: bool, upgraded: bool },
     /// The manual quality ask `ask` for `generation` finished, with its own result:
     /// whether that ask's search handed off a finer copy. Only this close may say
@@ -6004,19 +6005,37 @@ impl Backend {
             return false;
         }
 
-        // Only a song override (or a Windows route that prefers lossless) can
-        // replace Atmos (tier 4) with stereo.
-        let (playing_tier, playing_atmos) = self.current.lock().unwrap().as_ref().filter(|(id, _)| id == video_id)
-            .map_or((0, false), |(_, s)| (stream::upgrade_tier(s.info.as_ref()), s.info.as_ref().is_some_and(|i| i.atmos)));
-        let atmos_is_top = match mode {
-            UpgradeMode::Windows { prefer_atmos, .. } => prefer_atmos,
-            _ => true,
-        };
-        if (playing_atmos && playing_tier == 4 && !lossless && atmos_is_top) || (fallback && playing_tier > 1) {
-            return false;
-        }
-
         let started = std::time::Instant::now();
+        // The playing-state snapshot and the search hold's registration share the
+        // `current` lock: publication updates `current` and releases every search
+        // hold under that same lock, so a hold can't slip in after the release and
+        // outlive the upgrade it missed.
+        let _search_progress = {
+            let current = self.current.lock().unwrap();
+            let playing = current.as_ref().filter(|(id, _)| id == video_id);
+            // Only a song override (or a Windows route that prefers lossless) can
+            // replace Atmos (tier 4) with stereo.
+            let (playing_tier, playing_atmos, playing_lossless) = playing
+                .map_or((0, false, false), |(_, s)| {
+                    let info = s.info.as_ref();
+                    (stream::upgrade_tier(info), info.is_some_and(|i| i.atmos), info.is_some_and(|i| i.lossless()))
+                });
+            let atmos_is_top = match mode {
+                UpgradeMode::Windows { prefer_atmos, .. } => prefer_atmos,
+                _ => true,
+            };
+            if (playing_atmos && playing_tier == 4 && !lossless && atmos_is_top) || (fallback && playing_tier > 1) {
+                return false;
+            }
+            // Show the "Upgrading quality" indicator as soon as the upgrade search starts
+            // when the song isn't already lossless (or the listener explicitly asked).
+            // Periodic background Atmos rechecks stay quiet unless they install a copy.
+            // Lossless is asked of the stream itself: a lossy E-AC-3 Atmos stream ranks at
+            // the top of the ladder, yet still deserves the progress of a lossless search.
+            // A search whose stream is no longer current can't install anything: stay quiet.
+            let show_search = playing.is_some() && !recheck && (!playing_lossless || matches!(request, UpgradeRequest::Manual | UpgradeRequest::Song(_)));
+            show_search.then(|| begin_upgrade(&self.upgrading, &self.tx, &self.wake, generation, true))
+        };
         // Open each useful answer as it comes in, but keep each source's place in
         // Settings' priority order: a lower-priority copy (JioSaavn's 320 kbps AAC)
         // is held while a higher-priority source (the addons) is still looking, so
@@ -6236,7 +6255,7 @@ impl Backend {
             log::info!("{video_id}: upgrading from {:?}", source);
         }
 
-        let mut progress = begin_upgrade(&self.upgrading, &self.tx, &self.wake, generation);
+        let mut progress = begin_upgrade(&self.upgrading, &self.tx, &self.wake, generation, false);
         let shared = if let Some(data) = s.data {
             Shared::from_rendition(data, s.loudness_db, s.format.clone(), s.info.clone())
         } else {
@@ -6409,6 +6428,11 @@ impl Backend {
         self.end_pending_commit(pending);
         // Committed and published: the indicator's end may now say an upgrade happened.
         progress.succeed();
+        // Stop showing "Upgrading quality" the instant an upgrade lands, instead of
+        // staying lit while slower/failing search attempts finish timing out. Every
+        // search hold ends here — an overlapping automatic search's too — while an
+        // install still preparing keeps its own hold.
+        release_search_holds(&self.upgrading, &self.tx, &self.wake, generation);
         // The engine and its output demonstrably accepted a handoff: any earlier
         // refusal was transient, so the Windows route retry's refusal count
         // starts fresh rather than suppressing the next settled re-evaluation.
@@ -6652,6 +6676,9 @@ fn sample_playhead(status: &crate::audio::AudioStatus) -> (std::time::Duration, 
 struct UpgradeProgress {
     generation: u64,
     attempts: std::collections::HashSet<u64>,
+    /// The attempts that hold the indicator for their search phase only: a
+    /// publication settles them all, while an install hold stays until it ends.
+    searches: std::collections::HashSet<u64>,
     next: u64,
     upgraded: bool,
 }
@@ -6664,7 +6691,7 @@ enum UpgradeEvent {
 impl UpgradeProgress {
     /// Hold the indicator for one attempt; `Some(Show)` when it wasn't shown.
     /// A late attempt from the song before never resets the newer song's state.
-    fn begin(&mut self, generation: u64) -> (u64, Option<UpgradeEvent>) {
+    fn begin(&mut self, generation: u64, search: bool) -> (u64, Option<UpgradeEvent>) {
         let id = self.next;
         self.next += 1;
         if generation < self.generation {
@@ -6673,10 +6700,14 @@ impl UpgradeProgress {
         if generation > self.generation {
             self.generation = generation;
             self.attempts.clear();
+            self.searches.clear();
             self.upgraded = false;
         }
         let show = self.attempts.is_empty();
         self.attempts.insert(id);
+        if search {
+            self.searches.insert(id);
+        }
         (id, show.then_some(UpgradeEvent::Show))
     }
 
@@ -6686,8 +6717,28 @@ impl UpgradeProgress {
         if self.generation != generation {
             return None;
         }
+        self.searches.remove(&id);
+        // A search hold already ended when its upgrade published.
+        if !self.attempts.remove(&id) {
+            return None;
+        }
         self.upgraded |= upgraded;
-        self.attempts.remove(&id);
+        if !self.attempts.is_empty() {
+            return None;
+        }
+        Some(UpgradeEvent::Hide { upgraded: std::mem::take(&mut self.upgraded) })
+    }
+
+    /// A published upgrade settles every search still in flight; `Some(Hide)`
+    /// only when no install hold keeps the indicator lit.
+    fn release_searches(&mut self, generation: u64, upgraded: bool) -> Option<UpgradeEvent> {
+        if self.generation != generation || self.searches.is_empty() {
+            return None;
+        }
+        self.upgraded |= upgraded;
+        for id in std::mem::take(&mut self.searches) {
+            self.attempts.remove(&id);
+        }
         if !self.attempts.is_empty() {
             return None;
         }
@@ -6706,6 +6757,7 @@ impl UpgradeProgress {
         if generation > self.generation {
             self.generation = generation;
             self.attempts.clear();
+            self.searches.clear();
             self.upgraded = false;
         }
         self.attempts.is_empty().then_some(UpgradeEvent::Hide { upgraded: false })
@@ -6762,15 +6814,23 @@ fn transition(state: &Arc<std::sync::Mutex<UpgradeProgress>>, tx: &Sender<Resp>,
 
 /// Hold the "Upgrading quality" indicator for one attempt. The event goes out only
 /// when the aggregate becomes visible, so an overlapping attempt can't clear one
-/// that is still preparing.
-fn begin_upgrade(state: &Arc<std::sync::Mutex<UpgradeProgress>>, tx: &Sender<Resp>, wake: &Arc<dyn Fn() + Send + Sync>, generation: u64) -> UpgradeAttempt {
+/// that is still preparing. `search` marks a hold that ends as soon as any upgrade
+/// publishes; an install's hold stays until the install itself ends.
+fn begin_upgrade(state: &Arc<std::sync::Mutex<UpgradeProgress>>, tx: &Sender<Resp>, wake: &Arc<dyn Fn() + Send + Sync>, generation: u64, search: bool) -> UpgradeAttempt {
     let mut id = 0;
     transition(state, tx, wake, generation, |progress| {
-        let (begun, event) = progress.begin(generation);
+        let (begun, event) = progress.begin(generation, search);
         id = begun;
         event
     });
     UpgradeAttempt { state: state.clone(), tx: tx.clone(), wake: wake.clone(), generation, id, upgraded: false }
+}
+
+/// Release every search-phase hold once an upgrade publishes: an overlapping search
+/// still waiting on a slow addon must not keep the indicator lit. Install holds are
+/// left alone, so a copy still preparing stays visible.
+fn release_search_holds(state: &Arc<std::sync::Mutex<UpgradeProgress>>, tx: &Sender<Resp>, wake: &Arc<dyn Fn() + Send + Sync>, generation: u64) {
+    transition(state, tx, wake, generation, |progress| progress.release_searches(generation, true));
 }
 
 /// Whether a committed upgrade may be published: it was taken after the last one
@@ -9016,18 +9076,37 @@ mod upgrade_tests {
     #[test]
     fn overlapping_attempts_share_one_indicator_and_stale_ones_are_ignored() {
         let mut progress = UpgradeProgress::default();
-        let (a, show) = progress.begin(7);
+        let (a, show) = progress.begin(7, false);
         assert!(matches!(show, Some(UpgradeEvent::Show)));
-        let (b, show) = progress.begin(7);
+        let (b, show) = progress.begin(7, false);
         assert!(show.is_none());
         // a succeeded, but b still prepares: no hide yet, and the success is kept.
         assert!(progress.end(7, a, true).is_none());
         assert!(matches!(progress.end(7, b, false), Some(UpgradeEvent::Hide { upgraded: true })));
         // A new generation resets the aggregate; an old attempt's end is ignored.
-        let (c, show) = progress.begin(8);
+        let (c, show) = progress.begin(8, false);
         assert!(matches!(show, Some(UpgradeEvent::Show)));
         assert!(progress.end(7, c, false).is_none());
         assert!(matches!(progress.end(8, c, false), Some(UpgradeEvent::Hide { upgraded: false })));
+    }
+
+    #[test]
+    fn a_published_upgrade_releases_every_search_hold_but_keeps_an_install_hold() {
+        let mut progress = UpgradeProgress::default();
+        let (auto, show) = progress.begin(7, true);
+        assert!(matches!(show, Some(UpgradeEvent::Show)));
+        // A manual search overlaps the automatic one, and its install starts preparing.
+        let (manual, show) = progress.begin(7, true);
+        assert!(show.is_none());
+        let (install, show) = progress.begin(7, false);
+        assert!(show.is_none());
+        // The publication settles both searches; the install hold keeps the indicator.
+        assert!(progress.release_searches(7, true).is_none());
+        // The released search holds ending later change nothing...
+        assert!(progress.end(7, auto, false).is_none());
+        assert!(progress.end(7, manual, false).is_none());
+        // ...and the install hold's own end is the single Hide.
+        assert!(matches!(progress.end(7, install, true), Some(UpgradeEvent::Hide { upgraded: true })));
     }
 
     #[test]
@@ -9118,12 +9197,12 @@ mod upgrade_tests {
     #[test]
     fn a_manual_ask_without_a_verified_copy_still_closes_itself() {
         let mut progress = UpgradeProgress::default();
-        let (a, _) = progress.begin(3);
+        let (a, _) = progress.begin(3, false);
         assert!(matches!(progress.end(3, a, false), Some(UpgradeEvent::Hide { upgraded: false })));
         // Nothing held: the hint closes a manual ask that never got that far.
         assert!(matches!(progress.hint(3), Some(UpgradeEvent::Hide { upgraded: false })));
         // A live attempt is not cleared by a stale manual ask.
-        let (_b, _) = progress.begin(3);
+        let (_b, _) = progress.begin(3, false);
         assert!(progress.hint(3).is_none());
     }
 
@@ -9173,9 +9252,9 @@ mod upgrade_tests {
         let state = Arc::new(std::sync::Mutex::new(UpgradeProgress::default()));
         let (tx, rx) = crossbeam_channel::unbounded();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-        let a = begin_upgrade(&state, &tx, &wake, 4);
+        let a = begin_upgrade(&state, &tx, &wake, 4, false);
         assert!(matches!(rx.try_recv().unwrap(), Resp::UpgradingQuality { generation: 4, active: true, upgraded: false }));
-        let b = begin_upgrade(&state, &tx, &wake, 4);
+        let b = begin_upgrade(&state, &tx, &wake, 4, false);
         // One attempt ending doesn't hide the indicator another still holds.
         assert!(rx.try_recv().is_err());
         drop(a);
@@ -9189,11 +9268,11 @@ mod upgrade_tests {
     fn a_late_attempt_from_the_old_song_cannot_reset_the_new_one() {
         let mut progress = UpgradeProgress::default();
         // The new song begins.
-        let (new, show) = progress.begin(9);
+        let (new, show) = progress.begin(9, false);
         assert!(matches!(show, Some(UpgradeEvent::Show)));
         // A late hint and begin from the old song change nothing.
         assert!(progress.hint(8).is_none());
-        let (_old, show) = progress.begin(8);
+        let (_old, show) = progress.begin(8, false);
         assert!(show.is_none());
         // The new attempt still completes into exactly one Hide.
         assert!(matches!(progress.end(9, new, true), Some(UpgradeEvent::Hide { upgraded: true })));
