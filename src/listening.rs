@@ -548,15 +548,23 @@ impl Listening {
             });
             // The file only goes once its signals are in SQLite — a failed write keeps
             // it (nothing is lost by trying again), and its plays wait in the pending
-            // one beside it for their account.
+            // one beside it for their account. The plays are parked there (or the file
+            // goes, if it had none) before the marker that lets a later load drop the
+            // original: an interruption in between leaves them somewhere durable,
+            // never deleted with the only copy of them. A park that fails keeps the
+            // file and the marker out, so the next load tries the hand-off again.
             if landed {
-                if let Some(db) = &l.db {
-                    let _ = db.execute("INSERT OR IGNORE INTO listening_migrated (scope) VALUES (?1)", [&l.scope]);
-                }
-                if l.events.is_empty() && l.skips.is_empty() {
-                    let _ = std::fs::remove_file(file(dir, scope));
+                let parked = if l.events.is_empty() && l.skips.is_empty() {
+                    std::fs::remove_file(file(dir, scope)).is_ok()
                 } else {
-                    let _ = std::fs::rename(file(dir, scope), pending_file(dir, scope));
+                    std::fs::rename(file(dir, scope), pending_file(dir, scope))
+                        .inspect_err(|e| log::warn!("listening: couldn't park the old store's plays: {e}"))
+                        .is_ok()
+                };
+                if parked
+                    && let Some(db) = &l.db
+                {
+                    let _ = db.execute("INSERT OR IGNORE INTO listening_migrated (scope) VALUES (?1)", [&l.scope]);
                 }
             }
         }
@@ -1036,5 +1044,28 @@ fn a_downgraded_stores_file_does_not_come_back_over_sqlite() {
         let mut read = Listening::load(dir.path(), Some("scope"));
         read.set_account(Some("acct".into()), false);
         assert_eq!(read.recently_played(3).len(), 1, "the imported play reads back");
+    }
+
+    #[test]
+    fn a_park_that_fails_keeps_the_file_and_the_marker_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = OldStore {
+            events: vec![Event { track: song("a", "X", Some(200)), at: at(1.0), played: 90 }].into(),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(dir.path().join(DIR)).unwrap();
+        std::fs::write(file(dir.path(), Some("scope")), serde_json::to_vec(&old).unwrap()).unwrap();
+        // the pending file can't be written (a folder sits in its name's place): the
+        // plays are still only in the old file, so it stays and the marker stays out
+        std::fs::create_dir(pending_file(dir.path(), Some("scope"))).unwrap();
+        let parked = Listening::load(dir.path(), Some("scope"));
+        assert!(file(dir.path(), Some("scope")).exists(), "the old file keeps its plays");
+        assert!(!parked.db.as_ref().map(|db| db.query_row("SELECT 1 FROM listening_migrated WHERE scope = 'scope'", [], |_| Ok(())).is_ok()).unwrap_or(false), "nothing is marked discardable");
+        // the next load, the folder gone, parks the plays and then marks the scope
+        std::fs::remove_dir(pending_file(dir.path(), Some("scope"))).unwrap();
+        let again = Listening::load(dir.path(), Some("scope"));
+        assert!(pending_file(dir.path(), Some("scope")).exists(), "the plays wait");
+        assert!(!file(dir.path(), Some("scope")).exists(), "the old file went");
+        assert!(again.db.as_ref().map(|db| db.query_row("SELECT 1 FROM listening_migrated WHERE scope = 'scope'", [], |_| Ok(())).is_ok()).unwrap_or(false), "the park came first, the marker after it");
     }
 }
