@@ -585,7 +585,7 @@ impl Listening {
     /// an empty one (a fresh install, or an older version's file that didn't parse).
     pub fn load(dir: &Path, scope: Option<&str>) -> Self {
         let mut l = Self { scope: scope.unwrap_or("").to_owned(), db: open_signals(dir), dir: Some(dir.to_owned()), ..Default::default() };
-        take_over(dir, scope);
+        take_over(l.db.as_ref(), dir, scope);
         l.read_signals();
         // A store from before the move, seen for the first time: its signals are
         // brought over now, and its plays wait in a `.pending.json` for the account
@@ -957,13 +957,43 @@ fn pending_file(dir: &Path, account: Option<&str>) -> PathBuf {
 
 /// The flat store from before the accounts had their own, moved to where `account`'s
 /// belongs — once: it's gone afterwards, so every later scope, signed-out included,
-/// starts a store of its own.
-fn take_over(dir: &Path, account: Option<&str>) {
+/// starts a store of its own. A flat batch a clear threw out was marked under the
+/// flat store's own (signed-out) name; the move renames its batch into the
+/// account's, so the clear's marker comes along — or the taken-over batch would
+/// import as new, and the cleared plays return with the account. The move waits
+/// until that carrying is sure: no database, a lookup that fails, a marker that
+/// won't write — the file stays flat, and a later load tries the move again.
+fn take_over(db: Option<&rusqlite::Connection>, dir: &Path, account: Option<&str>) {
     let (old, new) = (dir.join(PRE_ACCOUNT), file(dir, account));
-    if old.exists()
-        && !new.exists()
-        && let Some(parent) = new.parent()
-    {
+    if !old.exists() || new.exists() {
+        return;
+    }
+    // Whether the file may move: it carries a batch a clear threw out only if the
+    // flat marker says so — a lookup that found none leaves a batch nothing is
+    // protecting, free to move. A file that can't be read can't carry a protected
+    // batch either way (no load could import it), so it moves too.
+    let moves = |db: &rusqlite::Connection| {
+        let Ok(bytes) = std::fs::read(&old) else { return true };
+        let Ok(store) = serde_json::from_slice::<OldStore>(&bytes) else { return true };
+        let id = batch_of(&store);
+        let flat = marker_of("", id);
+        match db.query_row("SELECT 1 FROM listening_imported WHERE key = ?1", [&flat], |_| Ok(())) {
+            Err(rusqlite::Error::QueryReturnedNoRows) => true,
+            Ok(()) => db
+                .execute(
+                    "INSERT OR IGNORE INTO listening_imported (key, at_ms) VALUES (?1, ?2)",
+                    rusqlite::params![marker_of(account.unwrap_or(""), id), crate::unix_ms() as i64],
+                )
+                .is_ok(),
+            // The lookup itself failed: what the file carries can't be named — it
+            // stays put, and a later load tries again.
+            Err(_) => false,
+        }
+    };
+    if !db.is_some_and(moves) {
+        return;
+    }
+    if let Some(parent) = new.parent() {
         let _ = std::fs::create_dir_all(parent).and_then(|_| std::fs::rename(&old, &new));
     }
 }
@@ -1309,6 +1339,37 @@ fn a_downgraded_stores_file_does_not_come_back_over_sqlite() {
         assert_eq!(rows.len(), 1);
         let key = other.import_key().unwrap();
         assert_eq!(crate::history::import(dir.path(), &key, &rows).unwrap(), 0, "the clear's marker holds");
+    }
+
+    #[test]
+    fn a_cleared_flat_batch_cannot_return_through_takeover() {
+        let dir = tempfile::tempdir().unwrap();
+        let flat = OldStore {
+            events: vec![Event { track: song("a", "X", Some(200)), at: at(1.0), played: 90 }].into(),
+            ..Default::default()
+        };
+        let account = OldStore {
+            events: vec![Event { track: song("b", "X", Some(200)), at: at(0.9), played: 60 }].into(),
+            ..Default::default()
+        };
+        std::fs::write(dir.path().join(PRE_ACCOUNT), serde_json::to_vec(&flat).unwrap()).unwrap();
+        std::fs::create_dir_all(dir.path().join(DIR)).unwrap();
+        std::fs::write(file(dir.path(), Some("scope")), serde_json::to_vec(&account).unwrap()).unwrap();
+        // the account's own store is there, so the flat one stays flat on its loads
+        let mut l = Listening::load(dir.path(), Some("scope"));
+        // the clear: the flat batch is marked under the flat store's own name — and
+        // its file's rewrite didn't land (its plays are still in it)
+        assert!(l.forget_pending_imports(dir.path()).is_none());
+        std::fs::write(dir.path().join(PRE_ACCOUNT), serde_json::to_vec(&flat).unwrap()).unwrap();
+        // the account's store has gone its way (imported and cleaned); the flat one
+        // moves into its scope — the clear's marker comes along with the batch
+        let other = Listening::load(dir.path(), Some("scope"));
+        assert!(pending_file(dir.path(), Some("scope")).exists(), "the flat store moved in, and its plays parked");
+        assert!(!dir.path().join(PRE_ACCOUNT).exists(), "and left the flat name behind");
+        let rows = other.pending_import(None);
+        assert_eq!(rows.len(), 1, "the taken-over batch reads");
+        let key = other.import_key().unwrap();
+        assert_eq!(crate::history::import(dir.path(), &key, &rows).unwrap(), 0, "the clear's marker followed the takeover");
     }
 
     #[test]
