@@ -501,12 +501,31 @@ impl Listening {
     }
 
     /// The key naming a batch of waiting rows for its import (see
-    /// `history::import`): the store's scope, and what makes this batch itself —
-    /// its earliest row and its size. A batch an older build recreates while
-    /// another waits imports under its own name, not the one the earlier batch
-    /// already landed under; a retry of the same batch lands as the no-op it is.
-    pub fn import_key(&self, rows: &[crate::history::ImportRow]) -> String {
-        format!("store:{}@{}x{}", self.scope, rows.first().map(|r| r.started_ms).unwrap_or(0), rows.len())
+    /// `history::import`): the store's scope, and a hash of the batch as it
+    /// waits in its file — its plays and skips whole, before any recommendation
+    /// filtering takes rows out of the import. That file is the batch's
+    /// identity: a retry reads the same one whatever its signals did since (a
+    /// ban dropped rows from the import, the file's removal failed and it was
+    /// read again), and a batch an older build recreates while another waits is
+    /// another file, another name — not the one the waiting batch already
+    /// landed under.
+    pub fn import_key(&self) -> String {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        if let Some(dir) = &self.dir
+            && let Ok(bytes) = std::fs::read(pending_file(dir, self.scope_key()))
+            && let Ok(old) = serde_json::from_slice::<OldStore>(&bytes)
+        {
+            for e in &old.events {
+                hash = fnv(hash, e.track.id.as_bytes());
+                hash = fnv(hash, &e.at.to_le_bytes());
+                hash = fnv(hash, &e.played.to_le_bytes());
+            }
+            for s in &old.skips {
+                hash = fnv(hash, s.song.as_bytes());
+                hash = fnv(hash, &s.at.to_le_bytes());
+            }
+        }
+        format!("store:{}@{hash:x}", self.scope)
     }
 
     /// The history was cleared: the plays waiting anywhere for their import are as
@@ -678,6 +697,17 @@ impl Listening {
         .inspect_err(|e| log::warn!("listening: couldn't save the store's signals: {e:#}"))
         .is_ok()
     }
+}
+
+/// FNV-1a over `bytes`: written out rather than taken from a hasher, so the
+/// batch keys it feeds stay the same across releases (a library's algorithm
+/// may drift; the file's identity must not).
+fn fnv(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
 }
 
 /// An old JSON store's plays taken out of it where it lies, its signals kept: a
@@ -1195,7 +1225,7 @@ fn a_downgraded_stores_file_does_not_come_back_over_sqlite() {
         assert!(file(dir.path(), Some("scope")).exists(), "the recreated file waits");
         // A imports through the real path, under a key that names its own batch
         let rows_a = l.pending_import(None);
-        let key_a = l.import_key(&rows_a);
+        let key_a = l.import_key();
         assert_eq!(crate::history::import(dir.path(), &key_a, &rows_a).unwrap(), 1);
         l.import_done(dir.path());
         // the recreated play parks, and imports under its own batch's name — not
@@ -1205,7 +1235,7 @@ fn a_downgraded_stores_file_does_not_come_back_over_sqlite() {
         assert!(pending_file(dir.path(), Some("scope")).exists(), "it waits in the pending file");
         assert!(!file(dir.path(), Some("scope")).exists(), "the recreated file went");
         let rows_b = l.pending_import(None);
-        let key_b = l.import_key(&rows_b);
+        let key_b = l.import_key();
         assert_ne!(key_a, key_b, "the two batches are not the same batch");
         assert_eq!(crate::history::import(dir.path(), &key_b, &rows_b).unwrap(), 1, "B lands under its own name");
         // and a retry of either batch adds nothing, with both plays remaining
@@ -1220,5 +1250,39 @@ fn a_downgraded_stores_file_does_not_come_back_over_sqlite() {
             .flatten()
             .collect();
         assert_eq!(songs, vec!["a".to_owned(), "b".to_owned()], "both batches' plays remain");
+    }
+
+    #[test]
+    fn a_ban_since_the_import_does_not_rename_its_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = OldStore {
+            events: vec![
+                Event { track: song("a", "X", Some(200)), at: at(1.0), played: 90 },
+                Event { track: song("c", "X", Some(200)), at: at(0.8), played: 70 },
+            ]
+            .into(),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(dir.path().join(DIR)).unwrap();
+        std::fs::write(file(dir.path(), Some("scope")), serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut l = Listening::load(dir.path(), Some("scope"));
+        let key = l.import_key();
+        // the import lands, but the pending file's removal fails (it stays where it
+        // waits): the batch goes on, and a ban changes what its rows carry meanwhile
+        let rows = l.pending_import(None);
+        assert_eq!(crate::history::import(dir.path(), &key, &rows).unwrap(), 2);
+        l.ban("a");
+        l.store();
+        // the next load reads the same file: the batch keeps its name, and the
+        // retry lands as the no-op it is — the plays are not written twice over
+        // the signals' having changed since
+        let again = Listening::load(dir.path(), Some("scope"));
+        assert_eq!(again.import_key(), key, "the waiting file names the batch, whatever its signals did");
+        let rows = again.pending_import(None);
+        assert_eq!(rows.len(), 1, "the ban sat its song's rows out");
+        assert_eq!(crate::history::import(dir.path(), &key, &rows).unwrap(), 0, "the retry adds nothing");
+        let db = crate::history::open_for_tests(dir.path());
+        let n: i64 = db.query_row("SELECT count(*) FROM plays", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2, "the landed plays stand");
     }
 }
