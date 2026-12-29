@@ -702,7 +702,7 @@ pub fn sub_menu<R>(ui: &Ui, resp: &egui::Response, contents: impl FnOnce(&mut Ui
 
 /// The surface's shapes: real GPU blur where a provider is installed and blur is on,
 /// prismglass's frosted film otherwise. An empty or fully transparent rect paints nothing.
-fn shapes(ui: &Ui, rect: Rect, m: &Material) -> Vec<Shape> {
+pub(super) fn shapes(ui: &Ui, rect: Rect, m: &Material) -> Vec<Shape> {
     if !rect.is_positive() || ui.opacity() <= 0.001 {
         return Vec::new();
     }

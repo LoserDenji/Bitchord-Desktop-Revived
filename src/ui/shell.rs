@@ -794,35 +794,68 @@ pub fn top_bar(app: &mut App, ui: &mut Ui) {
     let panel = ui.max_rect();
     let row = Rect::from_min_size(panel.min, vec2(panel.width(), 44.0));
     let right = panel.right() - super::titlebar::right_gap(ui.ctx(), row, 20.0);
-    let at = pos2(right - 36.0, panel.top());
-    // The refresh button, beside the account circle (this fork has no back/forward row
-    // in the top bar: they live on the sidebar's logo line): at the corner when the
-    // account button has moved into the notch.
-    let refresh_x = if in_notch { right - 44.0 } else { at.x - 68.0 };
-    // The row on a layer of its own, over the page: header art scrolls up under the
-    // buttons and would otherwise cover the refresh button, which sat in the page's
-    // own layer, painted under by whatever scrolled past it.
-    egui::Area::new(ui.scope_id().with("top-row")).order(egui::Order::Middle).fixed_pos(row.min).show(ui.ctx(), |ui| {
-        let r = Rect::from_min_size(pos2(refresh_x, panel.top()), Vec2::splat(44.0));
-        let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
-        if refresh_button(&mut rui).clicked() {
-            app.refresh();
-        }
-    });
-    if !in_notch {
-        // Its own layer, above the row's: a page's header art scrolls up into this corner
-        // and would otherwise cover the picture and take its clicks.
-        egui::Area::new(ui.scope_id().with("account")).order(egui::Order::Middle).fixed_pos(at).show(ui.ctx(), |ui| {
-            let (r, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
-            account_button(app, ui, r, resp, 18.0);
+    let ambient = glass::ambient(ui.ctx());
+    let rim_col = if theme::light() { Color32::from_white_alpha(125) } else { Color32::from_white_alpha(44) };
+    // Floating Liquid Glass cluster for Refresh (+ Spinner) and Account so the upper bar
+    // matches the dock, search capsule, and bottom player island.
+    if in_notch {
+        let pill_w = if app.loading { 76.0 } else { 44.0 };
+        let pill_r = Rect::from_min_size(pos2(right - pill_w, panel.top() + 2.0), vec2(pill_w, 40.0));
+        egui::Area::new(ui.scope_id().with("top-row")).order(egui::Order::Middle).fixed_pos(pill_r.min).show(ui.ctx(), |ui| {
+            let (rect, _) = ui.allocate_exact_size(pill_r.size(), Sense::hover());
+            ui.painter().add(egui::epaint::Shadow {
+                offset: [0, 4],
+                blur: 14,
+                spread: 0,
+                color: Color32::from_black_alpha(if theme::light() { 20 } else { 54 }),
+            }.as_shape(rect, 20.0));
+            glass::paint(ui, rect, &glass::Material::card(ambient).at_radius(20.0));
+            ui.painter().rect_stroke(rect, 20.0, egui::Stroke::new(1.0, rim_col), egui::StrokeKind::Inside);
+            if app.loading {
+                let sr = Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), Vec2::splat(20.0));
+                let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(sr).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
+                sui.add(egui::Spinner::new().size(16.0));
+            }
+            let r = Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y), Vec2::splat(36.0));
+            let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
+            if refresh_button(&mut rui).clicked() {
+                app.refresh();
+            }
         });
-    }
-    if app.loading {
-        let spin_x = if in_notch { refresh_x - 26.0 } else { at.x - 34.0 };
-        egui::Area::new(ui.scope_id().with("loading")).order(egui::Order::Middle)
-            .fixed_pos(pos2(spin_x, panel.top() + 8.0)).interactable(false).show(ui.ctx(), |ui| {
-                ui.add(egui::Spinner::new().size(20.0));
-            });
+    } else {
+        let pill_w = if app.loading { 114.0 } else { 86.0 };
+        let pill_r = Rect::from_min_size(pos2(right - pill_w, panel.top() + 2.0), vec2(pill_w, 42.0));
+        egui::Area::new(ui.scope_id().with("top-row")).order(egui::Order::Middle).fixed_pos(pill_r.min).show(ui.ctx(), |ui| {
+            let (rect, _) = ui.allocate_exact_size(pill_r.size(), Sense::hover());
+            ui.painter().add(egui::epaint::Shadow {
+                offset: [0, 5],
+                blur: 16,
+                spread: 0,
+                color: Color32::from_black_alpha(if theme::light() { 22 } else { 58 }),
+            }.as_shape(rect, 21.0));
+            glass::paint(ui, rect, &glass::Material::card(ambient).at_radius(21.0));
+            ui.painter().rect_filled(rect, 21.0, theme::glass(0.05));
+            ui.painter().rect_stroke(rect, 21.0, egui::Stroke::new(1.0, rim_col), egui::StrokeKind::Inside);
+            if app.loading {
+                let sr = Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(18.0));
+                let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(sr).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
+                sui.add(egui::Spinner::new().size(16.0));
+            }
+            let rr = Rect::from_center_size(pos2(rect.right() - 62.0, rect.center().y), Vec2::splat(34.0));
+            let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(rr).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
+            if refresh_button(&mut rui).clicked() {
+                app.refresh();
+            }
+            // Subtle hairline divider between Refresh and Account.
+            ui.painter().vline(rect.right() - 42.0, (rect.top() + 10.0)..=(rect.bottom() - 10.0), egui::Stroke::new(1.0, theme::glass(0.14)));
+            let ar = Rect::from_center_size(pos2(rect.right() - 21.0, rect.center().y), Vec2::splat(32.0));
+            let aresp = ui.interact(ar, ui.scope_id().with("account-btn"), Sense::click());
+            let ah = theme::anim_bool(ui.ctx(), aresp.id.with("h"), aresp.hovered(), 0.14);
+            if ah > 0.01 {
+                ui.painter().circle_stroke(ar.center(), 17.0, egui::Stroke::new(1.5, theme::with_alpha(Color32::WHITE, 0.35 * ah)));
+            }
+            account_button(app, ui, ar, aresp, 16.0);
+        });
     }
 }
 
@@ -856,21 +889,59 @@ fn account_button(app: &mut App, ui: &mut Ui, r: Rect, resp: egui::Response, rad
 /// it; `app.search_rect` anchors the suggestions under it.
 pub fn search_field(app: &mut App, ui: &mut Ui, width: f32) {
     // Anywhere on the pill focuses the box, not just on the text area inside it.
-    let (rect, field) = ui.allocate_exact_size(vec2(width, 42.0), Sense::click());
+    let (rect, field) = ui.allocate_exact_size(vec2(width, 48.0), Sense::click());
     let field = field.on_hover_cursor(egui::CursorIcon::Text);
+    let hovered = field.hovered() || ui.rect_contains_pointer(rect);
     let focus = theme::anim_bool(ui.ctx(), "search-focus", app.search_focused, 0.2);
-    ui.painter().rect_filled(rect, 21.0, theme::glass(0.09 + 0.05 * focus));
-    if focus > 0.0 {
-        ui.painter().rect_stroke(rect, 21.0, egui::Stroke::new(1.0, theme::glass(0.25 * focus)), egui::StrokeKind::Inside);
+    let hover = theme::anim_bool(ui.ctx(), "search-hover", hovered, 0.16);
+    let ambient = glass::ambient(ui.ctx());
+    let radius = 24.0;
+    // Soft elevation shadow beneath the floating Liquid Glass capsule.
+    let shadow_alpha = if theme::light() { 18.0 + 10.0 * focus } else { 52.0 + 24.0 * focus };
+    ui.painter().add(egui::epaint::Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_black_alpha(shadow_alpha as u8),
+    }.as_shape(rect, radius));
+    // Liquid Glass capsule backdrop + top specular highlight + crisp inner rim that gently catches the accent on focus.
+    glass::paint(ui, rect, &glass::Material::card(ambient).at_radius(radius));
+    let body_tint = if theme::light() { Color32::from_white_alpha((125.0 + 30.0 * focus) as u8) } else { theme::glass(0.06 + 0.04 * hover + 0.05 * focus) };
+    ui.painter().rect_filled(rect, radius, body_tint);
+    // Subtle top specular catchlight along the upper glass curve (signature Liquid Glass sheen).
+    let gloss_y = rect.top() + 1.5;
+    let gloss_x = (rect.left() + radius)..=(rect.right() - radius);
+    let gloss_alpha = if theme::light() { 185 } else { (68.0 + 26.0 * hover + 20.0 * focus) as u8 };
+    ui.painter().hline(gloss_x, gloss_y, egui::Stroke::new(1.0, Color32::from_white_alpha(gloss_alpha)));
+    let base_rim = if theme::light() { Color32::from_white_alpha(150) } else { Color32::from_white_alpha((44.0 + 24.0 * hover) as u8) };
+    let focus_rim = theme::lerp_color(base_rim, theme::with_alpha(app.accent_color(), 0.78), focus * 0.70);
+    ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0 + 0.5 * focus, focus_rim), egui::StrokeKind::Inside);
+    if focus > 0.01 {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            radius + 2.0,
+            egui::Stroke::new(2.0, theme::with_alpha(app.accent_color(), 0.22 * focus)),
+            egui::StrokeKind::Outside,
+        );
     }
-    icon_at(ui, pos2(rect.left() + 22.0, rect.center().y), icon::SEARCH, 17.0, theme::text_dim());
+    // Soft circular glass halo behind the search glyph that warms toward the accent when focused.
+    let icon_c = pos2(rect.left() + 24.0, rect.center().y);
+    if focus > 0.01 || hover > 0.01 {
+        let icon_bg = theme::lerp_color(theme::glass(0.08 * hover), theme::with_alpha(app.accent_color(), 0.16), focus);
+        ui.painter().circle_filled(icon_c, 15.0, icon_bg);
+    }
+    let search_col = theme::lerp_color(theme::text_dim(), app.accent_color(), focus * 0.9);
+    icon_at(ui, icon_c, icon::SEARCH, 17.5, search_col);
     let clearable = !app.search_text.is_empty();
-    let inner = Rect::from_min_max(pos2(rect.left() + 42.0, rect.top() + 4.0), pos2(rect.right() - if clearable { 78.0 } else { 46.0 }, rect.bottom() - 4.0));
+    let show_slash = !app.search_focused && app.search_text.is_empty();
+    let right_pad = if clearable || show_slash { 84.0 } else { 48.0 };
+    let inner = Rect::from_min_max(pos2(rect.left() + 48.0, rect.top() + 5.0), pos2(rect.right() - right_pad, rect.bottom() - 5.0));
     // Up and Down walk the suggestions (past either end back to what was typed). Taken
     // before the box sees them, where they'd move the caret. Only bare arrows (Shift
     // selects text), and only suggestions for what's typed now, not ones still being replaced.
     let fresh = app.suggestions.0 == app.search_text.trim();
-    let n = if fresh { app.suggestions.1.len() + app.suggestions.2.len() } else { 0 };
+    let hide_yt_hits = app.addons_scope() && app.xfer.picking.is_none();
+    let n = if fresh { app.suggestions.1.len() + if hide_yt_hits { 0 } else { app.suggestions.2.len() } } else { 0 };
     if app.search_focused && n > 0 && ui.input(|i| i.modifiers.is_none()) {
         ui.input_mut(|i| {
             if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
@@ -897,7 +968,7 @@ pub fn search_field(app: &mut App, ui: &mut Ui, width: f32) {
         inner,
         egui::TextEdit::singleline(&mut app.search_text)
             .hint_text(egui::RichText::new(if app.show_podcasts { tr!("nav-search-podcasts") } else { tr!("nav-search-music") }).color(theme::text_faint()))
-            .font(theme::regular(15.0))
+            .font(theme::regular(16.0))
             .frame(egui::Frame::NONE)
             .align(egui::Align2::LEFT_CENTER)
             .desired_width(inner.width()),
@@ -909,25 +980,30 @@ pub fn search_field(app: &mut App, ui: &mut Ui, width: f32) {
     app.search_focused = edit.has_focus();
     // Recognize song, at the box's end: in the accent while it listens, and a click stops it.
     let busy = app.recognize.busy();
-    let b = Rect::from_center_size(pos2(rect.right() - 25.0, rect.center().y), Vec2::splat(30.0));
+    let b = Rect::from_center_size(pos2(rect.right() - 26.0, rect.center().y), Vec2::splat(34.0));
     let name = if busy { "Cancel recognize song" } else { tr!("recognize-song") };
     let resp = named(ui.interact(b, ui.scope_id().with("search-recognize"), Sense::click()), name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-    if h > 0.0 {
-        ui.painter().circle_filled(b.center(), 15.0, theme::glass(0.10 * h));
+    if busy {
+        let pulse = (ui.input(|i| i.time) * 3.8).sin() as f32 * 0.5 + 0.5;
+        ui.painter().circle_stroke(b.center(), 15.0 + 3.0 * pulse, egui::Stroke::new(1.5, theme::with_alpha(app.accent_color(), 0.55 - 0.35 * pulse)));
+        ui.painter().circle_filled(b.center(), 16.0, theme::with_alpha(app.accent_color(), 0.16));
+        ui.ctx().request_repaint();
+    } else if h > 0.0 {
+        ui.painter().circle_filled(b.center(), 16.0, theme::glass(0.12 * h));
     }
     let fg = if busy { app.accent_color() } else { theme::lerp_color(theme::text_dim(), theme::text(), h) };
-    icon_at(ui, b.center(), icon::HEADPHONES, 16.0, fg);
+    icon_at(ui, b.center(), icon::HEADPHONES, 16.5, fg);
     if resp.clicked() {
         super::recognize::toggle(app);
     }
     let mut cleared = false;
     if clearable {
-        let x = Rect::from_center_size(pos2(rect.right() - 57.0, rect.center().y), Vec2::splat(30.0));
+        let x = Rect::from_center_size(pos2(rect.right() - 62.0, rect.center().y), Vec2::splat(32.0));
         let resp = named(ui.interact(x, ui.scope_id().with("search-clear"), Sense::click()), "Clear search").on_hover_cursor(egui::CursorIcon::PointingHand);
         let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
         if h > 0.0 {
-            ui.painter().circle_filled(x.center(), 15.0, theme::glass(0.10 * h));
+            ui.painter().circle_filled(x.center(), 15.0, theme::glass(0.12 * h));
         }
         icon_at(ui, x.center(), icon::X, 16.0, theme::lerp_color(theme::text_dim(), theme::text(), h));
         if resp.clicked() {
@@ -946,12 +1022,14 @@ pub fn search_field(app: &mut App, ui: &mut Ui, width: f32) {
     if field.clicked() {
         edit.request_focus();
     }
-    // While it's empty and unfocused, the pill advertises the key that opens it.
-    if !app.search_focused && app.search_text.is_empty() {
-        let at = pos2(rect.right() - 22.0, rect.center().y);
-        let h = theme::anim_bool(ui.ctx(), "search-hint", ui.rect_contains_pointer(Rect::from_center_size(at, Vec2::splat(24.0))), 0.15);
+    // While it's empty and unfocused, show the `/` keycap cleanly left of Recognize (no overlap).
+    if show_slash {
+        let at = pos2(rect.right() - 60.0, rect.center().y);
+        let h = theme::anim_bool(ui.ctx(), "search-hint", ui.rect_contains_pointer(Rect::from_center_size(at, Vec2::splat(26.0))), 0.15);
+        let key_rect = Rect::from_center_size(at, vec2(24.0, 22.0));
         let painter = ui.painter();
-        painter.rect_filled(Rect::from_center_size(at, vec2(20.0, 20.0)), 5.0, theme::glass(0.07 + 0.05 * h));
+        painter.rect_filled(key_rect, 6.0, theme::glass(0.08 + 0.06 * h));
+        painter.rect_stroke(key_rect, 6.0, egui::Stroke::new(1.0, theme::glass(0.18 + 0.08 * h)), egui::StrokeKind::Inside);
         painter.text(at, egui::Align2::CENTER_CENTER, "/", theme::semibold(12.0), theme::text_dim());
     }
     if edit.changed() || edit.gained_focus() || cleared {
@@ -974,7 +1052,11 @@ pub fn search_field(app: &mut App, ui: &mut Ui, width: f32) {
     }
     if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         let sel = app.suggest_sel.filter(|_| fresh);
-        let hit = sel.and_then(|s| s.checked_sub(app.suggestions.1.len())).and_then(|h| app.suggestions.2.get(h)).map(|c| c.target.clone());
+        let hit = if hide_yt_hits {
+            None
+        } else {
+            sel.and_then(|s| s.checked_sub(app.suggestions.1.len())).and_then(|h| app.suggestions.2.get(h)).map(|c| c.target.clone())
+        };
         let picked = sel.and_then(|s| app.suggestions.1.get(s)).map(|s| s.text.clone());
         let q = picked.unwrap_or_else(|| app.search_text.trim().to_owned());
         if let Some(target) = hit {
@@ -1015,8 +1097,8 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let area_id = egui::Id::unique("suggestions");
-    // The panel's gap from the box as it opens, at its full 6 pt once it has.
-    let gap = 6.0 - 6.0 * (1.0 - t);
+    // The panel's gap from the box as it opens, at its full 8 pt once it has.
+    let gap = 8.0 * t;
     egui::Area::new(area_id)
         .order(egui::Order::Foreground)
         .fixed_pos(rect.left_bottom() + vec2(0.0, gap))
@@ -1024,14 +1106,11 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
         .constrain(false)
         .show(ctx, |ui| {
             ui.set_opacity(t);
-            // Plain menu fill, not the glass: a frosted card here read as one more
-            // floating box stacked over the field.
-            egui::Frame::new()
-                .fill(theme::menu_fill())
-                .corner_radius(14)
-                .inner_margin(6)
-                .show(ui, |ui| {
-                    ui.set_width(rect.width() - 12.0);
+            // Floating Liquid Glass suggestions panel matching the dock and search capsule.
+            let mat = glass::Material::menu(glass::ambient(ctx)).at_radius(18.0);
+            let outer_at = ui.painter().add(egui::Shape::Noop);
+            let resp = egui::Frame::new().inner_margin(8).show(ui, |ui| {
+                    ui.set_width(rect.width() - 16.0);
                     if !ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
                         app.forget_held = false;
                     }
@@ -1085,13 +1164,18 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
                             }
                             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
                             let resp = named(resp, &term).on_hover_cursor(egui::CursorIcon::PointingHand);
-                            let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.contains_pointer() || app.suggest_sel == Some(i), 0.1);
+                            let selected = app.suggest_sel == Some(i);
+                            let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.contains_pointer() || selected, 0.1);
                             if follow == Some(i) {
                                 resp.scroll_to_me(None);
                             }
-                            ui.painter().rect_filled(r, 8.0, theme::glass(0.08 * h));
+                            if h > 0.01 {
+                                ui.painter().rect_filled(r, 11.0, theme::glass(0.10 * h));
+                                ui.painter().rect_stroke(r, 11.0, egui::Stroke::new(1.0, theme::glass(0.12 * h)), egui::StrokeKind::Inside);
+                            }
                             let glyph = if s.forget.is_some() { icon::HISTORY } else { icon::SEARCH };
-                            icon_at(ui, pos2(r.left() + 20.0, r.center().y), glyph, 15.0, theme::text_dim());
+                            let glyph_col = theme::lerp_color(theme::text_dim(), app.accent_color(), if selected { 0.85 } else { 0.0 });
+                            icon_at(ui, pos2(r.left() + 20.0, r.center().y), glyph, 15.0, glyph_col);
                             let room = if s.forget.is_some() { 88.0 } else { 52.0 };
                             suggestion_text(ui, pos2(r.left() + 42.0, r.center().y - 9.0), &term, &app.suggestions.0, r.width() - room);
                             // A past search can be removed from the account's history.
@@ -1102,7 +1186,7 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                                 let xh = theme::anim_bool(ui.ctx(), xr.id.with("h"), xr.hovered(), 0.1);
                                 if xh > 0.0 {
-                                    ui.painter().circle_filled(x.center(), 15.0, theme::glass(0.12 * xh));
+                                    ui.painter().circle_filled(x.center(), 15.0, theme::glass(0.14 * xh));
                                 }
                                 icon_at(ui, x.center(), icon::TRASH_2, 15.0, theme::lerp_color(theme::text_dim(), theme::text(), xh));
                                 // On the press, and one per press: the next row's button slides
@@ -1131,7 +1215,7 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
                                 break;
                             }
                         }
-                        if !picked {
+                        if !picked && !(app.addons_scope() && app.xfer.picking.is_none()) {
                             suggested_hits(ui, app, follow);
                         }
                         if let Some((t, _)) = app.forgetting.take_if(|(_, at)| now - *at >= 0.18) {
@@ -1149,13 +1233,27 @@ pub fn suggestions(app: &mut App, ctx: &egui::Context) {
                         app.forget_held = true;
                         app.search_refocus = true;
                     }
-                });
+            });
+            let panel = resp.response.rect;
+            let mut bg = vec![egui::epaint::Shadow {
+                offset: [0, 10],
+                blur: 28,
+                spread: 0,
+                color: Color32::from_black_alpha(if theme::light() { 26 } else { 78 }),
+            }
+            .as_shape(panel, 18.0)
+            .into()];
+            bg.extend(glass::shapes(ui, panel, &mat));
+            let rim = if theme::light() { Color32::from_white_alpha(120) } else { Color32::from_white_alpha(40) };
+            bg.push(egui::epaint::RectShape::stroke(panel, 18.0, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside).into());
+            ui.painter().set(outer_at, egui::Shape::Vec(bg));
         });
 }
 
 /// Whether the dropdown has anything to show.
 fn suggesting_any(app: &App) -> bool {
-    !app.suggestions.1.is_empty() || !app.suggestions.2.is_empty() || link::parse(&app.search_text).is_some()
+    let show_hits = !(app.addons_scope() && app.xfer.picking.is_none()) && !app.suggestions.2.is_empty();
+    !app.suggestions.1.is_empty() || show_hits || link::parse(&app.search_text).is_some()
 }
 
 /// In place of suggestions, what Enter does with a link in the search box.
@@ -1481,7 +1579,9 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     // Sonora's island edge: one hairline border and the shadow, no lit top half — the
     // sheen rect stood half the pill tall, so egui clamped its corner arc to the rect's
     // own half-height and the wash spilled past the pill's rim onto the page.
-    ui.painter().rect_stroke(cap, BAR_H / 2.0, egui::Stroke::new(1.0, theme::glass(0.2)), egui::StrokeKind::Inside);
+    // Cohesive glass edge matching the dock pill and mini player pill.
+    let island_rim = if theme::light() { egui::Color32::from_white_alpha(110) } else { egui::Color32::from_white_alpha(38) };
+    ui.painter().rect_stroke(cap, BAR_H / 2.0, egui::Stroke::new(1.0, island_rim), egui::StrokeKind::Inside);
 
     let status = app.audio.status.clone();
     // An Automix handoff keeps the outgoing song on this strip until the next one is

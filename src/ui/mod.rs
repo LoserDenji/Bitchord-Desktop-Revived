@@ -515,6 +515,8 @@ pub struct RecentSearch {
 pub struct AddonSearch {
     pub query: String,
     pub tracks: Vec<Track>,
+    pub failed: usize,
+    pub total: usize,
 }
 
 /// A decoded animated cover, uploaded to a texture as frames arrive.

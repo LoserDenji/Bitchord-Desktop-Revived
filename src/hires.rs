@@ -1474,7 +1474,20 @@ fn candidate(v: &Value) -> Option<Candidate> {
         stereo: advertises_stereo(v) && v.get("isAtmosOnly").and_then(Value::as_bool) != Some(true),
         lossy: v.get("lossy").and_then(Value::as_bool).unwrap_or(false),
         stream_url: v.get("streamURL").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
-        artwork: ["artworkURL", "albumArtworkURL"].iter().find_map(|key| v.get(*key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)),
+        artwork: [
+            "artworkURL",
+            "albumArtworkURL",
+            "artwork",
+            "coverURL",
+            "coverUrl",
+            "cover",
+            "thumbnailURL",
+            "thumbnail",
+            "imageURL",
+            "image",
+        ]
+        .iter()
+        .find_map(|key| v.get(*key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)),
     })
 }
 
