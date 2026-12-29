@@ -1411,6 +1411,10 @@ pub struct App {
     launch_at_login: bool,
     /// Settings › Window: draw with wgpu (Vulkan) from the next start (renderer.rs).
     pub(super) wgpu_renderer: bool,
+    /// The title bar and mini player style saved for the next start. Kept here, as
+    /// Settings compares them with this run's in every frame.
+    titlebar_saved: titlebar::Choice,
+    pill_saved: bool,
     /// The app icon (`appicon::ALL` id) shown on the window and in the tray.
     app_icon: &'static str,
     /// The tray icon, up from the first frame (ForkChord's tray: Open, transport,
@@ -1704,6 +1708,8 @@ impl App {
         });
         let app_icon = crate::appicon::load(backend.data_dir());
         let wgpu_renderer = crate::renderer::load(backend.data_dir()) == crate::renderer::Renderer::Wgpu;
+        let titlebar_saved = titlebar::Choice::load(backend.data_dir());
+        let pill_saved = mini::pill_saved(backend.data_dir());
         // Updates reinstall the shortcuts with the chosen icon, which the installer
         // gives them now: this keeps them pointed at this exe's icon file (appicon.rs).
         crate::appicon::sync_shortcuts(app_icon, backend.data_dir());
@@ -2042,6 +2048,8 @@ impl App {
             mini_x11: get("mini_x11").is_some_and(|v| v == "1"),
             launch_at_login: crate::autostart::enabled(),
             wgpu_renderer,
+            titlebar_saved,
+            pill_saved,
             app_icon,
             tray: None,
             tray_registered_at: None,
