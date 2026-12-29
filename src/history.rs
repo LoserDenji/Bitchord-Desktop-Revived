@@ -139,7 +139,7 @@ enum Msg {
     /// cleared).
     Drop,
     Clear,
-    Export(PathBuf),
+    Export(PathBuf, u64),
     Quit,
 }
 
@@ -328,7 +328,11 @@ impl History {
     }
 
     pub fn export(&self, path: PathBuf) {
-        let _ = self.tx.send(Msg::Export(path));
+        // The counter as of this send, not as of the writer's handling of it: an End
+        // queued behind the export, with the next song already playing, would make a
+        // live reading count that song's progress into this play's saved heard time
+        // (which its own frozen ending can no longer correct down).
+        let _ = self.tx.send(Msg::Export(path, self.status.listened_us()));
     }
 
     /// The app closes: the play going on ends `Quit`, and the writer finishes (waited for
@@ -370,7 +374,7 @@ fn run(dir: &Path, status: &AudioStatus, rx: &Receiver<Msg>, notes: &Sender<Note
             // Nothing is kept this run; say so if asked for anything.
             while let Ok(m) = rx.recv() {
                 match m {
-                    Msg::Clear | Msg::Export(_) => {
+                    Msg::Clear | Msg::Export(..) => {
                         let _ = notes.send(Note::Failed(format!("{e:#}")));
                     }
                     Msg::Quit => return,
@@ -435,9 +439,9 @@ fn run(dir: &Path, status: &AudioStatus, rx: &Receiver<Msg>, notes: &Sender<Note
                     Err(e) => Note::Failed(format!("{e:#}")),
                 });
             }
-            Msg::Export(path) => {
+            Msg::Export(path, listened_us) => {
                 if let Some(r) = &mut row {
-                    let heard_ms = heard(r);
+                    let heard_ms = listened_us.saturating_sub(r.since) / 1000;
                     log_err(save_progress(&db, r, heard_ms));
                 }
                 let _ = notes.send(match export(&db, &path) {
