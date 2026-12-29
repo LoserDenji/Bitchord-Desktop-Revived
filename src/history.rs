@@ -386,7 +386,7 @@ fn run(dir: &Path, status: &AudioStatus, rx: &Receiver<Msg>, notes: &Sender<Note
             }
             Msg::Clear => {
                 row = None;
-                let _ = notes.send(match clear(&db, dir) {
+                let _ = notes.send(match clear(&mut db, dir) {
                     Ok(()) => Note::Cleared,
                     Err(e) => Note::Failed(format!("{e:#}")),
                 });
@@ -537,9 +537,6 @@ pub struct ImportRow {
 /// many were written.
 pub fn import(dir: &Path, key: &str, rows: &[ImportRow]) -> anyhow::Result<usize> {
     let mut db = open_without_recovery(dir)?;
-    // The marker rides the same transaction as the rows: an import either lands whole
-    // or leaves no trace, and a replay of a landed one is a no-op.
-    db.execute_batch("CREATE TABLE IF NOT EXISTS listening_imported (key TEXT PRIMARY KEY, at_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS listening_migrated (scope TEXT PRIMARY KEY)")?;
     if db.query_row("SELECT 1 FROM listening_imported WHERE key = ?1", [key], |_| Ok(())).optional()?.is_some() {
         return Ok(0);
     }
@@ -571,6 +568,8 @@ pub fn import(dir: &Path, key: &str, rows: &[ImportRow]) -> anyhow::Result<usize
         )?;
         n += 1;
     }
+    // The marker rides the same transaction as the rows: an import either lands whole
+    // or leaves no trace, and a replay of a landed one is a no-op.
     tx.execute("INSERT INTO listening_imported (key, at_ms) VALUES (?1, ?2)", params![key, crate::unix_ms() as i64])?;
     tx.commit()?;
     Ok(n)
@@ -629,6 +628,15 @@ pub(crate) fn migrate(db: &Connection) -> anyhow::Result<()> {
             COMMIT;",
         )?;
     }
+    // The markers the fork's stores keep in this file (`listening.rs`) are made here,
+    // where every opener passes — not only where they're first used: a history that
+    // never imported or migrated still clears (`clear` empties them) and a store's
+    // `load` still finds the table it asks. An older schema-1 database gets them too,
+    // which is the point of running this outside the `schema < 1` block.
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS listening_imported (key TEXT PRIMARY KEY, at_ms INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS listening_migrated (scope TEXT PRIMARY KEY);",
+    )?;
     Ok(())
 }
 
@@ -695,23 +703,23 @@ fn finish(db: &Connection, id: i64, heard_ms: u64, end: End) -> anyhow::Result<(
     Ok(())
 }
 
-fn clear(db: &Connection, dir: &Path) -> anyhow::Result<()> {
+fn clear(db: &mut Connection, dir: &Path) -> anyhow::Result<()> {
     // The fork keeps its recommendation signals (banned, blocked, liked) in this file
     // beside the plays, and its liked songs are only rows of `songs`: a liked song's
     // metadata stays, or the store could no longer reconstruct it (a play later fills
     // the rest back in).
     db.execute_batch("CREATE TABLE IF NOT EXISTS listening_signals (scope TEXT NOT NULL, kind TEXT NOT NULL, ord INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, kind, ord));")?;
-    // The migration markers go too: a store's old JSON file, should one appear again,
-    // may bring its signals back over (its plays' pending file is deleted by the
-    // clear, so only preferences could return — the newer of the two records wins).
-    db.execute_batch(
-        "BEGIN;
-        DELETE FROM plays;
-        DELETE FROM song_artists WHERE song_id NOT IN (SELECT value FROM listening_signals WHERE kind = 'liked');
-        DELETE FROM songs WHERE id NOT IN (SELECT value FROM listening_signals WHERE kind = 'liked');
-        DELETE FROM listening_migrated;
-        COMMIT;",
-    )?;
+    // The migration markers stay: an old JSON file that shows up again (a downgrade
+    // wrote it) reads as the stale thing it is and goes, not as a record to come
+    // back over. Its plays can't return either — the pending file the clear removes
+    // is the only other place they wait.
+    // One transaction, so a clear that fails halfway leaves nothing behind of it
+    // (a dropped transaction rolls back) rather than a connection stuck open in one.
+    let tx = db.transaction()?;
+    tx.execute("DELETE FROM plays", [])?;
+    tx.execute("DELETE FROM song_artists WHERE song_id NOT IN (SELECT value FROM listening_signals WHERE kind = 'liked')", [])?;
+    tx.execute("DELETE FROM songs WHERE id NOT IN (SELECT value FROM listening_signals WHERE kind = 'liked')", [])?;
+    tx.commit()?;
     // Nothing of it stays behind in free pages, the journal, the backup, or damaged files
     // moved aside.
     db.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
@@ -983,7 +991,7 @@ mod tests {
     #[test]
     fn clear_takes_the_backup_and_damaged_files_too() {
         let dir = temp_dir();
-        let db = open(&dir).unwrap();
+        let mut db = open(&dir).unwrap();
         let gone = [BACKUP, "history-damaged-1.db", "history-damaged-1.db-wal", "history-damaged-1.db-shm", "history-damaged-2.db"];
         for name in gone {
             std::fs::write(dir.join(name), b"plays").unwrap();
@@ -991,11 +999,16 @@ mod tests {
         // One that can't be deleted as a file is told of, and the others still go.
         let stuck = dir.join("history-damaged-0.db");
         std::fs::create_dir(&stuck).unwrap();
-        assert!(clear(&db, &dir).is_err());
+        assert!(clear(&mut db, &dir).is_err());
         assert!(gone.iter().all(|name| !dir.join(name).exists()));
         std::fs::remove_dir(&stuck).unwrap();
-        clear(&db, &dir).unwrap();
+        // A scope that moved to SQLite stays moved: the marker keeps its say over a
+        // stale JSON file a downgrade might write after the clear.
+        db.execute("INSERT INTO listening_migrated (scope) VALUES ('a1b2')", []).unwrap();
+        clear(&mut db, &dir).unwrap();
         assert!(dir.join(FILE).exists());
+        let marked: i64 = db.query_row("SELECT count(*) FROM listening_migrated", [], |r| r.get(0)).unwrap();
+        assert_eq!(marked, 1, "the migration markers stay");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

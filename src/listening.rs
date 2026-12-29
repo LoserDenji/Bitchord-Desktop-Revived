@@ -663,9 +663,11 @@ fn open_signals(dir: &Path) -> Option<rusqlite::Connection> {
             PRIMARY KEY (scope, kind, ord)
         );",
     );
-    if db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).ok().unwrap_or(0) < 1 {
-        let _ = crate::history::migrate(&db);
-    }
+    // Migrate's own check brings a fresh file up, and an already-schema-1 one gets
+    // the markers over the history made here too (`load` asks after them) — a
+    // table this opener once skipped on an up-to-date schema stayed missing and its
+    // `INSERT`s silently failed.
+    let _ = crate::history::migrate(&db);
     Some(db)
 }
 
