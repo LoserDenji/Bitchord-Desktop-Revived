@@ -521,22 +521,56 @@ impl Listening {
     /// gone as the ones already in it (the signals are no part of the history, and
     /// stay) — out of the pending files, and out of the old JSON stores of accounts
     /// that never loaded into SQLite: a later sign-in brings such an account its
-    /// taste over, not its plays back.
-    pub fn forget_pending_imports(&mut self, dir: &Path) {
+    /// taste over, not its plays back. Each thrown-out batch is marked imported
+    /// first, in the history's own file — a file that wouldn't delete or rewrite
+    /// can be read again after a restart, and the marker turns that import into
+    /// the no-op it must be. What couldn't be finished is said back, as the error
+    /// to show.
+    pub fn forget_pending_imports(&mut self, dir: &Path) -> Option<String> {
         self.events.clear();
         self.skips.clear();
+        let mut left: Vec<String> = Vec::new();
+        if let (Some(id), Some(db)) = (self.batch.take(), self.db.as_ref()) {
+            let _ = db.execute(
+                "INSERT OR IGNORE INTO listening_imported (key, at_ms) VALUES (?1, ?2)",
+                rusqlite::params![marker_of(&self.scope, id), crate::unix_ms() as i64],
+            );
+        }
         if let Ok(entries) = std::fs::read_dir(dir.join(DIR)) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name.ends_with(".pending.json") {
-                    let _ = std::fs::remove_file(entry.path());
-                } else if name.ends_with(".json") {
-                    strip_old_store_plays(&entry.path());
+                let (pending, store) = (name.ends_with(".pending.json"), name.ends_with(".json"));
+                if !pending && !store {
+                    continue;
+                }
+                // The scope as the file system named it: the stem, with the
+                // signed-out store's "out" back to the empty scope it is.
+                let stem = name.trim_end_matches(".json").trim_end_matches(".pending");
+                let scope = if stem == "out" { "" } else { stem };
+                if let Some(db) = self.db.as_ref() {
+                    mark_batch(db, scope, &entry.path());
+                }
+                if pending {
+                    // A file that wouldn't go keeps its plays where they are — the
+                    // marker above is what keeps them from coming back over.
+                    if let Err(e) = std::fs::remove_file(entry.path())
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        left.push(format!("{name}: {e}"));
+                    }
+                } else if let Err(e) = strip_old_store_plays(&entry.path()) {
+                    left.push(format!("{name}: {e}"));
                 }
             }
         }
         // The flat store from before per-account ones gets the same taking-out.
-        strip_old_store_plays(&dir.join(PRE_ACCOUNT));
+        if let Some(db) = self.db.as_ref() {
+            mark_batch(db, "", &dir.join(PRE_ACCOUNT));
+        }
+        if let Err(e) = strip_old_store_plays(&dir.join(PRE_ACCOUNT)) {
+            left.push(format!("{}: {e}", PRE_ACCOUNT));
+        }
+        (!left.is_empty()).then(|| left.join("; "))
     }
 
     /// This store's own key, as the file system named it (None: the signed-out store).
@@ -733,6 +767,23 @@ fn marker_of(scope: &str, id: u64) -> String {
     format!("store:{scope}@{id:x}")
 }
 
+/// A waiting batch marked imported, in the history's own file, so its plays can
+/// never come back over — the durable way of throwing one out (a clear uses it:
+/// the file the batch waits in may not delete, but the marker still says the
+/// import is done). Best-effort: a file that can't be read can't be marked, and
+/// whatever the file's own handling then leaves is what's said of it.
+fn mark_batch(db: &rusqlite::Connection, scope: &str, path: &Path) {
+    if let Ok(bytes) = std::fs::read(path)
+        && let Ok(old) = serde_json::from_slice::<OldStore>(&bytes)
+        && (!old.events.is_empty() || !old.skips.is_empty())
+    {
+        let _ = db.execute(
+            "INSERT OR IGNORE INTO listening_imported (key, at_ms) VALUES (?1, ?2)",
+            rusqlite::params![marker_of(scope, batch_of(&old)), crate::unix_ms() as i64],
+        );
+    }
+}
+
 /// An old JSON store's plays taken out of it where it lies, its signals kept: a
 /// store an account never loaded still holds its plays whole, and a clear that
 /// leaves them would let them back in when that account next signs in.
@@ -740,30 +791,37 @@ fn marker_of(scope: &str, id: u64) -> String {
 /// The file can be an inactive account's only record of its likes and bans, so it
 /// is never truncated: the stripped copy is written beside it whole, synced onto
 /// the disk, and only then takes its name — a write that dies midway leaves the
-/// original exactly what it was.
-fn strip_old_store_plays(path: &Path) {
-    if let Ok(bytes) = std::fs::read(path)
-        && let Ok(mut old) = serde_json::from_slice::<OldStore>(&bytes)
-        && (!old.events.is_empty() || !old.skips.is_empty())
-    {
-        old.events.clear();
-        old.skips.clear();
-        if let Ok(stripped) = serde_json::to_vec(&old) {
-            let temp = path.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4()));
-            let written = (|| -> std::io::Result<()> {
-                use std::io::Write;
-                let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
-                out.write_all(&stripped)?;
-                out.sync_all()?;
-                Ok(())
-            })()
-            .and_then(|_| std::fs::rename(&temp, path));
-            if let Err(e) = written {
-                log::warn!("listening: couldn't clear an old store's plays: {e}");
-                let _ = std::fs::remove_file(&temp);
-            }
-        }
+/// original exactly what it was. What couldn't be done is said back, as the error
+/// to show (the file's plays stand behind their own marker by then).
+fn strip_old_store_plays(path: &Path) -> Result<(), String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        // Not there: nothing of the flat store's to take out.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    // Not the old store's shape: no load could ever bring its plays over either.
+    let Ok(mut old) = serde_json::from_slice::<OldStore>(&bytes) else { return Ok(()) };
+    if old.events.is_empty() && old.skips.is_empty() {
+        return Ok(());
     }
+    old.events.clear();
+    old.skips.clear();
+    let stripped = serde_json::to_vec(&old).map_err(|e| e.to_string())?;
+    let temp = path.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        out.write_all(&stripped)?;
+        out.sync_all()?;
+        Ok(())
+    })()
+    .and_then(|_| std::fs::rename(&temp, path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 /// How long what autoplay served stays out of recommendations; a radio asks far
@@ -1227,6 +1285,30 @@ fn a_downgraded_stores_file_does_not_come_back_over_sqlite() {
         assert!(!file(dir.path(), Some("scope")).exists(), "the old file went");
         assert!(again.db.as_ref().map(|db| db.query_row("SELECT 1 FROM listening_migrated WHERE scope = 'scope'", [], |_| Ok(())).is_ok()).unwrap_or(false), "the signals' landing is marked");
         assert_eq!(again.import_key(), key, "the batch keeps its name through the failed park and the recovery");
+    }
+
+    #[test]
+    fn a_cleared_batch_cannot_come_back_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = OldStore {
+            events: vec![Event { track: song("a", "X", Some(200)), at: at(1.0), played: 90 }].into(),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(dir.path().join(DIR)).unwrap();
+        std::fs::write(pending_file(dir.path(), Some("other")), serde_json::to_vec(&old).unwrap()).unwrap();
+        // the clear: the batch is durably marked in the history's own file before
+        // its own file is touched — the delete is not what its plays hang on
+        let mut l = Listening::load(dir.path(), None);
+        assert!(l.forget_pending_imports(dir.path()).is_none(), "nothing stands in the clear's way");
+        assert!(!pending_file(dir.path(), Some("other")).exists(), "the file went");
+        // a restart that finds the file again (it wouldn't delete, or it came back):
+        // the marker is what says its plays are never to return
+        std::fs::write(pending_file(dir.path(), Some("other")), serde_json::to_vec(&old).unwrap()).unwrap();
+        let other = Listening::load(dir.path(), Some("other"));
+        let rows = other.pending_import(None);
+        assert_eq!(rows.len(), 1);
+        let key = other.import_key().unwrap();
+        assert_eq!(crate::history::import(dir.path(), &key, &rows).unwrap(), 0, "the clear's marker holds");
     }
 
     #[test]
