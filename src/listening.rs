@@ -725,9 +725,17 @@ fn open_signals(dir: &Path) -> Option<rusqlite::Connection> {
     // Migrate's own check brings a fresh file up, and an already-schema-1 one gets
     // the markers over the history made here too (`load` asks after them) — a
     // table this opener once skipped on an up-to-date schema stayed missing and its
-    // `INSERT`s silently failed.
-    let _ = crate::history::migrate(&db);
-    Some(db)
+    // `INSERT`s silently failed. A migration that fails leaves a connection whose
+    // transaction state is anyone's guess: none at all rather than one whose next
+    // write starts inside a transaction it never opened — the history's writer
+    // says the why.
+    match crate::history::migrate(&db) {
+        Ok(()) => Some(db),
+        Err(e) => {
+            log::warn!("listening: couldn't open the history's file: {e:#}");
+            None
+        }
+    }
 }
 
 /// One scope's signals out of the table, the liked songs read whole.

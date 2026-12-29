@@ -691,7 +691,13 @@ pub(crate) fn migrate(db: &Connection) -> anyhow::Result<()> {
         let _ = db.execute_batch("ROLLBACK;");
         return Err(e);
     }
-    db.execute_batch("COMMIT;")?;
+    // A COMMIT can fail (a reader holds the rollback journal's lock): the
+    // transaction is still open then, and the rollback takes it back rather than
+    // leaving the connection in one.
+    if let Err(e) = db.execute_batch("COMMIT;").map_err(Into::into) {
+        let _ = db.execute_batch("ROLLBACK;");
+        return Err(e);
+    }
     // The markers the fork's stores keep in this file (`listening.rs`) are made here,
     // where every opener passes — not only where they're first used: a history that
     // never imported or migrated still clears (`clear` empties them) and a store's
