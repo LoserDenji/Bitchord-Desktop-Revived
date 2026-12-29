@@ -671,6 +671,11 @@ impl Listening {
 /// An old JSON store's plays taken out of it where it lies, its signals kept: a
 /// store an account never loaded still holds its plays whole, and a clear that
 /// leaves them would let them back in when that account next signs in.
+///
+/// The file can be an inactive account's only record of its likes and bans, so it
+/// is never truncated: the stripped copy is written beside it whole, synced onto
+/// the disk, and only then takes its name — a write that dies midway leaves the
+/// original exactly what it was.
 fn strip_old_store_plays(path: &Path) {
     if let Ok(bytes) = std::fs::read(path)
         && let Ok(mut old) = serde_json::from_slice::<OldStore>(&bytes)
@@ -678,7 +683,21 @@ fn strip_old_store_plays(path: &Path) {
     {
         old.events.clear();
         old.skips.clear();
-        let _ = std::fs::write(path, serde_json::to_vec(&old).unwrap_or_default());
+        if let Ok(stripped) = serde_json::to_vec(&old) {
+            let temp = path.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4()));
+            let written = (|| -> std::io::Result<()> {
+                use std::io::Write;
+                let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+                out.write_all(&stripped)?;
+                out.sync_all()?;
+                Ok(())
+            })()
+            .and_then(|_| std::fs::rename(&temp, path));
+            if let Err(e) = written {
+                log::warn!("listening: couldn't clear an old store's plays: {e}");
+                let _ = std::fs::remove_file(&temp);
+            }
+        }
     }
 }
 
