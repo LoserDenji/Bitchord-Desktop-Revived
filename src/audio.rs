@@ -5775,10 +5775,18 @@ mod tests {
         assert!(ended >= Duration::from_secs(60) && ended < Duration::from_secs(62), "{ended:?}");
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(status.carried_at(3), Some(ended), "the frozen place stands still");
-        // A later preview (the play gave up, another took its carry) clears it.
+        // The cleanup long after it ended runs with no preview playing: the wall clock
+        // has run on past it, and the place set as the preview ended stays the truth.
         status.set_preview_at(Duration::from_secs(64));
         freeze_carry(&status);
-        assert_eq!(status.carried_at(3).unwrap(), Duration::from_secs(64));
+        assert_eq!(status.carried_at(3), Some(ended), "no preview playing, no re-freeze");
+        // A later preview really playing (the play gave up, another took its carry)
+        // does freeze its own place when it ends.
+        status.previewing.store(true, Ordering::Release);
+        freeze_carry(&status);
+        status.previewing.store(false, Ordering::Release);
+        let later = status.carried_at(3).unwrap();
+        assert!(later >= Duration::from_secs(64) && later < Duration::from_secs(65), "{later:?}");
         status.carry_gen.store(0, Ordering::Release);
         assert_eq!(status.carried_at(3), None);
     }
