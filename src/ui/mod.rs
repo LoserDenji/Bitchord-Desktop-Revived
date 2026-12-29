@@ -1846,6 +1846,10 @@ impl App {
         let listening_on = get("listening_history").is_none_or(|v| v == "1");
         let listening_history = crate::history::History::start(backend.data_dir(), audio.status.clone(), listening_on && crate::backend::reports_plays());
         let recap = recap::Recap::new(backend.data_dir());
+        // The account's key is looked up on first use: whether it was still pending
+        // at this start is what `sync_history`'s arrival detector is set from, so a
+        // key that resolves before the first frame still rebuilds Home's rows.
+        let history_key_pending = backend.is_logged_in() && backend.history_account().is_none();
         let mut app = Self {
             song_sound: song_sound::SongSound::load(backend.data_dir()),
             backend,
@@ -1941,7 +1945,7 @@ impl App {
             reco: Default::default(),
             reco_asked: None,
             home_rows: Default::default(),
-            history_key_pending: false,
+            history_key_pending,
             hero: hero::Hero::default(),
             gacha_pool: Vec::new(),
             discover: Vec::new(),
