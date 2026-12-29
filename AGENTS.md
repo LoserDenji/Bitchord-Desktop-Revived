@@ -128,8 +128,9 @@ already in the lock arrives with **no change to this repo**, so every local
 gate can be green while that check is red — don't hunt the diff for it. Fix it
 by bumping the crate (`cargo update -p <crate>`, the call without `--locked`
 because it must write the lock; several versions of one crate in the lock
-need the version too, `cargo update -p zbus@5.19.0`), and commit the lock.
-Never silence it with a deny `ignore`.
+need the version too — illustratively, `cargo update -p zbus@5.19.0`, the
+older of the two being left), and commit the lock. Never silence it with a
+deny `ignore`.
 
 `vendor/egui-prismglass` is the design-system crate at 0.5.0 (upstream git
 `main`, rev `9950f3b`) — **0.5.0 is not on crates.io** (registry tops out at
