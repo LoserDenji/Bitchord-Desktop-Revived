@@ -549,16 +549,19 @@ impl Listening {
         if migrated {
             // The signals are SQLite's — whatever file shows up here brings no
             // signals back over. One that still carries plays is the other thing
-            // a park that failed left behind: they wait to be parked, and the file
-            // goes only once it has them somewhere or never had them.
-            if let Ok(bytes) = std::fs::read(file(dir, scope))
-                && let Ok(old) = serde_json::from_slice::<OldStore>(&bytes)
-                && (!old.events.is_empty() || !old.skips.is_empty())
-            {
+            // a park that failed left behind: they wait to be parked, behind a
+            // pending file that may already hold some (a park must never write
+            // its plays over the ones waiting in it), and the file goes only
+            // once it has them somewhere or never had them.
+            let carries = std::fs::read(file(dir, scope))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<OldStore>(&bytes).ok())
+                .is_some_and(|old| !old.events.is_empty() || !old.skips.is_empty());
+            if carries && !pending_file(dir, scope).exists() {
                 std::fs::rename(file(dir, scope), pending_file(dir, scope))
                     .inspect_err(|e| log::warn!("listening: couldn't park the old store's plays: {e}"))
                     .is_ok();
-            } else {
+            } else if !carries {
                 let _ = std::fs::remove_file(file(dir, scope));
             }
         } else if let Ok(bytes) = std::fs::read(file(dir, scope)) {
@@ -1156,5 +1159,36 @@ fn a_downgraded_stores_file_does_not_come_back_over_sqlite() {
         assert!(pending_file(dir.path(), Some("scope")).exists(), "the plays wait");
         assert!(!file(dir.path(), Some("scope")).exists(), "the old file went");
         assert!(again.db.as_ref().map(|db| db.query_row("SELECT 1 FROM listening_migrated WHERE scope = 'scope'", [], |_| Ok(())).is_ok()).unwrap_or(false), "the signals' landing is marked");
+    }
+
+    #[test]
+    fn a_recreated_store_never_writes_over_waiting_plays() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = OldStore {
+            events: vec![Event { track: song("a", "X", Some(200)), at: at(1.0), played: 90 }].into(),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(dir.path().join(DIR)).unwrap();
+        std::fs::write(file(dir.path(), Some("scope")), serde_json::to_vec(&old).unwrap()).unwrap();
+        // migrated: the plays wait in the pending file for their account
+        let _ = Listening::load(dir.path(), Some("scope"));
+        assert!(pending_file(dir.path(), Some("scope")).exists(), "the plays wait");
+        // an older build recreates the scope's file with another play in it
+        let again = OldStore {
+            events: vec![Event { track: song("b", "X", Some(200)), at: at(0.5), played: 60 }].into(),
+            ..Default::default()
+        };
+        std::fs::write(file(dir.path(), Some("scope")), serde_json::to_vec(&again).unwrap()).unwrap();
+        // the load parks nothing over the waiting play: the store reads the pending
+        // one, and the recreated file waits with its own
+        let mut l = Listening::load(dir.path(), Some("scope"));
+        assert_eq!(l.events.iter().map(|e| e.track.id.as_str()).collect::<Vec<_>>(), vec!["a"], "the waiting play is the pending one");
+        assert!(file(dir.path(), Some("scope")).exists(), "the recreated file waits");
+        // the waiting play imported: the recreated one parks, and reads
+        l.import_done(dir.path());
+        let l = Listening::load(dir.path(), Some("scope"));
+        assert_eq!(l.events.iter().map(|e| e.track.id.as_str()).collect::<Vec<_>>(), vec!["b"], "the recreated play waits now");
+        assert!(pending_file(dir.path(), Some("scope")).exists(), "it waits in the pending file");
+        assert!(!file(dir.path(), Some("scope")).exists(), "the recreated file went");
     }
 }
