@@ -1093,6 +1093,12 @@ impl App {
     /// The store from before the history was SQLite still carries its plays: once the
     /// account they belong to is known (a signed-out store's is), they move over.
     fn import_listening(&mut self) {
+        // A background instance reports no plays (see `reports_plays`): the old
+        // store's plays wait in their file for a real one, where the likes already
+        // went in.
+        if !crate::backend::reports_plays() {
+            return;
+        }
         if self.listening.events.is_empty() && self.listening.skips.is_empty() {
             return;
         }

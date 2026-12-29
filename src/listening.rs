@@ -439,8 +439,10 @@ impl Listening {
             l.liked = liked.into_iter().take(50).collect();
             l.seeded = true;
         };
-        if !note {
-            // The setting is off: no plays are kept, and the likes alone are the taste.
+        if !note || !crate::backend::reports_plays() {
+            // The setting is off, or this is a background instance that reports no
+            // plays (see `reports_plays`): no plays are kept, and the likes alone
+            // are the taste.
             done(self, liked);
         } else if rows.is_empty() {
             done(self, liked);
