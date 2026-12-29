@@ -535,9 +535,7 @@ enum Step {
     /// Waiting for the window to reach its new size (None: to be maximized) before the
     /// new layout shows.
     Settle(Option<Vec2>),
-    /// macOS: the pill's decorations are back; size the full window once its title bar is
-    /// under the content again.
-    #[cfg(target_os = "macos")]
+    /// Waiting for the pill's window decorations to return before maximizing/sizing.
     Restore,
 }
 
@@ -685,6 +683,13 @@ pub struct Mini {
     /// maximized): eframe only notes the normal place when it saves, and keeps its last one
     /// while maximized, which would be the small one.
     repaired: Option<(Place, bool)>,
+    /// Short post-exit guard (deadline in app seconds) so XWayland/Mutter cannot drop
+    /// `Maximized(true)` after leaving the mini player and snap back to a small corner window.
+    /// Cleared immediately if the user minimizes, enters fullscreen, or re-enters mini player.
+    enforce_max_until: Option<f64>,
+    /// Short post-exit focus retry (deadline, next_try_at) so returning from the mini player
+    /// keeps keyboard focus in the main window on X11/XWayland without stealing it later.
+    refocus_pending: Option<(f64, f64)>,
 }
 
 impl Mini {
@@ -759,6 +764,8 @@ impl Mini {
             asked_from: None,
             small: None,
             repaired: None,
+            enforce_max_until: None,
+            refocus_pending: None,
         }
     }
 
@@ -1215,6 +1222,8 @@ impl Mini {
         }
         let to_mini = !self.on;
         if to_mini {
+            self.enforce_max_until = None;
+            self.refocus_pending = None;
             VIDEO.store(video, std::sync::atomic::Ordering::Relaxed);
         }
         // The switch keeps the full window's place from here.
@@ -1276,7 +1285,42 @@ impl Mini {
         }
         // Full screen fills the monitor whatever the zoom: no minimum then.
         let fullscreen = fullscreen || ctx.input(|i| i.viewport().fullscreen == Some(true));
-        if !self.on && self.switch.is_none() && !minimized && !fullscreen {
+        if minimized || fullscreen {
+            // Always honor standard minimize and fullscreen immediately.
+            self.enforce_max_until = None;
+            self.refocus_pending = None;
+        }
+        if let Some((until, next_try)) = self.refocus_pending {
+            let focused = ctx.input(|i| i.focused || i.viewport().focused == Some(true));
+            if focused || now >= until || self.on || self.switch.is_some() {
+                self.refocus_pending = None;
+            } else if maximized && now >= next_try {
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                // Retry at most once more ~180 ms later if Mutter still hasn't handed back focus.
+                self.refocus_pending = Some((until, now + 0.18));
+                ctx.request_repaint_after(Duration::from_millis(60));
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+        let enforcing_max = !self.on
+            && self.switch.is_none()
+            && !minimized
+            && !fullscreen
+            && match self.enforce_max_until {
+                Some(until) if now < until => true,
+                Some(_) => {
+                    self.enforce_max_until = None;
+                    false
+                }
+                None => false,
+            };
+        if enforcing_max {
+            if !maximized {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            }
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if !self.on && self.switch.is_none() && !minimized && !fullscreen {
             self.keep_full_place(ctx, maximized);
             if !maximized {
                 self.grow_full(ctx, now);
@@ -1296,17 +1340,24 @@ impl Mini {
             Step::Unmaximize => {
                 let down = ctx.input(|i| i.viewport().maximized != Some(true));
                 // Its normal place, at once: closing before the next step still saves it.
-                if down {
-                    self.full = Place::current(ctx).map(|p| (self.full_place(p, frame(ctx)), true));
+                if down && let Some(p) = Place::current(ctx).filter(|p| !too_small(p.size())) {
+                    self.full = Some((self.full_place(p, frame(ctx)), true));
                 }
                 (down || waited > 0.5).then_some(Step::Resize)
             }
             Step::Resize => Some(self.resize(ctx, to_mini)),
-            #[cfg(target_os = "macos")]
             Step::Restore => {
+                #[cfg(target_os = "macos")]
                 titlebar::set_mini(false);
-                let now_place = Place::current(ctx);
-                Some(self.restore_full(ctx, now_place, frame(ctx)))
+                // On X11/XWayland/Wayland, give the window manager a brief beat to apply
+                // Decorations(true) and cleared MaxInnerSize before sending Maximized(true),
+                // otherwise Mutter can drop maximize and leave a small corner window.
+                if !cfg!(windows) && waited < 0.06 {
+                    None
+                } else {
+                    let now_place = Place::current(ctx);
+                    Some(self.restore_full(ctx, now_place, frame(ctx)))
+                }
             }
             Step::Rescale(target) => (scale.is_some_and(|s| (s - target.scale).abs() < 0.01) || waited > 0.6).then(|| {
                 self.limits(ctx, to_mini);
@@ -1317,13 +1368,34 @@ impl Mini {
             Step::Settle(size) => {
                 let done = match size {
                     Some(size) => (ctx.content_rect().size() - size).length() < 2.0,
-                    None => ctx.input(|i| i.viewport().maximized == Some(true)),
+                    None => ctx.input(|i| i.viewport().maximized == Some(true)) && !too_small(ctx.content_rect().size()),
                 };
-                if done || waited > 0.4 {
+                // On Wayland/XWayland, a Maximized(true) sent right after restoring decorations
+                // can occasionally be ignored; retry once after a short beat if still unmaximized.
+                if size.is_none()
+                    && !done
+                    && waited > 0.18
+                    && waited < 0.25
+                    && ctx.input(|i| i.viewport().maximized != Some(true))
+                {
+                    ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+                }
+                let timeout = if size.is_none() { 1.2 } else { 0.4 };
+                if done || waited > timeout {
                     log::info!("{}: {:?}{}", if to_mini { "mini player" } else { "full window" }, Place::current(ctx), if done { "" } else { " (timed out)" });
                     self.on = to_mini;
                     if !to_mini {
-                        self.restored_max = self.full.take().filter(|(_, max)| *max).map(|(p, _)| p);
+                        self.restored_max = self.full.take().map(|(p, _)| p);
+                        self.enforce_max_until = Some(now + 1.5);
+                        self.refocus_pending = Some((now + 0.7, now + 0.12));
+                        if ctx.input(|i| i.viewport().maximized != Some(true)) {
+                            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+                        }
+                        // Return keyboard focus to the main window immediately after leaving the pill.
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    } else {
+                        self.enforce_max_until = None;
+                        self.refocus_pending = None;
                     }
                     self.switch = None;
                     self.shown_at = now;
@@ -1455,7 +1527,11 @@ impl Mini {
         }
         if to_mini {
             self.up_next_lift = None;
-            self.full = now_place.map(|p| (self.full_place(p, full_frame), self.was_maximized));
+            if let Some(p) = now_place.filter(|p| !too_small(p.size())) {
+                self.full = Some((self.full_place(p, full_frame), self.was_maximized));
+            } else if self.full.is_none() {
+                self.full = now_place.map(|p| (self.full_place(p, full_frame), self.was_maximized));
+            }
             let target = match (self.place(), now_place) {
                 // Test runs stay off-screen, where they are; YTM_MINI_W tries other widths.
                 (_, Some(here)) if std::env::var_os("YTM_BACKGROUND").is_some() => {
@@ -1482,10 +1558,11 @@ impl Mini {
             self.up_next_lift = None;
             self.card = false;
             set_level(ctx, false);
-            #[cfg(target_os = "macos")]
             if pill_now() {
-                // Wait a frame: the decorations the pill took off have to be back, with the
-                // title bar under the content, before the window is sized and maximized.
+                // Lift the mini player's MaxInnerSize immediately alongside Decorations(true),
+                // then wait briefly before maximizing so XWayland/Mutter doesn't drop maximize
+                // and snap back to a small corner window.
+                self.limits(ctx, false);
                 return Step::Restore;
             }
             self.restore_full(ctx, now_place, full_frame)
@@ -1496,23 +1573,22 @@ impl Mini {
     fn restore_full(&mut self, ctx: &egui::Context, now_place: Option<Place>, frame: Vec2) -> Step {
         // Kept until the window has settled: a save meanwhile still writes it.
         match self.full {
-            Some((p, max)) if self.visible(p, frame, 0.0) => self.go(ctx, p, max, false),
+            Some((p, _)) if self.visible(p, frame, 0.0) => self.go(ctx, p, true, false),
             // Its monitor is gone: its size, in the middle of the strip's monitor.
             full => {
                 let zoom = ctx.zoom_factor();
                 let size = full.map_or(Vec2::from(crate::DEFAULT_SIZE), |(p, _)| p.size_at(zoom));
-                let max = full.is_some_and(|(_, max)| max);
                 match ((self.screens.work_area)(), now_place) {
                     (Some(area), Some(here)) => {
                         // Its new place is the one to save (and restore down to).
                         let target = centered(area, size, frame, here.scale, zoom);
-                        self.full = Some((target, max));
-                        self.go(ctx, target, max, false)
+                        self.full = Some((target, true));
+                        self.go(ctx, target, true, false)
                     }
                     _ => {
                         self.limits(ctx, false);
-                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
-                        Step::Settle(Some(size))
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+                        Step::Settle(None)
                     }
                 }
             }
@@ -1520,8 +1596,15 @@ impl Mini {
     }
 
     /// Move first, then the limits (changing them can resize the window at once, which
-    /// could carry it onto another monitor before the move), then the size.
+    /// could carry it onto another monitor before the move), then the size. When maximizing
+    /// back from the mini player, skip OuterPosition/InnerSize so the compositor goes
+    /// straight to maximized without flashing a small popup window first.
     fn go(&mut self, ctx: &egui::Context, target: Place, maximize: bool, mini: bool) -> Step {
+        if maximize && !mini {
+            self.limits(ctx, false);
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            return Step::Settle(None);
+        }
         let ppp = ctx.pixels_per_point();
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(target.x, target.y) / ppp));
         self.limits(ctx, mini);
