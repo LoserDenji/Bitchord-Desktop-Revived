@@ -132,6 +132,9 @@ pub struct SongInfo {
     pub art: Option<String>,
     /// By an artist hidden in the app: in the totals, and left out of every list.
     pub hidden: bool,
+    /// The song's flags as the `songs` row packed them (see `history::Song`): what
+    /// it plays as out of the recap, not a plain song that asks its video up again.
+    pub flags: i64,
 }
 
 impl SongInfo {
@@ -149,6 +152,10 @@ impl SongInfo {
             album: self.album.as_ref().map(|(id, name)| Link { name: name.clone(), id: id.clone() }),
             duration: self.length_ms.map(|l| (l / 1000) as u32),
             thumbs: self.art.iter().map(|url| Thumb { url: url.clone(), width: 544, height: 544 }).collect(),
+            music_video: self.flags & 1 != 0,
+            video: self.flags & 2 != 0,
+            explicit: self.flags & 4 != 0,
+            episode: self.flags & 8 != 0,
             ..Track::default()
         }
     }
@@ -784,7 +791,7 @@ pub fn load(dir: &Path, req: &Request, today: i64) -> anyhow::Result<Stats> {
     for (id, &i) in &index {
         songs[i].id.clone_from(id);
     }
-    let mut q = db.prepare("SELECT id, title, album_id, album, length_ms, art FROM songs")?;
+    let mut q = db.prepare("SELECT id, title, album_id, album, length_ms, art, flags FROM songs")?;
     let mut rows = q.query([])?;
     while let Some(r) = rows.next()? {
         let id: String = r.get(0)?;
@@ -800,6 +807,7 @@ pub fn load(dir: &Path, req: &Request, today: i64) -> anyhow::Result<Stats> {
             length_ms: length.filter(|l| *l > 0).map(|l| l as u64),
             art: r.get(5)?,
             hidden: false,
+            flags: r.get(6)?,
         };
     }
     drop(rows);
@@ -923,6 +931,7 @@ mod tests {
             length_ms: Some(length_s * 1000),
             art: Some(format!("https://example.com/{id}.jpg")),
             hidden: false,
+            ..Default::default()
         }
     }
 
@@ -1114,6 +1123,7 @@ mod tests {
             length_ms: Some(200_000),
             art: None,
             hidden: false,
+            ..Default::default()
         };
         let songs = vec![bare("a", "A"), bare("b", "B")];
         let plays = vec![play(0, (today, 12, 0), 120, 200, Ended::Done, Source::Album), play(1, (today, 12, 0), 110, 200, Ended::Done, Source::Album)];

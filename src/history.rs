@@ -26,7 +26,9 @@ const DAMAGED: &str = "history-damaged-";
 const TICK: Duration = Duration::from_secs(30);
 /// How often a fresh backup is made.
 const BACKUP_EVERY: Duration = Duration::from_secs(7 * 24 * 3600);
-const SCHEMA: i32 = 1;
+/// 2: `songs` carries the track's flags (`music_video`, `video`, `explicit`,
+/// `episode`) so a row read back plays as what it was.
+const SCHEMA: i32 = 2;
 
 /// How a play ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +81,15 @@ pub struct Song {
     pub album: Option<(Option<String>, String)>,
     pub length_ms: Option<u64>,
     pub art: Option<String>,
+    /// An official music video (not the song): a row read back plays as its song
+    /// version, not as a plain song that asks its video up again.
+    pub music_video: bool,
+    /// A video to show, not a song.
+    pub video: bool,
+    /// Marked explicit (the "E" badge).
+    pub explicit: bool,
+    /// A podcast episode.
+    pub episode: bool,
 }
 
 impl Song {
@@ -90,7 +101,16 @@ impl Song {
             album: t.album.as_ref().map(|a| (a.id.clone(), a.name.clone())),
             length_ms: t.duration.map(|d| d as u64 * 1000),
             art: crate::backend::art_url(t),
+            music_video: t.music_video,
+            video: t.video,
+            explicit: t.explicit,
+            episode: t.episode,
         }
+    }
+
+    /// The flags as the `songs` row packs them.
+    fn flags(&self) -> i64 {
+        (self.music_video as i64) | (self.video as i64) << 1 | (self.explicit as i64) << 2 | (self.episode as i64) << 3
     }
 }
 
@@ -509,7 +529,10 @@ pub fn open_read(dir: &Path) -> anyhow::Result<Option<Connection>> {
     match schema(&db)? {
         // The writer hasn't made its tables yet.
         0 => Ok(None),
-        SCHEMA => Ok(Some(db)),
+        // A schema-1 file is one its opener hasn't migrated yet (the writer or the
+        // signals store does at every start): a reader that beats them to it finds
+        // no flags column, and its queries read as empty until they have.
+        1 | SCHEMA => Ok(Some(db)),
         v => anyhow::bail!("made by another version of the app (schema {v})"),
     }
 }
@@ -588,7 +611,8 @@ fn schema(db: &Connection) -> rusqlite::Result<i32> {
 }
 
 pub(crate) fn migrate(db: &Connection) -> anyhow::Result<()> {
-    if schema(db)? < 1 {
+    let at = schema(db)?;
+    if at < 1 {
         // `IF NOT EXISTS` under an immediate lock: the fork has two openers of a fresh
         // history (this writer and the signals store, `listening.rs`), and whichever
         // loses the race finds the other's tables already there and no-ops.
@@ -600,7 +624,8 @@ pub(crate) fn migrate(db: &Connection) -> anyhow::Result<()> {
                 album_id TEXT,
                 album TEXT,
                 length_ms INTEGER,
-                art TEXT
+                art TEXT,
+                flags INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS song_artists (
                 song_id TEXT NOT NULL REFERENCES songs(id) ON DELETE CASCADE,
@@ -624,7 +649,16 @@ pub(crate) fn migrate(db: &Connection) -> anyhow::Result<()> {
             );
             CREATE INDEX IF NOT EXISTS plays_started ON plays(started_ms);
             CREATE INDEX IF NOT EXISTS plays_song ON plays(song_id);
-            PRAGMA user_version = 1;
+            PRAGMA user_version = 2;
+            COMMIT;",
+        )?;
+    } else if at < 2 {
+        // The track flags arrive with schema 2: a plain column add — every row's
+        // stays unset (the false of each flag) until a play of it says otherwise.
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+            ALTER TABLE songs ADD COLUMN flags INTEGER NOT NULL DEFAULT 0;
+            PRAGMA user_version = 2;
             COMMIT;",
         )?;
     }
@@ -648,11 +682,12 @@ fn length(song: &Song) -> Option<i64> {
 /// (`listening.rs`) uses it for its liked songs as well.
 pub(crate) fn upsert_song(db: &Connection, song: &Song) -> anyhow::Result<()> {
     db.execute(
-        "INSERT INTO songs (id, title, album_id, album, length_ms, art) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO songs (id, title, album_id, album, length_ms, art, flags) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(id) DO UPDATE SET title = excluded.title,
             album_id = coalesce(excluded.album_id, album_id), album = coalesce(excluded.album, album),
-            length_ms = coalesce(excluded.length_ms, length_ms), art = coalesce(excluded.art, art)",
-        params![song.id, song.title, song.album.as_ref().and_then(|a| a.0.as_deref()), song.album.as_ref().map(|a| &a.1), length(song), song.art],
+            length_ms = coalesce(excluded.length_ms, length_ms), art = coalesce(excluded.art, art),
+            flags = excluded.flags",
+        params![song.id, song.title, song.album.as_ref().and_then(|a| a.0.as_deref()), song.album.as_ref().map(|a| &a.1), length(song), song.art, song.flags()],
     )?;
     if !song.artists.is_empty() {
         db.execute("DELETE FROM song_artists WHERE song_id = ?1", [&song.id])?;
@@ -823,7 +858,7 @@ mod tests {
     use super::*;
 
     fn song(id: &str) -> Song {
-        Song { id: id.into(), title: format!("Song {id}"), artists: vec![(Some("UC1".into()), "Artist".into())], album: None, length_ms: Some(200_000), art: None }
+        Song { id: id.into(), title: format!("Song {id}"), artists: vec![(Some("UC1".into()), "Artist".into())], album: None, length_ms: Some(200_000), art: None, ..Default::default() }
     }
 
     fn temp_dir() -> PathBuf {

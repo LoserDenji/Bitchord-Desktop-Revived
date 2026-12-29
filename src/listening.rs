@@ -165,7 +165,7 @@ impl Listening {
         let Some(db) = &self.db else { return out };
         let Ok(mut q) = db.prepare(
             "SELECT p.song_id, s.title, s.album_id, s.album, coalesce(p.length_ms, s.length_ms), s.art,
-                    p.started_ms, p.heard_ms, p.ended
+                    p.started_ms, p.heard_ms, p.ended, s.flags
              FROM plays p JOIN songs s ON s.id = p.song_id
              WHERE p.started_ms >= ?1 AND p.account IS ?2
              ORDER BY p.started_ms, p.id",
@@ -173,7 +173,7 @@ impl Listening {
             return out;
         };
         let rows = q.query_map(rusqlite::params![since_ms, self.account], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<i64>>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, i64>(6)?, r.get::<_, i64>(7)?, r.get::<_, String>(8)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<i64>>(4)?, r.get::<_, Option<String>>(5)?, r.get::<_, i64>(6)?, r.get::<_, i64>(7)?, r.get::<_, String>(8)?, r.get::<_, i64>(9)?))
         });
         if let Ok(rows) = rows {
             for row in rows.flatten() {
@@ -181,7 +181,7 @@ impl Listening {
                 // past half a minute, and one too short to say anything about never.
                 // A banned one never shows (the old store's ban took its events out;
                 // its history stays, for the Recap).
-                let (id, title, album_id, album, length, art, started, heard, ended) = row;
+                let (id, title, album_id, album, length, art, started, heard, ended, flags) = row;
                 if self.banned.iter().any(|b| b == &id) {
                     continue;
                 }
@@ -191,7 +191,7 @@ impl Listening {
                     continue;
                 }
                 let artists = song_artists(db, &id);
-                let track = track_of(id, title, artists, album_id, album, length, art);
+                let track = track_of(id, title, artists, album_id, album, length, art, flags);
                 out.push(Event { track, at: (started / 1000).max(0) as u64, played: (heard_ms / 1000) as u32 });
             }
         }
@@ -485,9 +485,7 @@ impl Listening {
                 id: s.song.clone(),
                 title: String::new(),
                 artists: s.artists.iter().map(|name| (None, name.clone())).collect(),
-                album: None,
-                length_ms: None,
-                art: None,
+                ..Default::default()
             },
             account: account.map(str::to_owned),
         }));
@@ -708,13 +706,13 @@ fn signals_of(db: &rusqlite::Connection, scope: &str) -> Option<(Vec<String>, Ve
 
 /// A liked song's whole row, as the taste and the rows read it.
 fn read_liked_song(db: &rusqlite::Connection, id: &str) -> Option<Track> {
-    let (title, album_id, album, length, art) = db.query_row(
-        "SELECT title, album_id, album, length_ms, art FROM songs WHERE id = ?1",
+    let (title, album_id, album, length, art, flags) = db.query_row(
+        "SELECT title, album_id, album, length_ms, art, flags FROM songs WHERE id = ?1",
         [id],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, Option<String>>(4)?)),
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, i64>(5)?)),
     ).ok()?;
     let artists = song_artists(db, id);
-    Some(track_of(id.to_owned(), title, artists, album_id, album, length, art))
+    Some(track_of(id.to_owned(), title, artists, album_id, album, length, art, flags))
 }
 
 /// A history song's artists, in their order.
@@ -732,11 +730,17 @@ fn song_artists(db: &rusqlite::Connection, id: &str) -> Vec<crate::model::Link> 
 }
 
 /// A history row's song, as the rows and cards read it.
-fn track_of(id: String, title: String, artists: Vec<crate::model::Link>, album_id: Option<String>, album: Option<String>, length: Option<i64>, art: Option<String>) -> Track {
+/// A track as its `songs` row reads back, flags and all: what a history row plays
+/// as is what it was, not a plain song asking its video up again.
+fn track_of(id: String, title: String, artists: Vec<crate::model::Link>, album_id: Option<String>, album: Option<String>, length: Option<i64>, art: Option<String>, flags: i64) -> Track {
     Track {
         thumbs: art.into_iter().map(|url| crate::model::Thumb { url, width: 544, height: 544 }).collect(),
         album: album.map(|name| crate::model::Link { name, id: album_id }),
         duration: length.filter(|l| *l > 0).map(|l| (l / 1000) as u32),
+        music_video: flags & 1 != 0,
+        video: flags & 2 != 0,
+        explicit: flags & 4 != 0,
+        episode: flags & 8 != 0,
         ..Track { id, title, artists, ..Default::default() }
     }
 }
@@ -951,6 +955,24 @@ mod tests {
         assert_eq!(played[0].id, "x");
         assert_eq!(played[0].album.as_ref().map(|a| a.name.as_str()), Some("Album"));
         assert_eq!(played[0].duration, Some(100));
+    }
+
+    #[test]
+    fn a_history_song_keeps_its_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        // A play of an official music video, marked explicit: the row reads back
+        // as the video it was, not a plain song that asks its video up again.
+        let t = Track { id: "x".into(), title: "X".into(), artists: vec![], duration: Some(100), music_video: true, explicit: true, ..Default::default() };
+        let mut l = listening(dir.path(), &[(t, at(0.0), 100, "done")]);
+        let played = l.recently_played(5);
+        assert_eq!(played.len(), 1);
+        assert!(played[0].music_video && played[0].explicit && !played[0].video && !played[0].episode);
+        // And a liked video likewise: the flags travel with the song, not the plays.
+        l.liked(Track { id: "v".into(), title: "V".into(), artists: vec![], video: true, ..Default::default() });
+        l.store();
+        let back = Listening::load(dir.path(), Some("scope"));
+        assert_eq!(back.liked[0].id, "v");
+        assert!(back.liked[0].video, "a video read back is a video");
     }
 
     #[test]

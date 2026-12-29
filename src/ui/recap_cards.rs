@@ -1537,6 +1537,7 @@ mod tests {
                 length_ms: Some(180_000 + i as u64 * 10_000),
                 art: Some(format!("https://example.com/{i}.jpg")),
                 hidden: false,
+                ..Default::default()
             })
             .collect();
         let plays: Vec<Play> = (0..plays)
