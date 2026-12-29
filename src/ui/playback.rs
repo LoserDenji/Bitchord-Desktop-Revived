@@ -1062,9 +1062,13 @@ impl App {
         if let Some(path) = self.history_export_pending.lock().unwrap().take() {
             self.listening_history.export(path);
         }
-        // A seed that waited for the account's key lands now that it's said.
-        if let Some((history, liked)) = self.seed_pending.take()
-            && !(self.backend.is_logged_in() && self.backend.history_account().is_none())
+        // A seed that waited for the account's key lands now that it's said — checked
+        // before it's taken, or a key still unsaid drops it — and only on the account
+        // it was asked for: a sign-in in flight swaps the store, and the seed goes
+        // with its own account, never onto the new one's store.
+        if !(self.backend.is_logged_in() && self.backend.history_account().is_none())
+            && let Some((scope, history, liked)) = self.seed_pending.take()
+            && scope == self.listening_scope
         {
             self.listening.seed_from(self.listening_on, history, liked);
             self.store_listening();

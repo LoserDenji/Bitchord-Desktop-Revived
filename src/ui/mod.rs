@@ -764,6 +764,9 @@ pub struct App {
     reco_asked: Option<f64>,
     /// Home's local rows, off the same listening (rebuilt with the asks).
     home_rows: HomeRows,
+    /// The account's history key was still being looked up on the last frame: its
+    /// arrival (`sync_history`) is what un-blanks the store's queries.
+    history_key_pending: bool,
     /// The hero pager: which card is showing, the slide under way, the swipe, and the
     /// gacha's reel (see `hero::Hero`).
     hero: hero::Hero,
@@ -929,8 +932,10 @@ pub struct App {
     /// sent by `sync_history` once the pick has landed.
     history_export_pending: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     /// A first sign-in's history and likes, arrived before the account's key was said:
-    /// seeded once `sync_history` has the key (like live recording, deferred).
-    seed_pending: Option<(Vec<crate::model::Track>, Vec<crate::model::Track>)>,
+    /// seeded once `sync_history` has the key (like live recording, deferred). Carries
+    /// the scope it was asked for — a sign-in in the meantime swaps the store, and the
+    /// seed goes with the account it belongs to, never onto the new one's store.
+    seed_pending: Option<(Option<String>, Vec<crate::model::Track>, Vec<crate::model::Track>)>,
     /// Settings › Playback › Find speakers on your network, which network speakers need.
     local_network: bool,
     backup_prompt: BackupPrompt,
@@ -1936,6 +1941,7 @@ impl App {
             reco: Default::default(),
             reco_asked: None,
             home_rows: Default::default(),
+            history_key_pending: false,
             hero: hero::Hero::default(),
             gacha_pool: Vec::new(),
             discover: Vec::new(),

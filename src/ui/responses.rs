@@ -553,9 +553,11 @@ impl App {
                 // Once per account (see `seed_from`); what plays here takes over from
                 // here. No plays are seeded while the setting keeps nothing. The
                 // account's key not said yet: the seed waits for it, so its rows land
-                // under the account they belong to and not under signed-out.
+                // under the account they belong to and not under signed-out — the
+                // scope it was asked for travels with it, so a sign-in in the
+                // meantime can't land it on the new account's store.
                 if self.backend.is_logged_in() && self.backend.history_account().is_none() {
-                    self.seed_pending = Some((history, liked));
+                    self.seed_pending = Some((self.listening_scope.clone(), history, liked));
                     return;
                 }
                 self.listening.seed_from(self.listening_on, history, liked);
@@ -1639,6 +1641,9 @@ impl App {
             let account = self.backend.history_account();
             let pending = self.backend.is_logged_in() && account.is_none();
             self.listening.set_account(account, pending);
+            // A seed still waiting for the last account's key was asked on its store,
+            // which is settled away above: it never lands on the new account's.
+            self.seed_pending = None;
             self.listening_scope = scope;
             self.reco = Default::default();
             self.reco_asked = None;
