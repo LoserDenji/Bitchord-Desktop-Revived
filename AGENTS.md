@@ -122,6 +122,15 @@ that need the network, a signed-in account or `YTM_*` env vars are
 `#[ignore]`d — plain `cargo test` is offline and hermetic; run one with
 `cargo test -- --ignored <name> --nocapture` (several want `--release`).
 
+The Advisories workflow (`.github/workflows/advisories.yml`, cargo-deny) fails
+a PR on any RustSec advisory in `Cargo.lock`. A new advisory for a crate
+already in the lock arrives with **no change to this repo**, so every local
+gate can be green while that check is red — don't hunt the diff for it. Fix it
+by bumping the crate (`cargo update -p <crate>`, the call without `--locked`
+because it must write the lock; several versions of one crate in the lock
+need the version too, `cargo update -p zbus@5.19.0`), and commit the lock.
+Never silence it with a deny `ignore`.
+
 `vendor/egui-prismglass` is the design-system crate at 0.5.0 (upstream git
 `main`, rev `9950f3b`) — **0.5.0 is not on crates.io** (registry tops out at
 0.4.1), so it is vendored like souvlaki and winit and wired through

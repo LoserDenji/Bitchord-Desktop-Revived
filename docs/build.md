@@ -60,6 +60,15 @@ locally on Linux is nearly always fine there too; what differs is
 `#[cfg(windows)]`/`#[cfg(target_os = "macos")]` code, which the compiler
 still type-checks for the local target only.
 
+`.github/workflows/advisories.yml` runs cargo-deny's advisory check on every
+PR that touches `Cargo.toml`/`Cargo.lock`, daily from `main`, and on
+demand. A new RustSec advisory for a crate **already in the lock** arrives
+with no change to this repo, so the local gates can be green while this
+check is red. The fix is a bump, not an `ignore`: `cargo update -p <crate>`
+(the call without `--locked` — it must write the lock; two versions of the
+crate in the lock need the version named, `cargo update -p zbus@5.19.0`),
+then commit the lock.
+
 `release.yml` builds on a pushed `v<version>` tag, and nightly on a cron
 from `main` whenever app files changed. It enforces two things a local
 build doesn't:
