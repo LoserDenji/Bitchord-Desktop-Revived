@@ -1094,6 +1094,14 @@ impl App {
                 self.rebuild_home_rows();
                 self.toast(tr!("settings-history-cleared"));
             }
+            Some(crate::history::Note::ClearedExcept(e)) => {
+                // The plays are gone from the file, something of them just stayed
+                // behind: the refresh a clear gets, with the leftover's error in
+                // the cleared toast's place.
+                self.recap.forget();
+                self.rebuild_home_rows();
+                self.toast(e);
+            }
             Some(crate::history::Note::Exported(n)) => self.toast(tr!("settings-history-exported", count = n)),
             Some(crate::history::Note::Failed(e)) => self.toast(e),
             None => {}

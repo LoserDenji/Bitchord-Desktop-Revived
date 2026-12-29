@@ -146,6 +146,10 @@ enum Msg {
 /// What the writer reports back, for the UI to show.
 pub enum Note {
     Cleared,
+    /// The history is cleared but for something of it that wouldn't go (the error
+    /// says what): the clear's own refresh runs as for `Cleared`, and the error
+    /// shows in the cleared toast's place.
+    ClearedExcept(String),
     Exported(usize),
     Failed(String),
 }
@@ -435,7 +439,8 @@ fn run(dir: &Path, status: &AudioStatus, rx: &Receiver<Msg>, notes: &Sender<Note
             Msg::Clear => {
                 row = None;
                 let _ = notes.send(match clear(&mut db, dir) {
-                    Ok(()) => Note::Cleared,
+                    Ok(Clearance::Whole) => Note::Cleared,
+                    Ok(Clearance::Left(e)) => Note::ClearedExcept(format!("{e:#}")),
                     Err(e) => Note::Failed(format!("{e:#}")),
                 });
             }
@@ -778,7 +783,7 @@ fn finish(db: &Connection, id: i64, heard_ms: u64, end: End) -> anyhow::Result<(
     Ok(())
 }
 
-fn clear(db: &mut Connection, dir: &Path) -> anyhow::Result<()> {
+fn clear(db: &mut Connection, dir: &Path) -> anyhow::Result<Clearance> {
     // The fork keeps its recommendation signals (banned, blocked, liked) in this file
     // beside the plays, and its liked songs are only rows of `songs`: a liked song's
     // metadata stays, or the store could no longer reconstruct it (a play later fills
@@ -795,9 +800,15 @@ fn clear(db: &mut Connection, dir: &Path) -> anyhow::Result<()> {
     tx.execute("DELETE FROM song_artists WHERE song_id NOT IN (SELECT value FROM listening_signals WHERE kind = 'liked')", [])?;
     tx.execute("DELETE FROM songs WHERE id NOT IN (SELECT value FROM listening_signals WHERE kind = 'liked')", [])?;
     tx.commit()?;
-    // Nothing of it stays behind in free pages, the journal, the backup, or damaged files
-    // moved aside.
-    db.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    // Nothing of it stays behind in free pages, the journal, the backup, or damaged
+    // files moved aside — each now best-effort on a delete that has landed: what
+    // fails of it leaves something behind on a clear that happened, told as that,
+    // not as a clear that didn't. (A backup kept would hand the plays back the
+    // next time the file's found damaged; free pages unsqueezed hold them yet.)
+    let mut leftover: Option<anyhow::Error> = db
+        .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+        .err()
+        .map(Into::into);
     let mut files = vec![dir.join(BACKUP)];
     let mut result = std::fs::read_dir(dir).and_then(|entries| {
         for entry in entries {
@@ -816,7 +827,23 @@ fn clear(db: &mut Connection, dir: &Path) -> anyhow::Result<()> {
             result = result.and(Err(e));
         }
     }
-    result.map_err(Into::into)
+    if let Err(e) = result {
+        leftover.get_or_insert(e.into());
+    }
+    match leftover {
+        None => Ok(Clearance::Whole),
+        Some(e) => Ok(Clearance::Left(e)),
+    }
+}
+
+/// How a clear came out: the delete itself failing is an `Err` (the plays may all
+/// still be there); what these say is what a landed clear left behind.
+enum Clearance {
+    /// Nothing of the history stays behind.
+    Whole,
+    /// The plays are gone, but something of them stayed — a file that wouldn't
+    /// delete, free pages that wouldn't squeeze out — the error says what.
+    Left(anyhow::Error),
 }
 
 /// Every play as a line of JSON, oldest first. Returns how many.
@@ -976,6 +1003,27 @@ mod tests {
     }
 
     #[test]
+    fn a_clear_that_leaves_something_still_says_the_plays_are_gone() {
+        let dir = temp_dir();
+        let status = Arc::new(AudioStatus::default());
+        let mut h = History::start(&dir, status.clone(), true);
+        h.begin(1, song("a"), None, None);
+        status.mark_listen(1);
+        h.frame(1);
+        // A damaged file that won't delete: the clear lands all the same, and the
+        // note says the history is gone with what stayed behind — not a bare
+        // failure, which would leave Recap and Home showing the deleted plays.
+        std::fs::create_dir(dir.join("history-damaged-0.db")).unwrap();
+        h.clear();
+        let note = h.notes.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(note, Note::ClearedExcept(_)), "the clear is told as landed with a leftover");
+        quit(&mut h);
+        let db = open(&dir).unwrap();
+        assert!(plays(&db).is_empty(), "the plays are gone from the file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_deferred_play_lands_only_on_its_own_account() {
         let dir = temp_dir();
         let status = Arc::new(AudioStatus::default());
@@ -1113,16 +1161,18 @@ mod tests {
         for name in gone {
             std::fs::write(dir.join(name), b"plays").unwrap();
         }
-        // One that can't be deleted as a file is told of, and the others still go.
+        // One that can't be deleted as a file is a leftover on a clear that landed:
+        // the others still go, and what stayed is said — not a clear that didn't
+        // happen, with the plays gone and the app left showing them.
         let stuck = dir.join("history-damaged-0.db");
         std::fs::create_dir(&stuck).unwrap();
-        assert!(clear(&mut db, &dir).is_err());
+        assert!(matches!(clear(&mut db, &dir).unwrap(), Clearance::Left(_)));
         assert!(gone.iter().all(|name| !dir.join(name).exists()));
         std::fs::remove_dir(&stuck).unwrap();
         // A scope that moved to SQLite stays moved: the marker keeps its say over a
         // stale JSON file a downgrade might write after the clear.
         db.execute("INSERT INTO listening_migrated (scope) VALUES ('a1b2')", []).unwrap();
-        clear(&mut db, &dir).unwrap();
+        assert!(matches!(clear(&mut db, &dir).unwrap(), Clearance::Whole));
         assert!(dir.join(FILE).exists());
         let marked: i64 = db.query_row("SELECT count(*) FROM listening_migrated", [], |r| r.get(0)).unwrap();
         assert_eq!(marked, 1, "the migration markers stay");
