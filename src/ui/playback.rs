@@ -1052,6 +1052,13 @@ impl App {
         let account = self.backend.history_account();
         let pending = self.backend.is_logged_in() && account.is_none();
         self.listening.set_account(account.clone(), pending);
+        // The key the store's queries read arrived: Home's rows may have been built
+        // while it was pending (the recommendation ask runs on cached likes or
+        // library artists alone, and reads an empty history), so they rebuild now
+        // rather than wait out that ask's pacing.
+        if std::mem::replace(&mut self.history_key_pending, pending) && !pending {
+            self.rebuild_home_rows();
+        }
         // A play that waited for the account key starts now that it's here — but only
         // on the account the store is still for: a sign-in in flight swaps both on the
         // next frame, and the waiting play goes with its own.
