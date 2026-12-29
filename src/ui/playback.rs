@@ -1138,7 +1138,13 @@ impl App {
             self.listening.import_done(self.backend.data_dir());
             return;
         }
-        match crate::history::import(self.backend.data_dir(), &self.listening.import_key(), &rows) {
+        // No durable name for the batch (the read that would have given it one
+        // didn't happen): its import waits for a load that reads its file, rather
+        // than landing under a name its plays can't be recognized by later.
+        let Some(key) = self.listening.import_key() else {
+            return;
+        };
+        match crate::history::import(self.backend.data_dir(), &key, &rows) {
             Ok(n) => {
                 log::info!("listening: imported {n} plays into the history");
                 // Only now are the hand-off's plays the history's: a failed import
