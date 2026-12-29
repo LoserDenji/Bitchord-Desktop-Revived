@@ -551,12 +551,11 @@ pub fn open_read(dir: &Path) -> anyhow::Result<Option<Connection>> {
     db.busy_timeout(Duration::from_secs(2))?;
     db.pragma_update(None, "query_only", true)?;
     match schema(&db)? {
-        // The writer hasn't made its tables yet.
-        0 => Ok(None),
-        // A schema-1 file is one its opener hasn't migrated yet (the writer or the
-        // signals store does at every start): a reader that beats them to it finds
-        // no flags column, and its queries read as empty until they have.
-        1 | SCHEMA => Ok(Some(db)),
+        // The writer hasn't made its tables yet — or hasn't moved an older schema-1
+        // file up to the flags column this version reads (every start does, and a
+        // reader that beats it finds no flags to select): both read as no history.
+        0 | 1 => Ok(None),
+        SCHEMA => Ok(Some(db)),
         v => anyhow::bail!("made by another version of the app (schema {v})"),
     }
 }
