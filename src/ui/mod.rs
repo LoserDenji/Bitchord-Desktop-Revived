@@ -1209,8 +1209,8 @@ pub struct App {
     /// SponsorBlock segments for a video, and when one was last skipped.
     segments: Option<(String, Vec<crate::sponsorblock::Segment>)>,
     segment_skipped: Option<std::time::Instant>,
-    /// YouTube's "Most replayed" graphs this run, by video id: `None` while one is on its
-    /// way, or when the video has none.
+    /// YouTube's "Most replayed" graphs this run, for what played and the hearts pointed at,
+    /// by video id: `None` while one is on its way, or when the video has none.
     heatmaps: HashMap<String, Option<crate::heatmap::Heatmap>>,
     /// The same videos' public like counts, from the same answers: `None` while on their
     /// way, or when they're hidden.
@@ -3950,6 +3950,7 @@ impl eframe::App for App {
         let screen = ctx.content_rect();
 
         self.sync_ratings(&ctx, now);
+        self.sync_heart_likes(&ctx, now);
         self.sync_look();
         // Shortcuts above can open or close now playing (or move the page) after `logic`
         // synchronized: catch the colours up before the accent and background read them.

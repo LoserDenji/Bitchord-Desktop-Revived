@@ -580,6 +580,7 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let all = entries(app);
+    let playing_id = app.playing_id().unwrap_or_default().to_owned();
     let p = &mut app.palette;
     let (up, down, enter, esc) = std::mem::take(&mut p.keys);
     let screen = ctx.content_rect();
@@ -642,6 +643,10 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
                         heading(ui, e.group.label());
                     }
                     let resp = row(ui, e, i == p.selected);
+                    // The Like row's heart shows how many like the song (see `ratings`).
+                    if e.cmd == Command::Act(Act::Like) {
+                        super::ratings::likes_tip(&resp, &playing_id, None, false);
+                    }
                     if i == p.selected {
                         chosen = Some(resp.id);
                         if up || down {

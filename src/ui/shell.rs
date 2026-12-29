@@ -1854,16 +1854,11 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         .on_hover_cursor(egui::CursorIcon::PointingHand);
         // Held, the star drains and the like goes only once the hold is done (see `ratings`).
         let gesture = super::ratings::like_gesture(ui, &base, heard.as_ref().map(|t| (t.id.clone(), app.generation)), liked, None);
-        // Named on hover like the bar's other buttons, but not over "hold to remove"; with
-        // how many like it, when that's the count for the version the heart rates.
-        let likes = app.playing_likes().filter(|_| heard.as_ref().is_some_and(|t| app.playing_id() == Some(t.id.as_str())));
-        let r = if gesture.hint {
-            base
-        } else if let Some(n) = likes {
-            base.on_hover_text(tr!("player-likes", shown = crate::i18n::count(n)))
-        } else {
-            base.on_hover_text(like_name)
-        };
+        let rated = heard.as_ref().filter(|t| app.playing_id() == Some(t.id.as_str())).map(|t| t.id.as_str()).unwrap_or("");
+        // What plays has its count already: screen readers get it without the pointer there.
+        let likes = app.playing_likes().filter(|_| !rated.is_empty()).map(super::ratings::likes_text);
+        super::ratings::likes_tip(&base, rated, Some(likes.as_deref().unwrap_or(like_name)), gesture.hint);
+        let r = base;
         let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.15);
         let pop = heard.as_ref().map_or(0.0, |t| theme::anim_bool(&ctx, ("liked", &t.id), liked, 0.3));
         let dim = if heard.is_some() { 1.0 } else { 0.4 };

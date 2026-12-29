@@ -1027,11 +1027,14 @@ impl App {
             return;
         }
         let Some(id) = self.playing_id().filter(|id| crate::jam::is_video_id(id) && !self.heatmaps.contains_key(*id)).map(str::to_owned) else { return };
-        // A few hundred bytes each: a long run's worth is let go at once.
-        if self.heatmaps.len() >= 500 {
-            self.heatmaps.clear();
-            self.likes.clear();
-        }
+        self.request_watch_info(id);
+    }
+
+    /// Ask for the "Most replayed" graph and like count of the video `id`, which aren't known.
+    pub(crate) fn request_watch_info(&mut self, id: String) {
+        let playing = self.playing_id().map(str::to_owned);
+        make_room(&mut self.heatmaps, playing.as_deref());
+        make_room(&mut self.likes, playing.as_deref());
         self.heatmaps.insert(id.clone(), None);
         self.likes.insert(id.clone(), None);
         self.backend.request(Req::Heatmap { video_id: id });
@@ -1914,12 +1917,31 @@ pub(super) fn shifted(pos: Duration, ms: i64) -> Duration {
     }
 }
 
+/// A few hundred bytes an entry: a long run's worth is let go at once, all but `playing`'s,
+/// which is on screen.
+fn make_room<T>(map: &mut std::collections::HashMap<String, T>, playing: Option<&str>) {
+    if map.len() >= 500 {
+        map.retain(|id, _| Some(id.as_str()) == playing);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
-    use super::{SKIP_SETTLE, ExtrasAsked, as_song_version, has_song_version, has_stand_in, needs_extras, plan_extras, restored_prefetch, segments_for, shows_video_switch, strip_home_videos, video_on, wait_left};
+    use super::{SKIP_SETTLE, ExtrasAsked, as_song_version, has_song_version, has_stand_in, make_room, needs_extras, plan_extras, restored_prefetch, segments_for, shows_video_switch, strip_home_videos, video_on, wait_left};
     use crate::model::{Card, Shelf, ShelfKind, Target, Track};
+
+    #[test]
+    fn a_full_map_is_let_go_but_for_what_plays() {
+        let mut map: HashMap<String, u32> = (0..499).map(|i| (i.to_string(), i)).collect();
+        make_room(&mut map, Some("7"));
+        assert_eq!(map.len(), 499);
+        map.insert("499".into(), 499);
+        make_room(&mut map, Some("7"));
+        assert_eq!(map.into_iter().collect::<Vec<_>>(), [("7".to_owned(), 7)]);
+    }
 
     fn segment_track(id: &str, music_video: bool, video: bool) -> Track {
         Track { id: id.to_owned(), music_video, video, ..Track::default() }

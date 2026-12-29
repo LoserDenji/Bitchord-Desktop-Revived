@@ -2474,6 +2474,7 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
         let slot = Rect::from_center_size(pos2(right - dur_w - rating_w + rating_w / 2.0, cy), Vec2::splat(26.0));
         let button = named(ui.interact(slot, base.id.with("rating"), Sense::click()), label).on_hover_cursor(egui::CursorIcon::PointingHand);
         let gesture = super::ratings::like_gesture(ui, &button, &t.id, rating == SongRating::Like, None);
+        super::ratings::likes_tip(&button, &t.id, None, gesture.hint);
         let highlighted = button.hovered() || button.has_focus();
         if rating != SongRating::Indifferent || highlighted {
             let ink = if highlighted { theme::text() } else { theme::text_dim() };
