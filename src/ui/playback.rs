@@ -1085,12 +1085,6 @@ impl App {
         match note {
             Some(crate::history::Note::Cleared) => {
                 self.recap.forget();
-                // The account's seeding is settled too: a first sign-in's seed reply
-                // still on its way lands on cleared ground and must not put what was
-                // just cleared back (the taste grows from here, not from the remote
-                // history again).
-                self.listening.seeded = true;
-                self.listening.store();
                 // Home's rows grew from the history that's gone now.
                 self.rebuild_home_rows();
                 self.toast(tr!("settings-history-cleared"));

@@ -105,6 +105,14 @@ impl App {
                     // as the ones already in it: every account's hand-off goes too
                     // (the signals are no part of the history, and stay).
                     self.listening.forget_pending_imports(self.backend.data_dir());
+                    // A seed already asked for (or still waiting for the account's key)
+                    // was asked before this clear: settled now, so the reply can't put
+                    // what was just cleared back — it lands before the clear's own
+                    // note does, so the settling can't wait for that (the taste grows
+                    // from here, not from the remote history again).
+                    self.seed_pending = None;
+                    self.listening.seeded = true;
+                    self.listening.store();
                     self.dialog = None;
                 }
                 Some(false) => self.dialog = None,
