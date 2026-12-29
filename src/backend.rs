@@ -5112,7 +5112,14 @@ impl Backend {
     /// their keys so a play opens the exact copy.
     async fn search_addon_rows(&self, query: &str) -> Vec<Track> {
         let http = self.http();
-        let sources = self.hires.read().unwrap().clone();
+        let all_sources = self.hires.read().unwrap().clone();
+        // Skip duplicate addon links configured more than once so we don't double-query them.
+        let mut sources: Vec<Arc<hires::Client>> = Vec::with_capacity(all_sources.len());
+        for client in all_sources {
+            if !sources.iter().any(|seen| seen.same_link(&client)) {
+                sources.push(client);
+            }
+        }
         let searches: Vec<_> = sources.iter().map(|client| {
             let (client, http, query) = (client.clone(), http.clone(), query.to_owned());
             tokio::spawn(async move {
@@ -5130,7 +5137,14 @@ impl Backend {
                 found.extend(rows);
             }
         }
+        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
         let mut out = Vec::with_capacity(found.len());
+        let mut seen_keys = std::collections::HashSet::with_capacity(found.len());
+        // Track (normalized_title, normalized_artist) -> durations already emitted, so
+        // identical songs returned by different addons (or twice by one addon) collapse
+        // to the highest-priority copy while keeping distinct versions (e.g. Live/Remix)
+        // and distinct lengths (> 2 s apart).
+        let mut seen_songs: std::collections::HashMap<(String, String), Vec<Option<u32>>> = std::collections::HashMap::with_capacity(found.len());
         let mut remembered = self.addon_rows.lock().unwrap();
         // A full map is cleared before this search's rows land, never after: the
         // rows the page is about to show must be the ones just remembered.
@@ -5138,6 +5152,22 @@ impl Backend {
             remembered.clear();
         }
         for (client, row) in found {
+            if !seen_keys.insert(row.key.clone()) {
+                continue;
+            }
+            let title_key = norm(&row.track.title);
+            let artist_key = norm(&row.track.artist_line());
+            let dur = row.track.duration;
+            let entry = seen_songs.entry((title_key, artist_key)).or_default();
+            let is_dup = entry.iter().any(|existing| match (*existing, dur) {
+                (Some(a), Some(b)) => a.abs_diff(b) <= 2,
+                (None, None) => true,
+                _ => false,
+            });
+            if is_dup {
+                continue;
+            }
+            entry.push(dur);
             remembered.insert(row.key, (client, row.candidate));
             out.push(row.track);
         }
