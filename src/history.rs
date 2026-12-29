@@ -162,15 +162,25 @@ struct Open {
     played_out: bool,
 }
 
+/// A play whose account key hadn't arrived when it started (the session looks it up
+/// on first use), waiting to be begun once `resume_deferred` has the key.
+struct Deferred {
+    generation: u64,
+    song: Song,
+    context: Option<Context>,
+    /// The listening store the play belongs to (None signed out): only that store
+    /// resumes it — a sign-in in the meantime swaps the store, and the play goes
+    /// with its own account, not under the new one's key.
+    scope: Option<String>,
+}
+
 /// The UI's handle on the history.
 pub struct History {
     tx: Sender<Msg>,
     notes: Receiver<Note>,
     status: Arc<AudioStatus>,
     open: Option<Open>,
-    /// A play whose account key hadn't arrived when it started (the session looks it
-    /// up on first use): begun once `resume_deferred` has the key.
-    deferred: Option<(u64, Song, Option<Context>)>,
+    deferred: Option<Deferred>,
     /// Plays are recorded (the setting, and not a test instance).
     on: bool,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -213,18 +223,25 @@ impl History {
 
     /// A play whose account key hasn't arrived waits rather than being filed under
     /// signed-out listening (a new play replaces it — its predecessor never began).
-    pub fn defer(&mut self, generation: u64, song: Song, context: Option<Context>) {
+    /// `scope`: the listening store the play belongs to, which only its own store
+    /// resumes (see [`Deferred::scope`]).
+    pub fn defer(&mut self, generation: u64, song: Song, context: Option<Context>, scope: Option<String>) {
         self.end(End::Changed);
         if self.on {
-            self.deferred = Some((generation, song, context));
+            self.deferred = Some(Deferred { generation, song, context, scope });
         }
     }
 
     /// [`History::defer`]'s play, begun as soon as its account key is there (`None`
-    /// signed out: the wait was only for a signed-in one's).
-    pub fn resume_deferred(&mut self, account: Option<String>) {
-        if let Some((generation, song, context)) = self.deferred.take() {
-            self.begin(generation, song, account, context);
+    /// signed out: the wait was only for a signed-in one's) — and only on the store
+    /// it was deferred for: one that has been switched away from stays waiting,
+    /// not recorded under the account now active, and its own store takes it back
+    /// should it return before the app closes.
+    pub fn resume_deferred(&mut self, account: Option<String>, scope: Option<String>) {
+        if self.deferred.as_ref().is_some_and(|d| d.scope == scope)
+            && let Some(d) = self.deferred.take()
+        {
+            self.begin(d.generation, d.song, account, d.context);
         }
     }
 
@@ -318,8 +335,15 @@ impl History {
     /// a little, as everything it wrote is already safe).
     pub fn quit(&mut self) {
         self.end(End::Quit);
-        // A play still waiting for its account key is better signed-out than lost.
-        self.resume_deferred(None);
+        // A play still waiting for its account key is better signed-out than lost —
+        // and ended like any play: its own start mark taken, then its end, so the
+        // heard time it had isn't the nothing a freshly-begun row would count — and
+        // a play whose song never started playing is dropped, like any other.
+        if let Some(d) = self.deferred.take() {
+            self.begin(d.generation, d.song, None, d.context);
+            self.mark();
+            self.end(End::Quit);
+        }
         let _ = self.tx.send(Msg::Quit);
         if let Some(t) = self.thread.take() {
             let until = std::time::Instant::now() + Duration::from_secs(2);
@@ -932,6 +956,48 @@ mod tests {
         let account: Option<String> = db.query_row("SELECT account FROM plays ORDER BY id LIMIT 1", [], |r| r.get(0)).unwrap();
         assert_eq!(account.as_deref(), Some("acct"));
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_deferred_play_lands_only_on_its_own_account() {
+        let dir = temp_dir();
+        let status = Arc::new(AudioStatus::default());
+        let mut h = History::start(&dir, status.clone(), true);
+        // The play starts while its account's key is still being looked up.
+        h.defer(1, song("a"), None, Some("scope".into()));
+        status.mark_listen(1);
+        // Another account's store doesn't take it; its own does, with the key said.
+        h.resume_deferred(Some("other".into()), Some("other".into()));
+        h.resume_deferred(Some("key".into()), Some("scope".into()));
+        h.frame(1);
+        quit(&mut h);
+        // Still deferred when the app closes, it's recorded signed-out — with the
+        // end any play gets, not a row that just began.
+        let mut h = History::start(&dir, status.clone(), true);
+        h.defer(2, song("b"), None, Some("scope2".into()));
+        status.mark_listen(2);
+        quit(&mut h);
+        // And one whose song never started playing is dropped, like any other.
+        let mut h = History::start(&dir, status, true);
+        h.defer(3, song("c"), None, Some("scope".into()));
+        quit(&mut h);
+        let db = open(&dir).unwrap();
+        let rows: Vec<(String, Option<String>, String)> = db
+            .prepare("SELECT song_id, account, ended FROM plays ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("a".into(), Some("key".into()), "quit".into()),
+                ("b".into(), None, "quit".into()),
+            ],
+            "no row for the never-started one, and none under the other account"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

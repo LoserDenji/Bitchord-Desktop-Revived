@@ -1010,9 +1010,10 @@ impl App {
         let context = self.play_context();
         // A signed-in session that hasn't said its account key yet (it's looked up on
         // first use): the play waits for it rather than being filed under signed-out
-        // listening — `sync_history` starts it once the key has arrived.
+        // listening — `sync_history` starts it once the key has arrived, on the
+        // account it was asked for.
         if self.backend.is_logged_in() && self.backend.history_account().is_none() {
-            self.listening_history.defer(self.generation, song, context);
+            self.listening_history.defer(self.generation, song, context, self.backend.listening_scope());
             return;
         }
         let account = self.backend.history_account();
@@ -1061,9 +1062,13 @@ impl App {
         }
         // A play that waited for the account key starts now that it's here — but only
         // on the account the store is still for: a sign-in in flight swaps both on the
-        // next frame, and the waiting play goes with its own.
-        if self.backend.listening_scope() == self.listening_scope {
-            self.listening_history.resume_deferred(account.clone());
+        // next frame, and the waiting play goes with its own. Nor while the key itself
+        // is still being looked up: begun now, it would land under signed-out
+        // listening instead of the account it belongs to (signed-out never waits).
+        if self.backend.listening_scope() == self.listening_scope
+            && (account.is_some() || !self.backend.is_logged_in())
+        {
+            self.listening_history.resume_deferred(account.clone(), self.listening_scope.clone());
         }
         // The export's save dialog was picked on its own thread; its answer goes out now.
         if let Some(path) = self.history_export_pending.lock().unwrap().take() {
