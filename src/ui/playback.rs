@@ -1130,7 +1130,7 @@ impl App {
             self.listening.import_done(self.backend.data_dir());
             return;
         }
-        match crate::history::import(self.backend.data_dir(), &format!("store:{}", scope.clone().unwrap_or_default()), &rows) {
+        match crate::history::import(self.backend.data_dir(), &self.listening.import_key(&rows), &rows) {
             Ok(n) => {
                 log::info!("listening: imported {n} plays into the history");
                 // Only now are the hand-off's plays the history's: a failed import

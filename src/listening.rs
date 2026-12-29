@@ -500,6 +500,15 @@ impl Listening {
         let _ = std::fs::remove_file(pending_file(dir, self.scope_key()));
     }
 
+    /// The key naming a batch of waiting rows for its import (see
+    /// `history::import`): the store's scope, and what makes this batch itself —
+    /// its earliest row and its size. A batch an older build recreates while
+    /// another waits imports under its own name, not the one the earlier batch
+    /// already landed under; a retry of the same batch lands as the no-op it is.
+    pub fn import_key(&self, rows: &[crate::history::ImportRow]) -> String {
+        format!("store:{}@{}x{}", self.scope, rows.first().map(|r| r.started_ms).unwrap_or(0), rows.len())
+    }
+
     /// The history was cleared: the plays waiting anywhere for their import are as
     /// gone as the ones already in it (the signals are no part of the history, and
     /// stay) — out of the pending files, and out of the old JSON stores of accounts
@@ -1184,11 +1193,32 @@ fn a_downgraded_stores_file_does_not_come_back_over_sqlite() {
         let mut l = Listening::load(dir.path(), Some("scope"));
         assert_eq!(l.events.iter().map(|e| e.track.id.as_str()).collect::<Vec<_>>(), vec!["a"], "the waiting play is the pending one");
         assert!(file(dir.path(), Some("scope")).exists(), "the recreated file waits");
-        // the waiting play imported: the recreated one parks, and reads
+        // A imports through the real path, under a key that names its own batch
+        let rows_a = l.pending_import(None);
+        let key_a = l.import_key(&rows_a);
+        assert_eq!(crate::history::import(dir.path(), &key_a, &rows_a).unwrap(), 1);
         l.import_done(dir.path());
+        // the recreated play parks, and imports under its own batch's name — not
+        // A's, which would tell it the batch already landed and drop it unimported
         let l = Listening::load(dir.path(), Some("scope"));
         assert_eq!(l.events.iter().map(|e| e.track.id.as_str()).collect::<Vec<_>>(), vec!["b"], "the recreated play waits now");
         assert!(pending_file(dir.path(), Some("scope")).exists(), "it waits in the pending file");
         assert!(!file(dir.path(), Some("scope")).exists(), "the recreated file went");
+        let rows_b = l.pending_import(None);
+        let key_b = l.import_key(&rows_b);
+        assert_ne!(key_a, key_b, "the two batches are not the same batch");
+        assert_eq!(crate::history::import(dir.path(), &key_b, &rows_b).unwrap(), 1, "B lands under its own name");
+        // and a retry of either batch adds nothing, with both plays remaining
+        assert_eq!(crate::history::import(dir.path(), &key_a, &rows_a).unwrap(), 0);
+        assert_eq!(crate::history::import(dir.path(), &key_b, &rows_b).unwrap(), 0);
+        let db = crate::history::open_for_tests(dir.path());
+        let songs: Vec<String> = db
+            .prepare("SELECT song_id FROM plays ORDER BY song_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(songs, vec!["a".to_owned(), "b".to_owned()], "both batches' plays remain");
     }
 }
