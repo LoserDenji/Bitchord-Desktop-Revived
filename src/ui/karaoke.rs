@@ -1563,10 +1563,14 @@ impl View {
             // Whole-line opacity and blur. A theme that styles lines by state (its CSS
             // `.blyrics--active` rules) gets those values and their transitions; the
             // others get the preset's approximations.
+            // With the next line previewed, keep a clear hierarchy: sung words (1.0) >
+            // unsung words on the current line >= 0.45 > the previewed line.
+            let active_unsung = if f.own.next_line { cfg.inactive_alpha.max(0.45) } else { cfg.inactive_alpha };
             let (dim, opacity, blur) = if self.preview == Some(i) {
-                // The previewed next line: dimmer as a whole, and its words aren't dimmed
-                // again — that would nearly hide them on some themes.
-                (1.0, 0.65, 0.0)
+                // The previewed next line: dimmer as a whole than the current line's
+                // unsung words, and its words aren't dimmed again — that would nearly
+                // hide them on some themes.
+                (1.0, (active_unsung * 0.55).clamp(0.20, 0.38), 0.0)
             } else if cfg.soft {
                 // The mini player's neighbors: readable, but softly out of focus. The
                 // active line is untouched.
@@ -1635,7 +1639,7 @@ impl View {
                 let upcoming = (cfg.upcoming_alpha - dist.min(6.0) * cfg.falloff).max(cfg.min_alpha.min(cfg.upcoming_alpha));
                 let reveal = theme::anim_bool(&ctx, "lyr-reveal", user, 0.3);
                 let dim = if sung_now {
-                    cfg.inactive_alpha
+                    active_unsung
                 } else if past {
                     lerp(cfg.past_alpha.unwrap_or(upcoming), upcoming, reveal)
                 } else {
