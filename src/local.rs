@@ -31,7 +31,6 @@ const EXTS: &[&str] = &["mp3", "m4a", "mp4", "m4b", "aac", "flac", "ogg", "oga",
 
 /// Decoded stereo PCM a local Dolby file may allocate (about 23 minutes at
 /// 48 kHz/16-bit): longer recordings fall back instead of exhausting memory.
-#[cfg(any(windows, test))]
 const LOCAL_PCM_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -151,19 +150,16 @@ pub fn open(id: &str) -> Option<Arc<Shared>> {
     let duration_ms = entry.track.duration.map(|s| s as u64 * 1000).unwrap_or(0);
     let ext = entry.path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
     log::info!("local {}: playing {}", entry.track.title, entry.path.display());
-    #[cfg(windows)]
     if hint(&ext) == "m4a" && let Some(shared) = dolby_file(data.clone()) {
         return Some(shared);
     }
     Some(Shared::from_bytes_with_format(data, duration_ms, None, Format::File { hint: hint(&ext), mime: None }, None))
 }
 
-#[cfg(windows)]
 pub(crate) fn dolby_file(data: Bytes) -> Option<Arc<Shared>> {
     dolby_file_with_limit(data, LOCAL_PCM_BYTES)
 }
 
-#[cfg(any(windows, test))]
 fn dolby_file_with_limit(data: Bytes, pcm_limit: usize) -> Option<Arc<Shared>> {
     if !crate::stream::dolby_mp4::single_dolby_track(&data) { return None; }
     let audio = crate::dash::decode_dolby_track_with_limit(data, 0, pcm_limit).ok()?;
@@ -288,10 +284,52 @@ fn read_tags(path: &Path, ext: &str) -> (Track, Option<u32>, Option<Picture>) {
         }
         Err(e) => log::warn!("local {}: couldn't open: {e}", path.display()),
     }
-    // Symphonia doesn't always expose a sample rate for AC-3 and E-AC-3.
-    #[cfg(windows)]
-    if duration.is_none() && hint(ext) == "m4a" {
-        duration = crate::stream::dolby_mp4::duration(path);
+    // Symphonia fails or omits sample rate for AC-3 / E-AC-3 JOC Dolby Atmos `.m4a`
+    // files ("The format of the data has not been recognised"). Fall back to `mp4ameta`
+    // for title/artist/album/cover/explicit/duration and `dolby_mp4::duration` for length.
+    if hint(ext) == "m4a" {
+        let missing_meta = track.title.is_empty()
+            || track.artists.is_empty()
+            || track.album.is_none()
+            || embedded.is_none()
+            || duration.is_none();
+        if missing_meta
+            && let Ok(tag) = mp4ameta::Tag::read_from_path(path)
+        {
+            if track.title.is_empty()
+                && let Some(t) = tag.title().map(str::trim).filter(|s| !s.is_empty())
+            {
+                track.title = t.to_owned();
+            }
+            if track.artists.is_empty() {
+                for artist in tag.artists() {
+                    let name = artist.trim();
+                    if !name.is_empty() {
+                        track.artists.push(crate::model::Link { id: None, name: name.to_owned() });
+                    }
+                }
+            }
+            if track.album.is_none()
+                && let Some(a) = tag.album().map(str::trim).filter(|s| !s.is_empty())
+            {
+                track.album = Some(crate::model::Link { id: None, name: a.to_owned() });
+            }
+            if !track.explicit && tag.advisory_rating() == Some(mp4ameta::AdvisoryRating::Explicit) {
+                track.explicit = true;
+            }
+            if duration.is_none() {
+                let secs = tag.duration().as_secs();
+                if secs > 0 {
+                    duration = Some(secs.min(u32::MAX as u64) as u32);
+                }
+            }
+            if embedded.is_none() {
+                embedded = tag.artwork().and_then(|img| picture(&img.data));
+            }
+        }
+        if duration.is_none() {
+            duration = crate::stream::dolby_mp4::duration(path);
+        }
     }
     // A tagless file still has its name: "Artist - Title" splits, the rest is the title.
     if track.title.is_empty() {

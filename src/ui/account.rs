@@ -66,14 +66,14 @@ impl App {
         });
     }
 
-    /// The same for a whole folder: every audio file right in it (a folder a level deep
-    /// says "this album"; walking a whole disk is what the file manager is for).
+    /// The same for a whole folder (recursively scanning subfolders up to a safe depth
+    /// so `Artist/Album/*.m4a` libraries import cleanly in one pick).
     pub(super) fn pick_local_folder(&self, ctx: &egui::Context) {
         let (ctx, added) = (ctx.clone(), self.local_added.clone());
         std::thread::spawn(move || {
             if let Some(dir) = super::picking(|| rfd::FileDialog::new().set_title("Add a folder of music").pick_folder()) {
-                // `local::add` skips what isn't audio, so the folder is handed over as is.
-                let files = std::fs::read_dir(&dir).map(|d| d.filter_map(|e| e.ok().and_then(|e| e.path().is_file().then_some(e.path()))).collect()).unwrap_or_default();
+                let mut files = Vec::new();
+                collect_folder_files(&dir, 0, &mut files);
                 *added.lock().unwrap() = Some(crate::local::add(files));
                 ctx.request_repaint();
             }
@@ -140,6 +140,23 @@ const UPLOAD_EXTS: &[&str] = &["mp3", "m4a", "flac", "ogg", "wma"];
 /// What local music plays (see [`crate::local`]): the audio rodio opens, which is one
 /// list shorter than YouTube Music's — nothing here decodes WMA.
 const LOCAL_EXTS: &[&str] = &["mp3", "m4a", "mp4", "m4b", "aac", "flac", "ogg", "oga", "wav", "webm", "mka", "mkv"];
+
+/// Collect audio files recursively up to 5 levels deep (avoiding symlink loops).
+fn collect_folder_files(dir: &std::path::Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
+    if depth > 5 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        let path = entry.path();
+        if ft.is_file() {
+            out.push(path);
+        } else if ft.is_dir() && !ft.is_symlink() {
+            collect_folder_files(&path, depth + 1, out);
+        }
+    }
+}
 
 /// Expandable "Sign in with cookies" input shared by Google account settings and
 /// Spotify transfer settings. Returns `true` when the user submits a non-empty value.
