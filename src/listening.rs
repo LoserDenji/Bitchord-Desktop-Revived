@@ -547,7 +547,20 @@ impl Listening {
             .map(|db| db.query_row("SELECT 1 FROM listening_migrated WHERE scope = ?1", [&l.scope], |_| Ok(())).is_ok())
             .unwrap_or(false);
         if migrated {
-            let _ = std::fs::remove_file(file(dir, scope));
+            // The signals are SQLite's — whatever file shows up here brings no
+            // signals back over. One that still carries plays is the other thing
+            // a park that failed left behind: they wait to be parked, and the file
+            // goes only once it has them somewhere or never had them.
+            if let Ok(bytes) = std::fs::read(file(dir, scope))
+                && let Ok(old) = serde_json::from_slice::<OldStore>(&bytes)
+                && (!old.events.is_empty() || !old.skips.is_empty())
+            {
+                std::fs::rename(file(dir, scope), pending_file(dir, scope))
+                    .inspect_err(|e| log::warn!("listening: couldn't park the old store's plays: {e}"))
+                    .is_ok();
+            } else {
+                let _ = std::fs::remove_file(file(dir, scope));
+            }
         } else if let Ok(bytes) = std::fs::read(file(dir, scope)) {
             let landed = serde_json::from_slice::<OldStore>(&bytes).is_ok_and(|old| {
                 l.take_signals_of(old);
@@ -555,23 +568,21 @@ impl Listening {
             });
             // The file only goes once its signals are in SQLite — a failed write keeps
             // it (nothing is lost by trying again), and its plays wait in the pending
-            // one beside it for their account. The plays are parked there (or the file
-            // goes, if it had none) before the marker that lets a later load drop the
-            // original: an interruption in between leaves them somewhere durable,
-            // never deleted with the only copy of them. A park that fails keeps the
-            // file and the marker out, so the next load tries the hand-off again.
+            // one beside it for their account. The signals' landing writes its own
+            // marker outright (SQLite owns them from here, park or no park): a park
+            // that fails leaves the file with its plays, which the marker's own load
+            // parks rather than deletes — the plays are never dropped with the only
+            // copy of them, and the file's signals never come back over.
             if landed {
-                let parked = if l.events.is_empty() && l.skips.is_empty() {
-                    std::fs::remove_file(file(dir, scope)).is_ok()
+                if let Some(db) = &l.db {
+                    let _ = db.execute("INSERT OR IGNORE INTO listening_migrated (scope) VALUES (?1)", [&l.scope]);
+                }
+                if l.events.is_empty() && l.skips.is_empty() {
+                    let _ = std::fs::remove_file(file(dir, scope));
                 } else {
                     std::fs::rename(file(dir, scope), pending_file(dir, scope))
                         .inspect_err(|e| log::warn!("listening: couldn't park the old store's plays: {e}"))
-                        .is_ok()
-                };
-                if parked
-                    && let Some(db) = &l.db
-                {
-                    let _ = db.execute("INSERT OR IGNORE INTO listening_migrated (scope) VALUES (?1)", [&l.scope]);
+                        .is_ok();
                 }
             }
         }
@@ -1092,25 +1103,31 @@ fn a_downgraded_stores_file_does_not_come_back_over_sqlite() {
     }
 
     #[test]
-    fn a_park_that_fails_keeps_the_file_and_the_marker_out() {
+    fn a_park_that_fails_keeps_the_plays_and_sqlites_signals() {
         let dir = tempfile::tempdir().unwrap();
         let old = OldStore {
             events: vec![Event { track: song("a", "X", Some(200)), at: at(1.0), played: 90 }].into(),
+            banned: vec!["old".into()],
             ..Default::default()
         };
         std::fs::create_dir_all(dir.path().join(DIR)).unwrap();
         std::fs::write(file(dir.path(), Some("scope")), serde_json::to_vec(&old).unwrap()).unwrap();
         // the pending file can't be written (a folder sits in its name's place): the
-        // plays are still only in the old file, so it stays and the marker stays out
+        // plays are still only in the old file, so it stays — the signals, though,
+        // are SQLite's now, and a change of them survives the file's next read
         std::fs::create_dir(pending_file(dir.path(), Some("scope"))).unwrap();
-        let parked = Listening::load(dir.path(), Some("scope"));
+        let mut parked = Listening::load(dir.path(), Some("scope"));
+        assert_eq!(parked.banned, vec!["old".to_owned()], "the signals are brought over");
         assert!(file(dir.path(), Some("scope")).exists(), "the old file keeps its plays");
-        assert!(!parked.db.as_ref().map(|db| db.query_row("SELECT 1 FROM listening_migrated WHERE scope = 'scope'", [], |_| Ok(())).is_ok()).unwrap_or(false), "nothing is marked discardable");
-        // the next load, the folder gone, parks the plays and then marks the scope
+        parked.banned = vec!["new".into()];
+        parked.store();
+        // the next load, the folder gone, takes the file as the plays' carrier only:
+        // SQLite's newer signals stay, and the plays are parked
         std::fs::remove_dir(pending_file(dir.path(), Some("scope"))).unwrap();
         let again = Listening::load(dir.path(), Some("scope"));
+        assert_eq!(again.banned, vec!["new".to_owned()], "SQLite's signals win over the file's");
         assert!(pending_file(dir.path(), Some("scope")).exists(), "the plays wait");
         assert!(!file(dir.path(), Some("scope")).exists(), "the old file went");
-        assert!(again.db.as_ref().map(|db| db.query_row("SELECT 1 FROM listening_migrated WHERE scope = 'scope'", [], |_| Ok(())).is_ok()).unwrap_or(false), "the park came first, the marker after it");
+        assert!(again.db.as_ref().map(|db| db.query_row("SELECT 1 FROM listening_migrated WHERE scope = 'scope'", [], |_| Ok(())).is_ok()).unwrap_or(false), "the signals' landing is marked");
     }
 }
