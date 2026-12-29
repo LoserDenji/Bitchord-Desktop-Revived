@@ -351,6 +351,8 @@ pub(crate) struct Candidate {
     /// The row advertises a non-Atmos (stereo) mode beside any Atmos one, so a
     /// non-Atmos request can still get its lossless copy.
     stereo: bool,
+    /// The addon marks this row as explicit (or its title carries an explicit tag).
+    pub explicit: bool,
     /// The addon marks this row as a lossy rendition (a discovered pick does).
     lossy: bool,
     stream_url: Option<String>,
@@ -512,7 +514,7 @@ impl Client {
                 track_nr: None,
                 music_video: false,
                 video: false,
-                explicit: false,
+                explicit: candidate.explicit,
                 episode: false,
             };
             Row { key, track, candidate }
@@ -1472,10 +1474,32 @@ fn candidate(v: &Value) -> Option<Candidate> {
         atmos: hints_atmos(v) || v.get("atmosCandidate").and_then(Value::as_bool) == Some(true)
             || ["isAtmos", "isAtmosOnly"].iter().any(|key| v.get(*key).and_then(Value::as_bool) == Some(true)),
         stereo: advertises_stereo(v) && v.get("isAtmosOnly").and_then(Value::as_bool) != Some(true),
+        explicit: candidate_explicit(v, title),
         lossy: v.get("lossy").and_then(Value::as_bool).unwrap_or(false),
         stream_url: v.get("streamURL").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
         artwork: ["artworkURL", "albumArtworkURL"].iter().find_map(|key| v.get(*key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)),
     })
+}
+
+/// Read explicit content flags from common addon JSON fields or title tags.
+fn candidate_explicit(v: &Value, title: &str) -> bool {
+    if v.get("explicit").and_then(Value::as_bool) == Some(true)
+        || v.get("isExplicit").and_then(Value::as_bool) == Some(true)
+        || v.get("is_explicit").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    for key in ["contentRating", "parentalAdvisory", "advisory", "rating"] {
+        if v.get(key).and_then(Value::as_str).is_some_and(|s| s.to_ascii_lowercase().contains("explicit")) {
+            return true;
+        }
+    }
+    if v.get("badges").and_then(Value::as_array).is_some_and(|arr| {
+        arr.iter().any(|b| b.as_str().is_some_and(|s| s.eq_ignore_ascii_case("explicit") || s.eq_ignore_ascii_case("e")))
+    }) {
+        return true;
+    }
+    crate::model::is_explicit_title(title)
 }
 
 /// A bitrate the addon states, in kbps: a numeric field (bits per second when it

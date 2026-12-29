@@ -192,6 +192,8 @@ pub struct Queue {
     pub fill: Option<QueueFill>,
     /// Explicit songs are hidden: none join, and a queue started with some leaves them out.
     pub hide_explicit: bool,
+    /// Strict explicit blocking: also filters/blocks titles tagged `(Explicit)` / `[Explicit]` / `(Dirty)`.
+    pub strict_explicit: bool,
     /// Shuffle is a toggle: what played up next, in order, before the tail was shuffled.
     /// Set on the first shuffle, and taken back to restore the original order (see
     /// [`Queue::shuffle_toggle`]). Songs queued by hand while it's on stay at the end.
@@ -233,8 +235,13 @@ const SAVED_BEFORE: usize = 50;
 const SAVED_AFTER: usize = 150;
 
 impl Queue {
+    /// True when `t` must be blocked under the current explicit/strict filter settings.
+    pub fn hides(&self, t: &Track) -> bool {
+        self.hide_explicit && (t.explicit || (self.strict_explicit && t.is_explicit_strict()))
+    }
+
     pub fn new(repeat: Repeat) -> Self {
-        Self { tracks: Vec::new(), elsewhere: Default::default(), rows: Vec::new(), sel: Default::default(), index: None, repeat, fill: None, hide_explicit: false, shuffle_original: None }
+        Self { tracks: Vec::new(), elsewhere: Default::default(), rows: Vec::new(), sel: Default::default(), index: None, repeat, fill: None, hide_explicit: false, strict_explicit: false, shuffle_original: None }
     }
 
     /// The picks from row `from` on move down one: a song joining at or above them.
@@ -306,8 +313,8 @@ impl Queue {
     pub fn replace(&mut self, tracks: Vec<impl Into<Entry>>, mut start: usize, fill: Option<QueueFill>) -> bool {
         let mut entries: Vec<Entry> = tracks.into_iter().map(Into::into).collect();
         if self.hide_explicit {
-            start = entries.iter().take(start).filter(|e| !e.track.explicit).count();
-            entries.retain(|e| !e.track.explicit);
+            start = entries.iter().take(start).filter(|e| !self.hides(&e.track)).count();
+            entries.retain(|e| !self.hides(&e.track));
         }
         if entries.is_empty() {
             return false;
@@ -425,8 +432,10 @@ impl Queue {
         let mut kept: Vec<Option<Arc<Row>>> = Vec::with_capacity(self.rows.len());
         let rows = std::mem::take(&mut self.rows);
         let mut dropped = Vec::new();
+        let strict = self.strict_explicit;
         self.tracks.retain(|t| {
-            let keep = !t.explicit || Some(i) == cur;
+            let blocked = t.explicit || (strict && t.is_explicit_strict());
+            let keep = !blocked || Some(i) == cur;
             if keep {
                 kept.push(rows.get(i).cloned().flatten());
             } else if cur.is_some_and(|c| i < c) {
@@ -467,7 +476,7 @@ impl Queue {
         }
         // An explicit song left to finish when those were hidden goes once it has.
         self.drop_explicit();
-        !self.current().is_some_and(|t| self.hide_explicit && t.explicit)
+        !self.current().is_some_and(|t| self.hides(t))
     }
 
     pub fn hold_at_end(&mut self, repeat_one: bool) {
@@ -506,7 +515,7 @@ impl Queue {
         // kept here, it comes back if no song is found to step to. Its rows come back with
         // it — restored beside fewer of them, a playlist's remaining songs would line up
         // against the wrong rows and the first of two copies take the other's entry.
-        let leaving = self.current().is_some_and(|t| self.hide_explicit && t.explicit).then(|| (self.tracks.clone(), self.rows.clone(), self.sel.clone()));
+        let leaving = self.current().is_some_and(|t| self.hides(t)).then(|| (self.tracks.clone(), self.rows.clone(), self.sel.clone()));
         for _ in 0..self.tracks.len().max(1) {
             if !step(self) {
                 break;
@@ -525,7 +534,7 @@ impl Queue {
     /// Repeat One replays the song, unless it's hidden, or an explicit one left to finish when
     /// those were hidden.
     pub fn repeats_one(&self, hidden: &std::collections::HashSet<String>) -> bool {
-        self.repeat == Repeat::One && !self.current().is_some_and(|t| (self.hide_explicit && t.explicit) || hidden.contains(&t.id))
+        self.repeat == Repeat::One && !self.current().is_some_and(|t| self.hides(t) || hidden.contains(&t.id))
     }
 
     /// What gapless handoff stages after the current song: none at the end of a playlist still
@@ -540,7 +549,7 @@ impl Queue {
         } else {
             self.upcoming()
         }?;
-        (!self.current().is_some_and(|t| t.episode) && !track.episode && !(self.hide_explicit && track.explicit) && !hidden.contains(&track.id)).then_some(track)
+        (!self.current().is_some_and(|t| t.episode) && !track.episode && !self.hides(track) && !hidden.contains(&track.id)).then_some(track)
     }
 
     /// What plays after the current song, to fetch ahead.
@@ -906,7 +915,7 @@ impl Queue {
         }
         let have: std::collections::HashSet<String> = self.tracks.iter().map(|t| t.id.clone()).collect();
         let was_at_end = self.at_end();
-        let added: Vec<Track> = tracks.into_iter().filter(|t| t.id != seed && !have.contains(&t.id) && !(self.hide_explicit && t.explicit)).collect();
+        let added: Vec<Track> = tracks.into_iter().filter(|t| t.id != seed && !have.contains(&t.id) && !self.hides(t)).collect();
         self.elsewhere.extend(added.iter().map(|t| t.id.clone()));
         self.pad_rows();
         let n = added.len();
@@ -930,8 +939,9 @@ impl Queue {
         }
         let was_at_end = self.at_end();
         let hide = self.hide_explicit;
+        let strict = self.strict_explicit;
         let entries: Vec<Entry> = tracks.into_iter().map(Into::into).collect();
-        let (added, added_rows): (Vec<Track>, Vec<Option<Arc<Row>>>) = entries.into_iter().filter(|e| !(hide && e.track.explicit)).map(|e| (e.track, e.row)).unzip();
+        let (added, added_rows): (Vec<Track>, Vec<Option<Arc<Row>>>) = entries.into_iter().filter(|e| !(hide && (e.track.explicit || (strict && e.track.is_explicit_strict())))).map(|e| (e.track, e.row)).unzip();
         self.pad_rows();
         self.tracks.extend(added);
         self.rows.extend(added_rows);

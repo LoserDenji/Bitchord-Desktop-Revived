@@ -135,6 +135,7 @@ pub(super) struct Rows {
     accent: Color32,
     now: f64,
     hide_explicit: bool,
+    strict_explicit: bool,
     replays: bool,
     /// A match for a transferred song is being chosen: a song row picks its song.
     pub(super) transfer_pick: bool,
@@ -151,6 +152,7 @@ impl Rows {
             accent: app.accent_color(),
             now,
             hide_explicit: app.hide_explicit,
+            strict_explicit: app.strict_explicit,
             replays: app.click_replays(),
             transfer_pick: app.xfer.picking.is_some(),
             artist_column: app.artist_column,
@@ -178,9 +180,9 @@ impl Rows {
         self
     }
 
-    /// `t` is listed: it isn't an explicit song while those are hidden.
+    /// `t` is listed: it isn't an explicit song while those are hidden (or tagged explicit under strict mode).
     pub(super) fn shows(&self, t: &Track) -> bool {
-        !(self.hide_explicit && t.explicit)
+        !(self.hide_explicit && (t.explicit || (self.strict_explicit && t.is_explicit_strict())))
     }
 
     pub(super) fn opts(&self, liked: &HashSet<String>, t: &Track, number: Option<usize>, show_album: bool) -> RowOpts {
@@ -3705,10 +3707,13 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
-        setting_row(ui, tr!("settings-hide-explicit-songs"), Some("Leave songs marked E out of lists, search, the queue and autoplay. Ones already playing finish."), |ui| {
-            if toggle(ui, &mut app.hide_explicit, tr!("settings-hide-explicit-songs")).changed() {
-                app.set_hide_explicit();
-            }
+        // Locked on while strict explicit blocking is enabled.
+        ui.add_enabled_ui(!app.strict_explicit, |ui| {
+            setting_row(ui, tr!("settings-hide-explicit-songs"), Some("Leave songs marked E out of lists, search, the queue and autoplay. Ones already playing finish."), |ui| {
+                if toggle(ui, &mut app.hide_explicit, tr!("settings-hide-explicit-songs")).changed() {
+                    app.set_hide_explicit();
+                }
+            });
         });
         divider(ui);
         setting_row(ui, tr!("settings-playlist-suggestions"), Some("Under your own playlists, songs YouTube Music suggests for them, each with a button to add it."), |ui| {
@@ -3721,8 +3726,8 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
-        // Only with hiding on: it's off (and shown off) until then.
-        ui.add_enabled_ui(app.hide_explicit, |ui| {
+        // Only with hiding on: it's off (and shown off) until then. Locked on in strict mode.
+        ui.add_enabled_ui(app.hide_explicit && !app.strict_explicit, |ui| {
             setting_row(ui, tr!("settings-use-youtubes-restricted-mode"), Some("Stricter: YouTube also leaves out whatever else it finds mature, not just explicit songs. Applies to pages loaded from now on."), |ui| {
                 let mut on = app.hide_explicit && app.restricted_mode;
                 if toggle(ui, &mut on, tr!("settings-use-youtubes-restricted-mode")).changed() {
@@ -3731,6 +3736,17 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
                 }
             });
         });
+        divider(ui);
+        setting_row(
+            ui,
+            "Strict explicit blocking",
+            Some("Blocks explicit songs across YouTube Music, addons, search, downloads, queues, and direct playback — including titles tagged [Explicit] or (Dirty). Forces Hide explicit and Restricted Mode on and skips any explicit song playing now."),
+            |ui| {
+                if toggle(ui, &mut app.strict_explicit, "Strict explicit blocking").changed() {
+                    app.set_hide_explicit();
+                }
+            },
+        );
     });
     settings_audio_output(app, ui);
     settings_equalizer(app, ui);

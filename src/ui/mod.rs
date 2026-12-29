@@ -952,6 +952,9 @@ pub struct App {
     show_comments: bool,
     /// With them, ask YouTube for its Restricted Mode too.
     restricted_mode: bool,
+    /// Strict explicit content blocking: forces Hide explicit + Restricted Mode on,
+    /// blocks tagged titles (`[Explicit]`/`(Dirty)`), addons, direct plays, and downloads.
+    strict_explicit: bool,
     /// The song version playing in place of the current music video.
     playing_as: Option<PlayingAs>,
     /// The play (its generation) whose music video is still being looked up as a song:
@@ -1720,9 +1723,11 @@ impl App {
         let audio_cache = get("audio_cache").is_some_and(|v| v == "1");
         let audio_cache_gb = get("audio_cache_gb").and_then(|v| v.parse().ok()).filter(|g| crate::audio_cache::CAPS_GB.contains(g)).unwrap_or(crate::audio_cache::DEFAULT_GB);
         backend.set_audio_cache(if audio_cache { crate::audio_cache::cap_bytes(audio_cache_gb) } else { 0 });
-        let hide_explicit = get("hide_explicit").is_some_and(|v| v == "1");
-        let restricted_mode = get("restricted_mode").is_some_and(|v| v == "1");
+        let strict_explicit = get("strict_explicit").is_some_and(|v| v == "1");
+        let hide_explicit = strict_explicit || get("hide_explicit").is_some_and(|v| v == "1");
+        let restricted_mode = strict_explicit || get("restricted_mode").is_some_and(|v| v == "1");
         backend.set_hide_explicit(hide_explicit, restricted_mode);
+        backend.set_strict_explicit(strict_explicit);
         let show_podcasts = get("podcasts").is_some_and(|v| v == "1");
         let show_comments = get("comments").is_some_and(|v| v == "1");
         let home_videos = get("home_videos").is_some_and(|v| v == "1");
@@ -2012,6 +2017,7 @@ impl App {
             show_podcasts,
             show_comments,
             restricted_mode,
+            strict_explicit,
             playing_as: None,
             song_lookup: None,
             video_choice: None,
@@ -2296,6 +2302,7 @@ impl App {
             app.apply_visual(None);
         }
         app.queue.hide_explicit = hide_explicit;
+        app.queue.strict_explicit = strict_explicit;
         app.sorts.sorts = get("list_sorts").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
         // Dev hooks: YTM_SMOKE="query" searches and plays the first song ("id:<videoId>[,<videoId>…]"
         // plays that video; with YTM_VIDEO, shown as a video); YTM_SEARCH
@@ -4398,6 +4405,7 @@ impl App {
         storage.set_string("podcasts", b(self.show_podcasts));
         storage.set_string("comments", b(self.show_comments));
         storage.set_string("restricted_mode", b(self.restricted_mode));
+        storage.set_string("strict_explicit", b(self.strict_explicit));
         let folder = crate::downloads::folder();
         storage.set_string("download_dir", if folder == crate::downloads::default_folder() { String::new() } else { folder.display().to_string() });
         storage.set_string("download_format", crate::downloads::format().key().to_owned());

@@ -1466,11 +1466,15 @@ impl App {
         self.audio.set_lock_volume(self.lock_volume);
     }
 
-    /// `t` is explicit while those are hidden: it won't play, and the toast says why.
+    /// `t` is explicit while those are hidden (or strict mode catches tagged titles): it won't play, and the toast says why.
     pub(super) fn explicit_hidden(&mut self, t: &Track) -> bool {
-        let hidden = self.hide_explicit && t.explicit;
+        let hidden = self.hide_explicit && (t.explicit || (self.strict_explicit && t.is_explicit_strict()));
         if hidden {
-            self.toast(tr!("status-explicit-skipped"));
+            self.toast(if self.strict_explicit {
+                "Blocked by strict explicit content filter".to_owned()
+            } else {
+                tr!("status-explicit-skipped").to_owned()
+            });
         }
         hidden
     }
@@ -1559,7 +1563,12 @@ impl App {
     /// follower's queue is the room's), and YouTube's Restricted Mode applies to what
     /// loads from now on.
     pub(super) fn set_hide_explicit(&mut self) {
+        if self.strict_explicit {
+            self.hide_explicit = true;
+            self.restricted_mode = true;
+        }
         self.queue.hide_explicit = self.hide_explicit;
+        self.queue.strict_explicit = self.strict_explicit;
         // While a phone is the one on show, the queue set aside with steering is
         // the one the filter has to reach as well: it comes back when steering
         // ends and must not play the songs the setting now hides, nor keep a
@@ -1569,10 +1578,21 @@ impl App {
         self.clear_filtered_suggestions();
         if !follows {
             self.queue.drop_explicit();
+            if self.strict_explicit
+                && self.playing_track().is_some_and(Track::is_explicit_strict)
+            {
+                let cur_id = self.current_id().map(str::to_owned);
+                self.next();
+                if self.current_id() == cur_id.as_deref() && self.playing() {
+                    self.toggle();
+                }
+                self.toast("Blocked by strict explicit content filter");
+            }
             // What was fetched ahead may have gone.
             self.prefetch_next();
         }
         self.backend.set_hide_explicit(self.hide_explicit, self.restricted_mode);
+        self.backend.set_strict_explicit(self.strict_explicit);
         // Restricted Mode changes what Home is sent: the next visit asks for it again.
         self.invalidate_home();
     }

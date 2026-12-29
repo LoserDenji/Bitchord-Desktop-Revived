@@ -1849,6 +1849,8 @@ pub struct Backend {
     /// `remember` cache). A full map is cleared, like `reverted` above — the rows are
     /// only a shortcut, and the metadata path still finds any of them.
     addon_rows: Arc<std::sync::Mutex<std::collections::HashMap<String, (Arc<hires::Client>, hires::Candidate)>>>,
+    /// Strict explicit content blocking: also catches explicit tags in titles and blocks direct play/download/addon rows.
+    strict_explicit: Arc<std::sync::atomic::AtomicBool>,
     /// Song versions of music videos looked up this session (`None`: there's none), by
     /// video and whether the account has Premium (which gets YouTube's own pairs). One
     /// cell each, so a prefetch and the play of the same video share a lookup.
@@ -1918,7 +1920,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), music_premium: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), listed: Default::default(), ytdlp_runs: Default::default(), tv: Default::default(), tv_excluded: Default::default(), prefetch_for: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), #[cfg(windows)] windows: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), addon_rows: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), music_premium: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), listed: Default::default(), ytdlp_runs: Default::default(), tv: Default::default(), tv_excluded: Default::default(), prefetch_for: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), #[cfg(windows)] windows: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), addon_rows: Default::default(), strict_explicit: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -4535,6 +4537,9 @@ impl Backend {
             return Ok((path, false));
         }
         // As the setting is now: a change while this one downloads is for the next.
+        if self.strict_explicit.load(Ordering::Relaxed) && t.is_explicit_strict() {
+            anyhow::bail!("Blocked by strict explicit content filter");
+        }
         let format = crate::downloads::format();
         let found = self.resolve(&t.id, true, Some(t), false, false, &[], &mut None, &|| false).await?;
         // `best` never reads the kept copy, so this is always the network's own stream.
@@ -4705,6 +4710,9 @@ impl Backend {
         // longer knows — a restart, a removed link — falls back to a metadata match
         // on the addons, the way any queued song resolves. YouTube can't serve a row
         // key, so that is where its road ends.
+        if self.strict_explicit.load(Ordering::Relaxed) && track.is_some_and(Track::is_explicit_strict) {
+            anyhow::bail!("Blocked by strict explicit content filter");
+        }
         if crate::hires::is_row_key(video_id) {
             // The row's own source already failed to decode on this play: re-opening
             // it would loop forever, and there is nothing else a row key can try.
@@ -5137,7 +5145,12 @@ impl Backend {
         if remembered.len() > 512 {
             remembered.clear();
         }
+        let clean = self.clean.load(Ordering::Relaxed);
+        let strict = self.strict_explicit.load(Ordering::Relaxed);
         for (client, row) in found {
+            if (clean && row.track.explicit) || (strict && row.track.is_explicit_strict()) {
+                continue;
+            }
             remembered.insert(row.key, (client, row.candidate));
             out.push(row.track);
         }
@@ -5423,6 +5436,11 @@ impl Backend {
     pub fn set_hide_explicit(&self, on: bool, restricted: bool) {
         self.clean.store(on, Ordering::Relaxed);
         self.api.set_restricted(on && restricted);
+    }
+
+    /// Strict explicit blocking: blocks explicit metadata and tagged titles across search, addons, play, and downloads.
+    pub fn set_strict_explicit(&self, on: bool) {
+        self.strict_explicit.store(on, Ordering::Relaxed);
     }
 
     /// Prefer a Dolby Atmos rendition from the hi-res sources when they offer one.

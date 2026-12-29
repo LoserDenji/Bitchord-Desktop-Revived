@@ -83,6 +83,34 @@ pub struct Track {
     pub episode: bool,
 }
 
+/// Whether a track title carries an explicit edition tag such as `(Explicit)`,
+/// `[Explicit]`, `(Explicit Version)`, `(Dirty)`, or ` - Explicit`.
+pub fn is_explicit_title(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    const MARKERS: [&str; 10] = [
+        "(explicit)",
+        "[explicit]",
+        "(explicit version)",
+        "[explicit version]",
+        "(explicit edit)",
+        "[explicit edit]",
+        "(explicit mix)",
+        "(dirty)",
+        "[dirty]",
+        " - explicit",
+    ];
+    MARKERS.iter().any(|m| lower.contains(m))
+        || lower.ends_with(" explicit")
+        || lower.ends_with(" dirty")
+}
+
+impl Track {
+    /// True if marked explicit by API metadata OR tagged explicit/dirty in its title.
+    pub fn is_explicit_strict(&self) -> bool {
+        self.explicit || is_explicit_title(&self.title)
+    }
+}
+
 impl Track {
     pub fn artist_line(&self) -> String {
         self.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")

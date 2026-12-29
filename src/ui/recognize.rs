@@ -143,7 +143,7 @@ fn answer(app: &mut App, phase: Phase, now: f64) {
         Phase::Found(t) => {
             app.actions.push(Action::Go(Page::Search(format!("{} {}", t.title, t.artist_line()))));
             // Explicit ones hidden: it wouldn't play, so ours does.
-            Some(t).filter(|t| !(app.hide_explicit && t.explicit))
+            Some(t).filter(|t| !(app.hide_explicit && (t.explicit || (app.strict_explicit && t.is_explicit_strict()))))
         }
         Phase::Unsure(h) => {
             app.actions.push(Action::Go(Page::Search(format!("{} {}", h.title, h.artist))));
@@ -273,7 +273,7 @@ fn view(app: &App) -> Option<View> {
         failed: matches!(phase, Phase::Failed(_) | Phase::NoMatch),
         busy: matches!(phase, Phase::Listening { .. } | Phase::Identifying),
         played: track.as_ref().is_some_and(|t| app.playing_song().is(&t.id)),
-        playable: track.as_ref().is_some_and(|t| !(app.hide_explicit && t.explicit)),
+        playable: track.as_ref().is_some_and(|t| !(app.hide_explicit && (t.explicit || (app.strict_explicit && t.is_explicit_strict())))),
         bars: app.recognizing.bars,
         track,
         title,
