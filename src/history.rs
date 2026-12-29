@@ -635,57 +635,64 @@ fn schema(db: &Connection) -> rusqlite::Result<i32> {
 }
 
 pub(crate) fn migrate(db: &Connection) -> anyhow::Result<()> {
-    let at = schema(db)?;
-    if at < 1 {
-        // `IF NOT EXISTS` under an immediate lock: the fork has two openers of a fresh
-        // history (this writer and the signals store, `listening.rs`), and whichever
-        // loses the race finds the other's tables already there and no-ops.
-        db.execute_batch(
-            "BEGIN IMMEDIATE;
-            CREATE TABLE IF NOT EXISTS songs (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                album_id TEXT,
-                album TEXT,
-                length_ms INTEGER,
-                art TEXT,
-                flags INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS song_artists (
-                song_id TEXT NOT NULL REFERENCES songs(id) ON DELETE CASCADE,
-                pos INTEGER NOT NULL,
-                artist_id TEXT,
-                name TEXT NOT NULL,
-                PRIMARY KEY (song_id, pos)
-            );
-            CREATE TABLE IF NOT EXISTS plays (
-                id INTEGER PRIMARY KEY,
-                song_id TEXT NOT NULL REFERENCES songs(id),
-                account TEXT,
-                started_ms INTEGER NOT NULL,
-                utc_offset_min INTEGER NOT NULL,
-                heard_ms INTEGER NOT NULL DEFAULT 0,
-                length_ms INTEGER,
-                ended TEXT NOT NULL DEFAULT 'open',
-                ended_ms INTEGER,
-                context TEXT,
-                context_id TEXT
-            );
-            CREATE INDEX IF NOT EXISTS plays_started ON plays(started_ms);
-            CREATE INDEX IF NOT EXISTS plays_song ON plays(song_id);
-            PRAGMA user_version = 2;
-            COMMIT;",
-        )?;
-    } else if at < 2 {
-        // The track flags arrive with schema 2: a plain column add — every row's
-        // stays unset (the false of each flag) until a play of it says otherwise.
-        db.execute_batch(
-            "BEGIN IMMEDIATE;
-            ALTER TABLE songs ADD COLUMN flags INTEGER NOT NULL DEFAULT 0;
-            PRAGMA user_version = 2;
-            COMMIT;",
-        )?;
+    // The lock before the version, the version read under it: the fork has two
+    // openers of one file (this writer and the signals store, `listening.rs`),
+    // and both could read the older schema and both try the move — `CREATE IF NOT
+    // EXISTS` no-ops whichever loses, but a column add doesn't. Whatever fails
+    // rolls back rather than leaving the connection in a transaction.
+    db.execute_batch("BEGIN IMMEDIATE;")?;
+    let moved = (|| -> anyhow::Result<()> {
+        let at = schema(db)?;
+        if at < 1 {
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS songs (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    album_id TEXT,
+                    album TEXT,
+                    length_ms INTEGER,
+                    art TEXT,
+                    flags INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS song_artists (
+                    song_id TEXT NOT NULL REFERENCES songs(id) ON DELETE CASCADE,
+                    pos INTEGER NOT NULL,
+                    artist_id TEXT,
+                    name TEXT NOT NULL,
+                    PRIMARY KEY (song_id, pos)
+                );
+                CREATE TABLE IF NOT EXISTS plays (
+                    id INTEGER PRIMARY KEY,
+                    song_id TEXT NOT NULL REFERENCES songs(id),
+                    account TEXT,
+                    started_ms INTEGER NOT NULL,
+                    utc_offset_min INTEGER NOT NULL,
+                    heard_ms INTEGER NOT NULL DEFAULT 0,
+                    length_ms INTEGER,
+                    ended TEXT NOT NULL DEFAULT 'open',
+                    ended_ms INTEGER,
+                    context TEXT,
+                    context_id TEXT
+                );
+                CREATE INDEX IF NOT EXISTS plays_started ON plays(started_ms);
+                CREATE INDEX IF NOT EXISTS plays_song ON plays(song_id);",
+            )?;
+            db.execute_batch("PRAGMA user_version = 2;")?;
+        } else if at < 2 {
+            // The track flags arrive with schema 2: a plain column add — every row's
+            // stays unset (the false of each flag) until a play of it says otherwise.
+            db.execute_batch(
+                "ALTER TABLE songs ADD COLUMN flags INTEGER NOT NULL DEFAULT 0;
+                PRAGMA user_version = 2;",
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = moved {
+        let _ = db.execute_batch("ROLLBACK;");
+        return Err(e);
     }
+    db.execute_batch("COMMIT;")?;
     // The markers the fork's stores keep in this file (`listening.rs`) are made here,
     // where every opener passes — not only where they're first used: a history that
     // never imported or migrated still clears (`clear` empties them) and a store's
