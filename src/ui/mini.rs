@@ -63,7 +63,8 @@ const CREDIT_SECS: f64 = 6.0;
 /// would take the clicks meant for what's around the pill.
 pub(super) const CARD: bool = cfg!(windows);
 const PILL_REST: f32 = 216.0;
-const PILL_OPEN: f32 = 290.0 + if CARD { 26.0 } else { 0.0 };
+// Extra 26 pt for the one-click Full window arrow on the extended pill.
+const PILL_OPEN: f32 = 290.0 + 26.0 + if CARD { 26.0 } else { 0.0 };
 const PILL_HEIGHT: f32 = 56.0;
 /// As wide as the open pill, so it only grows up or down.
 const CARD_SIZE: Vec2 = vec2(PILL_OPEN, 252.0);
@@ -1983,7 +1984,7 @@ pub fn pill(app: &mut App, ui: &mut Ui, frame: &eframe::Frame, now: f64) {
     let was = ctx.data(|d| d.get_temp::<f32>(width_id)).unwrap_or(PILL_REST);
     let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| pill_rect(r, was, alignment).contains(p));
     // The keyboard opens it too, or Tab would land on buttons nobody can see.
-    let focused = ctx.memory(|m| m.focused()).is_some_and(|f| ["prev", "play", "next", "lyrics", "card", "close"].iter().any(|k| pill_btn(k) == f));
+    let focused = ctx.memory(|m| m.focused()).is_some_and(|f| ["prev", "play", "next", "lyrics", "card", "full", "close"].iter().any(|k| pill_btn(k) == f));
     let active = over || focused || card_on;
     // A toast takes the text's place, with the pill opened for the room, until it's pointed at.
     let toast = app.toast.as_ref().filter(|_| !active).map(|(msg, _)| msg.clone());
@@ -2081,7 +2082,8 @@ pub fn pill(app: &mut App, ui: &mut Ui, frame: &eframe::Frame, now: f64) {
         }
     }
     if bg_alpha > 0.001 {
-        ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, theme::glass(0.18 * bg_alpha)), egui::StrokeKind::Inside);
+        let rim = if theme::light() { Color32::from_white_alpha((115.0 * bg_alpha) as u8) } else { Color32::from_white_alpha((40.0 * bg_alpha) as u8) };
+        ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
     }
 
     // One fades out before the other fades in, inside the shape as it grows.
@@ -2141,11 +2143,12 @@ fn pill_row(app: &mut App, ui: &mut Ui, rect: Rect, reveal: f32, toast: Option<S
     }
 
     // Title and artists, making room for the buttons as they slide out. The collapsed
-    // pill's mic takes one more button's room there (the card's capsule has its own).
+    // pill makes room for its mic and Full window buttons (the card header has its own).
     let shift = if CARD { 26.0 } else { 0.0 };
     let extra = if in_card { 0.0 } else { 26.0 };
+    let expand_pad = if in_card { 0.0 } else { 26.0 };
     let x0 = c.x + 30.0;
-    let text_w = (rect.right() - 14.0 - (126.0 + shift + extra) * reveal - x0).max(10.0);
+    let text_w = (rect.right() - 14.0 - (126.0 + shift + extra + expand_pad) * reveal - x0).max(10.0);
     let cy = rect.center().y;
     // The pill's lyric line: Lucid's look whatever theme the app uses, opening when the
     // lyrics are on and the pointer is away while the title and artists slide up out of it.
@@ -2204,15 +2207,22 @@ fn pill_row(app: &mut App, ui: &mut Ui, rect: Rect, reveal: f32, toast: Option<S
     let right = rect.right();
     // Which way it'll open from here, while the window is the pill's.
     let up = if app.mini.card { app.mini.up } else { app.mini.opens_up(&ctx) };
-    let mut buttons = vec![(113.0 + shift + extra, icon::SKIP_BACK, "prev", tr!("ui-previous")), (47.0 + shift + extra, icon::SKIP_FORWARD, "next", tr!("ui-next")), (21.0, icon::X, "close", tr!("ui-close"))];
+    let mut buttons = vec![
+        (113.0 + shift + extra + expand_pad, icon::SKIP_BACK, "prev", tr!("ui-previous")),
+        (47.0 + shift + extra + expand_pad, icon::SKIP_FORWARD, "next", tr!("ui-next")),
+        (21.0, icon::X, "close", tr!("ui-close")),
+    ];
+    if !in_card {
+        // One-click arrow back to the full main window (maximized).
+        buttons.push((47.0, icon::MAXIMIZE_2, "full", "Full window (Ctrl+M)"));
+    }
     if CARD {
         let (glyph, name) = if in_card { (icon::CHEVRON_UP, tr!("player-less")) } else if up { (icon::CHEVRON_UP, tr!("player-more")) } else { (icon::CHEVRON_DOWN, tr!("player-more")) };
-        buttons.push((47.0, glyph, "card", name));
+        buttons.push((47.0 + expand_pad, glyph, "card", name));
     }
     if !in_card {
-        // Left of the expand chevron: prev, play, next, lyrics, more, close. The mic
-        // takes the card button's slot where there is no card button (Linux/macOS).
-        buttons.push((47.0 + shift, icon::MIC_VOCAL, "lyrics", tr!("settings-lyrics")));
+        // Left of the Full window arrow: prev, play, next, lyrics, [card], full, close.
+        buttons.push((47.0 + shift + expand_pad, icon::MIC_VOCAL, "lyrics", tr!("settings-lyrics")));
     }
     for (dx, glyph, key, name) in buttons {
         let center = pos2(right - dx, cy);
@@ -2223,19 +2233,25 @@ fn pill_row(app: &mut App, ui: &mut Ui, rect: Rect, reveal: f32, toast: Option<S
         }
         let active_lyrics = key == "lyrics" && app.mini.lyrics;
         let color = if active_lyrics { app.accent_color() } else if hot { theme::text() } else { theme::text_dim() };
-        icon_at(ui, center, glyph, if key == "close" { 13.0 } else { 16.0 }, color.gamma_multiply(reveal));
+        let gsize = match key {
+            "close" => 13.0,
+            "full" => 13.5,
+            _ => 16.0,
+        };
+        icon_at(ui, center, glyph, gsize, color.gamma_multiply(reveal));
         if resp.clicked() {
             match key {
                 "prev" if enabled => app.prev(),
                 "next" if enabled => app.next(),
                 "lyrics" => app.mini.lyrics = !app.mini.lyrics,
                 "card" => app.mini.set_card(&ctx, !in_card),
+                "full" => app.actions.push(Action::Mini(false)),
                 "close" => close_window(app, &ctx),
                 _ => {}
             }
         }
     }
-    let center = pos2(right - 80.0 - shift - extra, cy);
+    let center = pos2(right - 80.0 - shift - extra - expand_pad, cy);
     let resp = button(ui, center, "play", if app.playing() { tr!("ui-pause") } else { tr!("ui-play") });
     ui.painter().circle_filled(center, 15.0, if theme::light() { theme::text() } else { Color32::WHITE }.gamma_multiply(reveal));
     play_glyph(app, ui, center, 0.82, theme::on_text().gamma_multiply(reveal), now);
