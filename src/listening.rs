@@ -502,17 +502,24 @@ impl Listening {
 
     /// The history was cleared: the plays waiting anywhere for their import are as
     /// gone as the ones already in it (the signals are no part of the history, and
-    /// stay).
+    /// stay) — out of the pending files, and out of the old JSON stores of accounts
+    /// that never loaded into SQLite: a later sign-in brings such an account its
+    /// taste over, not its plays back.
     pub fn forget_pending_imports(&mut self, dir: &Path) {
         self.events.clear();
         self.skips.clear();
         if let Ok(entries) = std::fs::read_dir(dir.join(DIR)) {
             for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().ends_with(".pending.json") {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".pending.json") {
                     let _ = std::fs::remove_file(entry.path());
+                } else if name.ends_with(".json") {
+                    strip_old_store_plays(&entry.path());
                 }
             }
         }
+        // The flat store from before per-account ones gets the same taking-out.
+        strip_old_store_plays(&dir.join(PRE_ACCOUNT));
     }
 
     /// This store's own key, as the file system named it (None: the signed-out store).
@@ -647,6 +654,20 @@ impl Listening {
         })()
         .inspect_err(|e| log::warn!("listening: couldn't save the store's signals: {e:#}"))
         .is_ok()
+    }
+}
+
+/// An old JSON store's plays taken out of it where it lies, its signals kept: a
+/// store an account never loaded still holds its plays whole, and a clear that
+/// leaves them would let them back in when that account next signs in.
+fn strip_old_store_plays(path: &Path) {
+    if let Ok(bytes) = std::fs::read(path)
+        && let Ok(mut old) = serde_json::from_slice::<OldStore>(&bytes)
+        && (!old.events.is_empty() || !old.skips.is_empty())
+    {
+        old.events.clear();
+        old.skips.clear();
+        let _ = std::fs::write(path, serde_json::to_vec(&old).unwrap_or_default());
     }
 }
 
