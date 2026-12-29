@@ -213,8 +213,8 @@ pub enum Action {
     QueueClear,
     /// Take back what the toast up now says was done.
     Undo,
-    /// A dragged row landed: move the song from one queue place to another, if the song
-    /// `id` is still at `from` (see `Queue::move_track`).
+    /// A dragged row landed: move a queue song, the one playing included, from one place to
+    /// another, if the song `id` is still at `from` (see `Queue::move_track`).
     QueueMove { from: usize, gap: usize, id: String },
     /// A song dragged in from another list, let go at the gap between songs `gap` (see
     /// `Queue::insert_at`).
