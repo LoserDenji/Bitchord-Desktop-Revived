@@ -2314,9 +2314,17 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
     // Picking: the cover (left 54 px) plays, the rest of the row picks.
     let hit_left = if o.pick && o.number.is_none() { rect.left() + 54.0 } else { rect.left() };
     let hit_rect = Rect::from_min_max(pos2(hit_left, rect.top()), pos2(rect.right() - 42.0, rect.bottom()));
-    let resp = named(ui.interact(hit_rect, base.id.with("play"), Sense::click()), &song_name(&t.title, t.explicit)).on_hover_cursor(egui::CursorIcon::PointingHand);
-    // Not while something's being dragged over it: only the drop place should show.
-    let hovered = pointer_on(&base) && ui.ctx().dragged_id().is_none();
+    // While dragging, only the drop place should show. Not from the press: the row's drag
+    // grip counts as dragged from then, which would flash the row (and its cursor) off
+    // before its click landed.
+    let hovered = pointer_on(&base) && (ui.ctx().dragged_id().is_none() || !ui.input(|i| i.pointer.is_decidedly_dragging()));
+    let resp = named(ui.interact(hit_rect, base.id.with("play"), Sense::click()), &song_name(&t.title, t.explicit));
+    // Keep the pointing-hand cursor during a press before a drag actually starts: the row's
+    // drag grip (`Sense::DRAG`) steals `hovered()` on mouse-down, which otherwise flashes the
+    // cursor back to the default arrow on click or right-click. Not on a song that can't play.
+    if resp.enabled() && (resp.hovered() || (hovered && pointer_on(&resp))) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let h = theme::anim_bool(ui.ctx(), base.id.with("h"), hovered, 0.15);
     if h > 0.0 || o.current {
         let a = if o.current { 0.07 + 0.05 * h } else { 0.07 * h };
@@ -4325,6 +4333,53 @@ mod double_click_tests {
         q.click(2, RowPick::Toggle);
         q.click(2, RowPick::Toggle);
         assert!(q.rows.is_empty() && q.on);
+    }
+}
+
+#[cfg(test)]
+mod row_cursor_tests {
+    use egui::{CursorIcon, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
+
+    use super::{double_click_tests::opts, track_row};
+    use crate::model::Track;
+
+    /// The cursor asked for in a frame with one song row that can be dragged, and played if
+    /// `plays`.
+    fn frame(ctx: &egui::Context, time: &mut f64, plays: bool, events: Vec<Event>) -> CursorIcon {
+        *time += 0.02;
+        let track = Track { id: "t1".into(), title: "Song".into(), ..Track::default() };
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))), time: Some(*time), events, ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            super::super::row_drag::grip(ui, &mut None, egui::Id::unique("list"), 0, &track);
+            ui.add_enabled_ui(plays, |ui| track_row(ui, &track, &opts(None), &mut Vec::new()));
+        });
+        output.textures_delta.clear();
+        output.platform_output.cursor_icon
+    }
+
+    fn press(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
+        Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }
+    }
+
+    #[test]
+    fn a_press_on_a_row_keeps_the_hand() {
+        for button in [PointerButton::Primary, PointerButton::Secondary] {
+            let (ctx, mut time, at) = (egui::Context::default(), 0.0, Pos2::new(200.0, 30.0));
+            frame(&ctx, &mut time, true, vec![Event::PointerMoved(at)]);
+            assert_eq!(frame(&ctx, &mut time, true, vec![]), CursorIcon::PointingHand, "over the row");
+            for events in [vec![press(at, button, true)], vec![], vec![press(at, button, false)], vec![]] {
+                assert_eq!(frame(&ctx, &mut time, true, events), CursorIcon::PointingHand, "{button:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_song_that_cant_play_gets_no_hand() {
+        let (ctx, mut time, at) = (egui::Context::default(), 0.0, Pos2::new(200.0, 30.0));
+        frame(&ctx, &mut time, false, vec![Event::PointerMoved(at)]);
+        for events in [vec![], vec![press(at, PointerButton::Primary, true)], vec![], vec![press(at, PointerButton::Primary, false)]] {
+            assert_ne!(frame(&ctx, &mut time, false, events), CursorIcon::PointingHand);
+        }
     }
 }
 
