@@ -2192,24 +2192,41 @@ fn tempo_button(app: &mut App, ui: &mut Ui, resp: egui::Response, accent: Color3
 /// paints it (the app icon keeps its own colours under the same tint).
 pub(crate) const LOGOMARK: &[u8] = include_bytes!("../../assets/icon/logomark.png");
 
-/// An embedded logo fitted into `rect` and tinted, cached by `key`: the sidebar's
-/// logomark and the player bar's idle-sleeve app icon.
+/// An embedded logo fitted into `rect` and tinted, downsampled with Lanczos3 at 2× display
+/// resolution so large PNG marks (like the 730×484 logomark) stay razor-sharp without aliasing.
 pub(crate) fn app_logo(ui: &Ui, r: Rect, tint: Color32, key: &'static str, bytes: &'static [u8]) {
-    let id = egui::Id::unique(key);
+    let ppp = ui.ctx().pixels_per_point();
+    let src_id = egui::Id::unique((key, "src"));
+    let src = match ui.ctx().data(|d| d.get_temp::<std::sync::Arc<image::RgbaImage>>(src_id)) {
+        Some(s) => s,
+        None => {
+            let Ok(img) = image::load_from_memory(bytes) else { return };
+            let s = std::sync::Arc::new(img.into_rgba8());
+            ui.ctx().data_mut(|d| d.insert_temp(src_id, s.clone()));
+            s
+        }
+    };
+    let size = vec2(src.width() as f32, src.height() as f32);
+    let scale = (r.width() / size.x).min(r.height() / size.y);
+    let dst_size = size * scale;
+    let tw = ((dst_size.x * ppp * 2.0).round() as u32).clamp(1, src.width());
+    let th = ((dst_size.y * ppp * 2.0).round() as u32).clamp(1, src.height());
+    let id = egui::Id::unique((key, tw, th));
     let tex = match ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         Some(t) => t,
         None => {
-            let Ok(img) = image::load_from_memory(bytes) else { return };
-            let img = img.into_rgba8();
-            let color = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+            let resized = if tw < src.width() || th < src.height() {
+                image::imageops::resize(src.as_ref(), tw, th, image::imageops::FilterType::Lanczos3)
+            } else {
+                (*src).clone()
+            };
+            let color = egui::ColorImage::from_rgba_unmultiplied([resized.width() as usize, resized.height() as usize], resized.as_raw());
             let t = ui.ctx().load_texture(key, color, egui::TextureOptions::LINEAR);
             ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
             t
         }
     };
-    let size = tex.size_vec2();
-    let scale = (r.width() / size.x).min(r.height() / size.y);
-    let dst = Rect::from_center_size(r.center(), size * scale);
+    let dst = Rect::from_center_size(pos2((r.center().x * ppp).round() / ppp, (r.center().y * ppp).round() / ppp), dst_size);
     ui.painter().image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
 }
 
