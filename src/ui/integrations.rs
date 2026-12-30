@@ -936,6 +936,9 @@ impl App {
     }
 
     pub(super) fn tray_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        // The wheel over the icon reads the step the tray's own thread turns it by.
+        #[cfg(target_os = "linux")]
+        crate::tray::VOLUME_STEP.store(self.volume_step, std::sync::atomic::Ordering::Relaxed);
         // Shells mid-refresh have been seen to drop a single show request: keep
         // re-asserting it for a few frames, focus last, once. (Before the early
         // returns below: after a show, `hidden_to_tray` is false and the rest of
@@ -957,8 +960,20 @@ impl App {
         // A failed registration isn't retried every frame; the next try comes at
         // the re-register interval.
         if self.tray.is_none() && !self.tray_off && !self.exiting && self.tray_error.is_none() && self.tray_retry_at.is_none_or(|t| t.elapsed() >= TRAY_REREGISTER) {
-            let c = ctx.clone();
-            match crate::tray::Tray::new(crate::appicon::get(self.app_icon), self.playing() || self.buffering, crate::autostart::enabled(), move || c.request_repaint()) {
+            let (c, audio) = (ctx.clone(), self.audio.clone());
+            let wake = move || c.request_repaint();
+            let show = wake.clone();
+            // The wheel over the icon, straight to the player: a hidden window's next frame
+            // can be a second away.
+            let turn = move |by: f32| {
+                let vol = audio.volume();
+                let to = (vol + by).clamp(0.0, 1.0);
+                if to != vol {
+                    audio.set_volume(to);
+                    show();
+                }
+            };
+            match crate::tray::Tray::new(crate::appicon::get(self.app_icon), self.playing() || self.buffering, crate::autostart::enabled(), wake, turn) {
                 Ok(t) => {
                     log::info!("tray icon up (Open, transport, Launch at login, Quit)");
                     self.tray = Some(t);
@@ -1011,7 +1026,7 @@ impl App {
         #[cfg(windows)]
         if self.tray.is_some() && self.tray_registered_at.is_none_or(|t| t.elapsed() >= TRAY_REREGISTER) {
             let c = ctx.clone();
-            match crate::tray::Tray::new(crate::appicon::get(self.app_icon), playing, crate::autostart::enabled(), move || c.request_repaint()) {
+            match crate::tray::Tray::new(crate::appicon::get(self.app_icon), playing, crate::autostart::enabled(), move || c.request_repaint(), |_| {}) {
                 Ok(t) => {
                     log::info!("re-registered the tray icon");
                     self.tray = Some(t);
