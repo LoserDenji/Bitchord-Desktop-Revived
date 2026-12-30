@@ -1406,6 +1406,10 @@ pub struct App {
     /// the mode picked on the page, the custom address being typed, its error, and
     /// the last connection test (`Some(None)` while one runs).
     proxy_saved: crate::proxy::Setting,
+    /// The title bar and the mini player's style saved for the next start. Kept here, as
+    /// Settings compares them with this run's in every frame.
+    titlebar_saved: titlebar::Choice,
+    pill_saved: bool,
     proxy_mode: crate::proxy::Setting,
     proxy_url: String,
     proxy_error: Option<String>,
@@ -1730,6 +1734,7 @@ impl App {
         });
         let app_icon = crate::appicon::load(backend.data_dir());
         let wgpu_renderer = crate::renderer::load(backend.data_dir()) == crate::renderer::Renderer::Wgpu;
+        let (titlebar_saved, pill_saved) = (titlebar::Choice::load(backend.data_dir()), mini::pill_saved(backend.data_dir()));
         // Updates reinstall the shortcuts with the chosen icon, which the installer
         // gives them now: this keeps them pointed at this exe's icon file (appicon.rs).
         crate::appicon::sync_shortcuts(app_icon, backend.data_dir());
@@ -2129,6 +2134,8 @@ impl App {
             },
             restart_for_update: false,
             proxy_saved: crate::proxy::active().clone(),
+            titlebar_saved,
+            pill_saved,
             proxy_mode: crate::proxy::active().clone(),
             proxy_url: match crate::proxy::active() {
                 crate::proxy::Setting::Custom(u) => u.clone(),
