@@ -564,16 +564,15 @@ impl Listening {
                     left.push(format!("{name}: {e}"));
                 }
                 if pending {
-                    // Its batch durably marked or nothing waiting in it, a
-                    // pending file goes; one the marker wouldn't cover stays —
-                    // removing it would hand its plays to the next import, back
-                    // over a clear that was told complete.
-                    if marked.is_none() {
-                        if let Err(e) = std::fs::remove_file(entry.path())
-                            && e.kind() != std::io::ErrorKind::NotFound
-                        {
-                            left.push(format!("{name}: {e}"));
-                        }
+                    // The removal is attempted whatever the marker did: taking the
+                    // file out is its plays' own going, and succeeds on its own
+                    // where the marker failed. Both failing — an unmarked file,
+                    // still standing — is said as the clear's leftover, and a later
+                    // clear takes it again.
+                    if let Err(e) = std::fs::remove_file(entry.path())
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        left.push(format!("{name}: {e}"));
                     }
                 } else if let Err(e) = strip_old_store_plays(&entry.path()) {
                     left.push(format!("{name}: {e}"));
