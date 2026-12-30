@@ -1141,46 +1141,37 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
         search_all(app, ui, q, section, pick, now);
         return;
     }
+    let is_empty_q = q.trim().is_empty();
+    let avail = ui.available_width();
+    // Hero Search header with Liquid Glass capsule and unified segmented scope bar.
     page_title(ui, tr!("settings-search"));
-    ui.add_space(10.0);
+    if is_empty_q {
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Find songs, artists, albums, playlists & moods")
+                .font(theme::regular(14.5))
+                .color(theme::text_dim()),
+        );
+    }
+    ui.add_space(14.0);
     // Coming from a suggestion, the sidebar or a link, the field says what's shown.
     // Only when the route changed: clearing the box leaves the route alone until Enter.
     if app.search_synced != q {
         app.search_synced = q.to_owned();
         app.search_text = q.trim().to_owned();
     }
-    super::shell::search_field(app, ui, ui.available_width().min(560.0));
-    // Where the search looks, as on the website: everywhere, or your own music. The
-    // addons beside those, when one can answer — their own scope (BitChord-PC's
-    // picker), because the query goes to their servers, not YouTube Music's filters.
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        for (scope, label) in [(crate::ytm::Scope::Everywhere, "YT Music"), (crate::ytm::Scope::Library, "Library"), (crate::ytm::Scope::Uploads, "Uploads")] {
-            if widgets::chip(ui, label, app.search_scope == scope && !app.addons_scope()).clicked() && (app.search_scope != scope || app.addons_scope()) {
-                app.search_scope = scope;
-                app.search_addons = false;
-                app.search = None;
-                app.addon_search = None;
-                search_again(app, q);
-            }
-        }
-        // No Addons chip while a transfer pick is armed: its rows play from their own
-        // addons and can't stand in for the YouTube match the pick is for.
-        if !pick && app.has_addon_source() && widgets::chip(ui, tr!("nav-search-addons"), app.addons_scope()).clicked() && !app.addons_scope() {
-            app.search_addons = true;
-            app.search = None;
-            app.addon_search = None;
-            search_again(app, q);
-        }
-    });
-    if q.trim().is_empty() {
-        ui.add_space(26.0);
-        // The suggestions dropdown shows the same searches; both at once read as stray
-        // rows hanging out of the panel, so the list stands down while it's open.
-        if !super::shell::suggestions_showing(app) {
-            recent_searches(ui, app);
-        }
+    let bar_w = avail.min(720.0);
+    super::shell::search_field(app, ui, bar_w);
+    // Unified segmented Liquid Glass scope switcher: YT Music, Library, Uploads, and Addons.
+    ui.add_space(12.0);
+    search_scope_bar(app, ui, q, pick);
+    if is_empty_q {
+        ui.add_space(28.0);
+        // Keep Recently Searched and Browse Vibes visible even when the search bar is
+        // focused so nothing vanishes under the floating Liquid Glass suggestions dropdown.
+        recent_searches(ui, app);
+        ui.add_space(28.0);
+        browse_moods(ui, app);
         return;
     }
     // The Addons scope fell back — its source was switched off in Settings while
@@ -1223,82 +1214,100 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     let episodes: Vec<&Track> = r.episodes.iter().filter(|t| rows.shows(t)).collect();
     // A list whose rows are all hidden (explicit ones, say) can still have more to show.
     let more = r.tracks_more.is_some() || r.videos_more.is_some();
-    // The spelling the answer went by, as it says so — before the empty return, so a
-    // correction for a search that found nothing can still be taken: the backend reads
-    // the lead whatever the collections came to.
+    // The spelling the answer went by, rendered in a sleek frosted glass pill.
     match &r.spelling {
         Some(Spelling::ShowingFor(words)) => {
-            ui.add_space(6.0);
-            ui.label(RichText::new(tr!("nav-showing-results-for", query = words.as_str())).font(theme::regular(14.0)).color(theme::text_dim()));
+            ui.add_space(12.0);
+            let txt = tr!("nav-showing-results-for", query = words.as_str());
+            glass::framed(ui, egui::Margin::symmetric(12, 6), &glass::Material::card(glass::ambient(ui.ctx())).at_radius(999.0), |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    widgets::icon_at(ui, ir.center(), icon::SPARKLES, 14.0, theme::text_dim());
+                    ui.label(RichText::new(txt).font(theme::regular(13.5)).color(theme::text_dim()));
+                });
+            });
         }
         Some(Spelling::DidYouMean(words)) => {
-            ui.add_space(6.0);
-            let text = RichText::new(tr!("nav-did-you-mean", query = words.as_str())).font(theme::regular(14.0)).color(theme::text_dim());
-            if ui.add(egui::Label::new(text).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            ui.add_space(12.0);
+            let txt = tr!("nav-did-you-mean", query = words.as_str());
+            let resp = ui.horizontal(|ui| {
+                let g = ui.painter().layout_no_wrap(txt.clone(), theme::semibold(13.5), Color32::PLACEHOLDER);
+                let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 42.0, 32.0), Sense::click());
+                let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+                let h = theme::anim_bool(ui.ctx(), r.id.with("h"), r.hovered(), 0.14);
+                ui.painter().rect_filled(rect, 16.0, theme::glass(0.08 + 0.08 * h));
+                let rim = if theme::light() { Color32::from_white_alpha(110) } else { Color32::from_white_alpha((34.0 + 26.0 * h) as u8) };
+                ui.painter().rect_stroke(rect, 16.0, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
+                widgets::icon_at(ui, pos2(rect.left() + 18.0, rect.center().y), icon::SEARCH, 13.5, theme::lerp_color(theme::text_dim(), theme::text(), h));
+                ui.painter().galley(pos2(rect.left() + 32.0, rect.center().y - g.size().y / 2.0), g, theme::lerp_color(theme::text_dim(), theme::text(), h));
+                r
+            }).inner;
+            if resp.clicked() {
                 acts.push(Action::Go(Page::Search(words.clone())));
             }
         }
         None => {}
     }
     if !more && tracks.is_empty() && videos.is_empty() && r.artists.is_empty() && r.albums.is_empty() && r.playlists.is_empty() && r.community.is_empty() && r.podcasts.is_empty() && episodes.is_empty() {
-        ui.add_space(18.0);
-        ui.label(RichText::new(tr!("nav-no-results")).font(theme::bold(20.0)).color(theme::text()));
+        ui.add_space(28.0);
+        let w = ui.available_width().min(480.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(w, 128.0), Sense::hover());
+        let ambient = glass::ambient(ui.ctx());
+        glass::paint(ui, rect, &glass::Material::card(ambient).at_radius(20.0));
+        let rim = if theme::light() { Color32::from_white_alpha(110) } else { Color32::from_white_alpha(36) };
+        ui.painter().rect_stroke(rect, 20.0, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
+        widgets::icon_at(ui, pos2(rect.center().x, rect.top() + 42.0), icon::SEARCH, 26.0, theme::text_faint());
+        ui.painter().text(pos2(rect.center().x, rect.top() + 76.0), egui::Align2::CENTER_CENTER, tr!("nav-no-results"), theme::bold(19.0), theme::text());
+        ui.painter().text(pos2(rect.center().x, rect.top() + 100.0), egui::Align2::CENTER_CENTER, "Try another spelling or switch to YT Music / Addons", theme::regular(13.0), theme::text_dim());
         return;
     }
-    ui.add_space(14.0);
+    ui.add_space(20.0);
     // YouTube Music's own Top result, unless it's a song or video that's hidden here.
     let hide_videos = app.hide_search_videos;
     let own_top = r.top.as_ref().filter(|c| match &c.target {
         Target::Song(t) => rows.shows(t) && !(hide_videos && t.video),
         _ => true,
     });
-    // Without one (your library, your uploads): the first artist when the query names
-    // one, otherwise the first song.
-    ui.horizontal_top(|ui| {
-        if let Some(top) = own_top {
-            let liked_top = matches!(&top.target, Target::Song(t) if liked.contains(&t.id));
-            top_result(ui, top, pick, liked_top, acts);
-        } else if let Some(top) = r.artists.first().filter(|a| a.title.eq_ignore_ascii_case(q.trim())) {
-            top_result(ui, top, false, false, acts);
-        } else if let Some(t) = tracks.first().copied() {
-            let c = Card {
-                title: t.title.clone(),
-                subtitle: format!("{} • {}", if t.music_video { tr!("ui-video") } else { tr!("ui-song") }, t.artist_line()),
-                thumbs: t.thumbs.clone(),
-                target: Target::Song(t.clone()),
-                round: false,
-                links: t.artists.clone(),
-                album: None,
-            };
-            let liked_it = liked.contains(&t.id);
-            top_result(ui, &c, pick, liked_it, acts);
-        }
-        ui.add_space(24.0);
-        ui.vertical(|ui| {
+    let top_card: Option<Card> = if let Some(top) = own_top {
+        Some(top.clone())
+    } else if let Some(top) = r.artists.first().filter(|a| a.title.eq_ignore_ascii_case(q.trim())) {
+        Some(top.clone())
+    } else {
+        tracks.first().copied().map(|t| Card {
+            title: t.title.clone(),
+            subtitle: format!("{} • {}", if t.music_video { tr!("ui-video") } else { tr!("ui-song") }, t.artist_line()),
+            thumbs: t.thumbs.clone(),
+            target: Target::Song(t.clone()),
+            round: false,
+            links: t.artists.clone(),
+            album: None,
+        })
+    };
+    let wide = ui.available_width() >= 900.0 && top_card.is_some();
+    let ambient = glass::ambient(ui.ctx());
+    let draw_songs_panel = |ui: &mut Ui, show_all: &mut Option<SearchSection>, drag: &mut Option<row_drag::RowDrag>, acts: &mut Vec<Action>| {
+        let rim = if theme::light() { Color32::from_white_alpha(110) } else { Color32::from_white_alpha(34) };
+        let at = ui.painter().add(egui::Shape::Noop);
+        let resp = egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 14)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                // The pill's height from the start, so the heading is centred beside it.
                 if !pick && !tracks.is_empty() {
                     ui.set_min_height(38.0);
                 }
-                ui.label(RichText::new(tr!("nav-songs")).font(theme::bold(24.0)));
-                // A song played alone starts its radio; this plays the songs found, in order
-                // (these and More songs), as a list does.
+                ui.label(RichText::new(tr!("nav-songs")).font(theme::bold(21.0)));
                 if !pick && !tracks.is_empty() && widgets::pill(ui, tr!("ui-play"), Some(icon::PLAY), true).clicked() {
                     acts.push(Action::PlayFound(tracks.iter().map(|&t| t.clone()).collect()));
                 }
-                // Here when there's no More songs to put it on.
                 if tracks.len() <= 4 && r.tracks_more.is_some() && show_all_pill(ui) {
-                    show_all = Some(SearchSection::Songs);
+                    *show_all = Some(SearchSection::Songs);
                 }
             });
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             let g = arrive::group(ui, "search-songs");
             let dur_w = widgets::list_dur_w(tracks.iter().copied().take(4));
             for (i, t) in tracks.iter().copied().take(4).enumerate() {
-                // Its own scope, so a picked-up row dims alone.
                 ui.push_id(i, |ui| {
                     row_drag::grip(ui, drag, ids("songs"), i, t);
-                    // The album beside the artist, as every other song row shows it.
                     let o = RowOpts { pick, dur_w, ..rows.opts(liked, t, None, true) };
                     let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
                     if widgets::row_activated(ui, &resp, pick) {
@@ -1308,52 +1317,93 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
             }
             row_drag::carry(ui, drag, ids("songs"));
         });
-    });
+        let rect = resp.response.rect;
+        let mut shapes = glass::shapes(ui, rect, &glass::Material::card(ambient).at_radius(20.0));
+        shapes.push(egui::epaint::RectShape::stroke(rect, 20.0, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside).into());
+        ui.painter().set(at, egui::Shape::Vec(shapes));
+    };
+    if wide {
+        let card_w = (ui.available_width() * 0.38).clamp(340.0, 440.0);
+        ui.horizontal_top(|ui| {
+            if let Some(top) = &top_card {
+                let liked_top = matches!(&top.target, Target::Song(t) if liked.contains(&t.id));
+                top_result_sized(ui, top, card_w, pick, liked_top, acts);
+            }
+            ui.add_space(20.0);
+            ui.vertical(|ui| {
+                ui.add_space(36.0);
+                draw_songs_panel(ui, &mut show_all, drag, acts);
+            });
+        });
+    } else {
+        if let Some(top) = &top_card {
+            let liked_top = matches!(&top.target, Target::Song(t) if liked.contains(&t.id));
+            let card_w = ui.available_width().min(480.0);
+            top_result_sized(ui, top, card_w, pick, liked_top, acts);
+            ui.add_space(18.0);
+        }
+        if !tracks.is_empty() {
+            draw_songs_panel(ui, &mut show_all, drag, acts);
+        }
+    }
     if found_cards(ui, &shelf("artists"), tr!("nav-artists"), &r.artists, &r.all_artists, acts) {
         show_all = Some(SearchSection::Artists);
     }
     if found_cards(ui, &shelf("albums"), tr!("nav-albums"), &r.albums, &r.all_albums, acts) {
         show_all = Some(SearchSection::Albums);
     }
+    let glass_section = |ui: &mut Ui, content: &mut dyn FnMut(&mut Ui)| {
+        let rim = if theme::light() { Color32::from_white_alpha(115) } else { Color32::from_white_alpha(34) };
+        let at = ui.painter().add(egui::Shape::Noop);
+        let resp = egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 14)).show(ui, content);
+        let rect = resp.response.rect;
+        let mut shapes = glass::shapes(ui, rect, &glass::Material::card(ambient).at_radius(20.0));
+        shapes.push(egui::epaint::RectShape::stroke(rect, 20.0, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside).into());
+        ui.painter().set(at, egui::Shape::Vec(shapes));
+    };
     if (!videos.is_empty() || r.videos_more.is_some()) && !app.hide_search_videos {
         ui.add_space(26.0);
-        if search_heading(ui, tr!("nav-videos"), videos.len() > VIDEOS_SHOWN || r.videos_more.is_some()) {
-            show_all = Some(SearchSection::Videos);
-        }
-        ui.add_space(10.0);
-        let g = arrive::group(ui, "search-videos");
-        let dur_w = widgets::list_dur_w(videos.iter().copied().take(VIDEOS_SHOWN));
-        for (i, t) in videos.iter().copied().take(VIDEOS_SHOWN).enumerate() {
-            ui.push_id(("videos", i), |ui| {
-                row_drag::grip(ui, drag, ids("videos"), i, t);
-                let o = RowOpts { pick, dur_w, ..rows.opts(liked, t, None, false) };
-                let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
-                if widgets::row_activated(ui, &resp, pick) {
-                    acts.push(play(t));
-                }
-            });
-        }
-        row_drag::carry(ui, drag, ids("videos"));
+        glass_section(ui, &mut |ui| {
+            if search_heading(ui, tr!("nav-videos"), videos.len() > VIDEOS_SHOWN || r.videos_more.is_some()) {
+                show_all = Some(SearchSection::Videos);
+            }
+            ui.add_space(8.0);
+            let g = arrive::group(ui, "search-videos");
+            let dur_w = widgets::list_dur_w(videos.iter().copied().take(VIDEOS_SHOWN));
+            for (i, t) in videos.iter().copied().take(VIDEOS_SHOWN).enumerate() {
+                ui.push_id(("videos", i), |ui| {
+                    row_drag::grip(ui, drag, ids("videos"), i, t);
+                    let o = RowOpts { pick, dur_w, ..rows.opts(liked, t, None, false) };
+                    let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
+                    if widgets::row_activated(ui, &resp, pick) {
+                        acts.push(play(t));
+                    }
+                });
+            }
+            row_drag::carry(ui, drag, ids("videos"));
+        });
     }
     if tracks.len() > 4 {
         ui.add_space(26.0);
-        if search_heading(ui, tr!("nav-more-songs"), r.tracks_more.is_some()) {
-            show_all = Some(SearchSection::Songs);
-        }
-        ui.add_space(10.0);
-        let g = arrive::group(ui, "search-more");
-        let dur_w = widgets::list_dur_w(tracks.iter().copied().skip(4));
-        for (i, t) in tracks.iter().copied().skip(4).enumerate() {
-            ui.push_id(("more", i), |ui| {
-                row_drag::grip(ui, drag, ids("more"), i, t);
-                let o = RowOpts { pick, dur_w, ..rows.opts(liked, t, None, true) };
-                let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
-                if widgets::row_activated(ui, &resp, pick) {
-                    acts.push(play(t));
-                }
-            });
-        }
-        row_drag::carry(ui, drag, ids("more"));
+        glass_section(ui, &mut |ui| {
+            if search_heading(ui, tr!("nav-more-songs"), r.tracks_more.is_some()) {
+                show_all = Some(SearchSection::Songs);
+            }
+            ui.add_space(8.0);
+            let g = arrive::group(ui, "search-more");
+            let dur_w = widgets::list_dur_w(tracks.iter().copied().skip(4));
+            for (i, t) in tracks.iter().copied().skip(4).enumerate() {
+                ui.push_id(("more", i), |ui| {
+                    row_drag::grip(ui, drag, ids("more"), i, t);
+                    let o = RowOpts { pick, dur_w, ..rows.opts(liked, t, None, true) };
+                    let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
+                    if widgets::row_activated(ui, &resp, pick) {
+                        acts.push(play(t));
+                    }
+                });
+            }
+            row_drag::carry(ui, drag, ids("more"));
+        });
     }
     if found_cards(ui, &shelf("pl"), tr!("nav-playlists"), &r.playlists, &r.all_playlists, acts) {
         show_all = Some(SearchSection::Playlists);
@@ -1362,25 +1412,27 @@ fn search(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
     card_row(ui, &shelf("podcasts"), tr!("nav-podcasts"), &r.podcasts, acts);
     if !episodes.is_empty() {
         ui.add_space(26.0);
-        ui.label(RichText::new(tr!("nav-episodes")).font(theme::bold(24.0)));
-        ui.add_space(10.0);
-        let g = arrive::group(ui, "search-episodes");
-        let dur_w = widgets::list_dur_w(episodes.iter().copied().take(6));
-        for (i, t) in episodes.iter().copied().take(6).enumerate() {
-            ui.push_id(("episodes", i), |ui| {
-                row_drag::grip(ui, drag, ids("episodes"), i, t);
-                let o = RowOpts { pick, dur_w, ..rows.opts(liked, t, None, false) };
-                let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
-                if widgets::row_activated(ui, &resp, pick) {
-                    // An episode plays alone: a radio from it would queue songs after it.
-                    acts.push(match play(t) {
-                        Action::Radio(t) => Action::Play(vec![t], 0),
-                        other => other,
-                    });
-                }
-            });
-        }
-        row_drag::carry(ui, drag, ids("episodes"));
+        glass_section(ui, &mut |ui| {
+            ui.label(RichText::new(tr!("nav-episodes")).font(theme::bold(21.0)));
+            ui.add_space(8.0);
+            let g = arrive::group(ui, "search-episodes");
+            let dur_w = widgets::list_dur_w(episodes.iter().copied().take(6));
+            for (i, t) in episodes.iter().copied().take(6).enumerate() {
+                ui.push_id(("episodes", i), |ui| {
+                    row_drag::grip(ui, drag, ids("episodes"), i, t);
+                    let o = RowOpts { pick, dur_w, ..rows.opts(liked, t, None, false) };
+                    let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
+                    if widgets::row_activated(ui, &resp, pick) {
+                        // An episode plays alone: a radio from it would queue songs after it.
+                        acts.push(match play(t) {
+                            Action::Radio(t) => Action::Play(vec![t], 0),
+                            other => other,
+                        });
+                    }
+                });
+            }
+            row_drag::carry(ui, drag, ids("episodes"));
+        });
     }
     if show_all.is_some() {
         app.show_search_all(show_all);
@@ -1423,45 +1475,112 @@ fn search_again(app: &mut App, q: &str) {
 }
 
 fn search_addons(app: &mut App, ui: &mut Ui, q: &str, now: f64) {
+    let ambient = glass::ambient(ui.ctx());
     if app.addon_search.as_ref().is_none_or(|s| s.query != q) {
-        ui.add_space(14.0);
+        ui.add_space(16.0);
+        glass::framed(ui, egui::Margin::symmetric(14, 7), &glass::Material::card(ambient).at_radius(999.0), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                widgets::icon_at(ui, ir.center(), icon::HEADPHONES, 14.0, app.accent_color());
+                ui.label(RichText::new("Searching enabled addons for lossless streams…").font(theme::regular(13.5)).color(theme::text_dim()));
+            });
+        });
+        ui.add_space(12.0);
         placeholder(app, ui, now, 2, CARD);
         return;
     }
     let rows = Rows::new(app, now);
-    let acts = &mut app.actions;
-    let liked = &app.liked;
+    let accent = app.accent_color();
     let Some(r) = &app.addon_search else { return };
-    let tracks: Vec<&Track> = r.tracks.iter().filter(|t| rows.shows(t)).collect();
+    let (failed, total) = (r.failed, r.total);
+    let tracks: Vec<Track> = r.tracks.iter().filter(|t| rows.shows(t)).cloned().collect();
     if tracks.is_empty() {
-        ui.add_space(18.0);
-        ui.label(RichText::new(tr!("nav-no-results")).font(theme::bold(20.0)).color(theme::text()));
+        ui.add_space(24.0);
+        let w = ui.available_width().min(520.0);
+        let timed_out = failed > 0;
+        let h = if timed_out { 174.0 } else { 134.0 };
+        let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+        glass::paint(ui, rect, &glass::Material::card(ambient).at_radius(20.0));
+        let rim = if theme::light() { Color32::from_white_alpha(115) } else { Color32::from_white_alpha(36) };
+        ui.painter().rect_stroke(rect, 20.0, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
+        widgets::icon_at(ui, pos2(rect.center().x, rect.top() + 42.0), icon::HEADPHONES, 26.0, if timed_out { accent } else { theme::text_faint() });
+        let heading = if timed_out { "Addons timed out" } else { tr!("nav-no-results") };
+        let sub = if timed_out {
+            format!("{failed} of {total} enabled addons didn't respond in time — tap Retry")
+        } else {
+            "No matching songs on your enabled addons — try a shorter query".to_owned()
+        };
+        ui.painter().text(pos2(rect.center().x, rect.top() + 76.0), egui::Align2::CENTER_CENTER, heading, theme::bold(19.0), theme::text());
+        ui.painter().text(pos2(rect.center().x, rect.top() + 102.0), egui::Align2::CENTER_CENTER, sub, theme::regular(13.0), theme::text_dim());
+        if timed_out {
+            let btn = Rect::from_center_size(pos2(rect.center().x, rect.top() + 140.0), vec2(116.0, 34.0));
+            if widgets::pill_at(ui, btn, "retry-addons", "Retry", Some(icon::RADIO), true).clicked() {
+                app.addon_search = None;
+                search_again(app, q);
+            }
+        }
         return;
     }
-    ui.add_space(14.0);
-    ui.horizontal(|ui| {
-        // The pill's height from the start, so the heading is centred beside it.
-        ui.set_min_height(38.0);
-        ui.label(RichText::new(tr!("nav-songs")).font(theme::bold(24.0)));
-        if widgets::pill(ui, tr!("ui-play"), Some(icon::PLAY), true).clicked() {
-            acts.push(Action::PlayFound(tracks.iter().map(|&t| t.clone()).collect()));
+    let acts = &mut app.actions;
+    let liked = &app.liked;
+    let mut retry = false;
+    ui.add_space(18.0);
+    let rim = if theme::light() { Color32::from_white_alpha(115) } else { Color32::from_white_alpha(36) };
+    let at = ui.painter().add(egui::Shape::Noop);
+    let count_txt = if tracks.len() == 1 { "1 result".to_owned() } else { format!("{} results", tracks.len()) };
+    let resp = egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 16)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.set_min_height(38.0);
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.label(RichText::new(tr!("nav-songs")).font(theme::bold(22.0)));
+            // Frosted "Direct Lossless" badge making addon behavior unmistakable.
+            let bg = theme::with_alpha(accent, if theme::light() { 0.14 } else { 0.18 });
+            let bg_rim = theme::with_alpha(accent, 0.42);
+            let badge_g = ui.painter().layout_no_wrap("Direct Lossless".to_owned(), theme::semibold(11.5), accent);
+            let (br, _) = ui.allocate_exact_size(vec2(badge_g.size().x + 34.0, 24.0), Sense::hover());
+            ui.painter().rect_filled(br, 12.0, bg);
+            ui.painter().rect_stroke(br, 12.0, egui::Stroke::new(1.0, bg_rim), egui::StrokeKind::Inside);
+            widgets::icon_at(ui, pos2(br.left() + 13.0, br.center().y), icon::SPARKLES, 11.5, accent);
+            ui.painter().galley(pos2(br.left() + 24.0, br.center().y - badge_g.size().y / 2.0), badge_g, accent);
+            ui.label(RichText::new(count_txt).font(theme::regular(13.0)).color(theme::text_dim()));
+            if failed > 0 {
+                ui.label(RichText::new(format!("({failed}/{total} slow)")).font(theme::regular(12.5)).color(theme::text_faint()));
+                if widgets::pill(ui, "Retry", None, false).clicked() {
+                    retry = true;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::pill(ui, tr!("ui-play"), Some(icon::PLAY), true).clicked() {
+                    acts.push(Action::PlayFound(tracks.clone()));
+                }
+            });
+        });
+        ui.add_space(2.0);
+        ui.label(RichText::new("Results come strictly from your enabled addons and stream straight in lossless.").font(theme::regular(12.5)).color(theme::text_dim()));
+        ui.add_space(10.0);
+        let g = arrive::group(ui, "search-addons");
+        let dur_w = widgets::list_dur_w(tracks.iter());
+        for (i, t) in tracks.iter().enumerate() {
+            ui.push_id(i, |ui| {
+                // No drag: the catalog's drop targets (a playlist, Liked Music) have
+                // nothing to act on behind a row key, and the grip would say otherwise.
+                // The album beside the artist, as every other song row shows it.
+                let o = RowOpts { dur_w, ..rows.opts(liked, t, None, true) };
+                let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
+                if widgets::row_activated(ui, &resp, false) {
+                    acts.push(Action::Play(tracks.clone(), i));
+                }
+            });
         }
     });
-    ui.add_space(8.0);
-    let g = arrive::group(ui, "search-addons");
-    let dur_w = widgets::list_dur_w(tracks.iter().copied());
-    let list: Vec<Track> = tracks.iter().map(|&t| t.clone()).collect();
-    for (i, t) in tracks.into_iter().enumerate() {
-        ui.push_id(i, |ui| {
-            // No drag: the catalog's drop targets (a playlist, Liked Music) have
-            // nothing to act on behind a row key, and the grip would say otherwise.
-            // The album beside the artist, as every other song row shows it.
-            let o = RowOpts { dur_w, ..rows.opts(liked, t, None, true) };
-            let resp = arrive::item(ui, g, i, 10.0, |ui| track_row(ui, t, &o, acts));
-            if widgets::row_activated(ui, &resp, false) {
-                acts.push(Action::Play(list.clone(), i));
-            }
-        });
+    let panel = resp.response.rect;
+    let mut shapes = glass::shapes(ui, panel, &glass::Material::card(ambient).at_radius(20.0));
+    shapes.push(egui::epaint::RectShape::stroke(panel, 20.0, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside).into());
+    ui.painter().set(at, egui::Shape::Vec(shapes));
+    if retry {
+        app.addon_search = None;
+        search_again(app, q);
     }
 }
 
@@ -1616,87 +1735,289 @@ fn search_more(app: &mut App, q: &str, scope: crate::ytm::Scope, section: Search
     }
 }
 
-/// Apple's search landing: what was opened from the last few searches, with its artwork.
-fn recent_searches(ui: &mut Ui, app: &mut App) {
-    if app.recent_searches.is_empty() {
-        ui.label(RichText::new("Search for artists, songs, albums and playlists.").font(theme::regular(15.0)).color(theme::text_dim()));
-        return;
+/// Unified segmented Liquid Glass scope switcher for the Search page.
+fn search_scope_bar(app: &mut App, ui: &mut Ui, q: &str, pick: bool) {
+    let mut items: Vec<(Option<crate::ytm::Scope>, &str)> = vec![
+        (Some(crate::ytm::Scope::Everywhere), "YT Music"),
+        (Some(crate::ytm::Scope::Library), "Library"),
+        (Some(crate::ytm::Scope::Uploads), "Uploads"),
+    ];
+    if !pick && app.has_addon_source() {
+        items.push((None, tr!("nav-search-addons")));
     }
-    ui.label(RichText::new("Recently Searched").font(theme::bold(22.0)).color(theme::text()));
-    ui.add_space(12.0);
-    let w = ui.available_width().min(620.0);
-    // The rows are cloned so a removal can be applied after the list is drawn.
-    let recents = app.recent_searches.clone();
-    let mut remove = None;
-    for (i, r) in recents.iter().enumerate() {
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, 64.0), Sense::click());
-        let resp = named(resp, &r.title).on_hover_cursor(egui::CursorIcon::PointingHand);
-        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), widgets::pointer_on(&resp), 0.12);
-        ui.painter().rect_filled(rect, 10.0, theme::glass(0.05 + 0.06 * h));
-        let art = Rect::from_min_size(rect.left_top() + vec2(8.0, 8.0), Vec2::splat(48.0));
-        let radius = if r.round { 24.0 } else { 6.0 };
-        match r.thumb.as_deref().filter(|u| !u.is_empty()) {
-            Some(url) => {
-                let thumbs = [crate::model::Thumb { url: url.to_owned(), width: 300, height: 300 }];
-                paint_cover(ui, art, &thumbs, radius, 1.0);
-            }
-            None => {
-                ui.painter().rect_filled(art, radius, theme::glass(0.1));
-            }
-        }
-        let x = art.right() + 14.0;
-        widgets::text_at(ui, pos2(x, rect.center().y - 17.0), &r.title, theme::semibold(15.0), theme::text(), rect.right() - x - 12.0);
-        widgets::text_at(ui, pos2(x, rect.center().y + 4.0), &r.subtitle, theme::regular(13.0), theme::text_dim(), rect.right() - x - 12.0);
-        glass::popup(egui::Popup::context_menu(&resp), |ui| {
-            ui.set_min_width(200.0);
-            if ui.button("Remove from Recently Searched").clicked() {
-                remove = Some(i);
-                ui.close();
+    let ambient = glass::ambient(ui.ctx());
+    let at = ui.painter().add(egui::Shape::Noop);
+    let resp = egui::Frame::new().inner_margin(4).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (scope, label) in items {
+                let selected = match scope {
+                    Some(sc) => app.search_scope == sc && !app.addons_scope(),
+                    None => app.addons_scope(),
+                };
+                let galley = ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(13.0), Color32::PLACEHOLDER);
+                let (rect, r) = ui.allocate_exact_size(vec2(galley.size().x + 28.0, 30.0), Sense::click());
+                let r = named(r, label).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let h = theme::anim_bool(ui.ctx(), r.id.with("h"), r.hovered(), 0.14);
+                let s = theme::anim_bool(ui.ctx(), r.id.with("s"), selected, 0.2);
+                let on_fill = if theme::light() { Color32::WHITE } else { Color32::from_white_alpha(238) };
+                let off_fill = theme::glass(0.08 * h);
+                if s > 0.01 || h > 0.01 {
+                    ui.painter().rect_filled(rect, 15.0, theme::lerp_color(off_fill, on_fill, s));
+                }
+                let fg = theme::lerp_color(
+                    theme::lerp_color(theme::text_dim(), theme::text(), h),
+                    Color32::from_gray(16),
+                    s,
+                );
+                ui.painter().galley(rect.center() - galley.size() / 2.0, galley, fg);
+                if r.clicked() && !selected {
+                    match scope {
+                        Some(sc) => {
+                            app.search_scope = sc;
+                            app.search_addons = false;
+                        }
+                        None => app.search_addons = true,
+                    }
+                    app.search = None;
+                    app.addon_search = None;
+                    search_again(app, q);
+                }
             }
         });
-        if resp.clicked() {
-            app.actions.push(match &r.target {
-                Some(t) => Action::Open(t.clone()),
-                // An entry from an earlier version kept only the search.
-                None => Action::Go(Page::Search(r.query.clone())),
-            });
+    });
+    let bar = resp.response.rect;
+    let mut shapes = glass::shapes(ui, bar, &glass::Material::card(ambient).at_radius(19.0));
+    let rim = if theme::light() { Color32::from_white_alpha(115) } else { Color32::from_white_alpha(36) };
+    shapes.push(egui::epaint::RectShape::stroke(bar, 19.0, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside).into());
+    ui.painter().set(at, egui::Shape::Vec(shapes));
+}
+
+/// Curated Liquid Glass mood & genre quick-search tiles for the empty Search landing page.
+fn browse_moods(ui: &mut Ui, app: &mut App) {
+    const MOODS: [(&str, &str, char, [u8; 3]); 12] = [
+        ("Chill", "chill vibes music", icon::HEADPHONES, [74, 154, 255]),
+        ("Workout", "workout hype music", icon::SPARKLES, [255, 102, 74]),
+        ("Focus", "deep focus instrumental", icon::DISC_3, [58, 204, 168]),
+        ("Late Night", "late night drive music", icon::RADIO, [142, 104, 255]),
+        ("Lo-Fi", "lofi beats study", icon::MUSIC, [96, 196, 255]),
+        ("Party", "party dance hits", icon::CROWN, [255, 88, 150]),
+        ("Pop Hits", "top pop hits", icon::HEART, [250, 88, 106]),
+        ("Hip-Hop", "hip hop rap hits", icon::MIC_VOCAL, [255, 168, 56]),
+        ("Indie", "indie alternative music", icon::COMPASS, [110, 214, 134]),
+        ("Acoustic", "acoustic unplugged songs", icon::MUSIC, [232, 178, 92]),
+        ("Bollywood", "bollywood top hits", icon::SPARKLES, [255, 122, 82]),
+        ("Soundtracks", "movie soundtracks score", icon::LIST_MUSIC, [168, 128, 255]),
+    ];
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.label(RichText::new("Browse Vibes").font(theme::bold(21.0)).color(theme::text()));
+        if app.addons_scope() {
+            ui.label(RichText::new("•  Opens on YT Music").font(theme::regular(12.5)).color(theme::text_dim()));
         }
-        ui.add_space(6.0);
+    });
+    ui.add_space(12.0);
+    let avail = ui.available_width();
+    let cols = if avail >= 1040.0 { 4 } else if avail >= 720.0 { 3 } else { 2 };
+    let gap = 14.0;
+    let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(150.0);
+    let card_h = 84.0;
+    let ambient = glass::ambient(ui.ctx());
+    for row in MOODS.chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for &(label, query, glyph, rgb) in row {
+                let (rect, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+                let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.16);
+                let draw_r = rect.translate(vec2(0.0, -2.0 * h));
+                let tint = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                let radius = 16.0;
+                // Frosted Liquid Glass tile with a subtle tinted corner glow and crisp rim.
+                glass::paint(ui, draw_r, &glass::Material::card(ambient).at_radius(radius));
+                ui.painter().rect_filled(draw_r, radius, theme::with_alpha(tint, if theme::light() { 0.14 + 0.08 * h } else { 0.13 + 0.09 * h }));
+                // Soft ambient icon bubble tucked on the right.
+                let bubble = pos2(draw_r.right() - 28.0, draw_r.center().y);
+                ui.painter().circle_filled(bubble, 20.0, theme::with_alpha(tint, 0.22 + 0.14 * h));
+                widgets::icon_at(ui, bubble, glyph, 18.0, theme::lerp_color(tint, Color32::WHITE, 0.35 + 0.25 * h));
+                // Crisp edge rim brightening on hover.
+                let rim = theme::lerp_color(
+                    if theme::light() { Color32::from_white_alpha(120) } else { Color32::from_white_alpha(36) },
+                    theme::with_alpha(tint, 0.65),
+                    h * 0.6,
+                );
+                ui.painter().rect_stroke(draw_r, radius, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
+                widgets::text_at(ui, pos2(draw_r.left() + 18.0, draw_r.center().y - 10.0), label, theme::bold(16.0), theme::text(), draw_r.width() - 78.0);
+                if resp.clicked() {
+                    app.search_scope = crate::ytm::Scope::Everywhere;
+                    app.search_addons = false;
+                    app.search_text = query.to_owned();
+                    app.search_synced = query.to_owned();
+                    app.actions.push(Action::Go(Page::Search(query.to_owned())));
+                }
+            }
+        });
+        ui.add_space(gap);
+    }
+}
+
+/// Liquid Glass search landing: responsive grid of recently searched items with artwork.
+fn recent_searches(ui: &mut Ui, app: &mut App) {
+    if app.recent_searches.is_empty() {
+        return;
+    }
+    ui.label(RichText::new("Recently Searched").font(theme::bold(21.0)).color(theme::text()));
+    ui.add_space(12.0);
+    let avail = ui.available_width();
+    let cols = if avail >= 1000.0 { 3 } else if avail >= 640.0 { 2 } else { 1 };
+    let gap = 12.0;
+    let w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(200.0);
+    let ambient = glass::ambient(ui.ctx());
+    // The rows are cloned so a removal can be applied after the grid is drawn.
+    let recents = app.recent_searches.clone();
+    let mut remove = None;
+    for (row_i, chunk) in recents.chunks(cols).enumerate() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (col_i, r) in chunk.iter().enumerate() {
+                let i = row_i * cols + col_i;
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, 72.0), Sense::click());
+                let resp = named(resp, &r.title).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let over = widgets::pointer_on(&resp);
+                let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), over, 0.14);
+                let radius = 16.0;
+                glass::paint(ui, rect, &glass::Material::card(ambient).at_radius(radius));
+                ui.painter().rect_filled(rect, radius, theme::glass(0.03 + 0.07 * h));
+                let rim = if theme::light() { Color32::from_white_alpha(115) } else { Color32::from_white_alpha((34.0 + 26.0 * h) as u8) };
+                ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
+                let art = Rect::from_min_size(rect.left_top() + vec2(10.0, 10.0), Vec2::splat(52.0));
+                let art_r = if r.round { 26.0 } else { 9.0 };
+                match r.thumb.as_deref().filter(|u| !u.is_empty()) {
+                    Some(url) => {
+                        let thumbs = [crate::model::Thumb { url: url.to_owned(), width: 300, height: 300 }];
+                        paint_cover(ui, art, &thumbs, art_r, 1.0);
+                    }
+                    None => {
+                        ui.painter().rect_filled(art, art_r, theme::glass(0.10));
+                        widgets::icon_at(ui, art.center(), icon::SEARCH, 18.0, theme::text_dim());
+                    }
+                }
+                let x = art.right() + 14.0;
+                let text_w = rect.right() - x - 38.0;
+                widgets::text_at(ui, pos2(x, rect.center().y - 18.0), &r.title, theme::semibold(14.5), theme::text(), text_w);
+                widgets::text_at(ui, pos2(x, rect.center().y + 3.0), &r.subtitle, theme::regular(12.5), theme::text_dim(), text_w);
+                // Quick hover remove pill on the right of each recent card.
+                let xr = Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y), Vec2::splat(26.0));
+                let xresp = named(ui.interact(xr, resp.id.with("rm"), Sense::click()), "Remove").on_hover_cursor(egui::CursorIcon::PointingHand);
+                let xh = theme::anim_bool(ui.ctx(), xresp.id.with("h"), xresp.hovered(), 0.12);
+                let show_x = h.max(xh);
+                if show_x > 0.02 {
+                    if xh > 0.02 {
+                        ui.painter().circle_filled(xr.center(), 13.0, theme::glass(0.16 * xh));
+                    }
+                    widgets::icon_at(ui, xr.center(), icon::X, 13.0, theme::lerp_color(theme::text_dim(), theme::text(), xh).gamma_multiply(show_x));
+                }
+                if xresp.clicked() {
+                    remove = Some(i);
+                }
+                glass::popup(egui::Popup::context_menu(&resp), |ui| {
+                    ui.set_min_width(200.0);
+                    if ui.button("Remove from Recently Searched").clicked() {
+                        remove = Some(i);
+                        ui.close();
+                    }
+                });
+                if resp.clicked() && !xresp.clicked() {
+                    app.actions.push(match &r.target {
+                        Some(t) => Action::Open(t.clone()),
+                        // An entry from an earlier version kept only the search.
+                        None => Action::Go(Page::Search(r.query.clone())),
+                    });
+                }
+            }
+        });
+        ui.add_space(gap);
     }
     if let Some(i) = remove {
         app.recent_searches.remove(i);
     }
 }
 
-/// `pick`: choosing a transfer match, so clicking a song picks it.
-fn top_result(ui: &mut Ui, c: &Card, pick: bool, liked: bool, acts: &mut Vec<Action>) {    ui.vertical(|ui| {
-        ui.label(RichText::new(tr!("nav-top-result")).font(theme::bold(24.0)));
-        ui.add_space(8.0);
-        let (rect, resp) = ui.allocate_exact_size(vec2(420.0, 236.0), Sense::click());
+/// Spotlight Liquid Glass Top Result card.
+fn top_result_sized(ui: &mut Ui, c: &Card, width: f32, pick: bool, liked: bool, acts: &mut Vec<Action>) {
+    ui.vertical(|ui| {
+        ui.label(RichText::new(tr!("nav-top-result")).font(theme::bold(21.0)));
+        ui.add_space(10.0);
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, 252.0), Sense::click());
         let resp = named(resp, &c.title).on_hover_cursor(egui::CursorIcon::PointingHand);
         let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), widgets::pointer_on(&resp), 0.2);
-        ui.painter().rect_filled(rect, theme::corner(14.0), theme::glass(0.07 + 0.05 * h));
-        let img = Rect::from_min_size(rect.min + vec2(20.0, 20.0), Vec2::splat(110.0));
-        paint_cover(ui, img, &c.thumbs, if c.round { 55.0 } else { theme::card_radius() }, 1.0);
-        let x = rect.left() + 20.0;
-        widgets::text_at(ui, pos2(x, img.bottom() + 16.0), &c.title, theme::bold(26.0), theme::text(), rect.width() - 40.0);
-        widgets::linked_text(ui, pos2(x, img.bottom() + 52.0), &c.subtitle, &c.links, theme::regular(14.0), theme::text_dim(), rect.width() - 40.0, acts);
-        // Floating play button
-        let pc = rect.right_bottom() + vec2(-44.0, -44.0 + 6.0 * (1.0 - h));
+        let ambient = glass::ambient(ui.ctx());
+        let radius = 22.0;
+        // Soft elevation shadow under the spotlight card.
+        ui.painter().add(egui::epaint::Shadow {
+            offset: [0, 10],
+            blur: 26,
+            spread: 0,
+            color: Color32::from_black_alpha(if theme::light() { 22 } else { 62 }),
+        }.as_shape(rect, radius));
+        glass::paint(ui, rect, &glass::Material::card(ambient).at_radius(radius));
+        // Subtle ambient glow tinted toward the app/sleeve accent behind the artwork.
+        ui.painter().rect_filled(rect, radius, theme::with_alpha(ambient, if theme::light() { 0.08 + 0.05 * h } else { 0.10 + 0.07 * h }));
+        ui.painter().rect_filled(rect, radius, theme::glass(0.03 + 0.05 * h));
+        let rim = if theme::light() { Color32::from_white_alpha(125) } else { Color32::from_white_alpha((42.0 + 30.0 * h) as u8) };
+        ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
+        let img = Rect::from_min_size(rect.min + vec2(22.0, 22.0), Vec2::splat(112.0));
+        let art_r = if c.round { 56.0 } else { 14.0 };
+        ui.painter().add(egui::epaint::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_black_alpha(if theme::light() { 28 } else { 76 }),
+        }.as_shape(img, art_r));
+        paint_cover(ui, img, &c.thumbs, art_r, 1.0);
+        // Clean glass type pill badge in the top-right corner of the card.
+        let kind = match &c.target {
+            Target::Song(t) if t.music_video => "VIDEO",
+            Target::Song(_) => "SONG",
+            Target::Artist(_) => "ARTIST",
+            Target::Album(_) => "ALBUM",
+            Target::Playlist(_) => "PLAYLIST",
+            _ => "RESULT",
+        };
+        let kg = ui.painter().layout_no_wrap(kind.to_owned(), theme::semibold(10.5), theme::text_dim());
+        let pill_r = Rect::from_min_size(pos2(rect.right() - 22.0 - kg.size().x - 18.0, rect.top() + 22.0), vec2(kg.size().x + 18.0, 22.0));
+        ui.painter().rect_filled(pill_r, 11.0, theme::glass(0.12));
+        ui.painter().rect_stroke(pill_r, 11.0, egui::Stroke::new(1.0, theme::glass(0.18)), egui::StrokeKind::Inside);
+        ui.painter().galley(pill_r.center() - kg.size() / 2.0, kg, theme::text_dim());
+
+        let x = rect.left() + 22.0;
+        let text_max = rect.width() - 104.0;
+        widgets::text_at(ui, pos2(x, img.bottom() + 22.0), &c.title, theme::bold(25.0), theme::text(), text_max);
+        widgets::linked_text(ui, pos2(x, img.bottom() + 58.0), &c.subtitle, &c.links, theme::regular(14.0), theme::text_dim(), text_max, acts);
+        // Floating play button with smooth lift on hover.
+        let pc = rect.right_bottom() + vec2(-46.0, -46.0 + 5.0 * (1.0 - h));
         let pr = Rect::from_center_size(pc, Vec2::splat(52.0));
         let active = widgets::active_state(ui, &c.target);
         // A song's: Alt held over it plays a bit of its hook (hook_preview), bars on its cover.
         if let Target::Song(t) = &c.target
             && super::hook_preview::row(ui, t, widgets::pointer_on(&resp) && active.is_none())
         {
-            ui.painter().rect_filled(img, theme::card_radius(), theme::shade(0.45));
+            ui.painter().rect_filled(img, art_r, theme::shade(0.45));
             widgets::equalizer(ui, img.shrink(32.0), ui.input(|i| i.time), true, Color32::WHITE);
         }
         let playing = active == Some(true);
         let label = format!("{} {}", if playing { tr!("ui-pause") } else { tr!("ui-play") }, c.title);
         let p = named(ui.interact(pr, resp.id.with("play"), Sense::click()), &label).on_hover_cursor(egui::CursorIcon::PointingHand);
-        ui.painter().circle_filled(pc, 26.0, theme::with_alpha(Color32::WHITE, 0.4 + 0.6 * h));
-        widgets::play_pause_glyph(ui, pc, 10.0, Color32::from_gray(15), playing);
+        let ph = theme::anim_bool(ui.ctx(), p.id.with("h"), p.hovered(), 0.14);
+        ui.painter().add(egui::epaint::Shadow {
+            offset: [0, 4],
+            blur: 14,
+            spread: 0,
+            color: Color32::from_black_alpha(70),
+        }.as_shape(pr, 26.0));
+        let btn_bg = theme::lerp_color(Color32::from_white_alpha((175.0 + 80.0 * h) as u8), Color32::WHITE, ph);
+        ui.painter().circle_filled(pc, 26.0 + 1.5 * ph, btn_bg);
+        widgets::play_pause_glyph(ui, pc, 10.5, Color32::from_gray(15), playing);
         if p.clicked() {
             acts.push(match &c.target {
                 _ if active.is_some() => Action::TogglePlay,

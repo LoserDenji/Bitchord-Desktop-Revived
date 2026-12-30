@@ -407,13 +407,13 @@ impl App {
                     self.loading = false;
                 }
             }
-            Resp::SearchAddons { ask, query, tracks } => {
+            Resp::SearchAddons { ask, query, tracks, failed, total } => {
                 // The ask alone can accept an answer for a query the page has since
                 // left for a cached earlier one: the query on the page decides too,
                 // so the rows shown are never swapped out from under the listener.
                 if ask == self.search_ask && matches!(&self.page, Page::Search(q) if q == &query) {
                     self.expect_search_click(&query);
-                    self.addon_search = Some(AddonSearch { query, tracks });
+                    self.addon_search = Some(AddonSearch { query, tracks, failed, total });
                     self.loading = false;
                 }
             }

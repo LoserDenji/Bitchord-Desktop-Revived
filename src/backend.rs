@@ -674,8 +674,8 @@ pub enum Resp {
     /// song to Spotify's canvas then.
     CanvasUrl { id: String, url: Option<String> },
     /// The Addons search's answer: rows playable from the addon that returned each
-    /// (their queue keys), the failing addons left out rather than failing the page.
-    SearchAddons { ask: u64, query: String, tracks: Vec<Track> },
+    /// (their queue keys), plus how many enabled addons failed/timed out out of total.
+    SearchAddons { ask: u64, query: String, tracks: Vec<Track>, failed: usize, total: usize },
     /// Spotify's canvas for the playing song; `key` is what the UI asked it for.
     SpotifyCanvas { key: String, url: Option<String>, lyrics: bool, failed: bool },
     /// A signature for an artist, already whitened for the header.
@@ -2304,8 +2304,8 @@ impl Backend {
                 Req::SearchSignedOut { query, ask } => self.search(query, false, ask).await?,
                 Req::SearchIn { query, scope, ask } => Resp::SearchIn(Self::search_in(ytm::search_in(api, &query, scope).await?, query, scope, ask)),
                 Req::SearchAddons { query, ask } => {
-                    let tracks = self.search_addon_rows(&query).await;
-                    Resp::SearchAddons { ask, query, tracks }
+                    let (tracks, failed, total) = self.search_addon_rows(&query).await;
+                    Resp::SearchAddons { ask, query, tracks, failed, total }
                 }
                 Req::SearchMore { query, scope, section, token } => {
                     let page = ytm::search_more(api, &token, me).await?;
@@ -5145,27 +5145,61 @@ impl Backend {
     /// does. The asks run together and each is bounded, so one rate-limited addon's
     /// quiet wait can't hold the whole page hostage. The rows are remembered by
     /// their keys so a play opens the exact copy.
-    async fn search_addon_rows(&self, query: &str) -> Vec<Track> {
+    async fn search_addon_rows(&self, query: &str) -> (Vec<Track>, usize, usize) {
+        const ADDON_SEARCH_WAIT: std::time::Duration = std::time::Duration::from_secs(16);
         let http = self.http();
-        let sources = self.hires.read().unwrap().clone();
+        let all_sources = self.hires.read().unwrap().clone();
+        // Skip duplicate addon links configured more than once so we don't double-query them.
+        let mut sources: Vec<Arc<hires::Client>> = Vec::with_capacity(all_sources.len());
+        for client in all_sources {
+            if !sources.iter().any(|seen| seen.same_link(&client)) {
+                sources.push(client);
+            }
+        }
+        let total = sources.len();
         let searches: Vec<_> = sources.iter().map(|client| {
             let (client, http, query) = (client.clone(), http.clone(), query.to_owned());
             tokio::spawn(async move {
-                match tokio::time::timeout(HIRES_WAIT, client.search_rows(&http, &query)).await {
-                    Ok(Ok(rows)) => Some(rows.into_iter().map(|row| (client.clone(), row)).collect::<Vec<_>>()),
-                    Ok(Err(e)) => { log::info!("hi-res {}: search failed: {e:#}", client.host()); None }
-                    Err(_) => { log::info!("hi-res {}: search was too slow to wait for", client.host()); None }
+                // Retry once after a short beat so transient addon timeouts/503s don't yield empty pages.
+                for attempt in 0..2 {
+                    match tokio::time::timeout(ADDON_SEARCH_WAIT, client.search_rows(&http, &query)).await {
+                        Ok(Ok(rows)) => return Some(rows.into_iter().map(|row| (client.clone(), row)).collect::<Vec<_>>()),
+                        Ok(Err(e)) => log::info!("hi-res {}: search attempt {} failed: {e:#}", client.host(), attempt + 1),
+                        Err(_) => log::info!("hi-res {}: search attempt {} was too slow to wait for", client.host(), attempt + 1),
+                    }
+                    if attempt == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    }
                 }
+                None
             })
         }).collect();
         let mut found: Vec<(Arc<hires::Client>, hires::Row)> = Vec::new();
+        let mut failed = 0usize;
         // Awaited in Settings' order, so the page shows the addons in it.
         for search in searches {
-            if let Ok(Some(rows)) = search.await {
-                found.extend(rows);
+            match search.await {
+                Ok(Some(rows)) => found.extend(rows),
+                _ => failed += 1,
             }
         }
-        let mut out = Vec::with_capacity(found.len());
+        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let strip_feat = |s: &str| -> String {
+            let mut out = s.to_owned();
+            for marker in [" (feat.", " (ft.", " [feat.", " [ft.", " (with "] {
+                if let Some(idx) = out.find(marker) {
+                    out.truncate(idx);
+                }
+            }
+            out.trim().to_owned()
+        };
+        let mut out: Vec<Track> = Vec::with_capacity(found.len());
+        let mut seen_keys = std::collections::HashSet::with_capacity(found.len());
+        // Track (normalized_title, normalized_artist) -> Vec<(duration, out_index)>, so
+        // identical songs returned by different addons (or twice by one addon) collapse
+        // to the highest-priority copy while enriching missing cover art/album/duration
+        // from duplicates, and keeping distinct versions (e.g. Live/Remix) and lengths (> 2 s).
+        let mut seen_songs: std::collections::HashMap<(String, String), Vec<(Option<u32>, usize)>> = std::collections::HashMap::with_capacity(found.len());
         let mut remembered = self.addon_rows.lock().unwrap();
         // A full map is cleared before this search's rows land, never after: the
         // rows the page is about to show must be the ones just remembered.
@@ -5173,10 +5207,103 @@ impl Backend {
             remembered.clear();
         }
         for (client, row) in found {
+            if !seen_keys.insert(row.key.clone()) {
+                continue;
+            }
+            let title_key = norm(&row.track.title);
+            let artist_key = norm(&row.track.artist_line());
+            let dur = row.track.duration;
+            let entry = seen_songs.entry((title_key, artist_key)).or_default();
+            if let Some(&(_, existing_idx)) = entry.iter().find(|&&(existing_dur, _)| match (existing_dur, dur) {
+                (Some(a), Some(b)) => a.abs_diff(b) <= 2,
+                (None, None) => true,
+                _ => false,
+            }) {
+                // Keep the higher-priority row, but fill missing cover art/album from the duplicate.
+                let kept = &mut out[existing_idx];
+                if kept.thumbs.is_empty() && !row.track.thumbs.is_empty() {
+                    kept.thumbs = row.track.thumbs;
+                }
+                if kept.album.is_none() && row.track.album.is_some() {
+                    kept.album = row.track.album;
+                }
+                continue;
+            }
+            entry.push((dur, out.len()));
             remembered.insert(row.key, (client, row.candidate));
             out.push(row.track);
         }
-        out
+        // Rank main studio songs above mixes/remixes/edits/podcasts unless explicitly searched for.
+        let q_norm = norm(query);
+        let q_words: Vec<&str> = q_norm.split_whitespace().collect();
+        const VARIANTS: &[&str] = &[
+            "remix", "mix", "mashup", "slowed", "reverb", "sped up", "speed up",
+            "nightcore", "karaoke", "instrumental", "cover", "live", "concert",
+            "podcast", "interview", "edit", "bootleg", "flip", "8d",
+        ];
+        let score = |t: &Track| -> i32 {
+            let title = norm(&t.title);
+            let base = strip_feat(&title);
+            let artist = norm(&t.artist_line());
+            let mut s = 0i32;
+            if !q_norm.is_empty() {
+                if title == q_norm || base == q_norm {
+                    s += 1000;
+                } else if format!("{artist} {base}") == q_norm || format!("{base} {artist}") == q_norm {
+                    s += 850;
+                } else if title.starts_with(&q_norm) || base.starts_with(&q_norm) {
+                    s += 500;
+                } else if title.contains(&q_norm) {
+                    s += 350;
+                }
+                let mut in_title = 0usize;
+                let mut in_either = 0usize;
+                for w in &q_words {
+                    let wt = title.contains(w);
+                    let wa = artist.contains(w);
+                    if wt {
+                        s += 120;
+                        in_title += 1;
+                    }
+                    if wa {
+                        s += 60;
+                    }
+                    if wt || wa {
+                        in_either += 1;
+                    }
+                }
+                if !q_words.is_empty() {
+                    if in_title == q_words.len() {
+                        s += 220;
+                    }
+                    if in_either == q_words.len() {
+                        s += 180;
+                    }
+                }
+                for v in VARIANTS {
+                    if title.contains(v) && !q_norm.contains(v) {
+                        s -= 280;
+                    }
+                }
+                if title.contains(" x ") && !q_words.contains(&"x") {
+                    s -= 160;
+                }
+            }
+            if t.duration.is_some() {
+                s += 40;
+            }
+            if t.album.is_some() {
+                s += 35;
+            }
+            if !t.thumbs.is_empty() {
+                s += 45;
+            }
+            s
+        };
+        let mut ranked: Vec<(i32, usize, Track)> = out.into_iter().enumerate().map(|(idx, t)| (score(&t), idx, t)).collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let out: Vec<Track> = ranked.into_iter().map(|(_, _, t)| t).collect();
+        (out, failed, total)
     }
 
     /// The listener's addons, searched together. Atmos leads when the preference is on,
