@@ -1,5 +1,6 @@
-//! Giving memory back: what only drawing needs while the window stays hidden (minimized or in
-//! the tray), and on Windows what's in memory without being used, whenever that has grown.
+//! Giving memory back: what only drawing needs while the window stays hidden (minimized or
+//! the tray), on Linux what's been freed, and on Windows what's in memory without being used,
+//! whenever that has grown.
 
 use std::time::Duration;
 #[cfg(any(windows, test))]
@@ -20,6 +21,16 @@ pub fn working_set() {
         if let Err(e) = unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, SETPROCESSWORKINGSETSIZEEX_FLAGS(0)) } {
             log::debug!("trimming the working set: {e}");
         }
+    }
+}
+
+/// Linux: give the system back the freed memory glibc still keeps, for right after
+/// something big was freed. Kept here with the rest of the giving-back.
+pub fn heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: takes no pointers; glibc locks each heap while it trims it.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
