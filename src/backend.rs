@@ -6553,20 +6553,29 @@ impl Backend {
         *self.hires.write().unwrap() = clients;
     }
 
-    /// Update per-addon quality overrides and apply them to live addon clients.
+    /// Update per-addon quality picks (verbatim values declared by each addon's
+    /// `/manifest.json`) and apply them to live addon clients.
     pub fn set_hires_qualities(&self, qualities: &std::collections::HashMap<String, String>) {
         let mut normalized = std::collections::HashMap::new();
         for (raw, q) in qualities {
             let key = hires::normalize_base(raw);
-            let q = q.trim().to_ascii_lowercase();
-            if !key.is_empty() && !q.is_empty() && q != "auto" {
-                normalized.insert(key, q);
+            let q = q.trim();
+            if !key.is_empty() && !q.is_empty() {
+                normalized.insert(key, q.to_owned());
             }
         }
         for client in self.hires.read().unwrap().iter() {
             client.set_quality_override(normalized.get(client.link_key()).cloned());
         }
         *self.hires_qualities.write().unwrap() = normalized;
+    }
+
+    /// Return cached manifest-declared quality choices for a live addon without
+    /// making any network request.
+    pub fn cached_hires_quality_choices(&self, raw: &str) -> Option<hires::QualityChoices> {
+        let key = hires::normalize_base(raw);
+        let clients = self.hires.read().unwrap();
+        clients.iter().find(|c| c.link_key() == key).and_then(|c| c.cached_quality_choices())
     }
 
     async fn set_like(&self, video_id: String, like: bool) -> Resp {

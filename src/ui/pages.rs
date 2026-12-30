@@ -4296,64 +4296,75 @@ fn bitchord_addons_editor(app: &mut App, ui: &mut Ui) {
                     hires_test_line(app, ui, &link);
                 });
                 if !link.is_empty() {
-                    const QUALITIES: [(&str, &str, &str); 7] = [
-                        ("auto", "Auto", "Auto"),
-                        ("dolby_atmos", "Dolby Atmos (else Hi-Res / Lossless)", "Dolby Atmos"),
-                        ("hi_res_lossless", "Hi-Res (else Lossless)", "Hi-Res"),
-                        ("lossless", "Lossless only", "Lossless only"),
-                        ("high", "AAC High", "AAC High"),
-                        ("low", "AAC Low", "AAC Low"),
-                        ("explicit", "Explicit (Dolby Atmos, else Hi-Res / Lossless)", "Explicit (Atmos)"),
-                    ];
                     let key = crate::hires::normalize_base(&link);
-                    let current_q = app.hires_qualities.get(&key).or_else(|| app.hires_qualities.get(&link)).map(String::as_str).unwrap_or("auto");
-                    let current_short = QUALITIES.iter().find(|(k, _, _)| *k == current_q).map(|(_, _, s)| *s).unwrap_or("Auto");
-                    let mut picked_q = None;
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn = glass_pill_dropdown(ui, app.accent_color(), current_short, 168.0, "Audio quality");
-                        glass::popup(egui::Popup::menu(&btn), |ui| {
-                            ui.set_width(272.0);
-                            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                            ui.add_space(4.0);
-                            let (hdr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-                            ui.painter().text(hdr.center(), egui::Align2::CENTER_CENTER, "Audio quality", theme::semibold(13.0), theme::text_dim());
-                            let div_col = if theme::light() { Color32::from_black_alpha(20) } else { Color32::from_white_alpha(22) };
-                            for (k, label, _) in QUALITIES {
-                                let (line_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-                                ui.painter().rect_filled(line_r.shrink2(vec2(10.0, 0.0)), 0.5, div_col);
-                                let selected = k == current_q;
-                                let text_w = ui.available_width() - 48.0;
-                                let galley = ui.painter().layout(label.to_owned(), theme::regular(13.0), theme::text(), text_w);
-                                let row_h = (galley.size().y + 14.0).max(34.0);
-                                let (row_r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
-                                let resp = widgets::named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
-                                let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
-                                if h > 0.01 {
-                                    ui.painter().rect_filled(row_r.shrink2(vec2(4.0, 2.0)), 10.0, theme::glass(0.09 * h));
-                                }
-                                let text_pos = pos2(row_r.left() + 14.0, row_r.center().y - galley.size().y * 0.5);
-                                ui.painter().galley(text_pos, galley, theme::text());
-                                if selected {
-                                    widgets::icon_at(ui, pos2(row_r.right() - 18.0, row_r.center().y), theme::icon::CHECK, 14.0, theme::text());
-                                }
-                                if resp.clicked() {
-                                    picked_q = Some(k);
-                                    ui.close();
-                                }
-                            }
-                            ui.add_space(4.0);
-                        });
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("Quality").font(theme::semibold(12.5)).color(theme::text_dim()));
-                    });
-                    if let Some(q) = picked_q {
-                        if q == "auto" {
-                            app.hires_qualities.remove(&key);
-                            app.hires_qualities.remove(&link);
+                    let opt_slot = app.hires_quality_options.entry(key.clone()).or_default().clone();
+                    let fetched = opt_slot.lock().unwrap().clone();
+                    if fetched.is_none() {
+                        // Prefer the live addon client's cached manifest (zero network cost);
+                        // otherwise fetch this addon's declared quality options once off-thread.
+                        if let Some(cached) = app.backend.cached_hires_quality_choices(&link) {
+                            *opt_slot.lock().unwrap() = Some(cached);
                         } else {
-                            app.hires_qualities.insert(key, q.to_owned());
+                            *opt_slot.lock().unwrap() = Some(crate::hires::QualityChoices::default());
+                            let (slot, http, raw) = (opt_slot.clone(), app.backend.http(), link.clone());
+                            let ctx = ui.ctx().clone();
+                            app.backend.spawn(async move {
+                                let choices = crate::hires::fetch_quality_options(&raw, &http).await;
+                                *slot.lock().unwrap() = Some(choices);
+                                ctx.request_repaint();
+                            });
                         }
-                        app.backend.set_hires_qualities(&app.hires_qualities);
+                    }
+                    let choices = opt_slot.lock().unwrap().clone().unwrap_or_default();
+                    let options = choices.options;
+                    if options.len() > 1 {
+                        let stored = app.hires_qualities.get(&key).or_else(|| app.hires_qualities.get(&link)).map(String::as_str);
+                        let current_opt = stored
+                            .and_then(|v| options.iter().find(|o| o.value == v))
+                            .or_else(|| options.iter().find(|o| o.value == choices.default))
+                            .unwrap_or(&options[0]);
+                        let mut picked_q: Option<String> = None;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let btn = glass_pill_dropdown(ui, app.accent_color(), &current_opt.label, 180.0, "Audio quality");
+                            glass::popup(egui::Popup::menu(&btn), |ui| {
+                                ui.set_width(272.0);
+                                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                ui.add_space(4.0);
+                                let (hdr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+                                ui.painter().text(hdr.center(), egui::Align2::CENTER_CENTER, "Audio quality", theme::semibold(13.0), theme::text_dim());
+                                let div_col = if theme::light() { Color32::from_black_alpha(20) } else { Color32::from_white_alpha(22) };
+                                for opt in &options {
+                                    let (line_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                                    ui.painter().rect_filled(line_r.shrink2(vec2(10.0, 0.0)), 0.5, div_col);
+                                    let selected = opt.value == current_opt.value;
+                                    let text_w = ui.available_width() - 48.0;
+                                    let galley = ui.painter().layout(opt.label.clone(), theme::regular(13.0), theme::text(), text_w);
+                                    let row_h = (galley.size().y + 14.0).max(34.0);
+                                    let (row_r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                                    let resp = widgets::named(resp, &opt.label).on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+                                    if h > 0.01 {
+                                        ui.painter().rect_filled(row_r.shrink2(vec2(4.0, 2.0)), 10.0, theme::glass(0.09 * h));
+                                    }
+                                    let text_pos = pos2(row_r.left() + 14.0, row_r.center().y - galley.size().y * 0.5);
+                                    ui.painter().galley(text_pos, galley, theme::text());
+                                    if selected {
+                                        widgets::icon_at(ui, pos2(row_r.right() - 18.0, row_r.center().y), theme::icon::CHECK, 14.0, theme::text());
+                                    }
+                                    if resp.clicked() {
+                                        picked_q = Some(opt.value.clone());
+                                        ui.close();
+                                    }
+                                }
+                                ui.add_space(4.0);
+                            });
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Quality").font(theme::semibold(12.5)).color(theme::text_dim()));
+                        });
+                        if let Some(q) = picked_q {
+                            app.hires_qualities.insert(key, q);
+                            app.backend.set_hires_qualities(&app.hires_qualities);
+                        }
                     }
                 }
             });
@@ -4375,8 +4386,10 @@ fn bitchord_addons_editor(app: &mut App, ui: &mut Ui) {
             app.hires_enabled.remove(i);
         }
         app.hires_tests.remove(gone.trim());
-        app.hires_qualities.remove(&crate::hires::normalize_base(&gone));
+        let gone_key = crate::hires::normalize_base(&gone);
+        app.hires_qualities.remove(&gone_key);
         app.hires_qualities.remove(gone.trim());
+        app.hires_quality_options.remove(&gone_key);
         edited = true;
     }
     if edited {
@@ -4455,10 +4468,15 @@ fn hires_test_button(app: &mut App, ui: &mut Ui, link: &str) {
     }
     if pill(ui, tr!("settings-test"), None, false).clicked() {
         *slot.lock().unwrap() = Some(None);
+        let key = crate::hires::normalize_base(link);
+        let opt_slot = app.hires_quality_options.entry(key).or_default().clone();
         let (slot, http, link) = (slot, app.backend.http(), link.to_owned());
+        let ctx = ui.ctx().clone();
         app.backend.spawn(async move {
-            let health = crate::hires::probe_link(&link, &http).await;
+            let (health, choices) = crate::hires::probe_link_with_options(&link, &http).await;
+            *opt_slot.lock().unwrap() = Some(choices);
             *slot.lock().unwrap() = Some(Some((health.good(), health.message().to_owned())));
+            ctx.request_repaint();
         });
     }
 }

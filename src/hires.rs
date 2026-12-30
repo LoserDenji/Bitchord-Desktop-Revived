@@ -322,11 +322,30 @@ pub struct Client {
 // None represents a server delay beyond the range of the platform clock.
 type QuietUntil = tokio::sync::Mutex<Option<tokio::time::Instant>>;
 
+/// One quality choice declared by an addon's `/manifest.json`
+/// (`settings[key == "quality"].options`), matching TeamBitChord/BitChord's
+/// `AddonQualityOption`. Empty when fewer than two usable choices exist.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QualityOption {
+    pub value: String,
+    pub label: String,
+}
+
+/// Quality options plus the addon's effective default value, read directly from
+/// its `/manifest.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QualityChoices {
+    pub options: Vec<QualityOption>,
+    pub default: String,
+}
+
 #[derive(Clone)]
 struct Manifest {
     name: Option<String>,
     defaults: Vec<(String, String)>,
     quality: String,
+    /// Options declared by the addon's own `quality` setting (`settings`).
+    quality_options: Vec<QualityOption>,
     /// The setting that picks a Dolby Atmos codec, and this client's choice
     /// from its options: `defaults` carries the setting's own value instead
     /// (`off`, say, which keeps the stereo mix), so an Atmos request swaps
@@ -487,26 +506,29 @@ impl Client {
         &self.base
     }
 
-    /// Set a per-addon quality override (`None` / `"auto"` falls back to manifest quality).
+    /// Set a per-addon quality pick verbatim (`None` or empty uses the addon's default).
     pub fn set_quality_override(&self, quality: Option<String>) {
-        let q = quality.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty() && s != "auto");
+        let q = quality.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         *self.quality_override.write().unwrap() = q;
     }
 
+    /// Return the listener's picked quality only if the addon's manifest actually
+    /// declares it (matching TeamBitChord/BitChord's `AddonClient.settingsFor`);
+    /// otherwise fall back to the addon's own default quality.
     fn effective_quality(&self, manifest: &Manifest) -> String {
-        match self.quality_override.read().unwrap().as_deref() {
-            Some("dolby_atmos" | "explicit") => "hi_res_lossless".to_owned(),
-            Some(q) => q.to_owned(),
-            None => manifest.quality.clone(),
+        if let Some(picked) = self.quality_override.read().unwrap().as_deref()
+            && manifest.quality_options.iter().any(|o| o.value == picked)
+        {
+            return picked.to_owned();
         }
+        manifest.quality.clone()
     }
 
-    fn effective_atmos(&self, requested: bool) -> bool {
-        requested || matches!(self.quality_override.read().unwrap().as_deref(), Some("dolby_atmos" | "explicit"))
-    }
-
-    fn wants_explicit(&self) -> bool {
-        matches!(self.quality_override.read().unwrap().as_deref(), Some("explicit"))
+    /// Return already-cached quality choices without making any network request.
+    pub fn cached_quality_choices(&self) -> Option<QualityChoices> {
+        let slot = self.manifest.try_lock().ok()?;
+        let m = slot.as_ref()?;
+        Some(QualityChoices { options: m.quality_options.clone(), default: m.quality.clone() })
     }
 
     /// The addon's host, for a log line (the link's path may carry a token).
@@ -667,6 +689,7 @@ impl Client {
         anyhow::ensure!(resources.is_empty() || resources.iter().any(|r| r.eq_ignore_ascii_case("search")), "the addon doesn't offer search");
         let name = json.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
         let (mut defaults, mut quality, atmos_codec) = settings(json.get("settings"));
+        let quality_options = parse_quality_options(json.get("settings"));
         // NullBeat needs a single boolean, and advertises "max" as its
         // automatic quality rather than the generic lossless rung.
         let mut boolean_atmos = false;
@@ -685,16 +708,14 @@ impl Client {
             }
         }
         let library_only_search = json.get("libraryOnlySearch").and_then(Value::as_bool) == Some(true);
-        let manifest = Manifest { name, defaults, quality, atmos_codec, boolean_atmos, auth: manifest_auth(&json), library_only_search };
+        let manifest = Manifest { name, defaults, quality, quality_options, atmos_codec, boolean_atmos, auth: manifest_auth(&json), library_only_search };
         *slot = Some(manifest.clone());
         Ok(manifest)
     }
 
     async fn search(&self, http: &reqwest::Client, manifest: &Manifest, query: &str, atmos: bool, lookup: Lookup) -> anyhow::Result<Vec<Candidate>> {
         let quality = self.effective_quality(manifest);
-        let atmos = self.effective_atmos(atmos);
-        let explicit = self.wants_explicit();
-        let key = format!("{quality}|{query}|{atmos}|{explicit}");
+        let key = format!("{quality}|{query}|{atmos}");
         if !lookup.refresh_search() && let Some(hit) = self.searches.lock().await.get(&key) {
             return Ok(hit.clone());
         }
@@ -702,9 +723,6 @@ impl Client {
         params.push(("quality".to_owned(), quality));
         if atmos {
             ask_atmos(&mut params, manifest);
-        }
-        if explicit && !params.iter().any(|(k, _)| k == "explicit") {
-            params.push(("explicit".to_owned(), "true".to_owned()));
         }
         let recheck = matches!(lookup, Lookup::AtmosRecheck);
         if recheck {
@@ -892,14 +910,10 @@ impl Client {
     /// One `/stream` call: the addon's answer, or `Null` for a 404 — the row may
     /// still carry its own URL, which the caller reads off the candidate.
     async fn mint(&self, http: &reqwest::Client, manifest: &Manifest, candidate: &Candidate, atmos: bool, lookup: Lookup) -> anyhow::Result<Value> {
-        let atmos = self.effective_atmos(atmos);
         let mut params = manifest.defaults.clone();
         params.push(("quality".to_owned(), self.effective_quality(manifest)));
         if atmos {
             ask_atmos(&mut params, manifest);
-        }
-        if self.wants_explicit() && !params.iter().any(|(k, _)| k == "explicit") {
-            params.push(("explicit".to_owned(), "true".to_owned()));
         }
         if matches!(lookup, Lookup::AtmosRecheck) {
             params.push(("libraryOnly".to_owned(), "1".to_owned()));
@@ -931,9 +945,15 @@ impl Client {
     /// search, and is healthy the moment it does — which is why a failed manifest read
     /// is given the second opinion before it's called a fault.
     pub async fn probe(&self, http: &reqwest::Client) -> Health {
+        self.probe_with_options(http).await.0
+    }
+
+    /// Like [`Self::probe`], but also returns the addon's manifest-declared quality
+    /// choices from the same `/manifest.json` read so Test never fetches it twice.
+    pub async fn probe_with_options(&self, http: &reqwest::Client) -> (Health, QualityChoices) {
         let url = match self.endpoint(&["manifest.json"], &[]) {
             Ok(url) => url,
-            Err(e) => return Health::Rejected(format!("{e:#}")),
+            Err(e) => return (Health::Rejected(format!("{e:#}")), QualityChoices::default()),
         };
         let manifest = async {
             let json = get_json(http, &url, REQUEST_TIMEOUT, &self.quiet_until).await?;
@@ -942,19 +962,31 @@ impl Client {
             let resources: Vec<&str> = json.get("resources").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
             anyhow::ensure!(resources.is_empty() || resources.iter().any(|r| r.eq_ignore_ascii_case("search")), "the addon doesn't offer search");
             let name = json.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-            let (_, quality, _) = settings(json.get("settings"));
-            Ok::<_, anyhow::Error>((name, manifest_auth(&json), quality))
+            let (_, mut quality, _) = settings(json.get("settings"));
+            let quality_options = parse_quality_options(json.get("settings"));
+            if id.starts_with("com.nullbeat.addon.")
+                && let Some(list) = json.get("settings").and_then(Value::as_array)
+                && list.iter().any(|option| {
+                    option["key"] == "quality"
+                        && option["default"] == "max"
+                        && option["options"].as_array().is_some_and(|v| v.iter().any(|o| o["value"] == "max"))
+                })
+            {
+                quality = "max".into();
+            }
+            Ok::<_, anyhow::Error>((name, manifest_auth(&json), quality, quality_options))
         }
         .await;
         match manifest {
-            Ok((name, auth, quality)) => {
+            Ok((name, auth, quality, options)) => {
                 if auth {
-                    return Health::Rejected(AUTH_DESKTOP_MSG.to_owned());
+                    return (Health::Rejected(AUTH_DESKTOP_MSG.to_owned()), QualityChoices::default());
                 }
                 let q_label = quality_display(&quality);
+                let choices = QualityChoices { options, default: quality };
                 // A manifest alone is only half an answer: what the player does with a
                 // source is search it, so the probe asks for one ordinary word.
-                match probe_search(http, &self.base, &self.quiet_until).await {
+                let health = match probe_search(http, &self.base, &self.quiet_until).await {
                     Ok(n) => {
                         let suffix = if n == 1 { "result" } else { "results" };
                         Health::Ok(format!(
@@ -967,23 +999,26 @@ impl Client {
                         let reason = format!("search failed: {e:#}");
                         if transport_failure(&e) { Health::Unreachable(reason) } else { Health::Rejected(reason) }
                     }
-                }
+                };
+                (health, choices)
             }
             Err(e) => {
                 let reason = format!("{e:#}");
                 // An auth-protected addon (or one that guards even its manifest) says
                 // so in its answer; that's a verdict, not a server having a bad minute.
                 if e.is::<AuthError>() {
-                    return if transport_failure(&e) { Health::Unreachable(reason) } else { Health::Rejected(reason) };
+                    let h = if transport_failure(&e) { Health::Unreachable(reason) } else { Health::Rejected(reason) };
+                    return (h, QualityChoices::default());
                 }
-                match probe_search(http, &self.base, &self.quiet_until).await {
+                let health = match probe_search(http, &self.base, &self.quiet_until).await {
                     Ok(n) => Health::Ok(format!("No manifest · search works · {n} result{}", if n == 1 { "" } else { "s" })),
                     Err(e) => {
                         let search = format!("search failed: {e:#}");
                         let message = format!("{search} (manifest: {reason})");
                         if transport_failure(&e) { Health::Unreachable(message) } else { Health::Rejected(message) }
                     }
-                }
+                };
+                (health, QualityChoices::default())
             }
         }
     }
@@ -1357,6 +1392,26 @@ pub async fn probe_link(raw: &str, http: &reqwest::Client) -> Health {
     }
 }
 
+/// Health-checks a pasted link and returns any manifest-declared quality choices
+/// from the same `/manifest.json` request.
+pub async fn probe_link_with_options(raw: &str, http: &reqwest::Client) -> (Health, QualityChoices) {
+    match Client::new(raw) {
+        Some(client) => client.probe_with_options(http).await,
+        None => (Health::Rejected("That isn't an http(s) link, so it can't be a source.".to_owned()), QualityChoices::default()),
+    }
+}
+
+/// Fetch the quality choices declared by an addon's `/manifest.json`.
+/// Returns empty options if unreachable, without a manifest, or declaring fewer than two options.
+pub async fn fetch_quality_options(raw: &str, http: &reqwest::Client) -> QualityChoices {
+    let Some(client) = Client::new(raw) else { return QualityChoices::default() };
+    client
+        .manifest(http)
+        .await
+        .map(|m| QualityChoices { options: m.quality_options, default: m.quality })
+        .unwrap_or_default()
+}
+
 /// The base URL with a trailing slash or a pasted `…/manifest.json` taken off.
 /// A query string or fragment (e.g. `…/manifest.json?sources=tidal`)
 /// no longer defeats the suffix check, and is preserved on the returned
@@ -1402,6 +1457,33 @@ fn manifest_auth(json: &Value) -> bool {
         Some(Value::String(s)) => matches!(s.trim(), "true" | "1"),
         _ => false,
     }
+}
+
+/// Extract the addon's declared `quality` select options verbatim (deduplicated by
+/// `value`), matching TeamBitChord/BitChord's `AddonManifest.qualityOptions`.
+/// Fewer than two usable options yields an empty list (no picker to show).
+pub(crate) fn parse_quality_options(value: Option<&Value>) -> Vec<QualityOption> {
+    let Some(list) = value.and_then(Value::as_array) else { return Vec::new() };
+    let Some(entry) = list.iter().find(|e| e.get("key").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("quality"))) else {
+        return Vec::new();
+    };
+    let Some(options) = entry.get("options").and_then(Value::as_array) else { return Vec::new() };
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for opt in options {
+        let val = if opt.is_object() {
+            opt.get("value").and_then(query_value)
+        } else {
+            query_value(opt)
+        };
+        let Some(value) = val else { continue };
+        if !seen.insert(value.clone()) {
+            continue;
+        }
+        let label = opt.get("label").and_then(query_value).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| value.clone());
+        out.push(QualityOption { value, label });
+    }
+    if out.len() > 1 { out } else { Vec::new() }
 }
 
 fn settings(value: Option<&Value>) -> (Vec<(String, String)>, String, Option<(String, String)>) {
@@ -3419,6 +3501,7 @@ mod tests {
             name: None,
             defaults: vec![("atmos_codec".to_owned(), "off".to_owned())],
             quality: TIER.to_owned(),
+            quality_options: Vec::new(),
             atmos_codec: Some(("atmos_codec".to_owned(), "eac3_joc".to_owned())),
             boolean_atmos: false,
             auth: false,
@@ -3430,7 +3513,7 @@ mod tests {
         assert!(params.contains(&("atmos_codec".to_owned(), "eac3_joc".to_owned())));
         assert!(!params.contains(&("atmos_codec".to_owned(), "off".to_owned())));
 
-        let plain = Manifest { name: None, defaults: Vec::new(), quality: TIER.to_owned(), atmos_codec: None, boolean_atmos: false, auth: false, library_only_search: false };
+        let plain = Manifest { name: None, defaults: Vec::new(), quality: TIER.to_owned(), quality_options: Vec::new(), atmos_codec: None, boolean_atmos: false, auth: false, library_only_search: false };
         let mut params = plain.defaults.clone();
         ask_atmos(&mut params, &plain);
         assert_eq!(params, vec![("atmos".to_owned(), "auto".to_owned())]);
@@ -4539,5 +4622,65 @@ mod tests {
         let ranked = rank(vec![make("cd", "LOSSLESS"), make("hr", "HI_RES_LOSSLESS")], "Song", "Artist", Some(200), false);
         assert_eq!(ranked[0].id, "hr");
         assert_eq!(ranked[1].id, "cd");
+    }
+
+    #[test]
+    fn parse_quality_options_matches_mobile_manifest_rules() {
+        // Object options with dedup, blank label fallback, and case preservation.
+        let s = serde_json::json!([
+            {
+                "key": "quality",
+                "options": [
+                    { "value": "HI_RES", "label": "Hi-Res FLAC" },
+                    { "value": "HI_RES", "label": "Duplicate ignored" },
+                    { "value": "LOSSLESS", "label": "   " },
+                    "AAC_HIGH"
+                ]
+            }
+        ]);
+        let parsed = parse_quality_options(Some(&s));
+        assert_eq!(parsed, vec![
+            QualityOption { value: "HI_RES".into(), label: "Hi-Res FLAC".into() },
+            QualityOption { value: "LOSSLESS".into(), label: "LOSSLESS".into() },
+            QualityOption { value: "AAC_HIGH".into(), label: "AAC_HIGH".into() },
+        ]);
+
+        // Fewer than two usable options yields empty (no picker).
+        let single = serde_json::json!([{ "key": "quality", "options": [{ "value": "only", "label": "Only" }] }]);
+        assert!(parse_quality_options(Some(&single)).is_empty());
+        let dup_only = serde_json::json!([{ "key": "quality", "options": ["same", "same"] }]);
+        assert!(parse_quality_options(Some(&dup_only)).is_empty());
+        assert!(parse_quality_options(None).is_empty());
+    }
+
+    #[test]
+    fn effective_quality_only_honors_declared_options() {
+        let client = Client::new("https://addon.example").unwrap();
+        let with_opts = Manifest {
+            name: None,
+            defaults: Vec::new(),
+            quality: "LOSSLESS".into(),
+            quality_options: vec![
+                QualityOption { value: "HI_RES".into(), label: "Hi-Res".into() },
+                QualityOption { value: "LOSSLESS".into(), label: "Lossless".into() },
+            ],
+            atmos_codec: None,
+            boolean_atmos: false,
+            auth: false,
+            library_only_search: false,
+        };
+        let without_opts = Manifest { quality_options: Vec::new(), ..with_opts.clone() };
+
+        // Exact case-sensitive match is sent verbatim.
+        client.set_quality_override(Some("HI_RES".into()));
+        assert_eq!(client.effective_quality(&with_opts), "HI_RES");
+        // Legacy / undeclared values safely fall back to the addon's default.
+        client.set_quality_override(Some("dolby_atmos".into()));
+        assert_eq!(client.effective_quality(&with_opts), "LOSSLESS");
+        assert_eq!(client.effective_quality(&without_opts), "LOSSLESS");
+        client.set_quality_override(Some("hi_res".into()));
+        assert_eq!(client.effective_quality(&with_opts), "LOSSLESS");
+        client.set_quality_override(None);
+        assert_eq!(client.effective_quality(&with_opts), "LOSSLESS");
     }
 }

@@ -1051,8 +1051,11 @@ pub struct App {
     hires_sources: Vec<String>,
     /// Each addon's on/off switch, parallel to [`Self::hires_sources`].
     hires_enabled: Vec<bool>,
-    /// Per-addon quality overrides, keyed by addon link (`"hi_res_lossless"`, `"lossless"`, `"high"`, `"low"`).
+    /// Per-addon picked quality value (verbatim from the addon's `/manifest.json`
+    /// `settings[key="quality"].options`), keyed by normalized addon link.
     hires_qualities: HashMap<String, String>,
+    /// Cached manifest-declared quality choices per normalized addon link.
+    hires_quality_options: HashMap<String, Arc<std::sync::Mutex<Option<crate::hires::QualityChoices>>>>,
     /// The "+ Add a source" row is open.
     hires_adding: bool,
     /// What's typed in that row, before it's added.
@@ -2140,6 +2143,7 @@ impl App {
             hires_sources,
             hires_enabled,
             hires_qualities,
+            hires_quality_options: Default::default(),
             hires_adding: false,
             hires_draft: String::new(),
             hires_focus: false,
