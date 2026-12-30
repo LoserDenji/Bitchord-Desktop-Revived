@@ -4245,11 +4245,11 @@ fn bitchord_addons_editor(app: &mut App, ui: &mut Ui) {
         if !filter_show(ui, &format!("Bitchord addon {link} test")) {
             continue;
         }
-        // One addon inside its own rounded Liquid Glass card.
-        let card_m = glass::Material::panel(app.accent_color(), 0.08, 14.0);
-        glass::framed(ui, egui::Margin::symmetric(12, 10), &card_m, |ui| {
+        // One addon inside its own plush, rounded Liquid Glass card.
+        let card_m = glass::Material::card(app.accent_color()).at_radius(18.0);
+        glass::framed(ui, egui::Margin::symmetric(14, 12), &card_m, |ui| {
             let inner_w = ui.available_width();
-            ui.allocate_ui_with_layout(vec2(inner_w, 38.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.allocate_ui_with_layout(vec2(inner_w, 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let mut on = app.hires_enabled.get(i).copied().unwrap_or(true);
                 if toggle(ui, &mut on, "Addon on").changed() {
                     if let Some(slot) = app.hires_enabled.get_mut(i) {
@@ -4257,7 +4257,7 @@ fn bitchord_addons_editor(app: &mut App, ui: &mut Ui) {
                     }
                     app.backend.set_hires_source(&live_sources(app));
                 }
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if widgets::icon_button(ui, icon::X, 14.0, "Remove source", false).clicked() {
                         remove = Some(i);
@@ -4273,9 +4273,11 @@ fn bitchord_addons_editor(app: &mut App, ui: &mut Ui) {
                     {
                         swap = Some((i - 1, i));
                     }
+                    ui.add_space(4.0);
                     hires_test_button(app, ui, &link);
+                    ui.add_space(6.0);
                     let field_w = ui.available_width().max(0.0);
-                    ui.allocate_ui_with_layout(vec2(field_w, 38.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.allocate_ui_with_layout(vec2(field_w, 36.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.set_width(field_w);
                         ui.set_max_width(field_w);
                         if super::text_field(ui, "", &mut app.hires_sources[i], false, "https://your-addon.example").changed() {
@@ -4284,32 +4286,57 @@ fn bitchord_addons_editor(app: &mut App, ui: &mut Ui) {
                     });
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(8.0);
+            let (sep, _) = ui.allocate_exact_size(vec2(inner_w, 1.0), Sense::hover());
+            ui.painter().rect_filled(sep, 0.5, if theme::light() { Color32::from_black_alpha(18) } else { Color32::from_white_alpha(20) });
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let test_w = (inner_w - 280.0).max(100.0);
-                ui.allocate_ui_with_layout(vec2(test_w, 36.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let test_w = (inner_w - 252.0).max(100.0);
+                ui.allocate_ui_with_layout(vec2(test_w, 34.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     hires_test_line(app, ui, &link);
                 });
                 if !link.is_empty() {
-                    const QUALITIES: [(&str, &str); 5] = [
-                        ("auto", "Auto (best)"),
-                        ("hi_res_lossless", "Hi-Res"),
-                        ("lossless", "Lossless"),
-                        ("high", "High"),
-                        ("low", "Low"),
+                    const QUALITIES: [(&str, &str, &str); 7] = [
+                        ("auto", "Auto", "Auto"),
+                        ("dolby_atmos", "Dolby Atmos (else Hi-Res / Lossless)", "Dolby Atmos"),
+                        ("hi_res_lossless", "Hi-Res (else Lossless)", "Hi-Res"),
+                        ("lossless", "Lossless only", "Lossless only"),
+                        ("high", "AAC High", "AAC High"),
+                        ("low", "AAC Low", "AAC Low"),
+                        ("explicit", "Explicit (Dolby Atmos, else Hi-Res / Lossless)", "Explicit (Atmos)"),
                     ];
                     let key = crate::hires::normalize_base(&link);
                     let current_q = app.hires_qualities.get(&key).or_else(|| app.hires_qualities.get(&link)).map(String::as_str).unwrap_or("auto");
-                    let current_label = QUALITIES.iter().find(|(k, _)| *k == current_q).map(|(_, l)| *l).unwrap_or("Auto (best)");
+                    let current_short = QUALITIES.iter().find(|(k, _, _)| *k == current_q).map(|(_, _, s)| *s).unwrap_or("Auto");
                     let mut picked_q = None;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn = glass_pill_dropdown(ui, app.accent_color(), current_label, 148.0, "Addon playback quality");
+                        let btn = glass_pill_dropdown(ui, app.accent_color(), current_short, 168.0, "Audio quality");
                         glass::popup(egui::Popup::menu(&btn), |ui| {
-                            ui.set_width(156.0);
-                            ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                            ui.set_width(272.0);
+                            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                             ui.add_space(4.0);
-                            for (k, label) in QUALITIES {
-                                if option_row(ui, label, k == current_q).clicked() {
+                            let (hdr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+                            ui.painter().text(hdr.center(), egui::Align2::CENTER_CENTER, "Audio quality", theme::semibold(13.0), theme::text_dim());
+                            let div_col = if theme::light() { Color32::from_black_alpha(20) } else { Color32::from_white_alpha(22) };
+                            for (k, label, _) in QUALITIES {
+                                let (line_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                                ui.painter().rect_filled(line_r.shrink2(vec2(10.0, 0.0)), 0.5, div_col);
+                                let selected = k == current_q;
+                                let text_w = ui.available_width() - 48.0;
+                                let galley = ui.painter().layout(label.to_owned(), theme::regular(13.0), theme::text(), text_w);
+                                let row_h = (galley.size().y + 14.0).max(34.0);
+                                let (row_r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                                let resp = widgets::named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+                                if h > 0.01 {
+                                    ui.painter().rect_filled(row_r.shrink2(vec2(4.0, 2.0)), 10.0, theme::glass(0.09 * h));
+                                }
+                                let text_pos = pos2(row_r.left() + 14.0, row_r.center().y - galley.size().y * 0.5);
+                                ui.painter().galley(text_pos, galley, theme::text());
+                                if selected {
+                                    widgets::icon_at(ui, pos2(row_r.right() - 18.0, row_r.center().y), theme::icon::CHECK, 14.0, theme::text());
+                                }
+                                if resp.clicked() {
                                     picked_q = Some(k);
                                     ui.close();
                                 }

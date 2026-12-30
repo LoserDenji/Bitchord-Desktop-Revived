@@ -494,7 +494,19 @@ impl Client {
     }
 
     fn effective_quality(&self, manifest: &Manifest) -> String {
-        self.quality_override.read().unwrap().clone().unwrap_or_else(|| manifest.quality.clone())
+        match self.quality_override.read().unwrap().as_deref() {
+            Some("dolby_atmos" | "explicit") => "hi_res_lossless".to_owned(),
+            Some(q) => q.to_owned(),
+            None => manifest.quality.clone(),
+        }
+    }
+
+    fn effective_atmos(&self, requested: bool) -> bool {
+        requested || matches!(self.quality_override.read().unwrap().as_deref(), Some("dolby_atmos" | "explicit"))
+    }
+
+    fn wants_explicit(&self) -> bool {
+        matches!(self.quality_override.read().unwrap().as_deref(), Some("explicit"))
     }
 
     /// The addon's host, for a log line (the link's path may carry a token).
@@ -680,7 +692,9 @@ impl Client {
 
     async fn search(&self, http: &reqwest::Client, manifest: &Manifest, query: &str, atmos: bool, lookup: Lookup) -> anyhow::Result<Vec<Candidate>> {
         let quality = self.effective_quality(manifest);
-        let key = format!("{quality}|{query}|{atmos}");
+        let atmos = self.effective_atmos(atmos);
+        let explicit = self.wants_explicit();
+        let key = format!("{quality}|{query}|{atmos}|{explicit}");
         if !lookup.refresh_search() && let Some(hit) = self.searches.lock().await.get(&key) {
             return Ok(hit.clone());
         }
@@ -688,6 +702,9 @@ impl Client {
         params.push(("quality".to_owned(), quality));
         if atmos {
             ask_atmos(&mut params, manifest);
+        }
+        if explicit && !params.iter().any(|(k, _)| k == "explicit") {
+            params.push(("explicit".to_owned(), "true".to_owned()));
         }
         let recheck = matches!(lookup, Lookup::AtmosRecheck);
         if recheck {
@@ -875,10 +892,14 @@ impl Client {
     /// One `/stream` call: the addon's answer, or `Null` for a 404 — the row may
     /// still carry its own URL, which the caller reads off the candidate.
     async fn mint(&self, http: &reqwest::Client, manifest: &Manifest, candidate: &Candidate, atmos: bool, lookup: Lookup) -> anyhow::Result<Value> {
+        let atmos = self.effective_atmos(atmos);
         let mut params = manifest.defaults.clone();
         params.push(("quality".to_owned(), self.effective_quality(manifest)));
         if atmos {
             ask_atmos(&mut params, manifest);
+        }
+        if self.wants_explicit() && !params.iter().any(|(k, _)| k == "explicit") {
+            params.push(("explicit".to_owned(), "true".to_owned()));
         }
         if matches!(lookup, Lookup::AtmosRecheck) {
             params.push(("libraryOnly".to_owned(), "1".to_owned()));
