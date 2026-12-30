@@ -468,19 +468,38 @@ pub fn drag_area(ui: &Ui, rect: Rect, id: &str) {
     }
 }
 
+/// The mini player's background, wherever a widget (a button) was under `pos` at the press:
+/// the strip is the topmost clickable or draggable thing there.
+fn mini_background_at(ctx: &egui::Context, strip: &egui::Response, pos: Pos2) -> bool {
+    ctx.layer_id_at(pos) == Some(strip.layer_id) && ctx.viewport(|v| {
+        v.prev_pass.widgets.get_layer(strip.layer_id)
+            .filter(|w| w.enabled && (w.sense.senses_click() || w.sense.senses_drag()) && w.interact_rect.contains(pos))
+            .last()
+            .is_some_and(|w| w.id == strip.id)
+    })
+}
+
 /// [`drag_area`] without the double-click, with or without the system's frame (the mini
 /// player moves by its background everywhere): the response, for the caller's double-click.
 pub fn drag_strip(ui: &Ui, rect: Rect, id: &str) -> egui::Response {
     let resp = ui.interact(rect, Id::unique(("titlebar-drag", id)), Sense::CLICK);
     let pressed_here = resp.id.with("pressed");
-    let (pressed, down, dragging) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.is_decidedly_dragging()));
+    let (pressed, down, dragging, press) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.is_decidedly_dragging(), i.pointer.press_origin()));
+    // A quick drag can cross the click threshold in the very frame of the press. egui
+    // has already cleared the click target then. Check what was under the press, not
+    // where the pointer has since moved (possibly over a button).
+    let quick_drag = id == "mini" && pressed && down && ui.input(|i| !i.pointer.could_any_button_be_click());
     if pressed {
-        let here = resp.is_pointer_button_down_on();
+        let here = if quick_drag {
+            resp.enabled() && press.is_some_and(|p| mini_background_at(ui.ctx(), &resp, p))
+        } else {
+            resp.is_pointer_button_down_on()
+        };
         ui.ctx().data_mut(|d| d.insert_temp(pressed_here, here));
     } else if !down {
         ui.ctx().data_mut(|d| d.remove::<bool>(pressed_here));
     }
-    if !resp.double_clicked() && down && dragging && ui.ctx().data_mut(|d| d.remove_temp::<bool>(pressed_here)).unwrap_or(false) {
+    if !resp.double_clicked() && down && (dragging || quick_drag) && ui.ctx().data_mut(|d| d.remove_temp::<bool>(pressed_here)).unwrap_or(false) {
         // egui-winit skips StartDrag for an unfocused window. The mini player
         // deliberately leaves the other app in front, even on a click.
         #[cfg(target_os = "macos")]
