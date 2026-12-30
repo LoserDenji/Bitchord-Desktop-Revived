@@ -400,8 +400,10 @@ mod tests {
             let i = p.order.iter().position(|(q, _)| *q == Provider::OriginalRetimed).unwrap();
             assert!(p.order[i].1);
             assert!(p.order[..i].iter().all(|(q, _)| q.sync() != SyncKind::Unsynced));
-            // Past the retimed source only plain ones and the fork's low-ranked captions remain.
-            assert!(p.order[i + 1..].iter().all(|(q, _)| q.sync() == SyncKind::Unsynced || *q == Provider::YoutubeCaptions));
+            // Past the retimed source only plain ones and the fork's low-ranked YouTube
+            // sources remain: captions, and YouTube Music's own timed lyrics — the timed
+            // one outranks its plain one but stays below every outside source.
+            assert!(p.order[i + 1..].iter().all(|(q, _)| q.sync() == SyncKind::Unsynced || matches!(*q, Provider::YoutubeCaptions | Provider::YoutubeSynced)));
         }
         let get = |k: &str| (k == "lyric_providers").then(|| "d_original-retimed".to_owned());
         assert!(Prefs::load(&get).order.contains(&(Provider::OriginalRetimed, false)));

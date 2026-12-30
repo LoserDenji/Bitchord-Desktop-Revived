@@ -3553,7 +3553,7 @@ impl Backend {
         // A replay's cached copy already carries them (they're folded in below), so
         // the two API calls are skipped.
         let cached = self.lyrics.cached_for(&t.id);
-        let have_ytm = cached.as_ref().is_some_and(|s| s.sources.iter().any(|l| matches!(l.provider, lyrics::Provider::YoutubeCaptions | lyrics::Provider::YoutubePlain)));
+        let have_ytm = cached.as_ref().is_some_and(|s| s.sources.iter().any(|l| matches!(l.provider, lyrics::Provider::YoutubeCaptions | lyrics::Provider::YoutubePlain | lyrics::Provider::YoutubeSynced)));
         let query = lyrics::Query {
             video_id: &t.id,
             song: &t.title,
@@ -3569,7 +3569,7 @@ impl Backend {
         let (res, caps, tab) = if have_ytm {
             (self.lyrics.fetch(&query).await, Vec::new(), Vec::new())
         } else {
-            tokio::join!(self.lyrics.fetch(&query), crate::ytm::captions(&self.api, &t.id), crate::ytm::lyrics_tab(&self.api, &t.id))
+            tokio::join!(self.lyrics.fetch(&query), crate::ytm::captions(&self.api, &t.id), crate::ytm::lyrics_tab(&self.api, &t.id, query.duration.unwrap_or(0) as i32 * 1000))
         };
         let set = res.unwrap_or_else(|e| {
             log::warn!("lyrics failed: {e:#}");

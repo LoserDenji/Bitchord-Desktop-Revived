@@ -3653,24 +3653,37 @@ pub async fn captions(api: &Api, video_id: &str) -> Vec<crate::lyrics::Lyrics> {
     crate::lyrics::Lyrics::new(crate::lyrics::Provider::YoutubeCaptions, lines, None, vec![]).into_iter().collect()
 }
 
-/// Plain lyrics from the Lyrics tab of the exact playing video: the watch page's
-/// Lyrics tab names its own browse (an `MPADb…` one), whose description shelf is
-/// the lyrics.
-pub async fn lyrics_tab(api: &Api, video_id: &str) -> Vec<crate::lyrics::Lyrics> {
-    let Ok(v) = api.call("next", json!({ "videoId": video_id }), false).await else {
+/// The lyrics in a song's Lyrics tab, plain text and with each line's time (the mobile
+/// app's answer), straight from YouTube (ForkChord's YouTubeLyrics.kt). `song_ms` is the
+/// song's length: a timed set whose lines run past it is another version's, and lines
+/// without times fall back to the tab's plain text. Nothing is kept on a failed call, so
+/// the next play looks the song up again.
+pub async fn lyrics_tab(api: &Api, video_id: &str, song_ms: i32) -> Vec<crate::lyrics::Lyrics> {
+    let Ok(watch) = api.call("next", json!({ "videoId": video_id }), false).await else {
         return vec![];
     };
-    let Some(browse_id) = lyrics_browse(&v) else { return vec![] };
-    let Ok(page) = api.call("browse", json!({ "browseId": browse_id }), false).await else {
-        return vec![];
-    };
-    let Some(shelf) = find_key(&page, "musicDescriptionShelfRenderer") else { return vec![] };
-    let text = text(&shelf["description"]).unwrap_or_default();
-    if text.trim().is_empty() {
-        return vec![];
-    }
-    let lines = crate::lyrics::parse_plain(&text).into_iter().filter(|l| !l.text.trim().is_empty()).collect();
-    crate::lyrics::Lyrics::new(crate::lyrics::Provider::YoutubePlain, lines, None, vec![]).into_iter().collect()
+    let Some(browse_id) = lyrics_browse(&watch) else { return vec![] };
+    let http = crate::proxy::http();
+    let (page, timed) = tokio::join!(
+        api.call("browse", json!({ "browseId": browse_id }), false),
+        crate::innertube::timed_lyrics(&http, &browse_id)
+    );
+    tab_lyrics(page, timed, song_ms)
+}
+
+/// The lyrics in a Lyrics tab's web page and in the mobile app's (`timed`): the tab's
+/// text, and the mobile app's when every line has its time.
+fn tab_lyrics(page: anyhow::Result<Value>, timed: anyhow::Result<Value>, song_ms: i32) -> Vec<crate::lyrics::Lyrics> {
+    let [page, timed] = [page, timed].map(|r| {
+        r.unwrap_or_else(|e| {
+            log::info!("youtube lyrics: {e:#}");
+            Value::Null
+        })
+    });
+    let text = find_key(&page, "musicDescriptionShelfRenderer")
+        .and_then(|shelf| text(&shelf["description"]))
+        .unwrap_or_default();
+    crate::lyrics::from_youtube(&text, &timed, song_ms)
 }
 
 /// The Lyrics tab's browse: the tab titled so carries it; failing a named tab, any
@@ -3751,6 +3764,22 @@ fn inner_text(v: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lyrics::Provider;
+
+    /// A Lyrics tab request that failed leaves what the other one found, so the song is
+    /// looked up again rather than kept without it.
+    #[test]
+    fn a_failed_lyrics_request_leaves_the_other_ones_lyrics() {
+        let page = || json!({"contents": {"sectionListRenderer": {"contents": [{"musicDescriptionShelfRenderer": {"description": {"runs": [{"text": "One\nTwo"}]}}}]}}});
+        let line = json!([{"lyricLine": "One", "cueRange": {"startTimeMilliseconds": "1000", "endTimeMilliseconds": "2000"}}]);
+        let timed = || json!({"contents": {"elementRenderer": {"newElement": {"type": {"componentType": {"model": {"timedLyricsModel": {"lyricsData": {"timedLyricsData": line}}}}}}}}});
+        let failed = || Err(anyhow::anyhow!("timed out"));
+        let found = |page, timed| tab_lyrics(page, timed, 3000).iter().map(|l| l.provider).collect::<Vec<_>>();
+        assert_eq!(found(Ok(page()), Ok(timed())), vec![Provider::YoutubeSynced, Provider::YoutubePlain]);
+        assert_eq!(found(Ok(page()), failed()), vec![Provider::YoutubePlain]);
+        assert_eq!(found(failed(), Ok(timed())), vec![Provider::YoutubeSynced]);
+        assert_eq!(found(Ok(page()), Ok(Value::Null)), vec![Provider::YoutubePlain]);
+    }
 
     /// A description in runs as YouTube Music sends an artist's (Justin Hayward's, 2026-12-18):
     /// the addresses shortened for show, the whole ones in the runs' links.
