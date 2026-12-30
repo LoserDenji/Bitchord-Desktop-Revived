@@ -1261,6 +1261,9 @@ pub struct App {
     /// Settings › Appearance: the backdrop now playing uses, when it isn't the theme's
     /// own (`None`), without editing a theme.
     np_bg: Option<crate::preset::BgMode>,
+    /// Settings › Appearance: Now playing's left-edge volume control — false keeps
+    /// the bar, true shows the semicircular Liquid Glass edge dial.
+    np_vol_dial: bool,
     /// Settings › Appearance: how the spectrum is drawn at Now playing's foot (Sonora's
     /// visualizer, ported); Off leaves it out.
     np_visualizer: visualizer::Style,
@@ -2247,6 +2250,7 @@ impl App {
             np_open: false,
             np_tab: if get("np_art").is_some_and(|v| v == "1") { NpTab::Art } else { NpTab::Lyrics },
             np_bg: get("np_bg").and_then(|v| crate::preset::BgMode::from_name(&v)),
+            np_vol_dial: get("np_vol_dial").is_some_and(|v| v == "1"),
             np_visualizer: visualizer::Style::from_key(&get("np_visualizer").unwrap_or_default()),
             visualizer: Default::default(),
             animated_covers: get("animated_covers").is_none_or(|v| v == "1"),
@@ -4593,6 +4597,7 @@ impl App {
         }
         storage.set_string("np_art", b(self.np_tab == NpTab::Art));
         storage.set_string("np_bg", self.np_bg.map(|m| m.name().to_owned()).unwrap_or_default());
+        storage.set_string("np_vol_dial", b(self.np_vol_dial));
         storage.set_string("np_visualizer", self.np_visualizer.key().to_owned());
         // Dev hook: YTM_VISUAL tries a preset without saving it as the listener's.
         if dev_var("YTM_VISUAL").is_none() {
