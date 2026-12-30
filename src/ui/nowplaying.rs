@@ -591,7 +591,224 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
     // returns to the artwork alone — the same trip the ⋯ menu's rows and the L/Q keys make.
     corner_pill(app, ui, now, area, no_lyrics);
 
-    volume_bar(app, ui, full, content);
+    edge_volume(app, ui, full, content);
+}
+
+/// The volume at Now playing's left edge, in whichever shape Settings › Appearance
+/// asks for: the capsule bar or the semicircular frosted edge dial.
+fn edge_volume(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
+    if app.np_vol_dial { volume_dial(app, ui, full, content) } else { volume_bar(app, ui, full, content) }
+}
+
+/// The volume at the screen's left edge: a frosted Liquid Glass half-disc gliding
+/// smoothly out of the bezel. An inset glowing arc runs safely along the rim (never
+/// clipped flat at 0% or 100%), with a subtle frosted track behind it, matched round
+/// end caps, smooth volume interpolation, crisp percentage readout, and a priority
+/// glass mute puck.
+fn volume_dial(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
+    let open_id = egui::Id::unique("np-vol-open");
+    let was = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    let r = 92.0;
+    let at_rest = pos2(full.left(), content.center().y);
+    let resting_dial = Rect::from_min_size(pos2(full.left(), at_rest.y - r), vec2(r, r * 2.0));
+    let over = |p: Pos2, pad: f32| resting_dial.expand(pad).contains(p) && p.distance(at_rest) <= r + pad;
+    let open = app.np_open && (hover_pos.is_some_and(|p| over(p, 14.0)) || (was && (hover_pos.is_some_and(|p| over(p, 12.0)) || ui.input(|i| i.pointer.any_down()))));
+    ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
+    let reveal = theme::anim_bool_soft(ui.ctx(), "np-vol-reveal", open, 0.22);
+    if reveal <= 0.002 {
+        return;
+    }
+
+    let slide_x = -(r + 12.0) * (1.0 - reveal);
+    let at = pos2(at_rest.x + slide_x, at_rest.y);
+    let dial = Rect::from_min_size(pos2(at.x, at.y - r), vec2(r, r * 2.0));
+    let locked = app.volume_locked();
+    let vol = super::shell::volume_now(app);
+
+    // Safe angular inset so even the outermost glow and round end caps stay fully
+    // inside the window edge (never sliced flat at 0% or 100%).
+    const ARC_PAD: f32 = 0.20;
+    let start_ang = std::f32::consts::FRAC_PI_2 - ARC_PAD;
+    let end_ang = -std::f32::consts::FRAC_PI_2 + ARC_PAD;
+    let sweep = start_ang - end_ang;
+
+    // Register the mute puck FIRST so clicking it never adjusts the dial volume.
+    let inner_x = at.x + 36.0;
+    let chip = Rect::from_center_size(pos2(inner_x, at.y + 24.0), Vec2::splat(34.0));
+    let mut mresp = ui.interact(chip, egui::Id::unique("np-vol-mute"), if locked { Sense::hover() } else { Sense::click() });
+    if !locked {
+        mresp = mresp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    } else {
+        mresp = mresp.on_hover_text("Volume locked at 100%");
+    }
+
+    let mut resp = ui.interact(dial, egui::Id::unique("np-vol"), if locked { Sense::hover() } else { Sense::click_and_drag() });
+    let inside_disc = |p: Pos2| p.x >= at.x - 4.0 && p.distance(at) <= r + 14.0;
+    if !locked && hover_pos.is_some_and(inside_disc) {
+        let cursor = if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::PointingHand };
+        resp = resp.on_hover_cursor(cursor);
+    }
+    let active_drag = !locked && resp.dragged() && resp.interact_pointer_pos().is_some_and(|p| p.distance(at) <= r + 56.0 || was);
+    let vh = theme::anim_bool_soft(ui.ctx(), resp.id.with("h"), (resp.hovered() && hover_pos.is_some_and(inside_disc)) || active_drag, 0.16);
+    resp.widget_info(|| egui::WidgetInfo::slider(!locked, vol as f64, tr!("ui-volume")));
+
+    if !locked {
+        if let Some(p) = resp.interact_pointer_pos()
+            && (active_drag || (resp.clicked() && inside_disc(p)))
+        {
+            // Clamp dx >= 0 so dragging near/left of the bezel never wraps atan2 across ±PI.
+            let dx = (p.x - at.x).max(0.0);
+            let a = (p.y - at.y).atan2(dx).clamp(end_ang, start_ang);
+            super::shell::set_volume(app, ((start_ang - a) / sweep).clamp(0.0, 1.0));
+        }
+        if (resp.hovered() && hover_pos.is_some_and(inside_disc)) || mresp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                super::shell::set_volume(app, (super::shell::volume_now(app) + scroll * app.volume_per_px()).clamp(0.0, 1.0));
+            }
+        }
+        if mresp.clicked() {
+            super::shell::toggle_mute(app, ui.ctx());
+        }
+    }
+
+    let now = super::shell::volume_now(app);
+    let vis_id = egui::Id::unique("np-vol-vis");
+    let vis = if active_drag {
+        ui.ctx().data_mut(|d| d.insert_temp(vis_id, now));
+        now
+    } else {
+        let prev = ui.ctx().data(|d| d.get_temp::<f32>(vis_id)).unwrap_or(now);
+        let next = prev + (now - prev) * 0.28;
+        let next = if (next - now).abs() < 0.002 { now } else { ui.ctx().request_repaint(); next };
+        ui.ctx().data_mut(|d| d.insert_temp(vis_id, next));
+        next
+    };
+
+    let outer = ui.clip_rect();
+    ui.set_clip_rect(Rect::from_min_max(pos2(outer.left().max(full.left()), outer.top().max(full.top())), pos2(outer.right(), outer.bottom())));
+
+    let ambient = super::glass::ambient(ui.ctx());
+    let light = theme::light();
+    // Exact circular layers (avoids the rounded-rect shader clamping radius when clipped
+    // at the left edge, which would otherwise distort the half-disc into a rounded rect).
+    for (extra, a) in [(14.0, 0.06), (8.0, 0.11), (3.5, 0.16)] {
+        ui.painter().circle_filled(at + vec2(2.0, 2.0), r + extra, Color32::from_black_alpha((255.0 * a * if light { 0.55 } else { 1.0 }) as u8));
+    }
+    let base = if light { Color32::from_rgb(245, 246, 250) } else { Color32::from_rgb(18, 20, 26) };
+    let tinted = theme::lerp_color(base, ambient, if light { 0.08 } else { 0.16 });
+    ui.painter().circle_filled(at, r, theme::with_alpha(tinted, if light { 0.86 } else { 0.78 }));
+    // Subtle inner specular sheen crescent + crisp outer hairline rim.
+    let sheen_steps = 36;
+    let sheen_pts: Vec<Pos2> = (0..=sheen_steps)
+        .map(|i| {
+            let a = -0.35 - 1.10 * i as f32 / sheen_steps as f32;
+            at + vec2(a.cos(), a.sin()) * (r - 1.5)
+        })
+        .collect();
+    ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(
+        sheen_pts,
+        egui::epaint::PathStroke::new(1.5, Color32::from_white_alpha(if light { 170 } else { 70 })),
+    )));
+    ui.painter().circle_stroke(at, r - 0.5, egui::Stroke::new(1.0, Color32::from_white_alpha(if light { 120 } else { 44 })));
+
+    // Frosted background track arc spanning the full inset range with matched round caps.
+    let arc_r = r - 12.0;
+    let steps = 56;
+    let track_pts: Vec<Pos2> = (0..=steps)
+        .map(|i| {
+            let a = start_ang - sweep * i as f32 / steps as f32;
+            at + vec2(a.cos(), a.sin()) * arc_r
+        })
+        .collect();
+    let track_w = 5.5;
+    let track_col = if light { Color32::from_black_alpha(30) } else { Color32::from_white_alpha(34) };
+    ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(track_pts.clone(), egui::epaint::PathStroke::new(track_w, track_col))));
+    for p in [track_pts[0], *track_pts.last().unwrap()] {
+        ui.painter().circle_filled(p, track_w * 0.5, track_col);
+    }
+
+    // Active glowing volume arc — cap only the opaque core layer so translucent glow
+    // layers never double-blend into brighter dots at the tips.
+    let accent = if locked {
+        Color32::from_white_alpha(150)
+    } else if app.accent_controls {
+        app.accent_color()
+    } else if light {
+        Color32::from_gray(24)
+    } else {
+        Color32::WHITE
+    };
+    let clamped = vis.clamp(0.0, 1.0);
+    let len = sweep * clamped;
+    if clamped > 0.004 {
+        let active_steps = ((steps as f32 * clamped).ceil() as usize).max(2);
+        let pts: Vec<Pos2> = (0..=active_steps)
+            .map(|i| {
+                let a = start_ang - len * i as f32 / active_steps as f32;
+                at + vec2(a.cos(), a.sin()) * arc_r
+            })
+            .collect();
+        let core_w = 5.0 + 0.8 * vh;
+        let ends = [pts[0], *pts.last().unwrap()];
+        for (w, a) in [(core_w + 7.5, 0.09 + 0.05 * vh), (core_w + 3.5, 0.20 + 0.07 * vh), (core_w, 1.0)] {
+            let col = theme::with_alpha(accent, a);
+            ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(pts.clone(), egui::epaint::PathStroke::new(w, col))));
+            if a >= 0.999 {
+                for p in ends {
+                    ui.painter().circle_filled(p, w * 0.5, col);
+                }
+            }
+        }
+    }
+
+    // Crisp centered readout tucked well clear of the inner edge of the arc (r=80, w/2=3).
+    let label = if locked {
+        "LOCK".to_owned()
+    } else if now >= 0.995 {
+        "MAX".to_owned()
+    } else {
+        format!("{}", (now * 100.0).round())
+    };
+    ui.painter().text(
+        pos2(inner_x, at.y - 20.0),
+        egui::Align2::CENTER_CENTER,
+        &label,
+        theme::bold(if locked { 16.0 } else if now >= 0.995 { 19.0 } else { 22.0 }),
+        theme::text(),
+    );
+    if !locked && now < 0.995 {
+        ui.painter().text(
+            pos2(inner_x, at.y - 3.0),
+            egui::Align2::CENTER_CENTER,
+            "VOL",
+            theme::semibold(8.5),
+            theme::text_faint(),
+        );
+    }
+
+    let mh = theme::anim_bool_soft(ui.ctx(), mresp.id.with("h"), mresp.hovered(), 0.16);
+    let puck_bg = if light {
+        Color32::from_black_alpha((20.0 + 22.0 * mh) as u8)
+    } else {
+        Color32::from_white_alpha((24.0 + 30.0 * mh) as u8)
+    };
+    ui.painter().circle_filled(chip.center(), 17.0, puck_bg);
+    ui.painter().circle_stroke(chip.center(), 17.0, egui::Stroke::new(0.75, Color32::from_white_alpha(if light { 85 } else { 36 })));
+    if mh > 0.01 && !locked {
+        ui.painter().circle_stroke(chip.center(), 18.5, egui::Stroke::new(1.75, theme::with_alpha(accent, 0.78 * mh)));
+    }
+    let chip_ink = if locked {
+        theme::text_faint()
+    } else if now <= 0.001 {
+        if app.accent_controls { app.accent_color() } else { Color32::from_rgb(255, 110, 110) }
+    } else {
+        theme::text()
+    };
+    glyphs::draw(ui, chip.center(), 16.0, glyphs::VOLUME[glyphs::volume_step(now)], chip_ink);
+
+    ui.set_clip_rect(outer);
 }
 
 /// The volume along the view's left edge: the margin stays empty until the pointer
