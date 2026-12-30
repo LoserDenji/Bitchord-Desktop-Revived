@@ -1282,6 +1282,8 @@ pub struct App {
     reduce_motion: bool,
     /// Playback and animations run at the screen's refresh rate, not the paced gaps.
     high_refresh: bool,
+    /// Settings › Appearance: scrollbars never hide (the solid kind, not floating).
+    always_show_scrollbars: bool,
     /// Whether scrolling with the trackpad pulls a page past its ends and springs it back (macOS only).
     rubber_band: bool,
     /// Settings › Appearance: the shadow and glow under the cover in Now playing.
@@ -2266,6 +2268,7 @@ impl App {
             visual: theme::VisualPreset::from_key(&get("visual_preset").unwrap_or_default()),
             reduce_motion: get("reduce_motion").is_some_and(|v| v == "1"),
             high_refresh: get("high_refresh").is_some_and(|v| v == "1"),
+            always_show_scrollbars: get("always_show_scrollbars").is_some_and(|v| v == "1"),
             rubber_band: get("rubber_band").is_none_or(|v| v == "1"),
             cover_fx: get("cover_fx").is_none_or(|v| v == "1"),
             quality_badge: get("quality_badge").is_some_and(|v| v == "1"),
@@ -3626,6 +3629,9 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         pace::frame(ctx);
         theme::set_rubber_band(ctx, self.rubber_band);
+        if theme::set_always_show_scrollbars(self.always_show_scrollbars) {
+            theme::install_style(ctx);
+        }
         self.lyric_view.release_hidden(ctx.cumulative_pass_nr());
         self.mini.release_hidden(ctx.cumulative_pass_nr());
         let now = ctx.input(|i| i.time);
@@ -4618,6 +4624,7 @@ impl App {
         }
         storage.set_string("reduce_motion", b(self.reduce_motion));
         storage.set_string("high_refresh", b(self.high_refresh));
+        storage.set_string("always_show_scrollbars", b(self.always_show_scrollbars));
         storage.set_string("rubber_band", b(self.rubber_band));
         storage.set_string("cover_fx", b(self.cover_fx));
         storage.set_string("quality_badge", b(self.quality_badge));

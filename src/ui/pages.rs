@@ -5293,6 +5293,10 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
+        setting_row(ui, tr!("settings-always-show-scrollbars"), Some(tr!("settings-always-show-scrollbars-desc")), |ui| {
+            toggle(ui, &mut app.always_show_scrollbars, tr!("settings-always-show-scrollbars"));
+        });
+        divider(ui);
         setting_row(ui, "Cover shadow and glow", Some("The soft shadow and the glow under the cover in Now playing."), |ui| {
             if toggle(ui, &mut app.cover_fx, "Cover shadow and glow").changed() {
                 app.visual = theme::VisualPreset::Custom;

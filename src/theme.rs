@@ -541,6 +541,14 @@ pub fn set_rubber_band(ctx: &egui::Context, on: bool) {
     }
 }
 
+/// Settings › Appearance › Always show scrollbars: solid bars that never hide, over
+/// the floating ones that keep out of the way until scrolled.
+static ALWAYS_SHOW_SCROLLBARS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_always_show_scrollbars(on: bool) -> bool {
+    ALWAYS_SHOW_SCROLLBARS.swap(on, std::sync::atomic::Ordering::Relaxed) != on
+}
+
 /// Animate toward `target` (eased), keyed by `id`. Requests repaints while moving.
 pub fn anim(ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, target: f32, secs: f32) -> f32 {
     ctx.animate_value_with_time(egui::Id::unique(id), target, secs * speed())
@@ -1507,7 +1515,9 @@ pub fn install_style(ctx: &egui::Context) {
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(14.0, 7.0);
-        s.spacing.scroll = egui::style::ScrollStyle::floating();
+        // The floating bars hide until scrolled; "Always show scrollbars" gives them the
+        // solid, always-visible kind instead.
+        s.spacing.scroll = if ALWAYS_SHOW_SCROLLBARS.load(std::sync::atomic::Ordering::Relaxed) { egui::style::ScrollStyle::solid() } else { egui::style::ScrollStyle::floating() };
         // egui fades a scrolled list's edges in its own panel colour, square: over the app's
         // own backgrounds that's a dark band, showing at the corners of a rounded row.
         s.spacing.scroll.fade.strength = 0.0;
