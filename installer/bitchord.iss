@@ -87,7 +87,7 @@ Name: "{app}"; BeforeInstall: WipePreviousInstall
 ; With the app icon picked in Settings, so an update doesn't put the classic one back.
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{code:ShortcutIcon}"
 Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{code:ShortcutIcon}"; Tasks: desktopicon
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{code:ShortcutIcon}"; Tasks: desktopicon; Check: ShouldCreateDesktopIcon
 
 [Registry]
 ; bitchord:// links (jam and party invites). HKA is HKCU for per-user installs, HKLM
@@ -119,6 +119,60 @@ const
   LegacyAppId = '{6E0B7C4A-2D1F-4C8E-9B3A-7F5D1E2A9C40}';
   // Settings › App icon's icons but Classic, as named in appicon.rs (a test checks).
   IconVariants = ',official,smilering,gear,wave,vinyl,lyrics,duet,kawarp,fluent,';
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{44C00AFB-5305-4CCA-80C5-5F0D03AC0D29}_is1';
+
+var
+  WasInstalled: Boolean;
+  HadDesktopIcon: Boolean;
+  DesktopTaskAdjusted: Boolean;
+
+function IsAlreadyInstalled(): Boolean;
+begin
+  Result := RegKeyExists(HKA, UninstallKey) or FileExists(ExpandConstant('{app}\{#AppExe}'));
+end;
+
+function DesktopShortcutExists(): Boolean;
+begin
+  Result := FileExists(ExpandConstant('{autodesktop}\{#AppName}.lnk'))
+    or FileExists(ExpandConstant('{autodesktop}\ytm-rs.lnk'));
+end;
+
+function HasExplicitTasksParam(): Boolean;
+var
+  I: Integer;
+  Arg: String;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    Arg := Uppercase(ParamStr(I));
+    if (Pos('/TASKS=', Arg) = 1) or (Pos('/MERGETASKS=', Arg) = 1) then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+// Silent updates keep the previous tasks from the registry, which would put the desktop
+// shortcut back after the user deleted it. Only recreate it when one was still there, or
+// when the caller asked for tasks explicitly.
+function ShouldCreateDesktopIcon(): Boolean;
+begin
+  Result := (not WizardSilent) or (not WasInstalled) or HadDesktopIcon or HasExplicitTasksParam();
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  // On an interactive upgrade, don't pre-check the desktop shortcut task if the user
+  // deleted the shortcut since the last install. Adjusted once so re-checking it sticks.
+  if (CurPageID = wpSelectTasks) and (not DesktopTaskAdjusted) then
+  begin
+    DesktopTaskAdjusted := True;
+    if IsAlreadyInstalled() and (not DesktopShortcutExists()) and (not HasExplicitTasksParam()) then
+      WizardSelectTasks('!desktopicon');
+  end;
+end;
 
 var
   // Where a previous BitChord install lives, from its uninstall key's
@@ -464,7 +518,10 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  // Snapshot before [Files] copies the exe and [Icons] checks ShouldCreateDesktopIcon.
   if CurStep = ssInstall then begin
+    WasInstalled := IsAlreadyInstalled();
+    HadDesktopIcon := DesktopShortcutExists();
     RemoveLegacyInstall();
     RemoveStaleScheme();
   end else if CurStep = ssPostInstall then
