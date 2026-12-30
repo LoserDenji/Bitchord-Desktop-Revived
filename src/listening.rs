@@ -530,11 +530,17 @@ impl Listening {
         self.events.clear();
         self.skips.clear();
         let mut left: Vec<String> = Vec::new();
+        // The waiting batch in this store's memory first: its file may be the
+        // one the loop below gets to, and a marker that wouldn't write is said —
+        // the rows are gone from the database already, and the marker is what
+        // keeps their file from handing them back.
         if let (Some(id), Some(db)) = (self.batch.take(), self.db.as_ref()) {
-            let _ = db.execute(
+            if let Err(e) = db.execute(
                 "INSERT OR IGNORE INTO listening_imported (key, at_ms) VALUES (?1, ?2)",
                 rusqlite::params![marker_of(&self.scope, id), crate::unix_ms() as i64],
-            );
+            ) {
+                left.push(format!("{}'s clear marker wouldn't write: {e}", self.scope));
+            }
         }
         if let Ok(entries) = std::fs::read_dir(dir.join(DIR)) {
             for entry in entries.flatten() {
@@ -547,16 +553,27 @@ impl Listening {
                 // signed-out store's "out" back to the empty scope it is.
                 let stem = name.trim_end_matches(".json").trim_end_matches(".pending");
                 let scope = if stem == "out" { "" } else { stem };
-                if let Some(db) = self.db.as_ref() {
-                    mark_batch(db, scope, &entry.path());
+                // The marker first, ahead of every removal and rewrite: what it
+                // protects is the file's plays, and its own failure keeps the
+                // file standing — said, and left to a later clear.
+                let marked = match self.db.as_ref() {
+                    Some(db) => mark_batch(db, scope, &entry.path()),
+                    None => Some("the history's file couldn't be opened".to_owned()),
+                };
+                if let Some(e) = &marked {
+                    left.push(format!("{name}: {e}"));
                 }
                 if pending {
-                    // A file that wouldn't go keeps its plays where they are — the
-                    // marker above is what keeps them from coming back over.
-                    if let Err(e) = std::fs::remove_file(entry.path())
-                        && e.kind() != std::io::ErrorKind::NotFound
-                    {
-                        left.push(format!("{name}: {e}"));
+                    // Its batch durably marked or nothing waiting in it, a
+                    // pending file goes; one the marker wouldn't cover stays —
+                    // removing it would hand its plays to the next import, back
+                    // over a clear that was told complete.
+                    if marked.is_none() {
+                        if let Err(e) = std::fs::remove_file(entry.path())
+                            && e.kind() != std::io::ErrorKind::NotFound
+                        {
+                            left.push(format!("{name}: {e}"));
+                        }
                     }
                 } else if let Err(e) = strip_old_store_plays(&entry.path()) {
                     left.push(format!("{name}: {e}"));
@@ -564,8 +581,12 @@ impl Listening {
             }
         }
         // The flat store from before per-account ones gets the same taking-out.
-        if let Some(db) = self.db.as_ref() {
-            mark_batch(db, "", &dir.join(PRE_ACCOUNT));
+        let flat = match self.db.as_ref() {
+            Some(db) => mark_batch(db, "", &dir.join(PRE_ACCOUNT)),
+            None => Some("the history's file couldn't be opened".to_owned()),
+        };
+        if let Some(e) = flat {
+            left.push(format!("{}: {e}", PRE_ACCOUNT));
         }
         if let Err(e) = strip_old_store_plays(&dir.join(PRE_ACCOUNT)) {
             left.push(format!("{}: {e}", PRE_ACCOUNT));
@@ -770,17 +791,28 @@ fn marker_of(scope: &str, id: u64) -> String {
 /// A waiting batch marked imported, in the history's own file, so its plays can
 /// never come back over — the durable way of throwing one out (a clear uses it:
 /// the file the batch waits in may not delete, but the marker still says the
-/// import is done). Best-effort: a file that can't be read can't be marked, and
-/// whatever the file's own handling then leaves is what's said of it.
-fn mark_batch(db: &rusqlite::Connection, scope: &str, path: &Path) {
-    if let Ok(bytes) = std::fs::read(path)
-        && let Ok(old) = serde_json::from_slice::<OldStore>(&bytes)
-        && (!old.events.is_empty() || !old.skips.is_empty())
-    {
-        let _ = db.execute(
-            "INSERT OR IGNORE INTO listening_imported (key, at_ms) VALUES (?1, ?2)",
-            rusqlite::params![marker_of(scope, batch_of(&old)), crate::unix_ms() as i64],
-        );
+/// import is done). `None`: the batch is durably marked, or there was nothing
+/// waiting to mark; `Some`: what failed — the batch's file keeps standing then,
+/// said as the clear's leftover.
+fn mark_batch(db: &rusqlite::Connection, scope: &str, path: &Path) -> Option<String> {
+    match std::fs::read(path) {
+        // Not there: nothing waiting. An unreadable one could be carrying a
+        // protected batch behind whatever keeps it unreadable.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(e.to_string()),
+        Ok(bytes) => match serde_json::from_slice::<OldStore>(&bytes) {
+            // Not the old store's shape: no load could ever bring its plays over.
+            Err(_) => None,
+            Ok(old) if old.events.is_empty() && old.skips.is_empty() => None,
+            Ok(old) => db
+                .execute(
+                    "INSERT OR IGNORE INTO listening_imported (key, at_ms) VALUES (?1, ?2)",
+                    rusqlite::params![marker_of(scope, batch_of(&old)), crate::unix_ms() as i64],
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+                .err(),
+        },
     }
 }
 
@@ -970,10 +1002,13 @@ fn take_over(db: Option<&rusqlite::Connection>, dir: &Path, account: Option<&str
     }
     // Whether the file may move: it carries a batch a clear threw out only if the
     // flat marker says so — a lookup that found none leaves a batch nothing is
-    // protecting, free to move. A file that can't be read can't carry a protected
-    // batch either way (no load could import it), so it moves too.
+    // protecting, free to move. A file that can't be read could be carrying a
+    // protected batch behind whatever keeps it unreadable (permissions can stop
+    // a read while the folder still allows the rename): the move waits for a read
+    // that can say — one that doesn't parse is inert either way (no load could
+    // ever import it), so it moves.
     let moves = |db: &rusqlite::Connection| {
-        let Ok(bytes) = std::fs::read(&old) else { return true };
+        let Ok(bytes) = std::fs::read(&old) else { return false };
         let Ok(store) = serde_json::from_slice::<OldStore>(&bytes) else { return true };
         let id = batch_of(&store);
         let flat = marker_of("", id);
