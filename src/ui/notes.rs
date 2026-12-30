@@ -1150,7 +1150,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
     // Only while that version is still the one downloaded: a later check moves the
     // state on (an Available one to Checking), and Restart would then install nothing.
     let ready = app.updater.as_ref().is_some_and(|u| matches!(u.state(), crate::update::State::Ready { version, .. } if d.ready && version == d.version));
-    let (mut close, mut restart) = (false, false);
+    let (mut close, mut restart, mut dismiss_update) = (false, false, false);
     let accent = app.accent_color();
     let modal = egui::Modal::new(egui::Id::unique("release-notes")).frame(surface()).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
         // One glass behind the whole dialog: the header, the notes and the buttons stand
@@ -1218,12 +1218,21 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                         close = true;
                     }
-                    close |= widgets::pill(ui, tr!("window-later"), None, false).clicked();
+                    if widgets::pill(ui, tr!("window-later"), None, false).clicked() {
+                        close = true;
+                        dismiss_update = true;
+                    }
                 } else if available.is_some() {
-                    close = widgets::pill(ui, tr!("ui-close"), None, true).clicked();
+                    if widgets::pill(ui, tr!("ui-close"), None, true).clicked() {
+                        close = true;
+                        dismiss_update = true;
+                    }
                 } else if ready {
                     restart = widgets::pill(ui, tr!("settings-restart-to-update"), None, true).clicked();
-                    close |= widgets::pill(ui, tr!("window-later"), None, false).clicked();
+                    if widgets::pill(ui, tr!("window-later"), None, false).clicked() {
+                        close = true;
+                        dismiss_update = true;
+                    }
                 } else {
                     close = widgets::pill(ui, tr!("ui-close"), None, true).clicked();
                 }
@@ -1235,6 +1244,9 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
             });
             })
     });
+    if dismiss_update {
+        app.update_dismissed = Some(d.version.clone());
+    }
     if close || modal.should_close() {
         app.notes_dialog = None;
     }

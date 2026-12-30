@@ -4767,6 +4767,7 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
             });
         });
         if check {
+            app.update_dismissed = None;
             if let Some(u) = &app.updater {
                 u.set_nightly(app.update_nightly);
                 u.check();
@@ -4774,6 +4775,7 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
         }
     });
     if let Some(nightly) = channel {
+        app.update_dismissed = None;
         app.set_update_nightly(nightly);
     }
 }

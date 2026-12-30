@@ -799,6 +799,9 @@ fn foot_notch(app: &mut App, ctx: &egui::Context) {
         }
         _ => (None, false),
     };
+    // Dismissed for this session (a right-click, or Later in its notes): the badge stays
+    // away until a check moves the version on or the app restarts.
+    let version = version.filter(|v| app.update_dismissed.as_deref() != Some(v.as_str()));
     let items = titlebar::NOTCH_BUTTON.x + if version.is_some() { titlebar::NOTCH_GAP + titlebar::NOTCH_BUTTON.x } else { 0.0 };
     let w = titlebar::NOTCH_PAD_EDGE + items + titlebar::NOTCH_PAD_IN;
     // On whole pixels: its straight edges stay sharp, and meet the curve without a seam.
@@ -830,8 +833,10 @@ fn foot_notch(app: &mut App, ctx: &egui::Context) {
             if let Some(v) = version {
                 let title = if available { tr!("window-update-available") } else { tr!("settings-restart-to-update") };
                 let resp = titlebar::notch_button(&mut strip, icon::SPARKLES, glyphs::LUCIDE_GLYPH, title, available);
-                let resp = resp.on_hover_text(if available { format!("BitChord {v} is out") } else { format!("Restart to update to BitChord {v}") });
-                if resp.clicked() {
+                let resp = resp.on_hover_text(if available { format!("BitChord {v} is out — right-click hides the badge for now") } else { format!("Restart to update to BitChord {v} — right-click hides the badge for now") });
+                if resp.secondary_clicked() {
+                    app.update_dismissed = Some(v);
+                } else if resp.clicked() {
                     if available {
                         app.notes_dialog = Some(super::notes::NotesDialog { version: v, ready: true });
                     } else {
