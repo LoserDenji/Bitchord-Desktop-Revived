@@ -39,7 +39,7 @@ pub const KEYS: &[&str] = &[
     "reactive_bg", "disable_blur", "sidebar_collapsed", "artist_column", "hide_covers", "reduce_motion",
     "rubber_band", "cover_fx", "quality_badge", "np_art", "np_bg", "np_visualizer", "visual_preset",
     // Lyrics
-    "show_roman", "roman_only", "show_trans", "lyrics_full_rate", "lyric_providers", "lyric_lang", "lyric_fallback_lang", "lyric_offset",
+    "show_roman", "roman_only", "show_trans", "lyrics_full_rate", "lyric_providers", "lyric_lang", "lyric_fallback_lang", "lyric_skip_languages", "lyric_skip_romanization", "lyric_offset",
     "lyric_trim_word", "lyric_trim_line", "lyric_scale", "lyric_glow", "lyric_glow_strength",
     "lyric_fx", "lyric_light", "lyric_look", "lyric_font",
     // Window, mini player, tray
@@ -60,7 +60,7 @@ const NUMBERS: &[&str] = &[
 /// The preferences saved as a word or a short line of text.
 const TEXT: &[&str] = &[
     "normalize", "reverb_room", "jiosaavn_quality", "language", "appearance", "theme", "font",
-    "lyric_providers", "lyric_lang", "lyric_fallback_lang", "lyric_look", "lyric_font", "signature_api", "np_bg", "np_visualizer",
+    "lyric_providers", "lyric_lang", "lyric_fallback_lang", "lyric_skip_languages", "lyric_skip_romanization", "lyric_look", "lyric_font", "signature_api", "np_bg", "np_visualizer",
     "visual_preset", "update_channel", "download_format",
 ];
 /// No text preference comes close to this long.
@@ -249,6 +249,8 @@ mod tests {
         let saved: BTreeMap<&str, &str> = BTreeMap::from([
             ("theme", "midnight"),
             ("eq_gains", "1,2,3,4,5,6,7,8,9,10"),
+            ("lyric_skip_languages", "de,ro"),
+            ("lyric_skip_romanization", "bn"),
             ("lyric_pins", "{\"song\":\"pinned\"}"),
             ("lyric_song_offsets", "{\"song\":0.5}"),
             ("mini_x11", "1"),
@@ -274,7 +276,12 @@ mod tests {
             assert!(!text.contains(kept_out), "{kept_out} is in the file");
         }
         let back = parse(&text).unwrap();
-        assert_eq!(back, BTreeMap::from([("eq_gains".to_owned(), "1,2,3,4,5,6,7,8,9,10".to_owned()), ("theme".to_owned(), "midnight".to_owned())]));
+        assert_eq!(back, BTreeMap::from([
+            ("eq_gains".to_owned(), "1,2,3,4,5,6,7,8,9,10".to_owned()),
+            ("theme".to_owned(), "midnight".to_owned()),
+            ("lyric_skip_languages".to_owned(), "de,ro".to_owned()),
+            ("lyric_skip_romanization".to_owned(), "bn".to_owned()),
+        ]));
     }
 
     #[test]

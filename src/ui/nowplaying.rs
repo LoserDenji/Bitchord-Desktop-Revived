@@ -2457,7 +2457,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word);
     let translate = app.show_trans && !app.lyric_prefs.skips_translation(lyrics.language.as_deref());
     let (roman, trans) = decorations(
-        app.show_roman,
+        app.romanize_lyrics(lyrics),
         translate,
         app.lyric_prefs.target_for(lyrics.language.as_deref()),
         app.lyrics_extras.as_deref(),
@@ -2474,9 +2474,9 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
         id.hash(&mut h);
         lyrics.provider.key().hash(&mut h);
         look.hash(&mut h);
-        app.show_roman.hash(&mut h);
-        // The effective flag, not the setting: a language added to (or taken out of) the
-        // skip list changes what's decorated while the setting stands still.
+        // The effective flags, not the settings: a language added to (or taken out of)
+        // a skip list changes what's decorated while the setting stands still.
+        app.romanize_lyrics(lyrics).hash(&mut h);
         translate.hash(&mut h);
         app.roman_only.hash(&mut h);
         app.lyric_prefs.target_for(lyrics.language.as_deref()).hash(&mut h);
@@ -2573,7 +2573,7 @@ fn plain_lyrics(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyric
         let size = (32.0 * style.size.clamp(0.6, 1.6)).min(rect.width() / 12.5).max(18.0);
         for (i, l) in lyrics.lines.iter().enumerate() {
             let weight = style.weight;
-            let roman = if app.show_roman && app.roman_only { roman_for(l, extras, i) } else { None };
+            let roman = if app.roman_only && app.romanize_lyrics(lyrics) { roman_for(l, extras, i) } else { None };
             let (text, font) = match roman.map(karaoke::Roman::text) {
                 Some(t) => (t, theme::lyric_font_for(&style.font, weight, size, t)),
                 None => (l.text.as_str(), theme::lyric_line_font_for(&style.font, weight, size, &l.text)),

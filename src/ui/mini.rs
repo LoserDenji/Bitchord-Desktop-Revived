@@ -2346,7 +2346,7 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
     // line (#769) — and, with translation on, it replaces it line by line.
     let extras = app.lyrics_extras.clone();
     let translate = mini_translates(app, lyrics);
-    let (mut roman, trans) = super::nowplaying::decorations(app.show_roman, translate, app.lyric_prefs.target_for(lyrics.language.as_deref()), extras.as_deref(), id, lyrics);
+    let (mut roman, trans) = super::nowplaying::decorations(app.romanize_lyrics(lyrics), translate, app.lyric_prefs.target_for(lyrics.language.as_deref()), extras.as_deref(), id, lyrics);
     if translate {
         pill_lines(&mut roman, &trans);
     }
@@ -2468,7 +2468,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     let off = app.lyric_prefs.offset(&id, provider, is_word_sync);
     let t = pos - off;
     let extras = app.lyrics_extras.clone();
-    let show_roman = app.show_roman;
+    let show_roman = app.romanize_lyrics(lyrics);
     let show_trans = mini_translates(app, lyrics);
     let target_lang = app.lyric_prefs.target_for(lyrics.language.as_deref()).to_owned();
     // Unison's credit gets its turn before a crossfade can take the song away.
