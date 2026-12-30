@@ -619,21 +619,37 @@ impl Listening {
             .unwrap_or(false);
         if migrated {
             // The signals are SQLite's — whatever file shows up here brings no
-            // signals back over. One that still carries plays is the other thing
-            // a park that failed left behind: they wait to be parked, behind a
-            // pending file that may already hold some (a park must never write
-            // its plays over the ones waiting in it), and the file goes only
-            // once it has them somewhere or never had them.
-            let carries = std::fs::read(file(dir, scope))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<OldStore>(&bytes).ok())
-                .is_some_and(|old| !old.events.is_empty() || !old.skips.is_empty());
-            if carries && !pending_file(dir, scope).exists() {
-                std::fs::rename(file(dir, scope), pending_file(dir, scope))
-                    .inspect_err(|e| log::warn!("listening: couldn't park the old store's plays: {e}"))
-                    .is_ok();
-            } else if !carries {
-                let _ = std::fs::remove_file(file(dir, scope));
+            // signals back over. What else it's carrying says below whether it
+            // goes or parks.
+            match std::fs::read(file(dir, scope)) {
+                // Unreadable: it could be carrying unimported plays behind whatever
+                // keeps it unreadable — permissions can stop a read while the folder
+                // still allows the delete — so it stays, and a later read says.
+                Err(_) => {}
+                Ok(bytes) => match serde_json::from_slice::<OldStore>(&bytes) {
+                    // Not the old store's shape: nothing of it can ever come back
+                    // over, and it goes.
+                    Err(_) => {
+                        let _ = std::fs::remove_file(file(dir, scope));
+                    }
+                    // One that still carries plays: the other thing a park that
+                    // failed left behind. They wait to be parked, behind a pending
+                    // file that may already hold some (a park never writes its
+                    // plays over the ones waiting in it) — and the file goes only
+                    // once it has them somewhere or never had them.
+                    Ok(old) if !old.events.is_empty() || !old.skips.is_empty() => {
+                        if !pending_file(dir, scope).exists() {
+                            std::fs::rename(file(dir, scope), pending_file(dir, scope))
+                                .inspect_err(|e| log::warn!("listening: couldn't park the old store's plays: {e}"))
+                                .is_ok();
+                        }
+                    }
+                    // No plays waiting in it: its signals are SQLite's and its
+                    // plays went long since — it goes.
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(file(dir, scope));
+                    }
+                },
             }
         } else if let Ok(bytes) = std::fs::read(file(dir, scope))
             && let Ok(old) = serde_json::from_slice::<OldStore>(&bytes)
