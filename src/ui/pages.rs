@@ -5284,6 +5284,13 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
+        setting_row(ui, tr!("settings-high-refresh"), Some(tr!("settings-high-refresh-desc")), |ui| {
+            if toggle(ui, &mut app.high_refresh, tr!("settings-high-refresh")).changed() {
+                // A bundle (this section's Visual preset) set this too; a hand change isn't one.
+                app.visual = theme::VisualPreset::Custom;
+            }
+        });
+        divider(ui);
         setting_row(ui, "Cover shadow and glow", Some("The soft shadow and the glow under the cover in Now playing."), |ui| {
             if toggle(ui, &mut app.cover_fx, "Cover shadow and glow").changed() {
                 app.visual = theme::VisualPreset::Custom;
