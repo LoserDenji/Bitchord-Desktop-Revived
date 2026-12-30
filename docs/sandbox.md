@@ -147,6 +147,13 @@ the truth.
 
   Bootstrap writes `~/gtk-local/.bootstrap-ready` only after the prefix is
   complete; reruns always repair the `.so` links and stub `.pc` files.
+- **The image as of 2026-12 is Debian 13 (trixie), not the Ubuntu noble the
+  private-apt fallback above is written for** — and its system apt lists are
+  already populated, so bootstrap's *first* `apt-get download` (deb.debian.org,
+  trixie) succeeds and the fallback never runs; bootstrap takes about a minute.
+  A future image with empty lists again may need the fallback's `sources.list`
+  pointed at the distro it actually is. The system `libcrypto.a` hijack below
+  is unchanged: trixie's image ships `/usr/lib/x86_64-linux-gnu/libcrypto.a`.
 - **Some GTK .pc files need extra -dev debs.** The listed packages are only
   the direct ones; pkg-config also asks for private deps (mount, libselinux,
   libbrotli, graphite2, fontconfig's expat, …) whose .pc files live in
@@ -192,6 +199,11 @@ the truth.
   `cd && … && nohup …` chain, not just the `nohup`: the chain dies with the
   command window, half-deleting whatever it was doing. Keep the `nohup sh
   -c` as its own statement, after the synchronous parts have finished.)
+  On the 2026-12 image the recipe itself no longer survives: the `nohup`'d
+  shell is killed with the tool window that launched it (observed: an empty
+  log, no status file, no process left), so run the gate through the session
+  runner's own background-command mechanism instead, which does survive
+  between commands, and read the output file it captures while it goes.
   The redirect alone loses cargo's exit status — a run interrupted halfway
   reads as a finished one — which is why the chain writes it to
   `/tmp/test.status`: 0 passes, nonzero fails, and a file still missing
@@ -245,7 +257,10 @@ the truth.
   `/tmp/profile` or `/tmp/shots` from docs/headless.md),
   `pip cache purge`, `npm cache clean --force`, `apt-get clean` where the
   user can run it, the browser tool caches (`~/.cache/ms-playwright`,
-  `~/.cache/puppeteer` — over 1 GB together on one image), and
+  `~/.cache/puppeteer` — over 1 GB together on one image),
+  `~/.cargo/registry/cache` (the `.crate` tarballs — the sources are
+  already extracted beside them in `registry/src`, so builds never read
+  the tarballs again; ~150 MB), and
   `~/gtk-local/debs` — the `.deb` files bootstrap downloads are only read
   while the prefix is being built; once `~/gtk-local/.bootstrap-ready`
   exists a rerun skips the download wholesale, so the folder (~40 MB) is
@@ -264,7 +279,13 @@ the truth.
   starts — `collect2: fatal error: ld terminated with signal 7 [Bus
   error]` is the linker's mmap failing on a full filesystem, not memory
   and not a broken binary: free the incremental cache and rerun with
-  `CARGO_INCREMENTAL=0`.
+  `CARGO_INCREMENTAL=0`. The 2026-12 image has less room than that math
+  assumed (a 4.1 GB `/usr` before anything of the session's) *and* a
+  transient platform job — a `tar -xzpf -` extraction run as the user —
+  that takes ~3.5 GB for a minute or two and can ENOSPC a build in flight
+  (`couldn't create a temp dir … No space left on device` at a crate's
+  rmeta): that one frees itself; keep ~2 GB of headroom and rerun the
+  gate, the built deps are still warm.
 - Running the app for real (docs/headless.md) needs Xvfb, which isn't
   preinstalled either — fetch it the same way (apt-get download xvfb, its
   missing .so deps by `ldd`, into ~/gtk-local) or stick to
