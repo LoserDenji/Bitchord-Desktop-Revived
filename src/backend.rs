@@ -135,8 +135,9 @@ pub enum Req {
     /// YouTube's "Most replayed" graph of a video.
     Heatmap { video_id: String },
     /// Alt over a song row: play its hook over the song playing, paused meanwhile (see
-    /// `AudioCmd::Preview`). Moot once `seq` isn't the audio's `preview_seq`.
-    HookPreview { track: Track, seq: u64 },
+    /// `AudioCmd::Preview`). Moot once `seq` isn't the audio's `preview_seq`. `whole`: the
+    /// Recap's story — it plays on to the song's end.
+    HookPreview { track: Track, seq: u64, whole: bool },
     /// Romanization and translation for the lyric lines of one source. `fallback_target`:
     /// used when the lyrics are detected to already be in `target` despite missing or
     /// wrong provider metadata. `generation` comes back with the answer, so one about
@@ -2638,8 +2639,8 @@ impl Backend {
                     let info = crate::heatmap::fetch(&self.http(), &video_id).await.map_err(|e| format!("{e:#}"));
                     Resp::Heatmap { video_id, info }
                 }
-                Req::HookPreview { track, seq } => {
-                    self.hook_preview(track, seq).await;
+                Req::HookPreview { track, seq, whole } => {
+                    self.hook_preview(track, seq, whole).await;
                     return Ok(None);
                 }
                 Req::LyricsExtras { video_id, source, lines, lang, target, fallback_target, translate, generation } => {
@@ -3464,7 +3465,7 @@ impl Backend {
     /// Opens `track`'s stream at its hook (`hook::start`) and hands it to the audio to play.
     /// Its lyrics and replay graph are waited for only so long: the preview should start
     /// about when the stream can, and they're for next time (kept) when they're late.
-    async fn hook_preview(&self, track: Track, seq: u64) {
+    async fn hook_preview(&self, track: Track, seq: u64, whole: bool) {
         const LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
         let status = self.audio.status.clone();
         let moot = move || status.preview_seq.load(Ordering::Relaxed) != seq;
@@ -3491,8 +3492,8 @@ impl Backend {
             Ok((s, ..)) => return s.cancel(),
             Err(e) => return log::info!("hook preview of {}: {e:#}", track.id),
         };
+        let secs = track.duration.filter(|&d| d > 0).unwrap_or((shared.duration_ms / 1000) as u32);
         let at = known.unwrap_or_else(|| {
-            let secs = track.duration.filter(|&d| d > 0).unwrap_or((shared.duration_ms / 1000) as u32);
             let (at, found) = crate::hook::start(lyrics.as_deref(), heat.as_ref(), &track.title, secs);
             log::info!("hook preview of {}: {found:?} at {:.1} s", track.id, at as f32 / 1000.0);
             // A guess for want of lyrics that came late is made again next time.
@@ -3501,6 +3502,7 @@ impl Backend {
             }
             at
         });
+        let at = if whole { crate::hook::for_story(at, secs) } else { at };
         // Readying it can wait for much of the download (an AAC stream's index): called off
         // meanwhile, the download stops.
         let watch = tokio::spawn({
@@ -3513,7 +3515,7 @@ impl Backend {
             }
         });
         match playback_decoder(shared.clone(), std::time::Duration::from_millis(at.into())).await {
-            Ok(decoder) if !moot() => self.audio.send(AudioCmd::Preview { seq, decoder, shared }),
+            Ok(decoder) if !moot() => self.audio.send(AudioCmd::Preview { seq, id: track.id.clone(), decoder, shared, at: std::time::Duration::from_millis(at.into()), whole }),
             Ok(_) => shared.cancel(),
             Err(e) => {
                 log::info!("hook preview of {}: {e:#}", track.id);
@@ -3810,14 +3812,41 @@ impl Backend {
             // copy has got to now — the way an upgrade's handoff does — or the merge
             // would crossfade two slightly different places in the song.
             let mut at = if swap && audio.status.outgoing_playing() { audio.status.outgoing_position() } else { at };
-            let mut decoded = playback_decoder(shared2.clone(), at).await;
+            // The play takes over from its preview (the Recap's story): every decoder
+            // attempt is placed where that has got to by now — a fallback builds while
+            // the preview keeps playing, and its start place must follow it — so the
+            // one goes into the other without a jump. Not carried: the usual open.
+            let status = audio.status.clone();
+            let carried_from = audio.status.carried_at(generation);
+            // The decoder and the place it starts from: a carried preview's place moves
+            // while the decoder builds, and the caller must start it from the one returned.
+            let mut open_decoder = move |shared: Arc<crate::stream::Shared>, at: std::time::Duration| {
+                let (status, shared) = (status.clone(), shared);
+                async move {
+                    let Some(now) = carried_from else {
+                        return playback_decoder(shared, at).await.map(|d| (d, at));
+                    };
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<(crate::audio::TrackDecoder, std::time::Duration)> {
+                        let mut d = stream::decoder(shared.clone(), true)?;
+                        let mut place = |at| rodio::Source::try_seek(&mut d, at).map_err(|e| anyhow::anyhow!("seek: {e}"));
+                        let at = join_preview(now, shared.duration_ms, || status.carried_at(generation), place)?;
+                        Ok((d, at))
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("joining the preview: {e}"))?
+                }
+            };
+            let mut decoded = open_decoder(shared2.clone(), at).await;
+            if let Ok((_, opened_at)) = &decoded {
+                at = *opened_at;
+            }
             // The fading copy keeps playing through the decode, which can take
             // seconds on a cold container: catch the replacement up to where it
             // is now, unless it is barely behind (a seek costs a fresh buffer).
             if swap && decoded.is_ok() && audio.status.outgoing_playing() {
                 let live = audio.status.outgoing_position();
                 if live.saturating_sub(at) > std::time::Duration::from_millis(250)
-                    && rodio::Source::try_seek(decoded.as_mut().unwrap(), live).is_ok()
+                    && rodio::Source::try_seek(&mut decoded.as_mut().unwrap().0, live).is_ok()
                 {
                     at = live;
                 }
@@ -3876,7 +3905,10 @@ impl Backend {
                 source2 = source;
                 deferred_addons = deferred;
                 addon_fallback = next_fallback;
-                decoded = playback_decoder(shared2.clone(), at).await;
+                decoded = open_decoder(shared2.clone(), at).await;
+                if let Ok((_, opened_at)) = &decoded {
+                    at = *opened_at;
+                }
             }
             // A deferred DASH rendition is the last copy worth trying after the
             // other sources fail to resolve or decode.
@@ -3900,7 +3932,10 @@ impl Backend {
                         *current = Some((video_id.clone(), retry.clone()));
                     }
                     shared2 = retry;
-                    decoded = playback_decoder(shared2.clone(), at).await;
+                    decoded = open_decoder(shared2.clone(), at).await;
+                    if let Ok((_, opened_at)) = &decoded {
+                        at = *opened_at;
+                    }
                 }
             }
             if audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
@@ -3908,7 +3943,7 @@ impl Backend {
                 return;
             }
             match decoded {
-                Ok(decoder) => {
+                Ok((decoder, _)) => {
                     log::debug!("play gen {generation}: decoder ready at {at:?} in {:?}", t0.elapsed());
                     let _ = tx.send(Resp::StreamStats { generation, stats: stream::Stats::of(&shared2, &decoder) });
                     // What a hi-res stream is, as the decoder actually reads it.
@@ -6595,6 +6630,12 @@ impl Backend {
         self.api.account().is_some()
     }
 
+    /// The account and channel the listening history files plays under: a short hash,
+    /// `None` signed out (or before the account's ID is known).
+    pub fn history_account(&self) -> Option<String> {
+        self.api.account().and_then(|s| s.history_key())
+    }
+
     /// Which signed-in Google account the listening store belongs to — the one-way
     /// key of the session's SAPISID cookie, `None` signed out: what was listened to
     /// is kept per account, and signed out has its own store (see `listening.rs`).
@@ -6605,7 +6646,7 @@ impl Backend {
 
 /// Test instances (`YTM_BACKGROUND`) keep plays out of the account's history unless
 /// `YTM_REPORT_PLAYS` is set.
-fn reports_plays() -> bool {
+pub(crate) fn reports_plays() -> bool {
     std::env::var_os("YTM_BACKGROUND").is_none() || std::env::var_os("YTM_REPORT_PLAYS").is_some()
 }
 
@@ -6883,6 +6924,59 @@ async fn playback_decoder(shared: Arc<Shared>, at: std::time::Duration) -> anyho
         }
         Ok(decoder)
     }).await?
+}
+
+/// Places a song where the preview it takes over is about to be, and waits for it to get
+/// there, so the one goes into the other without a jump: where that is. `now`: the preview's
+/// place by now; `playing`: the same later on, None once it's over; `length_ms`: 0 if unknown.
+fn join_preview(
+    now: std::time::Duration, length_ms: u64, playing: impl Fn() -> Option<std::time::Duration>, mut place: impl FnMut(std::time::Duration) -> anyhow::Result<()>,
+) -> anyhow::Result<std::time::Duration> {
+    use std::time::Duration;
+    const AHEAD: Duration = Duration::from_millis(150);
+    // Never past the end, which a decoder can't be placed at.
+    let last = if length_ms > 0 { Duration::from_millis(length_ms.saturating_sub(1000)) } else { Duration::MAX };
+    let mut at = (now + AHEAD).min(last);
+    // Placing it can wait for the download, and the preview gets past it: once that much has
+    // come in, the next go is quick.
+    place(at)?;
+    for _ in 0..2 {
+        let Some(now) = playing().filter(|&now| now > at && at < last) else { break };
+        at = (now + AHEAD).min(last);
+        place(at)?;
+    }
+    if let Some(now) = playing() {
+        std::thread::sleep(at.saturating_sub(now));
+    }
+    Ok(at)
+}
+
+#[cfg(test)]
+mod join_preview_tests {
+    use super::join_preview;
+
+    #[test]
+    fn a_song_joins_its_preview_where_that_has_got_to() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        let join = |now, length, later: Vec<Option<Duration>>| {
+            let (mut placed, later) = (Vec::new(), std::cell::RefCell::new(later.into_iter()));
+            let at = join_preview(now, length, || later.borrow_mut().next().unwrap(), |at| {
+                placed.push(at);
+                Ok(())
+            });
+            (at.unwrap(), placed)
+        };
+        // Placed a little ahead, in time.
+        assert_eq!(join(ms(60_000), 200_000, vec![Some(ms(60_100)), Some(ms(60_140))]), (ms(60_150), vec![ms(60_150)]));
+        // The download took a second: once more, from where the preview is by then.
+        assert_eq!(join(ms(60_000), 0, vec![Some(ms(61_000)), Some(ms(61_100)), Some(ms(61_145))]), (ms(61_150), vec![ms(60_150), ms(61_150)]));
+        // Paused meanwhile, or never caught up with: it starts all the same.
+        assert_eq!(join(ms(60_000), 0, vec![None, None]).0, ms(60_150));
+        assert_eq!(join(ms(0), 0, vec![Some(ms(1000)), Some(ms(2000)), Some(ms(3000))]), (ms(2150), vec![ms(150), ms(1150), ms(2150)]));
+        // Near its end, not past it.
+        assert_eq!(join(ms(199_500), 200_000, vec![Some(ms(199_600)), Some(ms(199_600))]), (ms(199_000), vec![ms(199_000)]));
+    }
 }
 
 enum Found {

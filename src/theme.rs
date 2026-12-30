@@ -469,6 +469,27 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_premultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
 }
 
+/// `c`, with only as much black mixed in as it takes to reach this contrast on a light `bg`.
+pub fn deepen(c: Color32, bg: Color32, ratio: f32) -> Color32 {
+    toward(c, Color32::BLACK, bg, ratio)
+}
+
+fn toward(c: Color32, end: Color32, bg: Color32, ratio: f32) -> Color32 {
+    if contrast(c, bg) >= ratio {
+        return c;
+    }
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..8 {
+        let mid = (lo + hi) / 2.0;
+        if contrast(lerp_color(c, end, mid), bg) >= ratio {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    lerp_color(c, end, hi)
+}
+
 // ------------------------------------------------------------------ motion
 
 pub fn ease_out(t: f32) -> f32 {
@@ -612,6 +633,8 @@ pub mod icon {
     pub const SHRINK: char = '\u{e220}';
     pub const UPLOAD: char = '\u{e19e}';
     pub const USERS: char = '\u{e1a4}';
+    /// Not in the icon font: `icon_at` draws Lucide's chart-no-axes-column for it.
+    pub const CHART: char = '\u{f0000}';
     pub const DISC_3: char = '\u{e494}';
     pub const COPY: char = '\u{e09e}';
     pub const LINK: char = '\u{e102}';

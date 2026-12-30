@@ -118,6 +118,7 @@ impl App {
         }
         while let Ok(ev) = self.ch.audio_rx.try_recv() {
             match ev {
+                AudioEvent::Finished { generation } if generation == self.generation && self.jam.follows() => self.listening_history.end(crate::history::End::Done),
                 AudioEvent::Finished { generation } if generation == self.generation => {
                     // The queue keeps the last song selected even when its stream has ended.
                     self.finished_generation = Some(generation);
@@ -172,11 +173,7 @@ impl App {
                     }
                     let before = self.playing_id().map(str::to_owned);
                     self.handoff = Some(blend);
-                    if self.repeats_one() {
-                        self.play_current();
-                    } else {
-                        self.next();
-                    }
+                    self.go_on_from_end();
                     self.handoff = None;
                     if self.playing_id().map(str::to_owned) != before {
                         self.mix_from = self.pending_mix.take();
@@ -556,8 +553,16 @@ impl App {
             }
             Resp::SeedTaste { history, liked } => {
                 // Once per account (see `seed_from`); what plays here takes over from
-                // here.
-                self.listening.seed_from(history, liked);
+                // here. No plays are seeded while the setting keeps nothing. The
+                // account's key not said yet: the seed waits for it, so its rows land
+                // under the account they belong to and not under signed-out — the
+                // scope it was asked for travels with it, so a sign-in in the
+                // meantime can't land it on the new account's store.
+                if self.backend.is_logged_in() && self.backend.history_account().is_none() {
+                    self.seed_pending = Some((self.listening_scope.clone(), history, liked));
+                    return;
+                }
+                self.listening.seed_from(self.listening_on, history, liked);
                 self.store_listening();
                 self.rebuild_home_rows();
             }
@@ -1573,9 +1578,15 @@ impl App {
             if super::connect::handle_local_play_error(self, generation) {
                 return;
             }
+            // A preview it was to take over doesn't play on without it.
+            if self.audio.status.carried_at(generation).is_some() {
+                self.audio.send(AudioCmd::EndPreview);
+            }
             if offer_backup_at.is_some_and(|at| self.offer_backup_stream(at)) {
                 return;
             }
+            // Broken off, not moved on from, when it's skipped below.
+            self.listening_history.end(crate::history::End::Stopped);
             self.buffering = false;
             if self.mix_from.take().is_some() {
                 self.pending_mix = None;
@@ -1629,6 +1640,14 @@ impl App {
             self.settle_listening();
             self.store_listening();
             self.listening = crate::listening::Listening::load(self.backend.data_dir(), scope.as_deref());
+            // Before the rebuild below reads it: Home's rows are this account's now
+            // (nothing read while the account's key hasn't been said).
+            let account = self.backend.history_account();
+            let pending = self.backend.is_logged_in() && account.is_none();
+            self.listening.set_account(account, pending);
+            // A seed still waiting for the last account's key was asked on its store,
+            // which is settled away above: it never lands on the new account's.
+            self.seed_pending = None;
             self.listening_scope = scope;
             self.reco = Default::default();
             self.reco_asked = None;

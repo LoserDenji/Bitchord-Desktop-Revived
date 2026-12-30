@@ -667,13 +667,18 @@ fn reconcile(app: &mut App, ctx: &egui::Context, party: &Party, head: Option<&Pl
     // change below clears `loaded`, or the transition this should blend over reads as a
     // start from nothing and the player is stopped outright. Joining or resuming cuts
     // over (`resume_at`), and a song not near its end doesn't blend either.
-    let fading_out = app.jam.follows()
-        && app.transition.blend_secs() > 0
+    let ours = app.jam.follows()
         && app.jam.loaded.is_some()
         && app.resume_at.is_none()
         && !app.buffering
-        && app.playing()
-        && fades_in(app.audio.status.duration().map(|d| d.saturating_sub(app.audio.status.position())), app.transition.blend_skips);
+        && app.playing();
+    let left = app.audio.status.duration().map(|d| d.saturating_sub(app.audio.status.position()));
+    let fading_out = ours && app.transition.blend_secs() > 0 && fades_in(left, app.transition.blend_skips);
+    // Ours was ending when the room moved on: for the listening history, it played out.
+    // Only the last two seconds of it: the fade window is far wider than the difference
+    // between the host's song finishing and the host skipping it a moment early, and a
+    // skip that near the end is still a skip.
+    let ended = ours && left.is_some_and(|l| l <= Duration::from_secs(2));
 
     // 1. The room's song.
     if app.current_id() != Some(head.vid.as_str()) {
@@ -754,6 +759,9 @@ fn reconcile(app: &mut App, ctx: &egui::Context, party: &Party, head: Option<&Pl
     if playing {
         if !started || app.resume_at.is_some() {
             app.jam.fade_wait = None;
+            if ended {
+                app.listening_history.end(crate::history::End::Done);
+            }
             // Opened a little ahead: by the time it starts, the room is there.
             let report = app.jam.reported.as_deref() != Some(head.vid.as_str());
             app.jam.reported = Some(head.vid.clone());
@@ -795,6 +803,9 @@ fn reconcile(app: &mut App, ctx: &egui::Context, party: &Party, head: Option<&Pl
     } else if !started {
         app.jam.fade_wait = None;
         app.jam.fading = None;
+        // The room paused: nothing plays here after this one, so its row is closed now
+        // (with Changed as the fallback — the room moved on from it, one way or another).
+        app.listening_history.end(if ended { crate::history::End::Done } else { crate::history::End::Changed });
         // Paused and never loaded: show the song at the room's position without audio.
         app.audio.send(AudioCmd::Stop);
         app.jam.loaded = None;

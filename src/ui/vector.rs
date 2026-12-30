@@ -301,6 +301,9 @@ fn rasterize(icon: &crate::preset::VectorIcon, px: usize) -> ColorImage {
 /// Lucide's pencil (ISC): its body, and the line across it.
 const PENCIL: &str = "M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497zm-6.174-1.812 4 4";
 
+/// Lucide's chart-no-axes-column (ISC): the Recap's.
+pub const CHART: &str = "M18 20V10M12 20V4M6 20v-6";
+
 /// The pencil over a playlist's own cover, for editing it. The icon font's subset
 /// doesn't have it.
 pub fn pencil(ui: &Ui, center: Pos2, size: f32, color: egui::Color32) {

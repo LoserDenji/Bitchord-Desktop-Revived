@@ -611,6 +611,7 @@ fn items(app: &App) -> Vec<Item> {
         nav(glyphs::EXPLORE, glyphs::APPLE_GLYPH, "New".into(), Page::New),
         nav(glyphs::LIBRARY, glyphs::APPLE_GLYPH, tr!("nav-library").to_owned(), Page::Library(LibTab::Playlists)),
         nav(glyphs::DOWNLOAD, glyphs::APPLE_GLYPH, "Downloads".into(), Page::Downloads),
+        nav(glyphs::CHART, glyphs::LUCIDE_GLYPH, tr!("nav-recap").to_owned(), Page::Recap),
     ];
     let page_is = |it: &Item| match it {
         Item::Nav { page, .. } => match page {
@@ -619,6 +620,7 @@ fn items(app: &App) -> Vec<Item> {
             Page::New => matches!(p, Page::New | Page::NewReleases | Page::Mood(_)),
             Page::Library(_) => matches!(p, Page::Library(_)),
             Page::Downloads => p == Page::Downloads,
+            Page::Recap => p == Page::Recap,
             // The sign-in row opens Settings but is never the page.
             Page::Settings => false,
             _ => false,
