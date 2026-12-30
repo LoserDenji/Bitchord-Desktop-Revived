@@ -95,6 +95,30 @@ pub fn base_color(app: &App) -> Color32 {
     app.look().solid()
 }
 
+/// Whether now playing's own background moves — the shader's drift, the music's
+/// swell of the art, the same two motions `browse_moves` judges for a page — so the
+/// view needs the full rate. A still one leaves its only mover the progress line's
+/// glide, which the browsing tier already paces at 10 (`App::update`).
+pub fn np_moves(app: &App) -> bool {
+    use crate::preset::BgMode;
+    if app.bg.is_none() || app.disable_blur {
+        return false;
+    }
+    let look = app.look();
+    let b = &look.background;
+    // Now playing's own mode, as its overlay paints it: Fullbleed shows the cover
+    // itself and never the shader, and only Kawarp of the shader's two modes drifts.
+    let mode = app.np_bg.unwrap_or(b.mode);
+    if !matches!(mode, BgMode::Kawarp | BgMode::CoverStatic) {
+        return false;
+    }
+    // The clock the overlay paints with is the one `background` advances over the
+    // browse page's mode; the swell rides the art's zoom whatever the mode is.
+    let drifts = mode == BgMode::Kawarp && app.anim_bg && matches!(page_mode(look), BgMode::Kawarp | BgMode::CoverFullbleed) && b.speed > 0.0;
+    let swells = app.reactive_bg && b.reactive > 0.0;
+    (drifts || swells) && app.playing()
+}
+
 /// The part of `browse_moves` that runs too fast for the player island's frost to
 /// sample between its refreshes: the background swelling with the music, which
 /// rides the beat. The drift is the other side of that judgement and is left out —
