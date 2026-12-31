@@ -839,7 +839,10 @@ impl Api {
             },
         }
         anyhow::ensure!(session.has_auth_cookie(), tr!("backend-cookie-no-sapisid"));
-        session.user = user;
+        // The page without a datasyncId at all (which is what the fallback is for)
+        // leaves the account unnamed, and the listening history unkeyed and unrecorded:
+        // the menu's own answer names it then.
+        session.user = user.or_else(|| menu_datasync.as_deref().and_then(user_from_datasync));
         Ok(session)
     }
 }
@@ -1409,6 +1412,17 @@ mod tests {
         assert_eq!(page_id_from_datasync("no-separator"), None);
         assert_eq!(page_id_from_datasync("||"), None);
         assert_eq!(page_id_from_datasync(""), None);
+    }
+
+    #[test]
+    fn datasync_ids_name_the_account() {
+        // A brand channel's id is its user half; the account's own channel carries it
+        // in the page half.
+        assert_eq!(user_from_datasync("111||222"), Some("222".to_owned()));
+        assert_eq!(user_from_datasync("222||"), Some("222".to_owned()));
+        assert_eq!(user_from_datasync("no-separator"), None);
+        assert_eq!(user_from_datasync("||"), None);
+        assert_eq!(user_from_datasync(""), None);
     }
 
     #[test]
