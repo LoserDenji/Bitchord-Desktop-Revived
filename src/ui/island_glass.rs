@@ -55,6 +55,10 @@ struct Grab {
     /// The scale the read ran at, so the crop and the radius ride the same zoom the
     /// window draws with.
     ppp: f32,
+    /// The pill's rect where the read was queued: the grab lands a frame later and
+    /// the pill may have glided on, so the read is judged and recorded against
+    /// where it was taken, not where the pill now stands.
+    pill: Rect,
     /// The pill's top-left pixel within the read, so the crop follows it even where
     /// the screen's edges ate into the [`REACH`].
     at: (usize, usize),
@@ -83,7 +87,8 @@ pub struct Glass {
 
 /// What the last grab read, kept to judge whether the next one can be spared.
 struct Read {
-    /// Where the pill stood and at what zoom: a move or a zoom reads anew.
+    /// Where the pill stood when the read was taken, and at what zoom: a move or
+    /// a zoom since reads anew.
     pill: Rect,
     ppp: f32,
     /// The frost's own colour that frame mixed in: a new one re-frosts the same pixels.
@@ -150,7 +155,10 @@ impl Glass {
         // it, not against the one before.
         if let Some(g) = self.slot.lock().unwrap().take() {
             let sum = fnv1a(&g.rgba);
-            let same = self.last.as_ref().is_some_and(|l| l.pill == pill && l.ppp == ppp && l.tint == tint && l.sum == sum);
+            // The grab was taken where the pill stood when the read was queued, so
+            // it is judged and recorded there: a glide since still reads anew.
+            let (gpill, gppp) = (g.pill, g.ppp);
+            let same = self.last.as_ref().is_some_and(|l| l.pill == gpill && l.ppp == gppp && l.tint == tint && l.sum == sum);
             if !same
                 && let Some(img) = blurred(g, pill, tint, &mut self.scratch)
             {
@@ -159,7 +167,7 @@ impl Glass {
                     None => self.tex = Some(ui.ctx().load_texture("player-glass", img, TextureOptions::LINEAR)),
                 }
             }
-            self.last = Some(Read { pill, ppp, tint, sum, at: Instant::now() });
+            self.last = Some(Read { pill: gpill, ppp: gppp, tint, sum, at: Instant::now() });
         }
         let read = self.reads_again(ui, pill, ppp, tint, full_rate);
         self.drawn = Some(ui.ctx().cumulative_frame_nr());
@@ -197,6 +205,7 @@ impl Glass {
                     w: vp.width_px as usize,
                     h: vp.height_px as usize,
                     ppp,
+                    pill,
                 });
                 *slot.lock().unwrap() = grab;
             });
@@ -468,7 +477,7 @@ mod tests {
     /// changed frosts the page under the pill.
     #[test]
     fn a_read_frosts_only_when_it_changed() {
-        let grab = || Grab { rgba: vec![77u8; 716 * 112 * 4], w: 716, h: 112, ppp: 1.0, at: (24, 24) };
+        let grab = || Grab { rgba: vec![77u8; 716 * 112 * 4], w: 716, h: 112, ppp: 1.0, pill: pill(), at: (24, 24) };
         let ctx = egui::Context::default();
         let mut out = ctx.run_pass(egui::RawInput::default(), |ctx| {
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
@@ -489,6 +498,29 @@ mod tests {
             *changed.slot.lock().unwrap() = Some(g);
             let _ = changed.prepare(&ui, pill(), true, Color32::WHITE, false);
             assert!(changed.tex.is_some(), "a changed read frosted into the texture");
+        });
+        out.textures_delta.clear();
+    }
+
+    /// A grab is recorded where it was taken, not where the pill has glided to by
+    /// the time it lands: the move since the capture still reads anew, so the
+    /// glide keeps the per-frame capture it always had.
+    #[test]
+    fn a_grab_records_where_it_was_taken() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_pass(egui::RawInput::default(), |ctx| {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+            let ui = egui::Ui::new(ctx.clone(), egui::Id::new("island"), egui::UiBuilder::new().max_rect(rect));
+
+            let mut g = Glass::new(true);
+            *g.slot.lock().unwrap() = Some(grab());
+            let moved = Rect::from_min_size(egui::pos2(110.0, 700.0), pill().size());
+            let _ = g.prepare(&ui, moved, true, Color32::WHITE, false);
+            let taken = g.last.as_ref().expect("the grab was recorded");
+            assert_eq!(taken.pill, pill(), "the read is recorded where it was taken");
+            // No input and the last read just landed, but the pill has moved on
+            // since the capture: the new position still reads.
+            assert!(g.reads_again(&ui, moved, 1.0, Color32::WHITE, false));
         });
         out.textures_delta.clear();
     }
