@@ -2558,9 +2558,9 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
             // Songs can be dragged into another order, those played and the one playing
             // too, as in YouTube Music's queue, and songs dragged in from other lists land
             // where they're let go; in a room only the host drives, that's the relay's to
-            // say. Not while picking: the picks go by place, so nothing moves. And not
-            // a steered phone's mirror; songs dragged in from other lists are their own
-            // path.
+            // say. Not while picking: the picks go by place, so nothing moves. A steered
+            // phone's mirror can't be reordered from here — its songs still drag out, to
+            // a playlist or Liked Music, like any list that can't change order.
             let (list, movable) = (egui::Id::unique(("queue", salt)), !app.jam.locked() && !picking);
             let reorder = movable && !steered;
             let top = ui.cursor().top();
@@ -2568,7 +2568,7 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
             widgets::visible_rows(ui, queue.len(), |ui, i| {
                 let t = &queue[i];
                 let current = i == start && has_current;
-                if reorder {
+                if movable {
                     row_drag::grip(ui, drag, list, i, t);
                 }
                 let remove = own(i).map(widgets::PlaylistRemove::Queued);
@@ -2599,9 +2599,16 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
                 }
             });
             let rows = row_drag::Rows { top, first: 0, lowest: 0, end: queue.len(), accent, spaced: None };
-            if let Some(d) = row_drag::feedback(ui, drag, list, rows) {
-                queue_dropped(ui, salt, playing_id.clone(), app.generation);
-                acts.push(Action::QueueMove { from: d.from, gap: d.gap, id: d.id });
+            if reorder {
+                if let Some(d) = row_drag::feedback(ui, drag, list, rows) {
+                    queue_dropped(ui, salt, playing_id.clone(), app.generation);
+                    acts.push(Action::QueueMove { from: d.from, gap: d.gap, id: d.id });
+                }
+            } else if movable {
+                // The steered phone's mirror keeps its order from the phone: no reorder
+                // indicator and no move of its own — the held song only carries out to
+                // wherever takes dragged songs (row_drag::carry).
+                row_drag::carry(ui, drag, list);
             }
             if movable && let Some((gap, track)) = row_drag::receive(ui, drag, list, rows) {
                 queue_dropped(ui, salt, playing_id.clone(), app.generation);
