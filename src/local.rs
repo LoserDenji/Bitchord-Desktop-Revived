@@ -183,30 +183,35 @@ fn dolby_file_with_limit(data: Bytes, pcm_limit: usize) -> Option<Arc<Shared>> {
 /// work, so this runs off the UI thread), skipping what isn't audio. Returns the
 /// number added; a file already in the list by the same path isn't added twice.
 pub fn add(paths: Vec<PathBuf>) -> usize {
+    let covers_dir = STATE.read().unwrap().covers.clone();
     let mut added = 0;
-    {
-        let mut st = STATE.write().unwrap();
-        for path in paths {
-            let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
-            if !EXTS.contains(&ext.as_str()) || !path.is_file() {
-                continue;
-            }
-            if st.index.iter().any(|e| e.path == path) {
-                continue;
-            }
-            let (mut track, duration, cover) = read_tags(&path, &ext);
-            track.id = format!("{PREFIX}{:x}", sha1::Sha1::digest(path.to_string_lossy().as_bytes()));
-            track.duration = duration;
-            let no_cover = match cover.and_then(|p| save_cover(&st.covers, &p.bytes).map(|name| (name, p))) {
-                Some((name, p)) => {
-                    track.thumbs.push(Thumb { url: format!("{COVER}{name}"), width: p.width, height: p.height });
-                    false
-                }
-                None => true,
-            };
-            st.index.push(Entry { path, track, no_cover });
-            added += 1;
+    for path in paths {
+        let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+        if !EXTS.contains(&ext.as_str()) || !path.is_file() {
+            continue;
         }
+        if STATE.read().unwrap().index.iter().any(|e| e.path == path) {
+            continue;
+        }
+        // Read tags and write cover files without holding the library lock so playback
+        // cover lookups on the UI thread never stall behind a large folder import.
+        let (mut track, duration, cover) = read_tags(&path, &ext);
+        track.id = format!("{PREFIX}{:x}", sha1::Sha1::digest(path.to_string_lossy().as_bytes()));
+        track.duration = duration;
+        let no_cover = match cover.and_then(|p| save_cover(&covers_dir, &p.bytes).map(|name| (name, p))) {
+            Some((name, p)) => {
+                track.thumbs.push(Thumb { url: format!("{COVER}{name}"), width: p.width, height: p.height });
+                false
+            }
+            None => true,
+        };
+        let mut st = STATE.write().unwrap();
+        // Re-check under the write lock in case a concurrent import added the same path.
+        if st.index.iter().any(|e| e.path == path) {
+            continue;
+        }
+        st.index.push(Entry { path, track, no_cover });
+        added += 1;
     }
     if added > 0 {
         REVISED.fetch_add(1, Ordering::Relaxed);
@@ -294,14 +299,9 @@ fn read_tags(path: &Path, ext: &str) -> (Track, Option<u32>, Option<Picture>) {
     // files ("The format of the data has not been recognised"). Fall back to `mp4ameta`
     // for title/artist/album/cover/explicit/duration and `dolby_mp4::duration` for length.
     if hint(ext) == "m4a" {
-        let missing_meta = track.title.is_empty()
-            || track.artists.is_empty()
-            || track.album.is_none()
-            || embedded.is_none()
-            || duration.is_none();
-        if missing_meta
-            && let Ok(tag) = mp4ameta::Tag::read_from_path(path)
-        {
+        // Always read `mp4ameta` for M4A files because Symphonia never reports the
+        // explicit advisory rating (`rtng`), even when all other metadata is present.
+        if let Ok(tag) = mp4ameta::Tag::read_from_path(path) {
             if track.title.is_empty()
                 && let Some(t) = tag.title().map(str::trim).filter(|s| !s.is_empty())
             {

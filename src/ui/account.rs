@@ -150,7 +150,7 @@ fn collect_folder_files(dir: &std::path::Path, depth: usize, out: &mut Vec<std::
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
         let path = entry.path();
-        if ft.is_file() {
+        if ft.is_file() || (ft.is_symlink() && path.is_file()) {
             out.push(path);
         } else if ft.is_dir() && !ft.is_symlink() {
             collect_folder_files(&path, depth + 1, out);
@@ -308,5 +308,26 @@ mod tests {
         assert_eq!(normalize_spotify_sp_dc("  aqc123  "), "aqc123");
         assert_eq!(normalize_spotify_sp_dc("sp_dc=aqc123"), "aqc123");
         assert_eq!(normalize_spotify_sp_dc("Cookie: sp_t=foo; sp_dc=aqc123; sp_landing=bar"), "aqc123");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_scan_follows_file_symlinks_and_skips_dir_symlinks() {
+        let root = std::env::temp_dir().join(format!("bitchord-folder-symlink-{}", std::process::id()));
+        let sub = root.join("sub");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&sub).unwrap();
+        let target_file = root.join("track.m4a");
+        std::fs::write(&target_file, b"audio").unwrap();
+        let file_link = sub.join("linked.m4a");
+        let dir_link = sub.join("loop");
+        std::os::unix::fs::symlink(&target_file, &file_link).unwrap();
+        std::os::unix::fs::symlink(&root, &dir_link).unwrap();
+        let mut found = Vec::new();
+        collect_folder_files(&root, 0, &mut found);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(found.contains(&target_file));
+        assert!(found.contains(&file_link));
+        assert_eq!(found.len(), 2);
     }
 }
