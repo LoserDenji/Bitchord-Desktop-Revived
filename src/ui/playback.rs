@@ -1228,9 +1228,13 @@ impl App {
 
     /// Ask for the "Most replayed" graph and like count of the video `id`, which aren't known.
     pub(crate) fn request_watch_info(&mut self, id: String) {
+        // An Automix hold still shows the outgoing song and `heatmap` reads its graph
+        // for it, so a hover making room keeps both it and what plays.
         let playing = self.playing_id().map(str::to_owned);
-        make_room(&mut self.heatmaps, playing.as_deref());
-        make_room(&mut self.likes, playing.as_deref());
+        let outgoing = self.mix_hold().map(|h| h.track.id.clone());
+        let keep = [playing.as_deref(), outgoing.as_deref()].into_iter().flatten().collect::<Vec<_>>();
+        make_room(&mut self.heatmaps, &keep);
+        make_room(&mut self.likes, &keep);
         self.heatmaps.insert(id.clone(), None);
         self.likes.insert(id.clone(), None);
         self.backend.request(Req::Heatmap { video_id: id });
@@ -2110,11 +2114,11 @@ pub(super) fn shifted(pos: Duration, ms: i64) -> Duration {
     }
 }
 
-/// A few hundred bytes an entry: a long run's worth is let go at once, all but `playing`'s,
-/// which is on screen.
-fn make_room<T>(map: &mut std::collections::HashMap<String, T>, playing: Option<&str>) {
+/// A few hundred bytes an entry: a long run's worth is let go at once, all but `keep`'s —
+/// what plays, and during an Automix hold the outgoing song still on screen.
+fn make_room<T>(map: &mut std::collections::HashMap<String, T>, keep: &[&str]) {
     if map.len() >= 500 {
-        map.retain(|id, _| Some(id.as_str()) == playing);
+        map.retain(|id, _| keep.contains(&id.as_str()));
     }
 }
 
@@ -2129,11 +2133,23 @@ mod tests {
     #[test]
     fn a_full_map_is_let_go_but_for_what_plays() {
         let mut map: HashMap<String, u32> = (0..499).map(|i| (i.to_string(), i)).collect();
-        make_room(&mut map, Some("7"));
+        make_room(&mut map, &["7"]);
         assert_eq!(map.len(), 499);
         map.insert("499".into(), 499);
-        make_room(&mut map, Some("7"));
+        make_room(&mut map, &["7"]);
         assert_eq!(map.into_iter().collect::<Vec<_>>(), [("7".to_owned(), 7)]);
+    }
+
+    /// An Automix hold shows the outgoing song while what plays names the incoming one:
+    /// a hover that makes room keeps both graphs.
+    #[test]
+    fn a_full_map_keeps_the_outgoing_song_of_a_mix_hold() {
+        let mut map: HashMap<String, u32> = (0..500).map(|i| (i.to_string(), i)).collect();
+        map.insert("500".into(), 500);
+        make_room(&mut map, &["7", "500"]);
+        let mut left: Vec<String> = map.into_keys().collect();
+        left.sort();
+        assert_eq!(left, vec!["7".to_owned(), "500".to_owned()]);
     }
 
     fn segment_track(id: &str, music_video: bool, video: bool) -> Track {
