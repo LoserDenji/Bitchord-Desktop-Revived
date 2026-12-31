@@ -66,14 +66,14 @@ impl App {
         });
     }
 
-    /// The same for a whole folder: every audio file right in it (a folder a level deep
-    /// says "this album"; walking a whole disk is what the file manager is for).
+    /// The same for a whole folder (recursively scanning subfolders up to a safe depth
+    /// so `Artist/Album/*.m4a` libraries import cleanly in one pick).
     pub(super) fn pick_local_folder(&self, ctx: &egui::Context) {
         let (ctx, added) = (ctx.clone(), self.local_added.clone());
         std::thread::spawn(move || {
             if let Some(dir) = super::picking(|| rfd::FileDialog::new().set_title("Add a folder of music").pick_folder()) {
-                // `local::add` skips what isn't audio, so the folder is handed over as is.
-                let files = std::fs::read_dir(&dir).map(|d| d.filter_map(|e| e.ok().and_then(|e| e.path().is_file().then_some(e.path()))).collect()).unwrap_or_default();
+                let mut files = Vec::new();
+                collect_folder_files(&dir, 0, &mut files);
                 *added.lock().unwrap() = Some(crate::local::add(files));
                 ctx.request_repaint();
             }
@@ -140,6 +140,23 @@ const UPLOAD_EXTS: &[&str] = &["mp3", "m4a", "flac", "ogg", "wma"];
 /// What local music plays (see [`crate::local`]): the audio rodio opens, which is one
 /// list shorter than YouTube Music's — nothing here decodes WMA.
 const LOCAL_EXTS: &[&str] = &["mp3", "m4a", "mp4", "m4b", "aac", "flac", "ogg", "oga", "wav", "webm", "mka", "mkv"];
+
+/// Collect audio files recursively up to 5 levels deep (avoiding symlink loops).
+fn collect_folder_files(dir: &std::path::Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
+    if depth > 5 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        let path = entry.path();
+        if ft.is_file() || (ft.is_symlink() && path.is_file()) {
+            out.push(path);
+        } else if ft.is_dir() && !ft.is_symlink() {
+            collect_folder_files(&path, depth + 1, out);
+        }
+    }
+}
 
 /// Expandable "Sign in with cookies" input shared by Google account settings and
 /// Spotify transfer settings. Returns `true` when the user submits a non-empty value.
@@ -291,5 +308,26 @@ mod tests {
         assert_eq!(normalize_spotify_sp_dc("  aqc123  "), "aqc123");
         assert_eq!(normalize_spotify_sp_dc("sp_dc=aqc123"), "aqc123");
         assert_eq!(normalize_spotify_sp_dc("Cookie: sp_t=foo; sp_dc=aqc123; sp_landing=bar"), "aqc123");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_scan_follows_file_symlinks_and_skips_dir_symlinks() {
+        let root = std::env::temp_dir().join(format!("bitchord-folder-symlink-{}", std::process::id()));
+        let sub = root.join("sub");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&sub).unwrap();
+        let target_file = root.join("track.m4a");
+        std::fs::write(&target_file, b"audio").unwrap();
+        let file_link = sub.join("linked.m4a");
+        let dir_link = sub.join("loop");
+        std::os::unix::fs::symlink(&target_file, &file_link).unwrap();
+        std::os::unix::fs::symlink(&root, &dir_link).unwrap();
+        let mut found = Vec::new();
+        collect_folder_files(&root, 0, &mut found);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(found.contains(&target_file));
+        assert!(found.contains(&file_link));
+        assert_eq!(found.len(), 2);
     }
 }

@@ -31,7 +31,6 @@ const EXTS: &[&str] = &["mp3", "m4a", "mp4", "m4b", "aac", "flac", "ogg", "oga",
 
 /// Decoded stereo PCM a local Dolby file may allocate (about 23 minutes at
 /// 48 kHz/16-bit): longer recordings fall back instead of exhausting memory.
-#[cfg(any(windows, test))]
 const LOCAL_PCM_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -151,22 +150,25 @@ pub fn open(id: &str) -> Option<Arc<Shared>> {
     let duration_ms = entry.track.duration.map(|s| s as u64 * 1000).unwrap_or(0);
     let ext = entry.path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
     log::info!("local {}: playing {}", entry.track.title, entry.path.display());
-    #[cfg(windows)]
     if hint(&ext) == "m4a" && let Some(shared) = dolby_file(data.clone()) {
         return Some(shared);
     }
     Some(Shared::from_bytes_with_format(data, duration_ms, None, Format::File { hint: hint(&ext), mime: None }, None))
 }
 
-#[cfg(windows)]
 pub(crate) fn dolby_file(data: Bytes) -> Option<Arc<Shared>> {
     dolby_file_with_limit(data, LOCAL_PCM_BYTES)
 }
 
-#[cfg(any(windows, test))]
 fn dolby_file_with_limit(data: Bytes, pcm_limit: usize) -> Option<Arc<Shared>> {
     if !crate::stream::dolby_mp4::single_dolby_track(&data) { return None; }
-    let audio = crate::dash::decode_dolby_track_with_limit(data, 0, pcm_limit).ok()?;
+    let audio = match crate::dash::decode_dolby_track_with_limit(data, 0, pcm_limit) {
+        Ok(audio) => audio,
+        Err(e) => {
+            log::warn!("local dolby decode failed: {e:#}");
+            return None;
+        }
+    };
     let format = Format::Pcm { rate: audio.sample_rate, channels: 2 };
     let info = crate::hires::Info {
         source: tr!("lyrics-source-local-file").to_owned(), host: String::new(), quality: String::new(),
@@ -181,30 +183,35 @@ fn dolby_file_with_limit(data: Bytes, pcm_limit: usize) -> Option<Arc<Shared>> {
 /// work, so this runs off the UI thread), skipping what isn't audio. Returns the
 /// number added; a file already in the list by the same path isn't added twice.
 pub fn add(paths: Vec<PathBuf>) -> usize {
+    let covers_dir = STATE.read().unwrap().covers.clone();
     let mut added = 0;
-    {
-        let mut st = STATE.write().unwrap();
-        for path in paths {
-            let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
-            if !EXTS.contains(&ext.as_str()) || !path.is_file() {
-                continue;
-            }
-            if st.index.iter().any(|e| e.path == path) {
-                continue;
-            }
-            let (mut track, duration, cover) = read_tags(&path, &ext);
-            track.id = format!("{PREFIX}{:x}", sha1::Sha1::digest(path.to_string_lossy().as_bytes()));
-            track.duration = duration;
-            let no_cover = match cover.and_then(|p| save_cover(&st.covers, &p.bytes).map(|name| (name, p))) {
-                Some((name, p)) => {
-                    track.thumbs.push(Thumb { url: format!("{COVER}{name}"), width: p.width, height: p.height });
-                    false
-                }
-                None => true,
-            };
-            st.index.push(Entry { path, track, no_cover });
-            added += 1;
+    for path in paths {
+        let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+        if !EXTS.contains(&ext.as_str()) || !path.is_file() {
+            continue;
         }
+        if STATE.read().unwrap().index.iter().any(|e| e.path == path) {
+            continue;
+        }
+        // Read tags and write cover files without holding the library lock so playback
+        // cover lookups on the UI thread never stall behind a large folder import.
+        let (mut track, duration, cover) = read_tags(&path, &ext);
+        track.id = format!("{PREFIX}{:x}", sha1::Sha1::digest(path.to_string_lossy().as_bytes()));
+        track.duration = duration;
+        let no_cover = match cover.and_then(|p| save_cover(&covers_dir, &p.bytes).map(|name| (name, p))) {
+            Some((name, p)) => {
+                track.thumbs.push(Thumb { url: format!("{COVER}{name}"), width: p.width, height: p.height });
+                false
+            }
+            None => true,
+        };
+        let mut st = STATE.write().unwrap();
+        // Re-check under the write lock in case a concurrent import added the same path.
+        if st.index.iter().any(|e| e.path == path) {
+            continue;
+        }
+        st.index.push(Entry { path, track, no_cover });
+        added += 1;
     }
     if added > 0 {
         REVISED.fetch_add(1, Ordering::Relaxed);
@@ -288,10 +295,47 @@ fn read_tags(path: &Path, ext: &str) -> (Track, Option<u32>, Option<Picture>) {
         }
         Err(e) => log::warn!("local {}: couldn't open: {e}", path.display()),
     }
-    // Symphonia doesn't always expose a sample rate for AC-3 and E-AC-3.
-    #[cfg(windows)]
-    if duration.is_none() && hint(ext) == "m4a" {
-        duration = crate::stream::dolby_mp4::duration(path);
+    // Symphonia fails or omits sample rate for AC-3 / E-AC-3 JOC Dolby Atmos `.m4a`
+    // files ("The format of the data has not been recognised"). Fall back to `mp4ameta`
+    // for title/artist/album/cover/explicit/duration and `dolby_mp4::duration` for length.
+    if hint(ext) == "m4a" {
+        // Always read `mp4ameta` for M4A files because Symphonia never reports the
+        // explicit advisory rating (`rtng`), even when all other metadata is present.
+        if let Ok(tag) = mp4ameta::Tag::read_from_path(path) {
+            if track.title.is_empty()
+                && let Some(t) = tag.title().map(str::trim).filter(|s| !s.is_empty())
+            {
+                track.title = t.to_owned();
+            }
+            if track.artists.is_empty() {
+                for artist in tag.artists() {
+                    let name = artist.trim();
+                    if !name.is_empty() {
+                        track.artists.push(crate::model::Link { id: None, name: name.to_owned() });
+                    }
+                }
+            }
+            if track.album.is_none()
+                && let Some(a) = tag.album().map(str::trim).filter(|s| !s.is_empty())
+            {
+                track.album = Some(crate::model::Link { id: None, name: a.to_owned() });
+            }
+            if !track.explicit && tag.advisory_rating() == Some(mp4ameta::AdvisoryRating::Explicit) {
+                track.explicit = true;
+            }
+            if duration.is_none() {
+                let secs = tag.duration().as_secs();
+                if secs > 0 {
+                    duration = Some(secs.min(u32::MAX as u64) as u32);
+                }
+            }
+            if embedded.is_none() {
+                embedded = tag.artwork().and_then(|img| picture(&img.data));
+            }
+        }
+        if duration.is_none() {
+            duration = crate::stream::dolby_mp4::duration(path);
+        }
     }
     // A tagless file still has its name: "Artist - Title" splits, the rest is the title.
     if track.title.is_empty() {

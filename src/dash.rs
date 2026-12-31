@@ -617,10 +617,10 @@ pub(crate) fn decode_dolby_track_with_limit(bytes: impl Into<Bytes>, bitrate_kbp
     let limit = pcm_limit.min(MAX_DEMUX_BYTES);
     let staged = match demux_track_payloads(&bytes, limit) {
         Some(staged) => Some(staged),
-        // Past the staging bound, follow the sample tables directly instead of
-        // losing track boundaries to the whole-mdat scan.
-        None if bytes.len() > limit => sample_table_track_payloads(bytes.as_ref(), limit),
-        None => None,
+        // Symphonia rejects valid Dolby MP4s with >1 sample entry (common in
+        // Apple Music / Tidal Atmos rips) and skips files past the staging
+        // bound — follow the sample tables directly before falling back to mdat.
+        None => sample_table_track_payloads(bytes.as_ref(), limit),
     };
     let Some((tracks, payloads)) = staged else {
         log::debug!("Dolby MP4: not demuxable, scanning every mdat");

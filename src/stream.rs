@@ -1587,7 +1587,6 @@ fn mp4_moov(mut head: &[u8]) -> Option<&[u8]> {
     }
 }
 
-#[cfg(any(windows, test))]
 pub(crate) mod dolby_mp4;
 #[cfg(windows)]
 pub(crate) use dolby_mp4::single_dolby_track;
