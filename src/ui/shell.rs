@@ -112,9 +112,11 @@ pub fn np_moves(app: &App) -> bool {
     if !matches!(mode, BgMode::Kawarp | BgMode::CoverStatic) {
         return false;
     }
-    // The clock the overlay paints with is the one `background` advances over the
-    // browse page's mode; the swell rides the art's zoom whatever the mode is.
-    let drifts = mode == BgMode::Kawarp && app.anim_bg && matches!(page_mode(look), BgMode::Kawarp | BgMode::CoverFullbleed) && b.speed > 0.0;
+    // The clock the overlay paints with runs on the theme's own background mode,
+    // whatever the browse pages wear over it — `background` advances `bg_time` on
+    // `b.mode`, and `browse_moves` reads the same. The swell rides the art's zoom
+    // whatever the mode is.
+    let drifts = mode == BgMode::Kawarp && app.anim_bg && matches!(b.mode, BgMode::Kawarp | BgMode::CoverFullbleed) && b.speed > 0.0;
     let swells = app.reactive_bg && b.reactive > 0.0;
     (drifts || swells) && app.playing()
 }
