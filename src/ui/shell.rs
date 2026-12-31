@@ -2604,10 +2604,13 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
                     queue_dropped(ui, salt, playing_id.clone(), app.generation);
                     acts.push(Action::QueueMove { from: d.from, gap: d.gap, id: d.id });
                 }
-            } else if movable {
+            } else {
                 // The steered phone's mirror keeps its order from the phone: no reorder
                 // indicator and no move of its own — the held song only carries out to
-                // wherever takes dragged songs (row_drag::carry).
+                // wherever takes dragged songs (row_drag::carry). This also finishes a
+                // drag begun before the queue stopped being movable (a jam host locking
+                // control mid-drag): it ends on release instead of lingering over the
+                // rows, and never issues a QueueMove of its own.
                 row_drag::carry(ui, drag, list);
             }
             if movable && let Some((gap, track)) = row_drag::receive(ui, drag, list, rows) {
