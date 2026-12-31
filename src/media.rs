@@ -38,11 +38,15 @@ const MPRIS: bool = cfg!(all(unix, not(any(target_os = "macos", target_os = "ios
 pub struct Direct {
     audio: crate::audio::AudioHandle,
     open: Arc<AtomicBool>,
+    /// What an outside write just set MPRIS to (it reads its own write back at once,
+    /// interfaces.rs), for `Media`'s sync to take as what the OS shows rather than what
+    /// this side last sent: shared between this event thread and the sync.
+    os_volume: Arc<std::sync::Mutex<Option<f32>>>,
 }
 
 impl Direct {
     pub fn new(audio: crate::audio::AudioHandle) -> Self {
-        Self { audio, open: Arc::new(AtomicBool::new(false)) }
+        Self { audio, open: Arc::new(AtomicBool::new(false)), os_volume: Arc::new(std::sync::Mutex::new(None)) }
     }
 
     /// Whether play and pause are only the player's now: something is queued and loaded,
@@ -59,6 +63,7 @@ impl Direct {
             // The volume always goes straight to the player (#1385): `set_volume` knows whose
             // it is, this computer's or a phone's.
             if let Some(v) = volume_from_os(v) {
+                *self.os_volume.lock().unwrap() = Some(v);
                 self.audio.set_volume(v);
             }
             return true;
@@ -102,6 +107,8 @@ pub struct Media {
     volume: Option<(f32, Instant)>,
     /// The volume last reported.
     reported: Option<f32>,
+    /// An outside write's volume, waiting for the sync (shared with `Direct`).
+    os_volume: Arc<std::sync::Mutex<Option<f32>>>,
     /// The song the OS was last told about.
     track: Option<Track>,
     /// Shuffle and repeat as the OS was last told them (only MPRIS shows them).
@@ -127,6 +134,7 @@ impl Media {
             hwnd,
             tx,
             wake,
+            os_volume: direct.os_volume.clone(),
             direct,
             sent: None,
             lately: std::collections::VecDeque::new(),
@@ -319,6 +327,15 @@ impl Media {
             return None;
         }
         let now = Instant::now();
+        // An outside write set MPRIS without this side sending it, so what was last
+        // reported is no longer what it reads: take the write as the last reported, and
+        // forget when the app's volume was last seen — the write's own command may still
+        // be on its way to the audio, and any other volume settles before it goes back
+        // out, rather than being skipped as one MPRIS already has.
+        if let Some(v) = self.os_volume.lock().unwrap().take() {
+            self.reported = Some(v);
+            self.volume = None;
+        }
         let since = match self.volume {
             Some((v, at)) if v == volume => at,
             _ => self.volume.insert((volume, now)).1,
@@ -621,9 +638,28 @@ mod tests {
         assert!(!direct.handle(&MediaControlEvent::Play));
         assert!(direct.handle(&MediaControlEvent::SetVolume(0.25)));
         assert!(matches!(cmds.try_recv(), Ok(crate::audio::AudioCmd::Volume { value, .. }) if (value - 0.25).abs() < f32::EPSILON));
+        assert_eq!(*direct.os_volume.lock().unwrap(), Some(0.25));
         // One that's no volume changes nothing.
         assert!(direct.handle(&MediaControlEvent::SetVolume(f64::NAN)));
         assert!(cmds.try_recv().is_err());
+        assert_eq!(*direct.os_volume.lock().unwrap(), Some(0.25));
+    }
+
+    /// The outside write's volume is what MPRIS reads (its own readback): an app volume
+    /// equal to what was last reported is skipped, but not after an outside write made
+    /// it read something else — then it goes back out once it settles.
+    #[test]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    fn an_outside_write_sends_the_app_volume_back_out() {
+        let (audio, _cmds) = crate::audio::AudioHandle::unplayed();
+        let direct = Direct::new(audio);
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut m = Media::new(None, tx, direct.clone(), || ());
+        *direct.os_volume.lock().unwrap() = Some(0.5);
+        assert_eq!(m.sync_volume(0.5), None);
+        // The slider returns to 0.5 while MPRIS reads the outside write's 0.75.
+        *direct.os_volume.lock().unwrap() = Some(0.75);
+        assert!(m.sync_volume(0.5).is_some());
     }
 
     #[test]
