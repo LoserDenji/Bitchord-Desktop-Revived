@@ -4845,10 +4845,12 @@ fn settings_mini(app: &mut App, ui: &mut Ui) {
             setting_row(ui, tr!("settings-pill-mini-player"), Some(desc), |ui| {
                 let mut on = opengl && app.pill_saved;
                 if toggle(ui, &mut on, tr!("settings-pill-mini-player")).changed() {
-                    if let Err(e) = mini::save_pill(&dir, on) {
-                        log::warn!("mini player: couldn't save the style: {e}");
+                    // The saved cache follows the write, so a failed one leaves the
+                    // toggle standing on what startup reads back.
+                    match mini::save_pill(&dir, on) {
+                        Ok(()) => app.pill_saved = on,
+                        Err(e) => log::warn!("mini player: couldn't save the style: {e}"),
                     }
-                    app.pill_saved = on;
                 }
             });
             divider(ui);
@@ -5716,10 +5718,12 @@ fn settings_advanced(app: &mut App, ui: &mut Ui) {
                     ui.add_space(4.0);
                     for c in Choice::ALL {
                         if option_row(ui, c.label(), c == saved).clicked() {
-                            if let Err(e) = c.save(&dir) {
-                                log::warn!("title bar: couldn't save the setting: {e}");
+                            // The saved cache follows the write, so a failed one leaves
+                            // the dropdown standing on what startup reads back.
+                            match c.save(&dir) {
+                                Ok(()) => pick = Some(c),
+                                Err(e) => log::warn!("title bar: couldn't save the setting: {e}"),
                             }
-                            pick = Some(c);
                             ui.close();
                         }
                     }
