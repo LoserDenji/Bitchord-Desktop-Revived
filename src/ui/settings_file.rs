@@ -79,6 +79,13 @@ fn fits(k: &str, v: &str) -> bool {
         // Lists of names and of song ids, as the loaders take them.
         "hidden_home_sections" => serde_json::from_str::<Vec<String>>(v).is_ok(),
         "hidden_tracks" => serde_json::from_str::<HashSet<String>>(v).is_ok(),
+        // The lyric language lists, as Prefs::load takes them: only the source languages'
+        // own codes — an unknown one is dropped there, so a file that carried it would
+        // restart with less than its words said.
+        "lyric_skip_languages" | "lyric_skip_romanization" => {
+            let known: Vec<&str> = super::lyric_prefs::source_languages().map(|(base, _)| base).collect();
+            v.split(',').all(|code| code.is_empty() || known.contains(&code))
+        }
         // Lists the fork writes one a line: the sources' order, the hi-res addons.
         "source_priority" | "hires_source" | "hires_disabled" => v.split('\n').all(|l| l.len() <= MAX_TEXT && !l.chars().any(char::is_control)),
         _ if NUMBERS.contains(&k) => number(v),
@@ -249,8 +256,8 @@ mod tests {
         let saved: BTreeMap<&str, &str> = BTreeMap::from([
             ("theme", "midnight"),
             ("eq_gains", "1,2,3,4,5,6,7,8,9,10"),
-            ("lyric_skip_languages", "de,ro"),
-            ("lyric_skip_romanization", "bn"),
+            ("lyric_skip_languages", "de,tr"),
+            ("lyric_skip_romanization", "ja"),
             ("lyric_pins", "{\"song\":\"pinned\"}"),
             ("lyric_song_offsets", "{\"song\":0.5}"),
             ("mini_x11", "1"),
@@ -279,9 +286,14 @@ mod tests {
         assert_eq!(back, BTreeMap::from([
             ("eq_gains".to_owned(), "1,2,3,4,5,6,7,8,9,10".to_owned()),
             ("theme".to_owned(), "midnight".to_owned()),
-            ("lyric_skip_languages".to_owned(), "de,ro".to_owned()),
-            ("lyric_skip_romanization".to_owned(), "bn".to_owned()),
+            ("lyric_skip_languages".to_owned(), "de,tr".to_owned()),
+            ("lyric_skip_romanization".to_owned(), "ja".to_owned()),
         ]));
+        // And the loader keeps them: an import that reports success can't restart with
+        // less than the file's words said.
+        let prefs = super::super::lyric_prefs::Prefs::load(&|k| back.get(k).cloned());
+        assert_eq!(prefs.skip_translation, ["de", "tr"].into_iter().collect());
+        assert_eq!(prefs.skip_romanization, ["ja"].into_iter().collect());
     }
 
     #[test]
@@ -336,6 +348,10 @@ mod tests {
             ("hidden_tracks", "{\"song\":true}"),
             ("theme", "a\nb"),
             ("signature_api", "http://\u{7}"),
+            // A language no lyrics source has: the loader would drop it, so the
+            // file is refused rather than restarting with less than it said.
+            ("lyric_skip_romanization", "bn"),
+            ("lyric_skip_languages", "de,ro"),
         ] {
             assert_eq!(with(k, v), Err(Bad::Value(k.to_owned())), "{k}");
         }
@@ -354,6 +370,10 @@ mod tests {
             ("source_priority", "youtube\njiosaavn"),
             ("hires_source", "https://example.com/addon"),
             ("hires_disabled", ""),
+            // The source languages' own codes, and the empty list.
+            ("lyric_skip_romanization", "tr,ja"),
+            ("lyric_skip_languages", "de"),
+            ("lyric_skip_languages", ""),
         ];
         for (k, v) in fine {
             assert!(with(k, v).is_ok(), "{k}");
