@@ -170,9 +170,11 @@ pub enum AudioCmd {
     /// current at `at`): following someone else's playback (listen together).
     SeekLive { pos: Duration, at: std::time::Instant },
     Volume { value: f32, speaker: Option<u64>, logarithmic: bool },
-    /// A relative turn of the volume (the tray wheel): applied against the level the
-    /// audio thread knows, so turns queuing up before it applies the first still add up.
-    VolumeBy(f32),
+    /// A relative turn of the volume (the tray wheel), for the output it was queued for
+    /// (`speaker`: that generation, or this computer's own): applied against that
+    /// owner's level on the audio thread, so turns queuing up before it applies the
+    /// first still add up.
+    VolumeBy { by: f32, speaker: Option<u64> },
     LogVolume(bool),
     /// The output device failed (unplugged, headphones disconnected): sent by the
     /// device's error callback so the audio thread reopens one.
@@ -1488,12 +1490,15 @@ impl AudioHandle {
 
     /// Turn the volume by `by` (the tray wheel): relative, so turns accepted before the
     /// audio thread applied the first still add up — `volume()` reads only what it
-    /// committed, so a turn computed against it loses one.
+    /// committed, so a turn computed against it loses one. The owner is the one the
+    /// slider names now: a speaker connecting before the turn is applied doesn't take
+    /// it over.
     pub fn volume_by(&self, by: f32) {
         if self.status.volume_locked() {
             return;
         }
-        self.send(AudioCmd::VolumeBy(by));
+        let speaker = self.status.volume.lock().unwrap().speaker.map(|(generation, _)| generation);
+        self.send(AudioCmd::VolumeBy { by, speaker });
     }
 
     pub fn set_output_mode(&self, mode: OutputMode, asio_device: Option<String>) {
@@ -5339,11 +5344,19 @@ fn run(
             }
             Ok(cmd @ (AudioCmd::Volume { .. } | AudioCmd::VolumeBy(_) | AudioCmd::LogVolume(_) | AudioCmd::Refresh)) => {
                 // The wheel's relative turn, resolved against the level this thread
-                // knows and aimed where the slider is aimed.
+                // knows for the owner it was queued for; a speaker that connected
+                // since, or a retired one, leaves it nowhere to land.
                 let cmd = match cmd {
-                    AudioCmd::VolumeBy(by) => {
+                    AudioCmd::VolumeBy { by, speaker } => {
                         let slider = status.volume.lock().unwrap();
-                        AudioCmd::Volume { value: (slider.level() + by).clamp(0.0, 1.0), speaker: slider.speaker.map(|(generation, _)| generation), logarithmic: slider.logarithmic }
+                        let level = match speaker {
+                            None => Some(slider.app),
+                            Some(target) => slider.speaker.as_ref().filter(|(generation, _)| *generation == target).map(|(_, level)| *level),
+                        };
+                        match level {
+                            Some(level) => AudioCmd::Volume { value: (level + by).clamp(0.0, 1.0), speaker, logarithmic: slider.logarithmic },
+                            None => AudioCmd::Refresh,
+                        }
                     }
                     cmd => cmd,
                 };
@@ -7141,7 +7154,7 @@ mod tests {
         audio.volume_by(0.05);
         audio.volume_by(0.05);
         for _ in 0..2 {
-            assert!(matches!(rx.try_recv(), Ok(AudioCmd::VolumeBy(by)) if (by - 0.05).abs() < f32::EPSILON), "expected a relative volume turn");
+            assert!(matches!(rx.try_recv(), Ok(AudioCmd::VolumeBy { by, speaker: None }) if (by - 0.05).abs() < f32::EPSILON), "expected a relative volume turn for this computer's own volume");
         }
         assert!(rx.try_recv().is_err());
     }
