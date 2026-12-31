@@ -40,8 +40,9 @@ const TINT: f32 = 0.5;
 /// the pill. The frost's one slow mover of its own is the background's drift, a few
 /// pixels a second — an 18-point blur shows no step between samples that far apart.
 /// Everything faster (input, the pill's own glide, the music's swell of the
-/// background, the frames the bar wasn't even drawn for) reads at full rate instead
-/// of waiting this out; this only bounds the drift's frames.
+/// background, the crossfade to new art, the frames the bar wasn't even drawn
+/// for) reads at full rate instead of waiting this out; this only bounds the
+/// drift's frames.
 const REFRESH: Duration = Duration::from_millis(100);
 
 /// One framebuffer read from under the pill.
@@ -111,10 +112,11 @@ impl Glass {
     /// Whether the page under the pill must be read again this frame. It can have
     /// moved when: input arrived (a scroll, a hover); the pill itself moved, the zoom
     /// changed or the frost's tint did; the bar wasn't drawn every frame since the
-    /// last read (now playing was over it, the window hidden); the background swells
-    /// with the music; or simply [`REFRESH`] elapsed since the last one, the drift's
-    /// own pace — the frost's one slow mover none of the rest covers.
-    fn reads_again(&self, ui: &egui::Ui, pill: Rect, ppp: f32, tint: Color32, swells: bool) -> bool {
+    /// last read (now playing was over it, the window hidden); the page moves at the
+    /// frame's own pace (`full_rate`: the background swelling with the music, the
+    /// crossfade to new art); or simply [`REFRESH`] elapsed since the last one, the
+    /// drift's own pace — the frost's one slow mover none of the rest covers.
+    fn reads_again(&self, ui: &egui::Ui, pill: Rect, ppp: f32, tint: Color32, full_rate: bool) -> bool {
         // A gap since the pill was last drawn means whatever now stands under it was
         // never checked: now playing was over it, the window hidden, the pill away.
         let gap = self.drawn.is_none_or(|d| ui.ctx().cumulative_frame_nr() > d + 1);
@@ -123,7 +125,7 @@ impl Glass {
             // the pill (a scroll, a hover's highlight); the frost never lags behind
             // what the user is doing.
             || ui.input(|i| !i.raw.events.is_empty())
-            || swells
+            || full_rate
             || self.last.as_ref().is_none_or(|l| l.pill != pill || l.ppp != ppp || l.tint != tint)
             || self.last.as_ref().is_none_or(|l| l.at.elapsed() >= REFRESH)
     }
@@ -131,7 +133,7 @@ impl Glass {
     /// Queue this frame's read, if the page under the pill can have moved, and return
     /// the frosted texture from the last read. Without GL or with heavy blur off, the
     /// caller paints the opaque popover surface.
-    pub fn prepare(&mut self, ui: &egui::Ui, pill: Rect, on: bool, tint: Color32, swells: bool) -> Option<egui::TextureId> {
+    pub fn prepare(&mut self, ui: &egui::Ui, pill: Rect, on: bool, tint: Color32, full_rate: bool) -> Option<egui::TextureId> {
         if !on {
             // Drop the last read: turning blur back on must not paint pixels from
             // before it went off. The fill stands there until a fresh capture lands.
@@ -159,7 +161,7 @@ impl Glass {
             }
             self.last = Some(Read { pill, ppp, tint, sum, at: Instant::now() });
         }
-        let read = self.reads_again(ui, pill, ppp, tint, swells);
+        let read = self.reads_again(ui, pill, ppp, tint, full_rate);
         self.drawn = Some(ui.ctx().cumulative_frame_nr());
         if read {
             // Capture only the page, before any of the capsule's own shapes are painted.

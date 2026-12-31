@@ -121,23 +121,31 @@ pub fn np_moves(app: &App) -> bool {
 
 /// The part of `browse_moves` that runs too fast for the player island's frost to
 /// sample between its refreshes: the background swelling with the music, which
-/// rides the beat. The drift is the other side of that judgement and is left out —
-/// it moves a few pixels a second, which the frost's own blur hides between
-/// samples (island_glass.rs).
-fn island_swells(app: &App) -> bool {
+/// rides the beat, and the 1.4 s crossfade to new art, whose eased tail would
+/// otherwise stand un-sampled on the frost once the repaints it asked for stop
+/// (`App::update`). The drift is the other side of that judgement and is left
+/// out — it moves a few pixels a second, which the frost's own blur hides
+/// between samples (island_glass.rs).
+fn island_full_rate(app: &App) -> bool {
     use crate::preset::BgMode;
     let look = app.look();
     let b = &look.background;
     let mode = page_mode(look);
-    // As `background` paints it: the swell rides the art a page wears, over the
-    // shader's pass, and only while a song plays into it.
-    app.bg.is_some()
+    // As `background` paints it: both ride the art a page wears, over the shader's
+    // pass or its static art.
+    if !(app.bg.is_some()
         && !app.disable_blur
         && app.page_wears_art()
-        && matches!(mode, BgMode::Kawarp | BgMode::CoverFullbleed)
-        && app.reactive_bg
-        && b.reactive > 0.0
-        && app.playing()
+        && matches!(mode, BgMode::Kawarp | BgMode::CoverFullbleed | BgMode::CoverStatic))
+    {
+        return false;
+    }
+    // The swell rides the art's zoom and only while a song plays into it; a Static
+    // page is still, so the swell doesn't move it either.
+    let swells = app.reactive_bg && b.reactive > 0.0 && mode != BgMode::CoverStatic && app.playing();
+    // The crossfade to new art eases over 1.4 s and finishes even while paused.
+    let fades = app.art_blend < 1.0;
+    swells || fades
 }
 
 pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Option<Rect>) {
@@ -1515,7 +1523,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     // The island keeps its own glass (island_glass.rs), not the material system's: the
     // pill's backdrop is the page itself, and only a read of the framebuffer frosts it.
     // Read the bare page before the shadow; the glass covers the shadow's interior.
-    let glass = if frosted { app.island_glass.prepare(ui, cap, !app.disable_blur, fill, island_swells(app)) } else { None };
+    let glass = if frosted { app.island_glass.prepare(ui, cap, !app.disable_blur, fill, island_full_rate(app)) } else { None };
     widgets::soft_shadow(ui, cap, BAR_H / 2.0, 14.0, 0.3);
     if let Some(tex) = glass {
         let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
