@@ -3012,12 +3012,16 @@ fn h_scroll_with<R>(ui: &mut Ui, id: &str, nudge: i32, full: f32, content_width:
     } else if let Some(t) = target.or(coast) {
         let v = ui.ctx().animate_value_with_time(anim_id, t, 0.35 * theme::speed());
         area = area.horizontal_scroll_offset(v);
-        if (v - t).abs() < 0.5 {
-            stop_glide(ui.ctx());
-        }
         // The glide's frames carry no input event either; the frost under the island
         // reads them at full rate while the glide lasts (shell.rs).
         page_in_motion(std::time::Duration::from_millis(50));
+        if (v - t).abs() < 0.5 {
+            stop_glide(ui.ctx());
+            // The glide lands on this frame, which asks for no repaint of its own:
+            // arm the motion long enough for the read it needs and the frame that
+            // frosts it in, however late this one came (shell.rs).
+            page_in_motion(std::time::Duration::from_millis(150));
+        }
     }
     let out = area.show(ui, |ui| ui.horizontal_top(|ui| {
         ui.set_min_width(content_width);
@@ -3160,18 +3164,27 @@ fn paint_remote_uv_for(ui: &Ui, url: &str, rect: Rect, radius: f32, tint: Color3
             // Fade only what was seen loading; Some(None) = waiting, Some(Some(t)) = fading since t.
             let a = match ctx.data(|d| d.get_temp::<Option<f64>>(id)) {
                 Some(Some(t0)) if now - t0 < FADE => ((now - t0) / FADE) as f32,
+                // The fade's landing frame, at full strength for the first time: arm
+                // the page's motion long enough for the read this frame needs and the
+                // one after it that frosts the read in, however late this frame came
+                // (shell.rs).
+                Some(Some(_)) => {
+                    ctx.data_mut(|d| d.remove_temp::<Option<f64>>(id));
+                    page_in_motion(std::time::Duration::from_millis(150));
+                    1.0
+                }
                 Some(None) => {
                     ctx.data_mut(|d| d.insert_temp(id, Some(now)));
+                    // The fade runs under the player island through frames with no
+                    // input event in them, wherever on the page the thumbnail sits:
+                    // the frost reads them at full rate until it lands (shell.rs).
+                    page_in_motion(std::time::Duration::from_secs_f32(FADE as f32 + 0.1));
                     0.0
                 }
                 _ => 1.0,
             };
             if a < 1.0 {
                 ctx.request_repaint();
-                // The fade runs through frames with no input event in them, wherever
-                // on the page the thumbnail sits: the frost under the island reads
-                // them at full rate until it lands (shell.rs).
-                page_in_motion(std::time::Duration::from_millis(50));
             }
             let uv = uv_for(texture.size);
             egui::Image::from_texture(texture).uv(uv).corner_radius(CornerRadius::same(radius as u8)).tint(tint.gamma_multiply(theme::ease_out(a))).paint_at(ui, rect);
