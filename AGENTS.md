@@ -39,9 +39,10 @@ falls into the device-code web flow — either way the command hangs.
 `gh` itself is optional on this host (bootstrap's install of it is
 best-effort, and a session has started without it): everything it
 would do goes through the REST API with the token as a header —
-`curl -s -H "Authorization: token $GH_TOKEN" https://api.github.com/…`
-— pulls, reviews, review and issue comments, check-runs and job logs
-alike, with the same never-in-the-repo rule. A PR pushed with the
+`curl -sL -H "Authorization: token $GH_TOKEN" https://api.github.com/…`
+(`-L`: the job-log endpoint answers with a redirect) — pulls, reviews,
+review and issue comments, check-runs and job logs alike, with the same
+never-in-the-repo rule. A PR pushed with the
 token runs the gates on GitHub Actions (see *Quick commands*): push,
 then read the checks back that way rather than running them here.
 One logical change per commit; lowercase prefixes (`feat:`, `fix:`, `perf:`,
@@ -109,8 +110,9 @@ follows, and for a warm quick check when one is already wanted.
 A syntax slip is the one thing worth catching before the push, and a
 parse-only pass finds it in seconds without building anything:
 `rustc --edition 2024 --crate-type lib --emit=metadata src/<file>.rs` — its
-unresolved-import errors are expected (it compiles the file alone); only
-`error: expected …` / `unclosed` lines mean a real slip.
+unresolved-import errors are expected (it compiles the file alone); any
+other `error: …` it prints (expected, unclosed, unterminated, …) is the
+slip, named with its line.
 
 The gate cannot bite a plain warning, though. The bin carries pre-existing
 crate-level `#![allow(warnings)]` / `#![allow(clippy::all)]` (upstream debt,

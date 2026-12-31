@@ -29,10 +29,11 @@ git clone https://github.com/LoserDenji/Bitchord-Desktop-Revived.git bitchord &&
 . scripts/env.sh
 ```
 
-One sanity check, then start working:
+One sanity check, then start working — `gh` isn't part of it (its install
+is best-effort, and the REST API covers everything without it):
 
 ```bash
-cargo --version && gh --version && test -d ~/gtk-local/usr/lib/x86_64-linux-gnu/pkgconfig
+cargo --version && test -d ~/gtk-local/usr/lib/x86_64-linux-gnu/pkgconfig
 ```
 
 Do NOT spend turns probing the environment (`which cargo`, `pkg-config
