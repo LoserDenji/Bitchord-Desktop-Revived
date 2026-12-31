@@ -581,6 +581,9 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let all = entries(app);
+    // The Like row rates the track as listed, not the song version standing in for a
+    // music video; its heart counts the same one the action rates.
+    let rated_id = app.current_id().unwrap_or_default().to_owned();
     let p = &mut app.palette;
     let (up, down, enter, esc) = std::mem::take(&mut p.keys);
     let screen = ctx.content_rect();
@@ -643,6 +646,10 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
                         heading(ui, e.group.label());
                     }
                     let resp = row(ui, e, i == p.selected);
+                    // The Like row's heart shows how many like the song (see `ratings`).
+                    if e.cmd == Command::Act(Act::Like) {
+                        super::ratings::likes_tip(&resp, &rated_id, None, false);
+                    }
                     if i == p.selected {
                         chosen = Some(resp.id);
                         if up || down {

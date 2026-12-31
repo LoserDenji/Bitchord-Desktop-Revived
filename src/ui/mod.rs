@@ -218,8 +218,8 @@ pub enum Action {
     QueueClear,
     /// Take back what the toast up now says was done.
     Undo,
-    /// A dragged row landed: move the song from one queue place to another, if the song
-    /// `id` is still at `from` (see `Queue::move_track`).
+    /// A dragged row landed: move a queue song, the one playing included, from one place to
+    /// another, if the song `id` is still at `from` (see `Queue::move_track`).
     QueueMove { from: usize, gap: usize, id: String },
     /// A song dragged in from another list, let go at the gap between songs `gap` (see
     /// `Queue::insert_at`).
@@ -1230,8 +1230,8 @@ pub struct App {
     /// SponsorBlock segments for a video, and when one was last skipped.
     segments: Option<(String, Vec<crate::sponsorblock::Segment>)>,
     segment_skipped: Option<std::time::Instant>,
-    /// YouTube's "Most replayed" graphs this run, by video id: `None` while one is on its
-    /// way, or when the video has none.
+    /// YouTube's "Most replayed" graphs this run, for what played and the hearts pointed at,
+    /// by video id: `None` while one is on its way, or when the video has none.
     heatmaps: HashMap<String, Option<crate::heatmap::Heatmap>>,
     /// The same videos' public like counts, from the same answers: `None` while on their
     /// way, or when they're hidden.
@@ -1394,6 +1394,8 @@ pub struct App {
     /// The newest .deb version whose "update is out" dialog was shown, so it isn't
     /// re-announced on every check (the sidebar keeps saying so until it's installed).
     update_seen: Option<String>,
+    /// Update version dismissed for the rest of this session (hides the sidebar banner).
+    update_dismissed: Option<String>,
     /// Release notes dialog (update ready, or "See all notes").
     notes_dialog: Option<notes::NotesDialog>,
     /// Version whose "Updated to" card is showing, on the first launch after an update.
@@ -1435,6 +1437,10 @@ pub struct App {
     launch_at_login: bool,
     /// Settings › Window: draw with wgpu (Vulkan) from the next start (renderer.rs).
     pub(super) wgpu_renderer: bool,
+    /// The title bar and mini player style saved for the next start. Kept here, as
+    /// Settings compares them with this run's in every frame.
+    titlebar_saved: titlebar::Choice,
+    pill_saved: bool,
     /// The app icon (`appicon::ALL` id) shown on the window and in the tray.
     app_icon: &'static str,
     /// The tray icon, up from the first frame (ForkChord's tray: Open, transport,
@@ -1728,6 +1734,8 @@ impl App {
         });
         let app_icon = crate::appicon::load(backend.data_dir());
         let wgpu_renderer = crate::renderer::load(backend.data_dir()) == crate::renderer::Renderer::Wgpu;
+        let titlebar_saved = titlebar::Choice::load(backend.data_dir());
+        let pill_saved = mini::pill_saved(backend.data_dir());
         // Updates reinstall the shortcuts with the chosen icon, which the installer
         // gives them now: this keeps them pointed at this exe's icon file (appicon.rs).
         crate::appicon::sync_shortcuts(app_icon, backend.data_dir());
@@ -2079,6 +2087,8 @@ impl App {
             mini_x11: get("mini_x11").is_some_and(|v| v == "1"),
             launch_at_login: crate::autostart::enabled(),
             wgpu_renderer,
+            titlebar_saved,
+            pill_saved,
             app_icon,
             tray: None,
             tray_registered_at: None,
@@ -2117,6 +2127,7 @@ impl App {
             ),
             update_announced: get("update_seen").into_iter().collect(),
             update_seen: get("update_seen"),
+            update_dismissed: None,
             notes_dialog: None,
             // First launch of a newer version than last time: show what changed.
             // YTM_WHATS_NEW=1 shows the card for this version regardless.
@@ -3998,6 +4009,7 @@ impl eframe::App for App {
         let screen = ctx.content_rect();
 
         self.sync_ratings(&ctx, now);
+        self.sync_heart_likes(&ctx, now);
         self.sync_look();
         // Shortcuts above can open or close now playing (or move the page) after `logic`
         // synchronized: catch the colours up before the accent and background read them.

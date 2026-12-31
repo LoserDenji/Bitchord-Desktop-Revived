@@ -1781,7 +1781,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
             let lpos = pos2(cx - 88.0, cy);
             let lresp = ui.interact(Rect::from_center_size(lpos, Vec2::splat(32.0)), ui.scope_id().with("mini-like"), Sense::click());
             let name = if liked { tr!("ui-unlike") } else { tr!("ui-like") };
-            let lresp = named(lresp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let lresp = named(lresp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
             let lh = theme::anim_bool(&ctx, lresp.id.with("h"), lresp.hovered(), 0.15);
             let pop = theme::anim_bool(&ctx, ("liked", &t.id), liked, 0.3);
             // A liked song keeps a soft disc behind its star, as the player bar's does.
@@ -1793,6 +1793,8 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
             let tint = theme::lerp_color(theme::lerp_color(theme::text_dim(), theme::text(), lh), app.accent_color(), pop);
             // Held, the star drains and the like goes only once the hold is done (see `ratings`).
             let gesture = super::ratings::like_gesture(ui, &lresp, (&t.id, app.generation), liked, None);
+            // The count's tooltip carries the like action as its fallback, as the player bar's does.
+            super::ratings::likes_tip(&lresp, &t.id, Some(name), gesture.hint);
             glyphs::draw(ui, lpos, size, glyphs::STAR, tint);
             if pop > 0.0 {
                 glyphs::draw(ui, lpos, size, glyphs::STAR_FILLED, theme::with_alpha(app.accent_color(), pop * (1.0 - gesture.progress)));
@@ -2224,6 +2226,9 @@ fn pill_row(app: &mut App, ui: &mut Ui, rect: Rect, reveal: f32, toast: Option<S
         let active_lyrics = key == "lyrics" && app.mini.lyrics;
         let color = if active_lyrics { app.accent_color() } else if hot { theme::text() } else { theme::text_dim() };
         icon_at(ui, center, glyph, if key == "close" { 13.0 } else { 16.0 }, color.gamma_multiply(reveal));
+        if active_lyrics {
+            ui.painter().circle_filled(center + vec2(0.0, 12.5), 2.0, color.gamma_multiply(reveal));
+        }
         if resp.clicked() {
             match key {
                 "prev" if enabled => app.prev(),
@@ -2368,7 +2373,7 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
         app.mini.pill_lyric_view.reset();
         app.mini.pill_lyric_h = 0.0;
     }
-    let target_h = if app.mini.pill_lyric_h > 0.0 { (app.mini.pill_lyric_h + 12.0).min(area.height()) } else { area.height() };
+    let target_h = if app.mini.pill_lyric_h > 0.0 { app.mini.pill_lyric_h.min(area.height()) } else { area.height() };
     let band_h = ui.ctx().animate_value_with_time(egui::Id::unique(("pill-lyric-band", key)), target_h, 0.2);
     let band = Rect::from_center_size(area.center(), vec2(area.width(), band_h));
     let mut line_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -2392,7 +2397,9 @@ fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
             weight: None,
             size: Some(13.0),
             anchor: Some(0.5),
-            padding: Some(0.0),
+            // The pill's own padding, part of the height measured for the band — none with
+            // the next line previewed, for which there is no room.
+            padding: Some(if app.mini.next_line { 0.0 } else { 6.0 }),
             // Light mode gets black ink instead of a dark backdrop behind Lucid's white.
             ink: theme::light().then_some(Color32::BLACK),
             follow: true,
@@ -2811,6 +2818,7 @@ fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64, bg_alpha: f32) {
         let name = if liked { tr!("ui-unlike") } else { tr!("ui-like") };
         let lresp = named(lresp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
         let gesture = super::ratings::like_gesture(ui, &lresp, (&t.id, app.generation), liked, None);
+        super::ratings::likes_tip(&lresp, &t.id, None, gesture.hint);
         let lh = theme::anim_bool(&ctx, lresp.id.with("h"), lresp.hovered(), 0.15);
         let pop = theme::anim_bool(&ctx, ("liked", &t.id), liked, 0.3);
         // A liked song keeps a soft disc behind its star, as the player bar's does.
