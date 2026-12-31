@@ -83,6 +83,7 @@ pub(crate) struct Colors {
 
 /// [`Colors`] as sums, in 65536ths: light from `y` less `black`, red from v, green from both,
 /// blue from u.
+#[derive(Clone, Copy)]
 pub(crate) struct ToRgb {
     black: i32,
     y: i32,
@@ -730,12 +731,24 @@ fn to_image(yuv: &openh264::decoder::DecodedYUV, colors: Colors) -> egui::ColorI
     let (ys, us, vs) = yuv.strides();
     let (y, u, v) = (yuv.y(), yuv.u(), yuv.v());
     let m = colors.to_rgb();
-    let mut pixels = Vec::with_capacity(w * h);
-    for row in 0..h {
-        let (yr, ur, vr) = (&y[row * ys..], &u[row / 2 * us..], &v[row / 2 * vs..]);
-        pixels.extend((0..w).map(|x| m.rgb(yr[x] as i32, ur[x / 2], vr[x / 2])));
+    let mut pixels = vec![egui::Color32::BLACK; w * h];
+    for (row, out) in pixels.chunks_exact_mut(w.max(1)).enumerate() {
+        rgb_row(m, &y[row * ys..], &u[row / 2 * us..], &v[row / 2 * vs..], out);
     }
     egui::ColorImage { size: [w, h], source_size: egui::vec2(w as f32, h as f32), pixels }
+}
+
+/// One row of pixels, two at a time: each two share their colour (`u`, `v`). Written so
+/// the compiler works out several pixels at once, which one at a time by index it doesn't:
+/// at 1080p that took about as long as decoding the picture.
+fn rgb_row(m: ToRgb, y: &[u8], u: &[u8], v: &[u8], out: &mut [egui::Color32]) {
+    let w = out.len();
+    for (((out, y), &u), &v) in out.as_chunks_mut::<2>().0.iter_mut().zip(y.as_chunks::<2>().0).zip(u).zip(v) {
+        *out = [m.rgb(y[0] as i32, u, v), m.rgb(y[1] as i32, u, v)];
+    }
+    if w % 2 == 1 {
+        out[w - 1] = m.rgb(y[w - 1] as i32, u[w / 2], v[w / 2]);
+    }
 }
 
 fn run(stream: &VideoStream, http: reqwest::Client, status: &AudioStatus, shared: &Shared, refresh: &Refresh, hls_first: &AtomicBool) -> anyhow::Result<()> {
@@ -1521,6 +1534,23 @@ mod tests {
         assert_eq!(glow.len(), GLOW_SIZE[0] * GLOW_SIZE[1]);
         assert_eq!(glow[0], [200.0, 0.0, 0.0]);
         assert_eq!(glow[GLOW_SIZE[0] - 1], [0.0, 0.0, 200.0]);
+    }
+
+    #[test]
+    fn a_row_of_pixels_has_each_ones_own_light_and_the_colour_it_shares() {
+        // Every light with colours all over, in rows of even and odd width, with the
+        // decoder's padding after them.
+        let y: Vec<u8> = (0..=255).chain([9; 16]).collect();
+        let (u, v): (Vec<u8>, Vec<u8>) = (0..136).map(|i: u32| ((i * 37 % 256) as u8, (i * 91 % 256) as u8)).unzip();
+        for colors in [Colors::default(), Colors { full_range: true, bt601: true }] {
+            let m = colors.to_rgb();
+            for w in [0, 1, 2, 7, 255, 256] {
+                let mut row = vec![egui::Color32::BLACK; w];
+                rgb_row(m, &y, &u, &v, &mut row);
+                let one_by_one: Vec<_> = (0..w).map(|x| m.rgb(y[x] as i32, u[x / 2], v[x / 2])).collect();
+                assert_eq!(row, one_by_one, "{w} wide");
+            }
+        }
     }
 
     // SPS NAL units from YouTube's H.264 (a 360p Main and a 1080p High stream), which say

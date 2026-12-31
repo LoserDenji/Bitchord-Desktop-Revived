@@ -57,6 +57,7 @@ pub enum Provider {
     LrcredSynced,
     OriginalRetimed,
     UnisonPlain,
+    YoutubeSynced,
     YoutubeCaptions,
     YoutubePlain,
     LrclibPlain,
@@ -77,7 +78,7 @@ pub enum SyncKind {
 }
 
 impl Provider {
-    pub const ALL: [Provider; 22] = [
+    pub const ALL: [Provider; 23] = [
         Provider::BLyricsRich,
         Provider::UnisonRich,
         Provider::BinimumRich,
@@ -97,6 +98,7 @@ impl Provider {
         Provider::OriginalRetimed,
         Provider::UnisonPlain,
         Provider::YoutubeCaptions,
+        Provider::YoutubeSynced,
         Provider::YoutubePlain,
         Provider::LrclibPlain,
         Provider::GeniusPlain,
@@ -127,6 +129,7 @@ impl Provider {
             Provider::MusixmatchSynced => "musixmatch-synced",
             Provider::LrcredSynced => "lrcred-synced",
             Provider::OriginalRetimed => "original-retimed",
+            Provider::YoutubeSynced => "yt-synced",
             Provider::UnisonPlain => "unison-plain",
             Provider::YoutubeCaptions => "youtube-captions",
             Provider::YoutubePlain => "youtube-music",
@@ -164,7 +167,7 @@ impl Provider {
             Provider::LegatoSynced => "Better Lyrics Legato",
             Provider::OriginalRetimed => crate::tr!("player-lyrics-original-retimed"),
             Provider::YoutubeCaptions => "YouTube captions",
-            Provider::YoutubePlain => "YouTube Music",
+            Provider::YoutubeSynced | Provider::YoutubePlain => "YouTube Music",
             Provider::GeniusPlain => "Genius",
             Provider::LocalSynced | Provider::LocalPlain => crate::tr!("lyrics-source-local-file"),
         }
@@ -182,6 +185,7 @@ impl Provider {
             | Provider::MusixmatchSynced
             | Provider::LrcredSynced
             | Provider::OriginalRetimed
+            | Provider::YoutubeSynced
             | Provider::YoutubeCaptions
             | Provider::LocalSynced => SyncKind::Line,
             Provider::UnisonPlain | Provider::YoutubePlain | Provider::LrclibPlain | Provider::GeniusPlain | Provider::LocalPlain => SyncKind::Unsynced,
@@ -1790,7 +1794,8 @@ fn original_title(title: &str) -> Option<(String, SpeedEdit)> {
 
 fn original_lookup(q: &Query<'_>, sources: &[Lyrics]) -> Option<(String, SpeedEdit, f64)> {
     let duration = q.duration.filter(|d| *d > 0)?;
-    if q.main_artist.trim().is_empty() || sources.iter().any(|l| l.sync != Sync::None && usable(l)) {
+    // YouTube Music's don't count: it can give an edit the original's times.
+    if q.main_artist.trim().is_empty() || sources.iter().any(|l| l.provider != Provider::YoutubeSynced && l.sync != Sync::None && usable(l)) {
         return None;
     }
     let (title, edit) = original_title(q.bare_song)?;
@@ -1835,6 +1840,30 @@ fn scale_timestamps(lines: &mut [Line], ratio: f64) {
             part.dur = scale(part.dur);
         }
     }
+}
+
+/// YouTube Music's own lyrics for a song `song_ms` long: its Lyrics tab as the mobile app
+/// gets it (`innertube::timed_lyrics`), when every line has its time, and the tab's `text`.
+pub fn from_youtube(text: &str, tab: &Value, song_ms: i32) -> Vec<Lyrics> {
+    let lines = tab["contents"]["elementRenderer"]["newElement"]["type"]["componentType"]["model"]["timedLyricsModel"]["lyricsData"]["timedLyricsData"].as_array();
+    let ms = |v: &Value| v.as_str()?.parse::<i32>().ok();
+    let timed = lines
+        .into_iter()
+        .flatten()
+        .map(|l| {
+            let start = ms(&l["cueRange"]["startTimeMilliseconds"])?;
+            let end = ms(&l["cueRange"]["endTimeMilliseconds"])?;
+            Some(Line { start, dur: end - start, text: l["lyricLine"].as_str()?.trim().to_owned(), ..Default::default() })
+        })
+        .collect::<Option<Vec<_>>>()
+        // Times past the song's end are another version's, as some sped-up songs have. The
+        // song's length is in whole seconds.
+        .filter(|t| song_ms == 0 || t.iter().all(|l| l.start < song_ms + 1000));
+    // A note stands for a stretch nobody sings over.
+    let sung = timed.unwrap_or_default().into_iter().filter(|l| l.text != "\u{266a}").collect();
+    let synced = Lyrics::new(Provider::YoutubeSynced, insert_instrumentals(sung, song_ms), None, vec![]);
+    let plain = Lyrics::new(Provider::YoutubePlain, parse_plain(text), None, vec![]).filter(usable);
+    synced.into_iter().chain(plain).collect()
 }
 
 /// A Unison answer (`unison.ts`): TTML, LRC or plain text.
@@ -3078,11 +3107,38 @@ mod tests {
         for sync in [Sync::Line, Sync::Word] {
             assert!(original_lookup(&q, &[timed(&[(1000, 500, "exact", false)], sync)]).is_none());
         }
+        // YouTube Music's times can be the original's, and the retimed ones go before them.
+        let youtube = Lyrics { provider: Provider::YoutubeSynced, ..timed(&[(1000, 500, "original's", false)], Sync::Line) };
+        assert!(original_lookup(&q, &[youtube]).is_some());
+        let at = |p| Provider::ALL.iter().position(|q| *q == p);
+        assert!(at(Provider::OriginalRetimed) < at(Provider::YoutubeSynced));
         q.bare_song = "Song";
         assert!(original_lookup(&q, &[]).is_none());
         q.bare_song = "Song (Slowed)";
         q.duration = None;
         assert!(original_lookup(&q, &[]).is_none());
+    }
+
+    /// A cue in YouTube Music's own timed answer, the mobile app's shape.
+    fn youtube_cue(line: &str, start: &str, end: &str) -> serde_json::Value {
+        serde_json::json!({"lyricLine": line, "cueRange": {"startTimeMilliseconds": start, "endTimeMilliseconds": end}})
+    }
+
+    fn youtube_tab(cues: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"contents": {"elementRenderer": {"newElement": {"type": {"componentType": {"model": {"timedLyricsModel": {"lyricsData": {"timedLyricsData": cues}}}}}}}}})
+    }
+
+    /// Some sped-up songs come with a longer version's times: "Hold the Drama (Sped Up)"
+    /// (3JyI190CTN4) is 2:36 long, with a line at 2:50.
+    #[test]
+    fn youtube_times_past_the_songs_end_are_another_versions() {
+        let tab = youtube_tab(serde_json::json!([youtube_cue("One", "1000", "4000"), youtube_cue("Two", "170500", "174400")]));
+        let got = |song_ms| from_youtube("One\nTwo", &tab, song_ms).iter().map(|l| l.provider).collect::<Vec<_>>();
+        assert_eq!(got(156_000), [Provider::YoutubePlain]);
+        // The length is in whole seconds, and 0 when it isn't known.
+        for song_ms in [170_000, 0] {
+            assert_eq!(got(song_ms), [Provider::YoutubeSynced, Provider::YoutubePlain]);
+        }
     }
 
     #[test]

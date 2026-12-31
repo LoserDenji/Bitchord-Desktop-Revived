@@ -37,13 +37,9 @@ install -Dm644 "$root/linux/LICENSE-openssl.txt" "$app/usr/share/licenses/bitcho
     cat "$APPIMAGE_RUNTIME_LICENSE"
 } > "$app/usr/share/licenses/bitchord/runtime.txt"
 echo "This marker tells BitChord to offer the new AppImage for manual download." > "$app/usr/lib/bitchord/appimage.txt"
-# The AppImage starts AppRun; the app beside its marker, wherever the image is mounted.
-cat > "$app/AppRun" <<'EOF'
-#!/bin/sh
-here=$(dirname "$(readlink -f "$0")")
-exec "$here/usr/lib/bitchord/bitchord" "$@"
-EOF
-chmod 755 "$app/AppRun"
+# The AppImage starts AppRun: the app beside its marker, wherever the image is mounted, or a
+# message when a library it needs is missing.
+install -Dm755 "$root/linux/AppRun" "$app/AppRun"
 # appimagetool takes the menu entry and icon from the top of the AppDir.
 install -Dm644 "$root/linux/bitchord.desktop" "$app/bitchord.desktop"
 install -Dm644 "$root/assets/icon/icon.png" "$app/bitchord.png"

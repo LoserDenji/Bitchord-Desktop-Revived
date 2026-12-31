@@ -74,3 +74,16 @@ pub(super) fn repaint_after(ctx: &egui::Context, gap: Duration) {
     let began = STATE.lock().unwrap().as_ref().map_or_else(Instant::now, |p| p.last);
     ctx.request_repaint_after(gap.saturating_sub(began.elapsed()));
 }
+
+#[cfg(test)]
+mod tests {
+    /// The switch in Settings is the one the playback pacing goes by.
+    #[test]
+    fn the_setting_reaches_the_pacing() {
+        assert!(include_str!("pages.rs").contains("toggle(ui, &mut app.high_refresh,"));
+        let app = include_str!("mod.rs");
+        for used in ["let every_frame = self.high_refresh", "every_frame.unwrap_or(Duration::from_millis(33))", "high_refresh\", b(self.high_refresh)"] {
+            assert!(app.contains(used), "{used}");
+        }
+    }
+}

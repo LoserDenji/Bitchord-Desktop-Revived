@@ -2,7 +2,7 @@
 //! Open, transport buttons, Launch at login, Quit). Its Play/Pause label follows the
 //! player like a real desktop player's would, the menu shows what's playing, and it
 //! keeps working while the window is hidden behind it — the music goes on after a
-//! close.
+//! close. On Linux the mouse wheel over the icon sets the volume.
 //!
 //! On Windows and macOS the icon is created on the UI thread (it owns the platform
 //! message window), so the app creates and drops it from `logic`. Clicks arrive on
@@ -21,7 +21,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cmd {
     /// A left click on the icon, stamped when it was queued: shows or hides the window, or
     /// plays/pauses if the setting says so. A double-click is two of these close together
@@ -29,6 +29,13 @@ pub enum Cmd {
     Click(std::time::Instant),
     /// The menu's "Show" item: brings the window back.
     Show,
+    /// The wheel over the icon turned the volume, in thousandths (up or down), for
+    /// the named phone that owned it when the turn was queued. Only queued while a
+    /// steered phone owns the volume — the tray's own thread can't reach the
+    /// pairing, so the UI sends it — and relative, so turns that queue up before
+    /// the UI applies the first still add up. A turn whose phone no longer owns the
+    /// volume by the time it lands is dropped.
+    Volume(i32, String),
     PlayPause,
     Next,
     Prev,
@@ -39,6 +46,41 @@ pub enum Cmd {
 
 static PENDING: Mutex<Vec<Cmd>> = Mutex::new(Vec::new());
 static INTERACTING: AtomicBool = AtomicBool::new(false);
+
+/// How far a notch of the wheel over the icon moves the volume, in percent (Settings › Sound).
+#[cfg(target_os = "linux")]
+pub static VOLUME_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The phone whose volume the wheel over the icon turns, rather than this computer's
+/// own: the tray's own thread can't reach the pairing, so its turns are queued for
+/// the UI to send, each naming this phone back so a turn whose phone stopped owning
+/// the volume before it landed is dropped instead of spent on whoever owns it then.
+/// Kept up by the UI each frame.
+#[cfg(target_os = "linux")]
+pub static VOLUME_PHONE: Mutex<Option<String>> = Mutex::new(None);
+
+/// The phone whose volume the tray's wheel turns right now, if a steered one owns it.
+#[cfg(target_os = "linux")]
+pub fn volume_phone() -> Option<String> {
+    VOLUME_PHONE.lock().unwrap().clone()
+}
+
+/// The fraction of a queued turn that wasn't a whole thousandth of the volume yet (a
+/// touchpad's notches are fractions of a wheel's), kept until it makes one up.
+#[cfg(target_os = "linux")]
+static VOLUME_REST: Mutex<f32> = Mutex::new(0.0);
+
+/// The wheel turned the volume by `by`, as whole thousandths (up or down): a
+/// touchpad's fractional turns are held back here until they add up to one, so the
+/// many small events of a drag change the volume as one equivalent large one does.
+#[cfg(target_os = "linux")]
+pub fn volume_turned(by: f32) -> i32 {
+    let mut rest = VOLUME_REST.lock().unwrap();
+    *rest += by * 1000.0;
+    let whole = rest.trunc();
+    *rest -= whole;
+    whole as i32
+}
 
 /// How soon a second click makes a double-click: the system's on Windows, macOS's default there.
 pub fn double_click_time() -> std::time::Duration {
@@ -87,7 +129,10 @@ struct Now {
 impl Tray {
     /// `wake` is called (from the UI thread's message loop / tray thread) after each click.
     /// `playing` and `autostart_on` are what the menu shows until the next update.
-    pub fn new(icon: &crate::appicon::Variant, playing: bool, autostart_on: bool, wake: impl Fn() + Send + Sync + Clone + 'static) -> anyhow::Result<Self> {
+    /// `turn` (Linux) moves the volume by that much, on the tray's own thread: a hidden window's
+    /// next frame can be a second away.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    pub fn new(icon: &crate::appicon::Variant, playing: bool, autostart_on: bool, wake: impl Fn() + Send + Sync + Clone + 'static, turn: impl Fn(f32) + Send + Sync + 'static) -> anyhow::Result<Self> {
         let png = icon.rgba(32).ok_or_else(|| anyhow::anyhow!("icon doesn't decode"))?;
         #[cfg(not(target_os = "linux"))]
         return Ok(Self { icon: build(png, playing, autostart_on, wake)?, now: Now::default() });
@@ -99,7 +144,7 @@ impl Tray {
             // just never appears, and × closes instead of hiding a window nothing could
             // bring back. Only D-Bus itself being unreachable says so.
             let online = std::sync::Arc::new(AtomicBool::new(true));
-            let tray = LinuxTray::new(png, playing, autostart_on, online.clone(), wake);
+            let tray = LinuxTray::new(png, playing, autostart_on, online.clone(), wake, turn);
             let (changes, to_make) = channel::<Change>();
             let (tx, made) = channel();
             std::thread::Builder::new().name("tray".into()).spawn(move || {
@@ -407,11 +452,63 @@ struct LinuxTray {
     autostart: bool,
     online: std::sync::Arc<AtomicBool>,
     wake: Box<dyn Fn() + Send + Sync>,
+    turn: Box<dyn Fn(f32) + Send + Sync>,
+    wheel: Wheel,
+}
+
+/// Reads the desktop's scrolls over the icon.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Wheel {
+    /// Whether they are Qt's (see `notches`).
+    qt: bool,
+    /// When the last one came, and when the last one that counted did.
+    last: Option<(std::time::Instant, std::time::Instant)>,
+}
+
+#[cfg(target_os = "linux")]
+impl Wheel {
+    /// Scrolls closer together than this are a touchpad's: it sends one a frame, and a wheel
+    /// turned by hand is slower.
+    const SWIPE: std::time::Duration = std::time::Duration::from_millis(30);
+    /// How often a swipe counts as a notch.
+    const SWIPE_NOTCH: std::time::Duration = std::time::Duration::from_millis(150);
+
+    /// How many notches up a scroll at `now` is. Desktops don't agree on it: the Qt ones
+    /// (KDE, LXQt) pass on Qt's 120 a notch, up positive, and a touchpad's or a fine wheel's
+    /// share of that; the others (Waybar, Sway, GNOME's extension) 1 a notch, up negative.
+    /// `qt` starts as what the desktop is, and a delta too large for the others settles it.
+    ///
+    /// GNOME's extension rounds a touchpad's slightest move up to a whole notch, dozens a
+    /// swipe, so outside Qt a swipe counts one now and then.
+    fn notches(&mut self, delta: i32, now: std::time::Instant) -> f32 {
+        self.qt |= delta.unsigned_abs() >= 15;
+        if self.qt {
+            return delta as f32 / 120.0;
+        }
+        // The extension rounds a slight move down to 0: part of the swipe, but not its notch.
+        if delta == 0 {
+            self.last = self.last.map(|(_, counted)| (now, counted));
+            return 0.0;
+        }
+        let up = -(delta as f32);
+        let Some((came, counted)) = self.last else {
+            self.last = Some((now, now));
+            return up;
+        };
+        let swipe = now.duration_since(came) < Self::SWIPE;
+        if swipe && now.duration_since(counted) < Self::SWIPE_NOTCH {
+            self.last = Some((now, counted));
+            return 0.0;
+        }
+        self.last = Some((now, now));
+        if swipe { up.clamp(-1.0, 1.0) } else { up }
+    }
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxTray {
-    fn new(png: image::RgbaImage, playing: bool, autostart: bool, online: std::sync::Arc<AtomicBool>, wake: impl Fn() + Send + Sync + 'static) -> Self {
+    fn new(png: image::RgbaImage, playing: bool, autostart: bool, online: std::sync::Arc<AtomicBool>, wake: impl Fn() + Send + Sync + 'static, turn: impl Fn(f32) + Send + Sync + 'static) -> Self {
         let (width, height) = png.dimensions();
         // ksni expects ARGB32 in network byte order.
         let mut argb = Vec::with_capacity((width * height * 4) as usize);
@@ -426,6 +523,11 @@ impl LinuxTray {
             autostart,
             online,
             wake: Box::new(wake),
+            turn: Box::new(turn),
+            wheel: Wheel {
+                qt: std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|d| d == "KDE" || d == "LXQt")),
+                last: None,
+            },
         }
     }
 
@@ -482,6 +584,12 @@ impl ksni::Tray for LinuxTray {
 
     fn activate(&mut self, _x: i32, _y: i32) {
         self.push(Cmd::Click(std::time::Instant::now()));
+    }
+
+    fn scroll(&mut self, delta: i32, orientation: ksni::Orientation) {
+        if orientation == ksni::Orientation::Vertical {
+            (self.turn)(self.wheel.notches(delta, std::time::Instant::now()) * VOLUME_STEP.load(Ordering::Relaxed) as f32 / 100.0);
+        }
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -551,7 +659,8 @@ impl ksni::Tray for LinuxTray {
     }
 }
 
-fn push(cmd: Cmd, wake: &impl Fn()) {
+/// Queue `cmd` for the UI's frame, and wake it.
+pub(crate) fn push(cmd: Cmd, wake: &impl Fn()) {
     INTERACTING.store(true, Ordering::Relaxed);
     PENDING.lock().unwrap().push(cmd);
     wake();
@@ -594,6 +703,80 @@ mod tests {
         let emoji = tooltip(Some(&"😀".repeat(100)));
         assert_eq!(emoji, format!("BitChord\n{}…", "😀".repeat(58)));
         assert!(emoji.encode_utf16().count() <= 127);
+    }
+
+    /// What `deltas`, that many ms apart, come to in notches up.
+    #[cfg(target_os = "linux")]
+    fn turned(qt: bool, apart: u64, deltas: &[i32]) -> Vec<f32> {
+        let mut wheel = Wheel { qt, last: None };
+        let start = std::time::Instant::now();
+        let at = |i: usize| start + std::time::Duration::from_millis(apart * i as u64);
+        deltas.iter().enumerate().map(|(i, d)| wheel.notches(*d, at(i))).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_notch_over_the_icon_is_one_whichever_way_the_desktop_counts() {
+        // Waybar and Sway: up is -1, and two notches can come as one.
+        assert_eq!(turned(false, 40, &[-1, 1, -2]), [1.0, -1.0, 2.0]);
+        // KDE: up is 120, a touchpad's part of it a part of a notch, however fast they come.
+        assert_eq!(turned(true, 8, &[120, -120, 12]), [1.0, -1.0, 0.1]);
+        // A Qt panel on another desktop is known by its first notch.
+        assert_eq!(turned(false, 8, &[120, 12]), [1.0, 0.1]);
+    }
+
+    /// The queued thousandths keep a touchpad's fractional turns: many small ones add
+    /// up to what one equivalent large one does, instead of each rounding away.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_touchpads_fractional_turns_add_up_to_a_wheels() {
+        *VOLUME_REST.lock().unwrap() = 0.0;
+        let small = 1.0 / 120.0 * 0.05; // one Qt frame of a 5% step
+        assert_eq!((0..3).map(|_| volume_turned(small)).sum::<i32>(), 1);
+        assert_eq!(volume_turned(0.05), 50);
+        // Held-back fractions don't spill into an unrelated later turn.
+        assert_eq!(volume_turned(1.0), 1000);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_light_swipe_over_the_icon_is_a_few_notches_and_a_wheel_keeps_all_of_its() {
+        let sum = |apart, delta| turned(false, apart, &[delta; 20]).iter().sum::<f32>();
+        // GNOME's extension sends a whole notch for each frame of a swipe.
+        assert_eq!(sum(16, -1), 2.0);
+        assert_eq!(sum(8, -1), 2.0);
+        // A quicker swipe's are larger, and only its first is taken as sent.
+        assert_eq!(sum(16, -3), 4.0);
+        // A wheel turned briskly.
+        assert_eq!(sum(40, -1), 20.0);
+        assert_eq!(sum(40, 1), -20.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_swipe_down_over_the_icon_counts_though_its_slight_moves_come_as_0() {
+        let sum = |apart, deltas: &[i32]| turned(false, apart, deltas).iter().sum::<f32>();
+        // A quick one, slight at both ends.
+        let quick = [0, 0, 1, 1, 1, 1, 1, 1, 0, 0];
+        assert_eq!(sum(8, &quick), -1.0);
+        assert_eq!(sum(16, &quick), -1.0);
+        // The 0s in a longer one don't stop it from counting on, nor make a wheel of it.
+        let long = [&[0, 0][..], &[1, 0].repeat(14), &[0]].concat();
+        assert_eq!(sum(8, &long), -2.0);
+        assert_eq!(sum(8, &[0; 20]), 0.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_notch_over_the_icon_is_a_step_of_the_volume_and_sideways_none() {
+        use ksni::{Orientation, Tray as _};
+        let turned = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let t = turned.clone();
+        let mut tray = LinuxTray::new(image::RgbaImage::new(1, 1), false, false, Default::default(), || {}, move |by| t.lock().unwrap().push(by));
+        VOLUME_STEP.store(5, Ordering::Relaxed);
+        tray.scroll(120, Orientation::Horizontal);
+        tray.scroll(120, Orientation::Vertical);
+        assert_eq!(*turned.lock().unwrap(), [0.05]);
     }
 
     #[test]
@@ -665,7 +848,7 @@ mod tests {
     fn the_icon_follows_the_desktops_tray() {
         use ksni::Tray as _;
         let online = std::sync::Arc::new(AtomicBool::new(true));
-        let tray = LinuxTray::new(image::RgbaImage::new(1, 1), false, false, online.clone(), || {});
+        let tray = LinuxTray::new(image::RgbaImage::new(1, 1), false, false, online.clone(), || {}, |_| {});
         // Stays ready for the tray to come back.
         assert!(tray.watcher_offline(ksni::OfflineReason::No));
         assert!(!online.load(Ordering::Relaxed));
@@ -677,7 +860,7 @@ mod tests {
     #[test]
     fn linux_tooltip_has_the_name_once_and_the_song_as_written() {
         use ksni::Tray as _;
-        let mut tray = LinuxTray::new(image::RgbaImage::new(1, 1), false, false, Default::default(), || {});
+        let mut tray = LinuxTray::new(image::RgbaImage::new(1, 1), false, false, Default::default(), || {}, |_| {});
         assert_eq!((tray.tool_tip().title.as_str(), tray.tool_tip().description.as_str()), ("BitChord", ""));
         tray.now.song = Some("This & That — Artist".to_owned());
         assert_eq!(tray.tool_tip().description, "This & That — Artist");

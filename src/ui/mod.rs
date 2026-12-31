@@ -1280,6 +1280,10 @@ pub struct App {
     /// Settings › Appearance: no UI transition takes time — panels, hovers and the
     /// now-playing slide land at once, and a record cover doesn't spin.
     reduce_motion: bool,
+    /// Playback and animations run at the screen's refresh rate, not the paced gaps.
+    high_refresh: bool,
+    /// Settings › Appearance: scrollbars never hide (the solid kind, not floating).
+    always_show_scrollbars: bool,
     /// Whether scrolling with the trackpad pulls a page past its ends and springs it back (macOS only).
     rubber_band: bool,
     /// Settings › Appearance: the shadow and glow under the cover in Now playing.
@@ -1394,7 +1398,8 @@ pub struct App {
     /// The newest .deb version whose "update is out" dialog was shown, so it isn't
     /// re-announced on every check (the sidebar keeps saying so until it's installed).
     update_seen: Option<String>,
-    /// Update version dismissed for the rest of this session (hides the sidebar banner).
+    /// Update version dismissed for the rest of this session (hides the sidebar's
+    /// card and the dock's badge).
     update_dismissed: Option<String>,
     /// Release notes dialog (update ready, or "See all notes").
     notes_dialog: Option<notes::NotesDialog>,
@@ -2264,6 +2269,8 @@ impl App {
             spotify_canvas: get("spotify_canvas").is_none_or(|v| v == "1"),
             visual: theme::VisualPreset::from_key(&get("visual_preset").unwrap_or_default()),
             reduce_motion: get("reduce_motion").is_some_and(|v| v == "1"),
+            high_refresh: get("high_refresh").is_some_and(|v| v == "1"),
+            always_show_scrollbars: get("always_show_scrollbars").is_some_and(|v| v == "1"),
             rubber_band: get("rubber_band").is_none_or(|v| v == "1"),
             cover_fx: get("cover_fx").is_none_or(|v| v == "1"),
             quality_badge: get("quality_badge").is_some_and(|v| v == "1"),
@@ -3421,6 +3428,7 @@ impl App {
                 self.lyric_light = true;
                 self.np_bg = None;
                 self.lyrics_full_rate = false;
+                self.high_refresh = false;
                 self.np_visualizer = visualizer::Style::Off;
             }
             VisualPreset::High => {
@@ -3436,6 +3444,7 @@ impl App {
                 self.lyric_light = false;
                 self.np_bg = None;
                 self.lyrics_full_rate = true;
+                self.high_refresh = true;
                 if self.np_visualizer == visualizer::Style::Off {
                     self.np_visualizer = visualizer::Style::default();
                 }
@@ -3622,6 +3631,9 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         pace::frame(ctx);
         theme::set_rubber_band(ctx, self.rubber_band);
+        if theme::set_always_show_scrollbars(self.always_show_scrollbars) {
+            theme::install_style(ctx);
+        }
         self.lyric_view.release_hidden(ctx.cumulative_pass_nr());
         self.mini.release_hidden(ctx.cumulative_pass_nr());
         let now = ctx.input(|i| i.time);
@@ -3938,11 +3950,14 @@ impl eframe::App for App {
         // nothing; buffering polls at 4 fps. Each egui frame re-lays-out the UI, so frame
         // rate is the main CPU cost.
         let playing = self.playing();
+        // With High refresh rate on, whatever plays runs at the screen's rate: the gaps
+        // below step aside for a minimal one, and `pace::frame` (or vsync) holds the pace.
+        let every_frame = self.high_refresh.then(|| Duration::from_millis(1));
         let np = nowplaying::open_progress(ctx, self.np_open && self.current().is_some());
         let np_transition = (self.np_open && np < 1.0) || (!self.np_open && np > 0.0);
         if np_transition {
             // The sheet's own flight, paused included: 33 ms until it lands either way.
-            pace::repaint_after(ctx, Duration::from_millis(33));
+            pace::repaint_after(ctx, every_frame.unwrap_or(Duration::from_millis(33)));
         } else if self.np_open && playing && !self.mini.busy() {
             // Blur off halves the rate — but the record's spin and a moving cover
             // read as stutter at half of it, so they keep the full one.
@@ -3953,16 +3968,16 @@ impl eframe::App for App {
             } else {
                 Duration::from_millis(33)
             };
-            pace::repaint_after(ctx, wait);
+            pace::repaint_after(ctx, every_frame.unwrap_or(wait));
         } else if playing && !self.np_open && !self.mini.busy() && !widgets::equalizer_shown(ctx) && !shell::browse_moves(self) {
             // Browsing with nothing moving but the progress line and the time: the line
             // moves a few pixels a second, about one a frame at 10 fps.
-            pace::repaint_after(ctx, Duration::from_millis(100));
+            pace::repaint_after(ctx, every_frame.unwrap_or(Duration::from_millis(100)));
         } else if playing {
             // The progress line and the time glide with the extrapolated position
             // (`position_smooth`), which needs a frame to show each step: at 4 fps it stepped.
             // A line a few pixels a second needs no more than the now-playing view's 30.
-            pace::repaint_after(ctx, Duration::from_millis(33));
+            pace::repaint_after(ctx, every_frame.unwrap_or(Duration::from_millis(33)));
         } else if self.buffering {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -4611,6 +4626,8 @@ impl App {
             storage.set_string("visual_preset", self.visual.key().to_owned());
         }
         storage.set_string("reduce_motion", b(self.reduce_motion));
+        storage.set_string("high_refresh", b(self.high_refresh));
+        storage.set_string("always_show_scrollbars", b(self.always_show_scrollbars));
         storage.set_string("rubber_band", b(self.rubber_band));
         storage.set_string("cover_fx", b(self.cover_fx));
         storage.set_string("quality_badge", b(self.quality_badge));

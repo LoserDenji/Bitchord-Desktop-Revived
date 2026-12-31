@@ -2470,18 +2470,19 @@ fn playing_from(app: &mut App, ui: &mut Ui) {
 
 /// Up next's scroll area, for `n` songs and `extra` space among them. A new current song
 /// (`at`: its index and id), or a new queue, brings it to the top of the list, as far as the
-/// list can scroll. After a drop (see `queue_dropped`) the list stays where it is.
-fn queue_area(ui: &Ui, salt: &str, at: (Option<usize>, Option<String>), n: usize, extra: f32) -> egui::ScrollArea {
+/// list can scroll. After a drop (see `queue_dropped`) the list stays where it is — the
+/// drop's own play of the song, `generation`, and never a later play of the same one.
+fn queue_area(ui: &Ui, salt: &str, at: (Option<usize>, Option<String>), generation: u64, n: usize, extra: f32) -> egui::ScrollArea {
     let area = egui::ScrollArea::vertical().id_salt(("queue", salt)).auto_shrink(false);
     let shown = egui::Id::unique(("queue-at", salt));
     // Taken whether or not the place changed: it's for the drop just made, not a later one.
-    let dropped = ui.data_mut(|d| d.remove_temp::<Option<String>>(queue_dropped_id(salt)));
+    let dropped = ui.data_mut(|d| d.remove_temp::<(Option<String>, u64)>(queue_dropped_id(salt)));
     if ui.data(|d| d.get_temp::<(Option<usize>, Option<String>)>(shown)).as_ref() == Some(&at) {
         return area;
     }
     let (h, view) = (widgets::ROW_H + ui.spacing().item_spacing.y, ui.available_height());
     let row = at.0.unwrap_or(0) as f32 * h;
-    let stay = dropped.is_some_and(|id| id == at.1);
+    let stay = dropped.is_some_and(|(id, plays)| id == at.1 && plays == generation);
     ui.data_mut(|d| d.insert_temp(shown, at));
     if stay {
         return area;
@@ -2490,10 +2491,12 @@ fn queue_area(ui: &Ui, salt: &str, at: (Option<usize>, Option<String>), n: usize
     area.vertical_scroll_offset(row.min(n as f32 * h + extra - view).max(0.0))
 }
 
-/// A song was let go in Up next while `playing` (its id) plays. The drop is done before the
-/// list is next built, and may give that song another place: the list stays put for it then.
-fn queue_dropped(ui: &Ui, salt: &str, playing: Option<String>) {
-    ui.data_mut(|d| d.insert_temp(queue_dropped_id(salt), playing));
+/// A song was let go in Up next while `playing` (its id) plays as `generation`. The drop is
+/// done before the list is next built, and may give that song another place: the list stays
+/// put for that play of it then, while advancing to another entry of the same song — a new
+/// play — scrolls to it.
+fn queue_dropped(ui: &Ui, salt: &str, playing: Option<String>, generation: u64) {
+    ui.data_mut(|d| d.insert_temp(queue_dropped_id(salt), (playing, generation)));
 }
 
 fn queue_dropped_id(salt: &str) -> egui::Id {
@@ -2524,11 +2527,12 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
     widgets::check(ui, &mut app.autoplay, &tr!("ui-auto-similar"));
     ui.add_space(6.0);
     // A new current song (or a new queue) brings it back to the top of the list, as far
-    // as the list can scroll.
+    // as the list can scroll — unless a drop just moved it, which the list stays put for.
     let at = (app.queue.index, app.queue.current().map(|t| t.id.clone()));
+    let playing_id = at.1.clone();
     // The pick bar's room under the last song.
     let extra = if picking { PICK_BAR_ROOM } else { 0.0 };
-    let area = queue_area(ui, salt, at, app.queue.tracks.len(), extra);
+    let area = queue_area(ui, salt, at, app.generation, app.queue.tracks.len(), extra);
     // A pick made while picking goes on `sel` once the list is done with `app.queue`; the
     // click itself is read inside, where it's borrowed.
     let mut picked_click = None;
@@ -2544,19 +2548,27 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
             let lists = &app.lists;
             let known: Vec<Option<std::sync::Arc<super::queue::Row>>> = (0..app.queue.tracks.len()).map(|i| app.queue.row(i)).collect();
             let own = |i: usize| known.get(i).cloned().flatten().filter(|r| editing && super::collections::own_row_in(lists, deleting.as_deref(), r).is_some());
+            // Read before the row's borrows take the app apart: a steered phone's
+            // queue is a mirror, a reorder there doesn't reach the phone, which
+            // restores the mirror on its next tick, so the drag grip stays off while
+            // steering — the drag would only look like it worked.
+            let steered = app.steered().is_some();
             let (queue, liked, acts, has_current, drag, sel, picked_click) = (&app.queue.tracks, &app.liked, &mut app.actions, app.queue.index.is_some(), &mut app.row_drag, &app.queue.sel, &mut picked_click);
             let dur_w = widgets::list_dur_w(queue.iter());
             // Songs can be dragged into another order, those played and the one playing
             // too, as in YouTube Music's queue, and songs dragged in from other lists land
             // where they're let go; in a room only the host drives, that's the relay's to
-            // say. Not while picking: the picks go by place, so nothing moves.
+            // say. Not while picking: the picks go by place, so nothing moves. A steered
+            // phone's mirror can't be reordered from here — its songs still drag out, to
+            // a playlist or Liked Music, like any list that can't change order.
             let (list, movable) = (egui::Id::unique(("queue", salt)), !app.jam.locked() && !picking);
+            let reorder = movable && !steered;
             let top = ui.cursor().top();
             // The whole queue: the songs already played stay above the one playing.
             widgets::visible_rows(ui, queue.len(), |ui, i| {
                 let t = &queue[i];
                 let current = i == start && has_current;
-                if movable && !picking {
+                if movable {
                     row_drag::grip(ui, drag, list, i, t);
                 }
                 let remove = own(i).map(widgets::PlaylistRemove::Queued);
@@ -2587,13 +2599,22 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
                 }
             });
             let rows = row_drag::Rows { top, first: 0, lowest: 0, end: queue.len(), accent, spaced: None };
-            let playing = || app.queue.current().map(|t| t.id.clone());
-            if let Some(d) = row_drag::feedback(ui, drag, list, rows) {
-                queue_dropped(ui, salt, playing());
-                acts.push(Action::QueueMove { from: d.from, gap: d.gap, id: d.id });
+            if reorder {
+                if let Some(d) = row_drag::feedback(ui, drag, list, rows) {
+                    queue_dropped(ui, salt, playing_id.clone(), app.generation);
+                    acts.push(Action::QueueMove { from: d.from, gap: d.gap, id: d.id });
+                }
+            } else {
+                // The steered phone's mirror keeps its order from the phone: no reorder
+                // indicator and no move of its own — the held song only carries out to
+                // wherever takes dragged songs (row_drag::carry). This also finishes a
+                // drag begun before the queue stopped being movable (a jam host locking
+                // control mid-drag): it ends on release instead of lingering over the
+                // rows, and never issues a QueueMove of its own.
+                row_drag::carry(ui, drag, list);
             }
             if movable && let Some((gap, track)) = row_drag::receive(ui, drag, list, rows) {
-                queue_dropped(ui, salt, playing());
+                queue_dropped(ui, salt, playing_id.clone(), app.generation);
                 acts.push(Action::QueueInsert { gap, track });
             }
             // Room under the last song for the pick bar, so it scrolls clear of the bar.
@@ -2776,20 +2797,21 @@ mod tests {
     /// Up next with `n` songs, a frame for each current song in `playing`: the scroll offset
     /// each frame drew its rows at, in rows.
     fn queue_offsets(n: usize, playing: &[usize]) -> Vec<f32> {
-        let frames: Vec<_> = playing.iter().map(|&i| (i, i, false)).collect();
+        let frames: Vec<_> = playing.iter().map(|&i| (i, i, i as u64, false)).collect();
         queue_offsets_dropping(n, &frames)
     }
 
-    /// The same, a frame for each (place, song, whether a song is dropped in the list).
-    fn queue_offsets_dropping(n: usize, frames: &[(usize, usize, bool)]) -> Vec<f32> {
+    /// The same, a frame for each (place, song, the play of it, whether a song is dropped
+    /// in the list).
+    fn queue_offsets_dropping(n: usize, frames: &[(usize, usize, u64, bool)]) -> Vec<f32> {
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 600.0));
         let mut drawn = Vec::new();
-        for (frame, &(i, song, drop)) in frames.iter().enumerate() {
+        for (frame, &(i, song, play, drop)) in frames.iter().enumerate() {
             let raw = egui::RawInput { screen_rect: Some(screen), time: Some(frame as f64 / 60.0), ..Default::default() };
             ctx.run_ui(raw, |ui| {
                 let h = widgets::ROW_H + ui.spacing().item_spacing.y;
-                let area = queue_area(ui, "test", (Some(i), Some(song.to_string())), n, 0.0);
+                let area = queue_area(ui, "test", (Some(i), Some(song.to_string())), play, n, 0.0);
                 let view = ui.cursor().top();
                 area.show(ui, |ui| {
                     drawn.push((view - ui.cursor().top()) / h);
@@ -2797,7 +2819,7 @@ mod tests {
                         ui.allocate_space(egui::vec2(100.0, h - ui.spacing().item_spacing.y));
                     });
                     if drop {
-                        super::queue_dropped(ui, "test", Some(song.to_string()));
+                        super::queue_dropped(ui, "test", Some(song.to_string()), play);
                     }
                 });
             })
@@ -2822,13 +2844,16 @@ mod tests {
     #[test]
     fn up_next_stays_put_for_a_drop_only() {
         // Song 5 plays; a drop moves it to 8, and it stays put in the frames after too.
-        assert_eq!(queue_offsets_dropping(40, &[(5, 5, false), (5, 5, true), (8, 5, false), (8, 5, false)]), [5.0; 4]);
+        assert_eq!(queue_offsets_dropping(40, &[(5, 5, 7, false), (5, 5, 7, true), (8, 5, 7, false), (8, 5, 7, false)]), [5.0; 4]);
         // The next song after that scrolls, and so does the same song elsewhere without a drop.
-        assert_eq!(queue_offsets_dropping(40, &[(5, 5, true), (8, 5, false), (9, 9, false), (2, 9, false)]), [5.0, 5.0, 9.0, 2.0]);
+        assert_eq!(queue_offsets_dropping(40, &[(5, 5, 7, true), (8, 5, 7, false), (9, 9, 8, false), (2, 9, 8, false)]), [5.0, 5.0, 9.0, 2.0]);
         // The drop left the song playing where it was: what changes later isn't its doing.
-        assert_eq!(queue_offsets_dropping(40, &[(5, 5, true), (5, 5, false), (8, 5, false)]), [5.0, 5.0, 8.0]);
+        assert_eq!(queue_offsets_dropping(40, &[(5, 5, 7, true), (5, 5, 7, false), (8, 5, 7, false)]), [5.0, 5.0, 8.0]);
         // Another song started just as one was dropped.
-        assert_eq!(queue_offsets_dropping(40, &[(5, 5, true), (6, 6, false)]), [5.0, 6.0]);
+        assert_eq!(queue_offsets_dropping(40, &[(5, 5, 7, true), (6, 6, 8, false)]), [5.0, 6.0]);
+        // The queue held the same song twice, and playback moved on to its other entry:
+        // a new play of it, which the drop's stay-put isn't for.
+        assert_eq!(queue_offsets_dropping(40, &[(5, 5, 7, false), (5, 5, 7, true), (6, 5, 8, false)]), [5.0, 5.0, 6.0]);
     }
 
     /// Up next starts at its own width; saved, it stays between its narrowest and widest.

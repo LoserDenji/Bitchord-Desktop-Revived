@@ -3550,10 +3550,11 @@ impl Backend {
         let (bare_song, main_artist) = crate::ytm::lyrics_names(t);
         // The playing video's own sources, alongside the outside ones: its captions
         // and its Lyrics tab, straight from YouTube (ForkChord's YouTubeLyrics.kt).
-        // A replay's cached copy already carries them (they're folded in below), so
-        // the two API calls are skipped.
+        // A replay's cached copy already carries them — it only does once every
+        // request answered, a partial one not being cached — so the two API calls
+        // are skipped.
         let cached = self.lyrics.cached_for(&t.id);
-        let have_ytm = cached.as_ref().is_some_and(|s| s.sources.iter().any(|l| matches!(l.provider, lyrics::Provider::YoutubeCaptions | lyrics::Provider::YoutubePlain)));
+        let have_ytm = cached.as_ref().is_some_and(|s| s.sources.iter().any(|l| matches!(l.provider, lyrics::Provider::YoutubeCaptions | lyrics::Provider::YoutubePlain | lyrics::Provider::YoutubeSynced)));
         let query = lyrics::Query {
             video_id: &t.id,
             song: &t.title,
@@ -3567,27 +3568,36 @@ impl Backend {
             main_artist: &main_artist,
         };
         let (res, caps, tab) = if have_ytm {
-            (self.lyrics.fetch(&query).await, Vec::new(), Vec::new())
+            (self.lyrics.fetch(&query).await, None, None)
         } else {
-            tokio::join!(self.lyrics.fetch(&query), crate::ytm::captions(&self.api, &t.id), crate::ytm::lyrics_tab(&self.api, &t.id))
+            let (res, caps, tab) = tokio::join!(self.lyrics.fetch(&query), crate::ytm::captions(&self.api, &t.id), crate::ytm::lyrics_tab(&self.api, &t.id, query.duration.unwrap_or(0) as i32 * 1000));
+            (res, Some(caps), Some(tab))
         };
         let set = res.unwrap_or_else(|e| {
             log::warn!("lyrics failed: {e:#}");
             std::sync::Arc::new(LyricsSet::default())
         });
-        let mut extra = caps;
-        extra.extend(tab);
+        // `None`: a replay that already carries YouTube's own sources, which only
+        // happens once every request answered. Read the answers before the lyrics
+        // take the values.
+        let answered = caps.as_ref().is_none_or(|c| c.answered) && tab.as_ref().is_none_or(|tab| tab.page && tab.timed);
+        let mut extra = caps.map(|c| c.lyrics).unwrap_or_default();
+        extra.extend(tab.map(|tab| tab.lyrics).unwrap_or_default());
         extra.retain(|l| !set.sources.iter().any(|s| s.provider == l.provider));
         let mut set = if extra.is_empty() {
             set
         } else {
             // YouTube's sources arrived after `fetch` cached the song: the grown set
-            // replaces the cached one, so replays keep them.
+            // replaces the cached one, so replays keep them — but only once every
+            // request answered, so a replay retries a failed one rather than taking
+            // a partial answer for all the video's own lyrics.
             let mut sources = set.sources.clone();
             sources.extend(extra.iter().cloned());
             sources.sort_by_key(|l| lyrics::Provider::ALL.iter().position(|p| *p == l.provider));
             let grown = std::sync::Arc::new(LyricsSet { sources });
-            self.lyrics.replace_cached(&t.id, grown.clone());
+            if answered {
+                self.lyrics.replace_cached(&t.id, grown.clone());
+            }
             grown
         };
         // Dev hook: YTM_LYRICS_FAIL=<source key>[,<key>…] makes those sources come back empty.

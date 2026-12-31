@@ -4964,6 +4964,11 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
             setting_row(ui, tr!("settings-roman-only"), Some("Show the romanization in place of each line. Keep the original where no romanization is available."), |ui| {
                 toggle(ui, &mut app.roman_only, tr!("settings-roman-only"));
             });
+            divider(ui);
+            let label = tr!("settings-skip-romanization");
+            setting_row(ui, label, Some(tr!("settings-skip-romanization-desc")), |ui| {
+                language_exceptions(ui, label, &mut app.lyric_prefs.skip_romanization);
+            });
         }
         divider(ui);
         setting_row(ui, tr!("settings-translation"), Some("Translated by Unison, or Google when it can't. Lyrics that ship their own translation use it."), |ui| {
@@ -5039,7 +5044,7 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
         divider(ui);
         let label = tr!("settings-skip-translation");
         setting_row(ui, label, Some(tr!("settings-skip-translation-desc")), |ui| {
-            translation_exceptions(ui, label, &mut app.lyric_prefs);
+            language_exceptions(ui, label, &mut app.lyric_prefs.skip_translation);
         });
         divider(ui);
         setting_row(ui, tr!("settings-text-size"), Some(tr!("settings-text-size-desc")), |ui| {
@@ -5278,6 +5283,17 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
                 theme::install_style(ui.ctx());
                 app.visual = theme::VisualPreset::Custom;
             }
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-high-refresh"), Some(tr!("settings-high-refresh-desc")), |ui| {
+            if toggle(ui, &mut app.high_refresh, tr!("settings-high-refresh")).changed() {
+                // A bundle (this section's Visual preset) set this too; a hand change isn't one.
+                app.visual = theme::VisualPreset::Custom;
+            }
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-always-show-scrollbars"), Some(tr!("settings-always-show-scrollbars-desc")), |ui| {
+            toggle(ui, &mut app.always_show_scrollbars, tr!("settings-always-show-scrollbars"));
         });
         divider(ui);
         setting_row(ui, "Cover shadow and glow", Some("The soft shadow and the glow under the cover in Now playing."), |ui| {
@@ -5522,7 +5538,7 @@ impl LyricsLanguage {
 }
 
 /// Keep the menu open for several picks. The interface language changes only on restart.
-fn translation_exceptions(ui: &mut Ui, label: &str, prefs: &mut super::lyric_prefs::Prefs) {
+fn language_exceptions(ui: &mut Ui, label: &str, selected: &mut std::collections::BTreeSet<&'static str>) {
     static LANGUAGES: std::sync::OnceLock<Vec<LyricsLanguage>> = std::sync::OnceLock::new();
     let languages = LANGUAGES.get_or_init(|| {
         let mut names: Vec<_> = super::lyric_prefs::source_languages().map(|(code, key)| {
@@ -5533,7 +5549,6 @@ fn translation_exceptions(ui: &mut Ui, label: &str, prefs: &mut super::lyric_pre
         names.sort_by_cached_key(|lang| lang.name.to_lowercase());
         names
     });
-    let selected = &mut prefs.skip_translation;
     let names = languages.iter().filter(|lang| selected.contains(lang.code)).map(|lang| lang.name.as_str()).collect::<Vec<_>>().join(", ");
     let button = dropdown_button(ui, if names.is_empty() { tr!("ui-none") } else { &names }, 210.0, label);
     glass::popup(egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside), |ui| {
@@ -5618,7 +5633,7 @@ fn settings_home(app: &mut App, ui: &mut Ui) {
 /// Settings › Window.
 fn settings_window(app: &mut App, ui: &mut Ui) {
     settings_section(ui, tr!("settings-window"), None, None, |ui| {
-        setting_row(ui, tr!("settings-close-to-tray"), Some("Clicking × hides the window and keeps the music playing. The tray icon is always up: left-click shows or hides the window, and its menu has the transport buttons, Launch at login and Quit. On some Linux desktops, such as GNOME, a click opens the menu. If the icon never shows up, launching BitChord again brings the window back; --no-tray starts a session without an icon, where × quits for real. On Linux, clicking the song in the system's media controls brings it back too, and Ctrl+Q quits."), |ui| {
+        setting_row(ui, tr!("settings-close-to-tray"), Some("Clicking × hides the window and keeps the music playing. The tray icon is always up: left-click shows or hides the window, and its menu has the transport buttons, Launch at login and Quit. On some Linux desktops, such as GNOME, a click opens the menu, and the mouse wheel over the icon changes the volume where the desktop passes it on. If the icon never shows up, launching BitChord again brings the window back; --no-tray starts a session without an icon, where × quits for real. On Linux, clicking the song in the system's media controls brings it back too, and Ctrl+Q quits."), |ui| {
             toggle(ui, &mut app.close_to_tray, tr!("settings-close-to-tray"));
         });
         // A Wayland window can only be minimized, and can't bring itself back: from the

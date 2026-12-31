@@ -216,6 +216,7 @@ fn main() -> eframe::Result {
         }
     }
     update::clean_portable();
+    trim::watch();
     stream::init_dev_hooks();
     proxy::init(&data_dir());
 
