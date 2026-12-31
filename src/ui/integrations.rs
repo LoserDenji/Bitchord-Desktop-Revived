@@ -936,9 +936,14 @@ impl App {
     }
 
     pub(super) fn tray_window(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        // The wheel over the icon reads the step the tray's own thread turns it by.
+        // The wheel over the icon reads the step the tray's own thread turns it by, and
+        // whose volume it turns: a steered phone's, which only the UI can send, or this
+        // computer's own.
         #[cfg(target_os = "linux")]
-        crate::tray::VOLUME_STEP.store(self.volume_step, std::sync::atomic::Ordering::Relaxed);
+        {
+            crate::tray::VOLUME_STEP.store(self.volume_step, std::sync::atomic::Ordering::Relaxed);
+            crate::tray::VOLUME_TO_PHONE.store(self.steer_volume_now().is_some(), std::sync::atomic::Ordering::Relaxed);
+        }
         // Shells mid-refresh have been seen to drop a single show request: keep
         // re-asserting it for a few frames, focus last, once. (Before the early
         // returns below: after a show, `hidden_to_tray` is false and the rest of
@@ -964,12 +969,11 @@ impl App {
             let wake = move || c.request_repaint();
             let show = wake.clone();
             // The wheel over the icon, straight to the player: a hidden window's next frame
-            // can be a second away.
+            // can be a second away. And the turn is relative, so two before the player
+            // applied the first still add up.
             let turn = move |by: f32| {
-                let vol = audio.volume();
-                let to = (vol + by).clamp(0.0, 1.0);
-                if to != vol {
-                    audio.set_volume(to);
+                if by != 0.0 {
+                    audio.volume_by(by);
                     show();
                 }
             };
@@ -1069,6 +1073,12 @@ impl App {
                     self.tray_click = Some(at);
                 }
                 crate::tray::Cmd::Show => self.bring_back(ctx, is_wayland(frame)),
+                // The wheel over the icon while a steered phone owns the volume, sent
+                // the same way the player bar's controls send one.
+                crate::tray::Cmd::Volume(by) => {
+                    let level = (super::shell::volume_now(self) + by as f32 / 1000.0).clamp(0.0, 1.0);
+                    super::shell::set_volume(self, level);
+                }
                 crate::tray::Cmd::PlayPause => {
                     let playing = assumed_playing.unwrap_or_else(|| self.playing());
                     if self.toggle_from(playing) {

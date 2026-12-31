@@ -170,6 +170,9 @@ pub enum AudioCmd {
     /// current at `at`): following someone else's playback (listen together).
     SeekLive { pos: Duration, at: std::time::Instant },
     Volume { value: f32, speaker: Option<u64>, logarithmic: bool },
+    /// A relative turn of the volume (the tray wheel): applied against the level the
+    /// audio thread knows, so turns queuing up before it applies the first still add up.
+    VolumeBy(f32),
     LogVolume(bool),
     /// The output device failed (unplugged, headphones disconnected): sent by the
     /// device's error callback so the audio thread reopens one.
@@ -1481,6 +1484,16 @@ impl AudioHandle {
         }
         let slider = self.status.volume.lock().unwrap();
         self.send(AudioCmd::Volume { value: v, speaker: slider.speaker.map(|(generation, _)| generation), logarithmic: slider.logarithmic });
+    }
+
+    /// Turn the volume by `by` (the tray wheel): relative, so turns accepted before the
+    /// audio thread applied the first still add up — `volume()` reads only what it
+    /// committed, so a turn computed against it loses one.
+    pub fn volume_by(&self, by: f32) {
+        if self.status.volume_locked() {
+            return;
+        }
+        self.send(AudioCmd::VolumeBy(by));
     }
 
     pub fn set_output_mode(&self, mode: OutputMode, asio_device: Option<String>) {
@@ -5324,7 +5337,16 @@ fn run(
                 }
                 wake();
             }
-            Ok(cmd @ (AudioCmd::Volume { .. } | AudioCmd::LogVolume(_) | AudioCmd::Refresh)) => {
+            Ok(cmd @ (AudioCmd::Volume { .. } | AudioCmd::VolumeBy(_) | AudioCmd::LogVolume(_) | AudioCmd::Refresh)) => {
+                // The wheel's relative turn, resolved against the level this thread
+                // knows and aimed where the slider is aimed.
+                let cmd = match cmd {
+                    AudioCmd::VolumeBy(by) => {
+                        let slider = status.volume.lock().unwrap();
+                        AudioCmd::Volume { value: (slider.level() + by).clamp(0.0, 1.0), speaker: slider.speaker.map(|(generation, _)| generation), logarithmic: slider.logarithmic }
+                    }
+                    cmd => cmd,
+                };
                 match cmd {
                     AudioCmd::LogVolume(on) => status.volume.lock().unwrap().set_curve(on),
                     AudioCmd::Volume { value, speaker, logarithmic } => {
@@ -7106,6 +7128,22 @@ mod tests {
         assert_eq!(slider.level(), 0.4);
         assert!(slider.edit(0.6, Some(2), false, Some(2)));
         assert_eq!(slider.level(), 0.6);
+    }
+
+    /// The tray wheel's turn is sent as a relative one, not as a level read off the
+    /// handle: `volume()` only reads what the audio thread committed, so two turns
+    /// accepted before it applied the first would otherwise land on the same level.
+    #[test]
+    fn the_wheels_turn_is_sent_as_by_not_as_the_committed_level() {
+        let (tx, rx) = unbounded();
+        let audio = AudioHandle { tx, status: Arc::new(AudioStatus::default()) };
+        audio.status.volume.lock().unwrap().app = 0.5;
+        audio.volume_by(0.05);
+        audio.volume_by(0.05);
+        for _ in 0..2 {
+            assert!(matches!(rx.try_recv(), Ok(AudioCmd::VolumeBy(by)) if (by - 0.05).abs() < f32::EPSILON), "expected a relative volume turn");
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
