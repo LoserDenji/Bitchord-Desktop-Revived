@@ -415,13 +415,33 @@ switches both.
   closed with no visible commit reads as if the comment was dismissed
   with no code change. GitHub-side comments that CodeRabbit does not own
   still need a reply-and-resolve after the fixing push.
+- **CodeRabbit reviews on a free-tier quota.** Its check can come back
+  `neutral` with "Review rate limited" instead of a review, and an
+  `@coderabbitai review` comment posted inside the limit window sits
+  unanswered too — that is the limit at work, not a lost ping, so don't
+  keep posting them. The quota clears on its own (a matter of hours); one
+  `@coderabbitai review` after it does re-reviews the newest head, and
+  that confirming pass resolves the threads it finds fixed. Until then
+  the PR waits on its review — the CI checks are independent of
+  CodeRabbit and can go green in the meantime.
 - **A PR whose branch has fallen behind main (mergeable: false) takes a
   merge of main into it, never a rebase.** The review threads anchor to the
   pushed commits; the merge keeps them, and the conflicts are resolved by
   hand like a port's: keep the fork's hunk and re-apply main's change on
-  it, so neither feature is lost. The same port carried by two open PRs
-  (overlapping batches) takes its fixes on both branches — each is
-  reviewed on its own diff.
+  it, so neither feature is lost. Rewriting commits already pushed to the
+  PR — splitting, reordering, amending, anything that force-pushes — is
+  the same loss: GitHub re-anchors only the threads it can find again, so
+  don't rewrite what a review has already sat on.
+- **The same port carried by two open PRs (overlapping batches) takes its
+  fixes on both branches** — each is reviewed on its own diff. When one
+  of the two merges first, the survivor takes its merge of main with the
+  duplicated port's colliding hunks resolved to main's side: main's copy
+  carries the review round the branch's own copy never got, so the merge
+  keeps only what main doesn't already have — except where the branch's
+  copy carries a review fix main's lacks, which survives the merge. Watch
+  the auto-merge for both-added duplicates (the same field, function or
+  test added on both sides in different places): it keeps both, and the
+  crate no longer compiles.
 - **One logical change per commit.** Do not bundle unrelated fixes (for
   example a retry, a seek fix, a reopen fix and a lint allow) into one
   "resolve review" commit. Split by concern.
