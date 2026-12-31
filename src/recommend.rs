@@ -160,7 +160,7 @@ impl TasteLite {
     /// three months, plus the likes.
     pub fn of(l: &Listening, hide_explicit: bool) -> Self {
         let since = crate::unix_secs().saturating_sub(90 * 86_400);
-        let mut heard: Vec<String> = l.events.iter().filter(|e| e.at >= since).map(|e| e.track.id.clone()).collect();
+        let mut heard: Vec<String> = l.recent_plays(90).iter().filter(|e| e.at >= since).map(|e| e.track.id.clone()).collect();
         heard.extend(l.liked.iter().map(|t| t.id.clone()));
         heard.sort();
         heard.dedup();
@@ -201,7 +201,7 @@ impl Taste {
         let now = crate::unix_secs();
         let mut scores: HashMap<String, f64> = HashMap::new();
         let mut songs: HashMap<String, Track> = HashMap::new();
-        for e in &l.events {
+        for e in &l.recent_plays(90) {
             let age_days = now.saturating_sub(e.at) as f64 / 86_400.0;
             if age_days > 90.0 {
                 continue;
@@ -476,23 +476,45 @@ mod tests {
         crate::unix_secs() - (days_ago * 86_400.0) as u64
     }
 
-    fn listening_with_plays() -> Listening {
-        let mut l = Listening::default();
-        for _ in 0..5 {
-            l.note_left(song("a", "AA", Some(200)), at(1.0), 90.0);
-        }
-        for _ in 0..3 {
-            l.note_left(song("b", "BB", Some(200)), at(10.0), 90.0);
-        }
-        l.note_left(song("c", "CC", Some(200)), at(60.0), 90.0);
+    /// Plays in their own history file, one dir per test (they run in parallel).
+    fn listening_with_plays(name: &str, extra: &[(Track, u64, u32, &str)]) -> Listening {
+        let dir = std::env::temp_dir().join(format!("bitchord-reco-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rows: Vec<(Track, u64, u32, &str)> = vec![
+            (song("a", "AA", Some(200)), at(1.0), 90, "done"),
+            (song("a", "AA", Some(200)), at(1.0), 90, "done"),
+            (song("a", "AA", Some(200)), at(1.0), 90, "done"),
+            (song("a", "AA", Some(200)), at(1.0), 90, "done"),
+            (song("a", "AA", Some(200)), at(1.0), 90, "done"),
+            (song("b", "BB", Some(200)), at(10.0), 90, "done"),
+            (song("b", "BB", Some(200)), at(10.0), 90, "done"),
+            (song("b", "BB", Some(200)), at(10.0), 90, "done"),
+            (song("c", "CC", Some(200)), at(60.0), 90, "done"),
+        ];
+        rows.extend(extra.iter().cloned());
+        let mut l = Listening::with_plays(&dir, &rows);
         l.liked(song("liked1", "LL", Some(200)));
         l.liked(song("liked2", "AA", Some(200)));
         l
     }
 
+    /// The skips of a skipped song: moved on from within half a minute.
+    fn skipped(song: Track, ago: f64) -> (Track, u64, u32, &'static str) {
+        (song, at(ago), 4, "changed")
+    }
+
+    /// A fresh dir of one's own, the fixture's for tests without plays.
+    fn dir_for(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("bitchord-reco-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn a_play_today_outranks_a_play_last_month_and_a_like_adds_half_again() {
-        let taste = Taste::build(&listening_with_plays(), vec![]);
+        let taste = Taste::build(&listening_with_plays("outranks", &[]), vec![]);
         // seeds come from the top of the score, weighted-sampled — with one seed
         // per artist the strong "a" is nearly always in
         assert!(taste.song_seeds.iter().any(|t| t.id == "a"));
@@ -502,11 +524,9 @@ mod tests {
 
     #[test]
     fn skipped_songs_and_thrice_skipped_artists_are_kept_out_of_seeds() {
-        let mut l = listening_with_plays();
-        for i in 0..3 {
-            l.note_left(song(&format!("skipper{i}"), "CC", Some(200)), at(0.0), 4.0);
-        }
-        l.note_left(song("a", "AA", Some(200)), at(0.0), 4.0); // skip the favourite too
+        let mut extra = (0..3).map(|i| skipped(song(&format!("skipper{i}"), "CC", Some(200)), 0.0)).collect::<Vec<_>>();
+        extra.push(skipped(song("a", "AA", Some(200)), 0.0)); // the favourite too
+        let l = listening_with_plays("skips", &extra);
         let taste = Taste::build(&l, vec![]);
         assert!(taste.avoid_artists.contains("cc"));
         assert!(taste.avoid_songs.contains(&"a".to_owned()));
@@ -540,8 +560,7 @@ mod tests {
 
     #[test]
     fn picking_is_mostly_unheard_with_a_few_you_know_and_spread_over_artists() {
-        let mut l = Listening::default();
-        l.note_left(song("known", "Zed", Some(200)), at(2.0), 90.0);
+        let l = listening_with_plays("picking", &[(song("known", "Zed", Some(200)), at(2.0), 90, "done")]);
         let taste = Taste::build(&l, vec![]);
         let mut pool: Vec<Track> = vec![];
         for i in 0..24 {
@@ -562,9 +581,11 @@ mod tests {
 
     #[test]
     fn a_radio_the_listener_asked_for_keeps_the_lineup_but_not_the_ruled_out() {
-        let mut l = Listening::default();
-        l.note_left(song("heard", "Zed", Some(200)), at(2.0), 90.0);
-        l.note_left(song("old", "X", Some(200)), at(100.0), 90.0); // past the window: not heard
+        let l = listening_with_plays("radio", &[
+            (song("heard", "Zed", Some(200)), at(2.0), 90, "done"),
+            (song("old", "X", Some(200)), at(100.0), 90, "done"), // past the window: not heard
+        ]);
+        let mut l = l;
         l.ban("banned");
         l.note_reco(&[song("served", "Zed", None)]);
         let lite = TasteLite::of(&l, true);
@@ -588,11 +609,8 @@ mod tests {
 
     #[test]
     fn the_queues_own_radio_is_picked_not_kept() {
-        let mut l = Listening::default();
-        // four familiar songs, one per artist, so a spread can't eat them
-        for i in 0..4 {
-            l.note_left(song(&format!("k{i}"), &format!("K{i}"), Some(200)), at(2.0), 90.0);
-        }
+        let rows = (0..4).map(|i| (song(&format!("k{i}"), &format!("K{i}"), Some(200)), at(2.0), 90, "done")).collect::<Vec<_>>();
+        let mut l = Listening::with_plays(&dir_for("own-radio"), &rows);
         l.note_reco(&[song("lately", "Zed", None)]);
         let lite = TasteLite::of(&l, false);
         let mut pool: Vec<Track> = vec![song("lately", "Zed", None)];
@@ -678,7 +696,7 @@ mod tests {
 
     #[test]
     fn discover_seeds_come_from_three_directions_one_artist_each() {
-        let l = listening_with_plays();
+        let l = listening_with_plays("discover", &[]);
         let mut rng = Rng::seeded(7);
         let seeds = discover_seeds(&l, &mut rng);
         assert!(!seeds.is_empty());

@@ -11,7 +11,7 @@ use crate::link::Link;
 use crate::lyrics::Lyrics;
 use crate::model::Track;
 
-use super::queue::{Entry, QueueFill};
+use super::queue::{Entry, QueueFill, QueueList};
 use super::{App, MixFrom, PlayingAs, QualitySwap, Repeat, Session, Sleep, StagedNext, VideoChoice, Watched, lyric_prefs, widgets};
 
 /// Where in the blend the two songs trade places: the outgoing one holds its level for
@@ -492,6 +492,14 @@ impl App {
         self.play_list_filling_marked(tracks, start, fill, None);
     }
 
+    /// `tracks`, whose first song the hook preview is playing, at `at`: it goes on without a break.
+    pub(super) fn play_list_carrying(&mut self, tracks: Vec<Track>, at: Duration) {
+        // What the queue before played as another version of itself doesn't matter now.
+        self.playing_as = None;
+        self.carry_from = Some(at);
+        self.play_list_filling_marked(tracks, 0, None, None);
+    }
+
     /// Like `play_list_filling`, for a list deliberately shuffled before playing:
     /// `original` is its unshuffled song order.
     pub(super) fn play_list_shuffled(&mut self, tracks: Vec<Entry>, start: usize, fill: Option<QueueFill>, original: Vec<Track>) {
@@ -888,6 +896,8 @@ impl App {
     fn start_current(&mut self, at: Duration, report: bool, as_song: bool, resume_held: bool, swap: QualitySwap) {
         let as_song = std::mem::take(&mut self.resume_as_song) || as_song;
         let picked = std::mem::take(&mut self.picked) && std::env::var_os("YTM_SMOKE").is_none();
+        // The Recap's story ended on this song: the preview playing is where its play starts.
+        let carry = std::mem::take(&mut self.carry_from);
         self.note_where_left();
         // Noted again once it's playing: one that fails to start has got nowhere.
         self.left_from = None;
@@ -909,7 +919,7 @@ impl App {
         // A mid-song restart uses the upload whose timeline the position refers to.
         let carried = if !at.is_zero() || (resume_held && !as_song) { self.playing_as().cloned() } else { None };
         // A link's time is a new play starting partway in: no picking up, as from 0:00.
-        let from = linked.unwrap_or(at);
+        let from = carry.or(linked).unwrap_or(at);
         self.queue.started();
         self.clear_staged();
         self.resume_at = None;
@@ -938,9 +948,18 @@ impl App {
         // replacement in instead, which the engine reads on the replacement's start.
         let swapping = swap == QualitySwap::Merge;
         let blend = !self.bit_perfect_active() && (swapping || ((self.handoff.is_some() || self.transition.blend_skips) && from.is_zero()) || mid_song);
-        self.audio.send(if blend { AudioCmd::Handoff { natural: if swapping {
-            Some(crate::audio::Blend { ms: crate::audio::QUALITY_XFADE_MS, automix: false, merge: true })
-        } else { self.handoff } } } else { AudioCmd::Stop });
+        // `Stop` would end the preview the story left playing, which goes on till its song
+        // has loaded: only the play that takes a preview over carries it on.
+        let carried_before = self.audio.status.carry_gen.swap(if carry.is_some() { self.generation } else { 0 }, Ordering::AcqRel) != 0;
+        if carried_before && carry.is_none() {
+            // Skipped before it took over: nothing else would end the preview if this one fails.
+            self.audio.send(AudioCmd::EndPreview);
+        }
+        self.audio.send(if blend {
+            AudioCmd::Handoff { natural: if swapping {
+                Some(crate::audio::Blend { ms: crate::audio::QUALITY_XFADE_MS, automix: false, merge: true })
+            } else { self.handoff } }
+        } else if carry.is_some() { AudioCmd::Handoff { natural: None } } else { AudioCmd::Stop });
         if swap == QualitySwap::Recover && !self.bit_perfect_active() {
             self.audio.status.ease_gen.store(self.generation, Ordering::Relaxed);
         }
@@ -954,6 +973,7 @@ impl App {
         self.song_lookup = song_of.is_some().then_some(self.generation);
         self.start_sound(std::sync::Arc::default());
         self.backend.request(Req::Play { video_id: track.id.clone(), generation: self.generation, at: from, report, song_of, song: carried, track: Some(track.clone()), swap: swapping });
+        self.note_play(report);
         if mixing {
             // The outgoing song keeps the art, lyrics and media info it still deserves.
         } else {
@@ -987,9 +1007,185 @@ impl App {
 
     /// The track playing played to its end: it starts from the top next time.
     pub(super) fn left_at_end(&mut self) {
+        self.listening_history.end(crate::history::End::Done);
         if let Some(id) = self.left_from.take() {
             self.resume.forget(&id);
         }
+    }
+
+    /// The track playing is as good as over: on to the next, or to it again on Repeat one.
+    /// With nothing to go on to, it plays on.
+    pub(super) fn go_on_from_end(&mut self) {
+        let before = self.generation;
+        self.listening_history.played_out();
+        if self.repeats_one() {
+            self.play_current();
+        } else {
+            self.next();
+        }
+        if self.generation == before {
+            self.listening_history.plays_on();
+        }
+    }
+
+    /// The listening history: a new play starts as `self.generation` (`!report`: the same
+    /// one goes on, unless none is).
+    fn note_play(&mut self, report: bool) {
+        if !report && self.listening_history.carry_on(self.generation) {
+            return;
+        }
+        let Some(song) = self.heard_song().map(crate::history::Song::of) else { return };
+        let context = self.play_context();
+        // A signed-in session that hasn't said its account key yet (it's looked up on
+        // first use): the play waits for it rather than being filed under signed-out
+        // listening — `sync_history` starts it once the key has arrived, on the
+        // account it was asked for.
+        if self.backend.is_logged_in() && self.backend.history_account().is_none() {
+            self.listening_history.defer(self.generation, song, context, self.backend.listening_scope());
+            return;
+        }
+        let account = self.backend.history_account();
+        self.listening_history.begin(self.generation, song, account, context);
+    }
+
+    /// Where the playing song came from, for the listening history.
+    fn play_context(&self) -> Option<crate::history::Context> {
+        let (kind, id) = if self.queue.plays_elsewhere() {
+            // Autoplay, radio, or added to the queue.
+            ("queue", None)
+        } else {
+            match self.queue_list.as_ref()? {
+                QueueList::Album(id) => ("album", Some(id)),
+                QueueList::Playlist(id) => ("playlist", Some(id)),
+                QueueList::Artist(id) => ("artist", Some(id)),
+                QueueList::History => ("history", None),
+                QueueList::Uploads => ("uploads", None),
+                QueueList::Downloads => ("downloads", None),
+            }
+        };
+        Some(crate::history::Context { kind, id: id.cloned() })
+    }
+
+    /// Every frame: the listening history notes a stop and the song version a music
+    /// video turned out to play as, and what it has to say is shown. The listening
+    /// store's queries follow the account, and a store from before the history was
+    /// SQLite is brought into it once its account is known.
+    pub(super) fn sync_history(&mut self) {
+        let note = self.listening_history.frame(self.generation);
+        let song = self.playing_as.as_ref().filter(|p| p.generation == self.generation && !p.song.has_video()).map(|p| &p.song);
+        if self.listening_history.wants_song(song)
+            && let Some(song) = song.map(crate::history::Song::of)
+        {
+            self.listening_history.retag(song);
+        }
+        let account = self.backend.history_account();
+        let pending = self.backend.is_logged_in() && account.is_none();
+        self.listening.set_account(account.clone(), pending);
+        // The key the store's queries read arrived: Home's rows may have been built
+        // while it was pending (the recommendation ask runs on cached likes or
+        // library artists alone, and reads an empty history), so they rebuild now
+        // rather than wait out that ask's pacing.
+        if std::mem::replace(&mut self.history_key_pending, pending) && !pending {
+            self.rebuild_home_rows();
+        }
+        // A play that waited for the account key starts now that it's here — but only
+        // on the account the store is still for: a sign-in in flight swaps both on the
+        // next frame, and the waiting play goes with its own. Nor while the key itself
+        // is still being looked up: begun now, it would land under signed-out
+        // listening instead of the account it belongs to (signed-out never waits).
+        if self.backend.listening_scope() == self.listening_scope
+            && (account.is_some() || !self.backend.is_logged_in())
+        {
+            self.listening_history.resume_deferred(account.clone(), self.listening_scope.clone());
+        }
+        // The export's save dialog was picked on its own thread; its answer goes out now.
+        if let Some(path) = self.history_export_pending.lock().unwrap().take() {
+            self.listening_history.export(path);
+        }
+        // A seed that waited for the account's key lands now that it's said — checked
+        // before it's taken, or a key still unsaid drops it — and only on the account
+        // it was asked for: a sign-in in flight swaps the store, and the seed goes
+        // with its own account, never onto the new one's store.
+        if !(self.backend.is_logged_in() && self.backend.history_account().is_none())
+            && let Some((scope, history, liked)) = self.seed_pending.take()
+            && scope == self.listening_scope
+        {
+            self.listening.seed_from(self.listening_on, history, liked);
+            self.store_listening();
+            self.rebuild_home_rows();
+        }
+        self.import_listening();
+        match note {
+            Some(crate::history::Note::Cleared) => {
+                self.recap.forget();
+                // Home's rows grew from the history that's gone now.
+                self.rebuild_home_rows();
+                self.toast(tr!("settings-history-cleared"));
+            }
+            Some(crate::history::Note::ClearedExcept(e)) => {
+                // The plays are gone from the file, something of them just stayed
+                // behind: the refresh a clear gets, with the leftover's error in
+                // the cleared toast's place.
+                self.recap.forget();
+                self.rebuild_home_rows();
+                self.toast(e);
+            }
+            Some(crate::history::Note::Exported(n)) => self.toast(tr!("settings-history-exported", count = n)),
+            Some(crate::history::Note::Failed(e)) => self.toast(e),
+            None => {}
+        }
+    }
+
+    /// The store from before the history was SQLite still carries its plays: once the
+    /// account they belong to is known (a signed-out store's is), they move over.
+    fn import_listening(&mut self) {
+        // A background instance reports no plays (see `reports_plays`): the old
+        // store's plays wait in their file for a real one, where the likes already
+        // went in.
+        if !crate::backend::reports_plays() {
+            return;
+        }
+        if self.listening.events.is_empty() && self.listening.skips.is_empty() {
+            return;
+        }
+        let scope = self.listening_scope.clone();
+        // The store belongs to the account the backend is on now; a sign-in in flight
+        // swaps it on the next frame, and its plays go with it, not under the new
+        // account's key.
+        if self.backend.listening_scope() != scope {
+            return;
+        }
+        let account = if scope.is_some() { self.backend.history_account() } else { None };
+        if scope.is_some() && account.is_none() {
+            // The session hasn't said whose key the plays go under yet; nothing is lost
+            // by waiting.
+            return;
+        }
+        let rows = self.listening.pending_import(account.as_deref());
+        if rows.is_empty() {
+            self.listening.import_done(self.backend.data_dir());
+            return;
+        }
+        // No durable name for the batch (the read that would have given it one
+        // didn't happen): its import waits for a load that reads its file, rather
+        // than landing under a name its plays can't be recognized by later.
+        let Some(key) = self.listening.import_key() else {
+            return;
+        };
+        match crate::history::import(self.backend.data_dir(), &key, &rows) {
+            Ok(n) => {
+                log::info!("listening: imported {n} plays into the history");
+                // Only now are the hand-off's plays the history's: a failed import
+                // keeps them where they are, waiting for the next try.
+                self.listening.import_done(self.backend.data_dir());
+            }
+            Err(e) => log::warn!("listening: couldn't import into the history: {e:#}"),
+        }
+    }
+
+    /// Something the listener asked for is still being looked up, and plays once it's found.
+    pub(super) fn play_on_its_way(&self) -> bool {
+        self.play_pending.is_some() || self.link_pending.as_ref().is_some_and(plays)
     }
 
     /// The playing track's title, artist and length for the system's media controls,
@@ -1421,6 +1617,7 @@ impl App {
         // sound going in around it.
         self.start_sound(staged.speed);
         self.backend.request(Req::GaplessStarted { track: shown.clone(), generation });
+        self.note_play(true);
         self.show_in_media(&shown);
         if let Some(m) = &mut self.media {
             m.start(Duration::ZERO);
@@ -1638,11 +1835,7 @@ impl App {
         if segment_holds_for_sleep(seg.end, duration, self.sleep) {
             self.sleep_at_song_end();
         } else if seg.end >= duration - 1.0 {
-            if self.repeats_one() {
-                self.play_current();
-            } else {
-                self.next();
-            }
+            self.go_on_from_end();
         } else {
             self.audio.send(AudioCmd::Seek(Duration::from_secs_f64(seg.end)));
         }

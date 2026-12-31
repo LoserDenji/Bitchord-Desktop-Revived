@@ -293,6 +293,7 @@ fn entries(app: &App) -> Vec<Entry> {
     add(Group::Pages, Command::Go(Page::Library(LibTab::Playlists)), tr!("nav-library"), "", icon::LIBRARY);
     add(Group::Pages, Command::Go(Page::Downloads), tr!("settings-downloads"), "", icon::DOWNLOAD);
     add(Group::Pages, Command::Go(Page::Jam), tr!("nav-listen-together"), "", icon::USERS);
+    add(Group::Pages, Command::Go(Page::Recap), tr!("nav-recap"), "", icon::CHART);
     add(Group::Pages, Command::Go(Page::Transfer), tr!("transfer-title"), "", icon::UPLOAD);
     add(Group::Pages, Command::Go(Page::Settings), tr!("settings-title"), "", icon::SETTINGS);
     let song = app.current().is_some();

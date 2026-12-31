@@ -122,6 +122,16 @@ that need the network, a signed-in account or `YTM_*` env vars are
 `#[ignore]`d — plain `cargo test` is offline and hermetic; run one with
 `cargo test -- --ignored <name> --nocapture` (several want `--release`).
 
+The Advisories workflow (`.github/workflows/advisories.yml`, cargo-deny) fails
+a PR on any RustSec advisory in `Cargo.lock`. A new advisory for a crate
+already in the lock arrives with **no change to this repo**, so every local
+gate can be green while that check is red — don't hunt the diff for it. Fix it
+by bumping the crate (`cargo update -p <crate>`, the call without `--locked`
+because it must write the lock; several versions of one crate in the lock
+need the version too — illustratively, `cargo update -p zbus@5.19.0`, the
+older of the two being left), and commit the lock. Never silence it with a
+deny `ignore`.
+
 `vendor/egui-prismglass` is the design-system crate at 0.5.0 (upstream git
 `main`, rev `9950f3b`) — **0.5.0 is not on crates.io** (registry tops out at
 0.4.1), so it is vendored like souvlaki and winit and wired through
@@ -178,8 +188,10 @@ Placeholders are Fluent's: `tr!("id", count = n)`.
 ## Porting from upstream ytm-rs
 
 0. To read upstream history without paying for it in disk: clone shallow
-   (`git clone --depth 1 https://github.com/grapedjuice/ytm-rs.git`),
-   and only deepen as far as the log you need
+   (`git clone --depth 1 https://github.com/grapedjuice/aeri.git` — the
+   upstream repo ytm-rs was renamed aeri; the old `ytm-rs` URLs still
+   redirect, but the checkout says aeri and its commits are the ones the
+   port messages name), and only deepen as far as the log you need
    (`git fetch --deepen 100`, or `--unshallow` for all of it). `git log -S`
    on a shallow clone finds nothing — deepen first, then search.
 1. Read the upstream diff: `git -C <ytm-rs> show <commit> -- src/`.
@@ -343,6 +355,29 @@ Deliberate divergences a port or a cleanup must not quietly take out
   piece must not quietly bring the frost back — the
   `the_canvas_fits_whole_and_keeps_its_shape` test in `nowplaying.rs`
   is the checklist for the fit.
+
+---
+
+## The listening history and the Recap
+
+Every play is noted in `history.db` in the data folder (`src/history.rs`:
+SQLite, written on its own thread from messages the UI sends, cleared and
+exported from Settings › Storage). The Recap page reads it (`src/recap.rs`
+works out the stats off the UI thread; `src/ui/recap*.rs` the page, its
+four-slide story and the share cards; `src/raster.rs` turns the cards into
+PNGs). The fork's own Home rows and recommendation signals
+(`src/listening.rs`) are rows of the same file: plays and skips live only
+there (`listening_signals` is the signals table, the liked songs through
+the `songs` table), so nothing of the listening feature is stored as JSON —
+a store from before the move is brought over on its first load, its plays
+waiting in a `<scope>.pending.json` until their account is known and then
+imported once. A change here must not quietly take the queries back into a
+file, nor the recording out of `history.rs`. An account's plays carry its
+`history_key` (`webmusic::Session::history_key`, a hash of the account's
+datasyncId), `NULL` signed out; the queries filter by the same value. The
+signals are keyed by the store's own scope (the SAPISID `scope_key`, `""`
+signed out), which is what the files were named for — switching accounts
+switches both.
 
 ---
 

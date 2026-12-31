@@ -103,6 +103,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::Settings => {}
             Page::Transfer => super::transfer::page(app, ui, now),
             Page::Jam => super::jam::page(app, ui),
+            Page::Recap => super::recap::page(app, ui),
             Page::Connect => super::connect::page(app, ui),
             Page::PhoneConnect => super::connect::phone_page(app, ui),
         }
@@ -188,6 +189,8 @@ impl Rows {
             number,
             rank: false,
             show_album,
+            plays_col: false,
+            plays: None,
             current: self.current.is(&t.id),
             playing: self.playing,
             accent: self.accent,

@@ -507,6 +507,11 @@ fn has_namesake(links: &[Link], i: usize) -> bool {
 }
 
 pub fn icon_at(ui: &Ui, center: Pos2, glyph: char, size: f32, color: Color32) {
+    // Not in the icon font: drawn from Lucide's path data instead.
+    if glyph == theme::icon::CHART {
+        super::vector::lucide(ui, super::vector::CHART, center, size, color);
+        return;
+    }
     // Centred on the drawn shape: egui places these glyphs flush left in their box
     // (dropping the font's side bearing) and a little high, so box-centring is off.
     let g = ui.painter().layout_no_wrap(glyph.to_string(), theme::icon_font(size), color);
@@ -605,6 +610,31 @@ pub fn pill(ui: &mut Ui, label: &str, glyph: Option<char>, primary: bool) -> Res
     let r = rect.shrink(if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 });
     ui.painter().rect_filled(r, 19.0, fill);
     let mut x = r.left() + 18.0;
+    if let Some(g) = glyph {
+        icon_at(ui, pos2(x + 8.0, r.center().y), g, 17.0, fg);
+        x += icon_w;
+    }
+    ui.painter().galley(pos2(x, r.center().y - text.size().y / 2.0), text, fg);
+    resp
+}
+
+/// A [`pill`] at least `width` wide, its label in the middle.
+pub fn pill_at_least(ui: &mut Ui, label: &str, glyph: Option<char>, primary: bool, width: f32) -> Response {
+    // Laid out once; the colour is given when it's painted.
+    let text = ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(14.0), Color32::PLACEHOLDER);
+    let icon_w = if glyph.is_some() { 24.0 } else { 0.0 };
+    let content = text.size().x + icon_w + 36.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(content.max(width), 38.0), Sense::click());
+    let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+    let (fill, fg) = if primary {
+        if theme::light() { (theme::lerp_color(theme::text(), Color32::BLACK, h), Color32::WHITE) } else { (theme::lerp_color(Color32::from_gray(240), Color32::WHITE, h), Color32::from_gray(12)) }
+    } else {
+        (theme::glass(0.10 + 0.08 * h), theme::text())
+    };
+    let r = rect.shrink(if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 });
+    ui.painter().rect_filled(r, 19.0, fill);
+    let mut x = r.left() + 18.0 + (rect.width() - content).max(0.0) / 2.0;
     if let Some(g) = glyph {
         icon_at(ui, pos2(x + 8.0, r.center().y), g, 17.0, fg);
         x += icon_w;
@@ -1033,6 +1063,13 @@ pub fn paint_cover_fill(ui: &Ui, rect: Rect, thumbs: &[Thumb], tint: Color32) {
 /// like [`paint_song_cover`].
 pub fn paint_song_cover_fill(ui: &Ui, rect: Rect, t: &Track, tint: Color32) {
     cover_fill(ui, rect, &t.thumbs, Some(t), tint);
+}
+
+/// The middle of the cover at `url` filling `rect`, whatever its shape, fetched `px` wide:
+/// rects of different sizes showing one cover share the picture.
+pub fn paint_cover_slice(ui: &Ui, url: &str, rect: Rect, radius: f32, px: u32, tint: Color32) {
+    let url = steady_url(ui.ctx(), url, px);
+    paint_remote_uv_for(ui, &url, rect, radius, tint, |size| fill_uv(file_cover_uv(size), rect.size()));
 }
 
 fn cover_fill(ui: &Ui, rect: Rect, thumbs: &[Thumb], song: Option<&Track>, tint: Color32) {
@@ -2061,6 +2098,12 @@ pub struct RowOpts {
     /// song, the way Mochy's Most played counts its rows down.
     pub rank: bool,
     pub show_album: bool,
+    /// Leave room for a plays column, whether or not this song has a count: set for a
+    /// whole list, so its album and plays columns line up from row to row.
+    pub plays_col: bool,
+    /// A count shown in place of the song's own. For the row only: it doesn't travel with
+    /// the song to the queue or a jam, as `Track::plays` does.
+    pub plays: Option<u64>,
     pub current: bool,
     pub playing: bool,
     pub accent: Color32,
@@ -2405,9 +2448,10 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
     let avail = right - dur_w - rating_w - x;
     let text_right = right - dur_w - rating_w;
     // An album's own artists are left out, so those rows keep the usual columns. The
-    // plays column follows the track carrying a count: the fork's rows key it on `t.plays`.
-    let RowColumns { title_w, artist_x, album_x, plays_x } = row_columns(x, avail, o.show_album, t.plays.is_some(), o.artist_col && !o.album_artists);
-    let plays = t.plays.map(|n| tr!("status-plays", count = n, shown = crate::i18n::count(n)));
+    // plays column follows the track carrying a count: the fork's rows key it on `t.plays`,
+    // and a row can carry one of its own (the Recap's top songs).
+    let RowColumns { title_w, artist_x, album_x, plays_x } = row_columns(x, avail, o.show_album, o.plays_col || t.plays.is_some(), o.artist_col && !o.album_artists);
+    let plays = o.plays.or(t.plays).map(|n| tr!("status-plays", count = n, shown = crate::i18n::count(n)));
     let title_col = if o.current { o.accent } else if o.hidden { theme::with_alpha(theme::text_dim(), opacity) } else { theme::text() };
     // The fork's rank rows (Mochy's Most played) keep the numbered-rows look: name only.
     let artists = if o.album_artists || o.rank || artist_x.is_some() { String::new() } else { t.artist_line() };
@@ -4068,6 +4112,8 @@ mod double_click_tests {
             number: None,
             rank: false,
             show_album: false,
+            plays_col: false,
+            plays: None,
             current: false,
             playing: false,
             accent: egui::Color32::RED,

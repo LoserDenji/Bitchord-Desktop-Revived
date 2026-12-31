@@ -1,5 +1,8 @@
 ### Dialog titles, buttons and explanatory text.
 
+dialog-clear-history-title = Clear listening history?
+dialog-clear-history-body = Every play noted on this computer is deleted, for every account. This can't be undone.
+
 dialog-delete-playlist-title = Delete playlist?
 dialog-delete-playlist = Delete playlist
 dialog-name = Name

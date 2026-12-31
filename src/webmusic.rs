@@ -35,6 +35,11 @@ pub struct Session {
     /// not an anonymous visitor's.
     #[serde(default)]
     pub visitor_data: Option<String>,
+    /// The Google account's own ID (from `datasyncId`), the same across sign-ins: what
+    /// the local listening history tells accounts apart by. Sessions saved before it
+    /// was kept get it on their next check.
+    #[serde(default)]
+    pub user: Option<String>,
     /// Cookies Google replaced while answering a request made from here (the Premium
     /// check, the web player), for the API to take into the session.
     #[serde(skip)]
@@ -75,7 +80,7 @@ const LEGACY: &str = "rustypipe_cache.json";
 
 impl Session {
     pub fn new(cookie: String, session_index: u32, page_id: Option<String>) -> Self {
-        let mut session = Self { cookie, listening_key: None, session_index, page_id, visitor_data: None, replaced: Default::default(), login: new_login() };
+        let mut session = Self { cookie, listening_key: None, session_index, page_id, visitor_data: None, user: None, replaced: Default::default(), login: new_login() };
         session.listening_key = session.listening_digest();
         session
     }
@@ -285,6 +290,15 @@ impl Session {
 
     pub fn scope_key(&self) -> Option<String> {
         Some(self.listening_digest()?.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// Which account and channel the local listening history files plays under: a short
+    /// hash, never the IDs themselves. `None` until the account's ID is known.
+    pub fn history_key(&self) -> Option<String> {
+        use sha2::Digest;
+        let user = self.user.as_deref()?;
+        let hash = sha2::Sha256::digest(format!("{user}|{}", self.page_id.as_deref().unwrap_or("")));
+        Some(hash[..8].iter().map(|b| format!("{b:02x}")).collect())
     }
 
     async fn post(&self, http: &reqwest::Client, origin: &str, endpoint: &str, client: (&str, &str, &str), body: Value) -> anyhow::Result<Value> {
@@ -770,16 +784,17 @@ mod tests {
         assert_eq!((brand.channel(), brand.on_channel(None).channel()), (Some("42"), None));
         // Still the same once Google replaces cookies, SAPISID included.
         let dir = tempfile::tempdir().unwrap();
-        let mut history = crate::listening::Listening::default();
-        history.note_left(crate::model::Track { id: "song".into(), duration: Some(200), ..Default::default() }, 123, 90.0);
-        std::fs::write(dir.path().join("listening.json"), serde_json::to_vec(&history).unwrap()).unwrap();
-        assert_eq!(crate::listening::Listening::load(dir.path(), s.scope_key().as_deref()).events, history.events);
+        let event = crate::listening::Event { track: crate::model::Track { id: "song".into(), duration: Some(200), ..Default::default() }, at: 123, played: 90 };
+        // the JSON version's store, as a version before the move left it
+        let old = crate::listening::OldStore { events: [event.clone()].into(), ..Default::default() };
+        std::fs::write(dir.path().join("listening.json"), serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(crate::listening::Listening::load(dir.path(), s.scope_key().as_deref()).events, std::collections::VecDeque::from([event.clone()]));
         let replaced = brand.updated(["SAPISID=new; Domain=.youtube.com"]).unwrap();
         assert!(replaced.same_login(&s));
         let restored: Session = serde_json::from_slice(&serde_json::to_vec(&replaced).unwrap()).unwrap();
         for session in [&replaced, &restored] {
             assert_eq!(session.scope_key(), s.scope_key());
-            assert_eq!(crate::listening::Listening::load(dir.path(), session.scope_key().as_deref()).events, history.events);
+            assert_eq!(crate::listening::Listening::load(dir.path(), session.scope_key().as_deref()).events, std::collections::VecDeque::from([event.clone()]));
         }
         // Another sign-in isn't, even with the same cookies (or none of the ones compared).
         assert!(!Session::new("SID=a; SAPISID=k".into(), 0, None).same_login(&s));

@@ -271,15 +271,17 @@ impl Api {
         }
     }
 
-    /// Fill in the signed-in browser's visitor ID for a session from before it was kept.
+    /// Fill in the signed-in browser's visitor ID and the account's ID for a session from
+    /// before they were kept.
     pub async fn ensure_visitor(&self) {
-        let Some(account) = self.account().filter(|a| a.visitor_data.is_none()) else { return };
+        let Some(account) = self.account().filter(|a| a.visitor_data.is_none() || a.user.is_none()) else { return };
         match self.session_from_cookie(&account.cookie).await {
             Ok(fresh) => {
                 let mut slot = self.account.write().unwrap();
                 if let Some(cur) = slot.as_ref().filter(|s| s.same_login(&account)) {
                     let mut next = (**cur).clone();
-                    next.visitor_data = fresh.visitor_data;
+                    next.visitor_data = next.visitor_data.take().or(fresh.visitor_data);
+                    next.user = next.user.take().or(fresh.user);
                     if let Some(dir) = self.file.parent() {
                         next.save(dir);
                     }
@@ -792,6 +794,7 @@ impl Api {
         // account's own channel; requests for a brand channel name it in X-Goog-PageId.
         let html_datasync = between(&html, "\"datasyncId\":\"", "\"");
         let page_id = html_datasync.and_then(page_id_from_datasync);
+        let user = html_datasync.and_then(user_from_datasync);
         let session_index = between(&html, "\"SESSION_INDEX\":\"", "\"").and_then(|s| s.parse().ok()).unwrap_or(0);
         let mut session = Session::new(cookie.to_owned(), session_index, page_id);
         session.visitor_data = between(&html, "\"VISITOR_DATA\":\"", "\"").filter(|v| !v.is_empty()).map(str::to_owned);
@@ -836,6 +839,7 @@ impl Api {
             },
         }
         anyhow::ensure!(session.has_auth_cookie(), tr!("backend-cookie-no-sapisid"));
+        session.user = user;
         Ok(session)
     }
 }
@@ -845,6 +849,14 @@ impl Api {
 fn page_id_from_datasync(raw: &str) -> Option<String> {
     let (page, user) = raw.split_once("||")?;
     (!user.is_empty()).then(|| page.to_owned())
+}
+
+/// The account's own ID from the same `datasyncId`: the `user` half, or for the
+/// account's own channel the `page` half, which carries it there. It keys the
+/// listening history (`Session::history_key`).
+fn user_from_datasync(raw: &str) -> Option<String> {
+    let (page, user) = raw.split_once("||")?;
+    (!user.is_empty()).then(|| user.to_owned()).or_else(|| (!page.is_empty()).then(|| page.to_owned()))
 }
 
 /// Outcome of the fallback `account/account_menu` request when the results page lacked
