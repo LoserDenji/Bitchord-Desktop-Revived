@@ -434,14 +434,15 @@ switches both.
   don't rewrite what a review has already sat on.
 - **The same port carried by two open PRs (overlapping batches) takes its
   fixes on both branches** — each is reviewed on its own diff. When one
-  of the two merges first, the survivor takes its merge of main with the
-  duplicated port's colliding hunks resolved to main's side: main's copy
-  carries the review round the branch's own copy never got, so the merge
-  keeps only what main doesn't already have — except where the branch's
-  copy carries a review fix main's lacks, which survives the merge. Watch
-  the auto-merge for both-added duplicates (the same field, function or
-  test added on both sides in different places): it keeps both, and the
-  crate no longer compiles.
+  of the two merges first, the survivor takes its merge of main, and each
+  of the duplicated port's colliding hunks is resolved by hand: main's
+  copy is the base — it carries the review round the branch's own copy
+  never got — and every change that exists only on the branch in that
+  hunk is re-applied on top of it, a review fix main lacks or any other
+  branch-only edit, so neither side is lost. Watch the auto-merge for
+  both-added duplicates (the same field, function or test added on both
+  sides in different places): it keeps both, and the crate no longer
+  compiles.
 - **One logical change per commit.** Do not bundle unrelated fixes (for
   example a retry, a seek fix, a reopen fix and a lint allow) into one
   "resolve review" commit. Split by concern.
