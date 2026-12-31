@@ -1781,7 +1781,7 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
             let lpos = pos2(cx - 88.0, cy);
             let lresp = ui.interact(Rect::from_center_size(lpos, Vec2::splat(32.0)), ui.scope_id().with("mini-like"), Sense::click());
             let name = if liked { tr!("ui-unlike") } else { tr!("ui-like") };
-            let lresp = named(lresp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let lresp = named(lresp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
             let lh = theme::anim_bool(&ctx, lresp.id.with("h"), lresp.hovered(), 0.15);
             let pop = theme::anim_bool(&ctx, ("liked", &t.id), liked, 0.3);
             // A liked song keeps a soft disc behind its star, as the player bar's does.
@@ -1793,7 +1793,8 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
             let tint = theme::lerp_color(theme::lerp_color(theme::text_dim(), theme::text(), lh), app.accent_color(), pop);
             // Held, the star drains and the like goes only once the hold is done (see `ratings`).
             let gesture = super::ratings::like_gesture(ui, &lresp, (&t.id, app.generation), liked, None);
-            super::ratings::likes_tip(&lresp, &t.id, None, gesture.hint);
+            // The count's tooltip carries the like action as its fallback, as the player bar's does.
+            super::ratings::likes_tip(&lresp, &t.id, Some(name), gesture.hint);
             glyphs::draw(ui, lpos, size, glyphs::STAR, tint);
             if pop > 0.0 {
                 glyphs::draw(ui, lpos, size, glyphs::STAR_FILLED, theme::with_alpha(app.accent_color(), pop * (1.0 - gesture.progress)));
