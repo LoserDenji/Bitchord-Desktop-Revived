@@ -284,8 +284,12 @@ the truth.
   transient platform job — a `tar -xzpf -` extraction run as the user —
   that takes ~3.5 GB for a minute or two and can ENOSPC a build in flight
   (`couldn't create a temp dir … No space left on device` at a crate's
-  rmeta): that one frees itself; keep ~2 GB of headroom and rerun the
-  gate, the built deps are still warm.
+  rmeta): that one frees itself, but ~2 GB of headroom does not cover it —
+  a build with 2 GB free still dies when the extraction starts. Reserve
+  the extraction's ~3.5 GB on top of the build's own room (start the gate
+  with ~5.5 GB free, or accept that a build can die mid-flight through no
+  fault of its own while the transient job runs) and rerun the gate, the
+  built deps are still warm.
 - Running the app for real (docs/headless.md) needs Xvfb, which isn't
   preinstalled either — fetch it the same way (apt-get download xvfb, its
   missing .so deps by `ldd`, into ~/gtk-local) or stick to
