@@ -125,15 +125,15 @@ pub fn np_moves(app: &App) -> bool {
 /// instead of sampling it at the refresh: the background swelling with the music,
 /// which rides the beat; the 1.4 s crossfade to new art, whose eased tail would
 /// otherwise stand un-sampled on the frost once the repaints it asked for stop
-/// (`App::update`); and a shelf let go or an arrow's page-on gliding the page,
-/// which runs through frames with no input event in them and lands on one that
-/// asks for no repaint (`widgets::page_gliding`) — whatever page is under the
+/// (`App::update`); and the page's own input-less motions — a shelf let go or an
+/// arrow's page-on gliding it, a thumbnail fading in (`widgets::page_moving`) —
+/// which land on a frame that asks for no repaint, whatever page is under the
 /// pill, flat fill or art. The background's drift is the other side of that
 /// judgement and is left out — it moves a few pixels a second, which the frost's
 /// own blur hides between samples (island_glass.rs).
 fn island_full_rate(app: &App) -> bool {
     use crate::preset::BgMode;
-    if widgets::page_gliding() {
+    if widgets::page_moving() {
         return true;
     }
     let look = app.look();
@@ -1532,10 +1532,10 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     // pill's backdrop is the page itself, and only a read of the framebuffer frosts it.
     // Read the bare page before the shadow; the glass covers the shadow's interior.
     let glass = if frosted {
-        // A gliding page (a shelf let go, an arrow's page-on) asks for its own frames
-        // while it runs, but not for the one after it lands — the frame that frosts
-        // the landing read in (island_glass.rs).
-        if widgets::page_gliding() {
+        // A moving page (a shelf let go, an arrow's page-on, a thumbnail fading in)
+        // asks for its own frames while it runs, but not for the one after it lands
+        // — the frame that frosts the landing read in (island_glass.rs).
+        if widgets::page_moving() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
         }
         app.island_glass.prepare(ui, cap, !app.disable_blur, fill, island_full_rate(app))

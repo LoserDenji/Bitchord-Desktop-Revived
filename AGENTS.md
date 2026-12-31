@@ -342,9 +342,10 @@ Deliberate divergences a port or a cleanup must not quietly take out
   the pill re-reads the page under it only where that page can have moved —
   input this frame, the pill's own glide, a zoom or a new tint, the frames
   the bar wasn't drawn in (now playing over it, the window hidden), the
-  background swelling with the music, the artwork crossfading to new art, a
-  shelf's glide of the page (a flick's coast, an arrow's page-on — frames
-  with no input event in them, landing on one that asks for no repaint) —
+  background swelling with the music, the artwork crossfading to new art, the
+  page's own input-less motions (a shelf's glide — a flick's coast, an arrow's
+  page-on — or a thumbnail fading in; frames with no input event in them,
+  landing on one that asks for no repaint) —
   and otherwise once every 100 ms, the drift's own pace; the blur and the
   upload are spared again when the read comes back the same. The read, the
   blur and the upload ran on every frame before and were most of what the

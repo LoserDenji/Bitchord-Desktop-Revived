@@ -3017,7 +3017,7 @@ fn h_scroll_with<R>(ui: &mut Ui, id: &str, nudge: i32, full: f32, content_width:
         }
         // The glide's frames carry no input event either; the frost under the island
         // reads them at full rate while the glide lasts (shell.rs).
-        page_glides_for(std::time::Duration::from_millis(50));
+        page_in_motion(std::time::Duration::from_millis(50));
     }
     let out = area.show(ui, |ui| ui.horizontal_top(|ui| {
         ui.set_min_width(content_width);
@@ -3045,28 +3045,29 @@ enum ShelfDrag {
     Coast(f32),
 }
 
-/// The instant a page's running glide ends, if one is: a shelf let go (its flick
-/// coasting the page) or an arrow's page-on moves the page under the player island
-/// through frames that carry no input event, so the island's frost would sample them
-/// only at its refresh pace and could miss the frame the glide lands on. The shelf
-/// sets it while it glides; `shell::island_full_rate` reads those frames at full
-/// rate and `shell::player_bar` keeps a frame coming until the landing read is
-/// frosted in (island_glass.rs).
-static PAGE_GLIDE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// The instant the page's running motion ends, if one is: a shelf let go (its flick
+/// coasting the page) or an arrow's page-on gliding it, a thumbnail fading in —
+/// anything that moves the page under the player island through frames that carry
+/// no input event, so the island's frost would sample it only at its refresh pace
+/// and could miss the frame the motion lands on. The page sets it while it moves;
+/// `shell::island_full_rate` reads those frames at full rate and
+/// `shell::player_bar` keeps a frame coming until the landing read is frosted in
+/// (island_glass.rs).
+static PAGE_MOTION: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
-/// A page's glide — a shelf's coast, an arrow's page-on — runs for `dur` from now.
-/// A longer one already running stands: a shelf's arrows can page on while its
+/// The page moves — a shelf's coast or page-on, a thumbnail's fade — for `dur` from
+/// now. A longer one already running stands: a shelf's arrows can page on while its
 /// flick still coasts, and the shorter refresh must not end the other's full rate.
-fn page_glides_for(dur: std::time::Duration) {
+fn page_in_motion(dur: std::time::Duration) {
     let end = std::time::Instant::now() + dur;
-    let mut glide = PAGE_GLIDE.lock().unwrap();
-    *glide = (*glide).max(Some(end));
+    let mut motion = PAGE_MOTION.lock().unwrap();
+    *motion = (*motion).max(Some(end));
 }
 
-/// Whether a page's glide runs now, moving the page under the player island with no
-/// input event to show for it.
-pub fn page_gliding() -> bool {
-    PAGE_GLIDE.lock().unwrap().is_some_and(|end| std::time::Instant::now() < end)
+/// Whether the page moves now, under the player island, with no input event to
+/// show for it.
+pub fn page_moving() -> bool {
+    PAGE_MOTION.lock().unwrap().is_some_and(|end| std::time::Instant::now() < end)
 }
 
 /// A drag on a shelf. A finger, once it has gone a few points, scrolls only the way it
@@ -3121,7 +3122,7 @@ fn shelf_drag(ui: &Ui, resp: &Response, state_id: egui::Id) -> ShelfDrag {
                 // The coast runs the page under the island through frames with no input
                 // event in them: the frost reads them at full rate until it lands —
                 // 0.6 s of coast and a frame or two for the landing (shell.rs).
-                page_glides_for(std::time::Duration::from_millis(650));
+                page_in_motion(std::time::Duration::from_millis(650));
             }
         }
         (moved, axis) = (Vec2::ZERO, None);
@@ -3167,6 +3168,10 @@ fn paint_remote_uv_for(ui: &Ui, url: &str, rect: Rect, radius: f32, tint: Color3
             };
             if a < 1.0 {
                 ctx.request_repaint();
+                // The fade runs through frames with no input event in them, wherever
+                // on the page the thumbnail sits: the frost under the island reads
+                // them at full rate until it lands (shell.rs).
+                page_in_motion(std::time::Duration::from_millis(50));
             }
             let uv = uv_for(texture.size);
             egui::Image::from_texture(texture).uv(uv).corner_radius(CornerRadius::same(radius as u8)).tint(tint.gamma_multiply(theme::ease_out(a))).paint_at(ui, rect);

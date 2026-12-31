@@ -39,10 +39,10 @@ const TINT: f32 = 0.5;
 /// How long the last read stands while nothing else can have moved the page under
 /// the pill. The frost's one slow mover of its own is the background's drift, a few
 /// pixels a second — an 18-point blur shows no step between samples that far apart.
-/// Everything faster (input, the pill's own glide, a shelf's glide of the page, the
-/// music's swell of the background, the crossfade to new art, the frames the bar
-/// wasn't even drawn for) reads at full rate instead of waiting this out; this only
-/// bounds the drift's frames.
+/// Everything faster (input, the pill's own glide, the page's own motions — a
+/// shelf gliding it, a thumbnail fading in — the music's swell of the background,
+/// the crossfade to new art, the frames the bar wasn't even drawn for) reads at
+/// full rate instead of waiting this out; this only bounds the drift's frames.
 const REFRESH: Duration = Duration::from_millis(100);
 
 /// One framebuffer read from under the pill.
@@ -119,7 +119,8 @@ impl Glass {
     /// changed or the frost's tint did; the bar wasn't drawn every frame since the
     /// last read (now playing was over it, the window hidden); the page moves at the
     /// frame's own pace (`full_rate`: the background swelling with the music, the
-    /// crossfade to new art, a shelf's glide of the page); or simply [`REFRESH`]
+    /// crossfade to new art, the page's own input-less motions — a shelf's glide,
+    /// a thumbnail's fade); or simply [`REFRESH`]
     /// elapsed since the last one, the drift's own pace — the frost's one slow mover
     /// none of the rest covers.
     fn reads_again(&self, ui: &egui::Ui, pill: Rect, ppp: f32, tint: Color32, full_rate: bool) -> bool {
