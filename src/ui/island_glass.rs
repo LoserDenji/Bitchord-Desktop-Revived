@@ -218,12 +218,18 @@ impl Glass {
     }
 }
 
-/// A sampled FNV-1a over the read's bytes: one multiply-xor every sixteenth byte, a
-/// fraction of the blur it spares. A change the frost could show spans whole rows of
-/// the read (a row's highlight, a page's art); one narrower than the stride is
-/// narrower than the blur's own radius and invisible in it anyway.
+/// A sampled FNV-1a over the read's bytes: every second pixel whole, all four of
+/// its bytes — still a fraction of the blur it spares. A change the frost could
+/// show spans whole rows of the read (a row's highlight, a page's art) and lands
+/// in any of its channels; one narrower than the stride is narrower than the
+/// blur's own radius and invisible in it anyway.
 fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().step_by(16).fold(0xcbf29ce484222325, |sum, &b| (sum ^ u64::from(b)).wrapping_mul(0x100000001b3))
+    bytes
+        .chunks_exact(4)
+        .step_by(2)
+        .fold(0xcbf29ce484222325, |sum, px| {
+            px.iter().fold(sum, |sum, &b| (sum ^ u64::from(b)).wrapping_mul(0x100000001b3))
+        })
 }
 
 /// The grab frosted down to the pill's rect: two box passes, the saturation and the
@@ -465,7 +471,7 @@ mod tests {
     }
 
     /// The checksum catches a change the frost could show — one spanning a row's
-    /// worth of pixels — while the same read comes to the same sum.
+    /// worth of pixels, in any channel — while the same read comes to the same sum.
     #[test]
     fn the_read_checksum_catches_a_frost_visible_change() {
         let page = || vec![77u8; 64 * 400 * 4];
@@ -474,6 +480,12 @@ mod tests {
         let mut b = a.clone();
         b[640..704].fill(200);
         assert_ne!(fnv1a(&a), fnv1a(&b));
+        // Green alone, no red byte moving: a red-only stride never saw this.
+        let mut g = a.clone();
+        for px in g.chunks_exact_mut(4) {
+            px[1] = 200;
+        }
+        assert_ne!(fnv1a(&a), fnv1a(&g));
     }
 
     /// A read that comes back the same spares its blur and its upload; one that
