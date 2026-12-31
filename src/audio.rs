@@ -5342,7 +5342,7 @@ fn run(
                 }
                 wake();
             }
-            Ok(cmd @ (AudioCmd::Volume { .. } | AudioCmd::VolumeBy(_) | AudioCmd::LogVolume(_) | AudioCmd::Refresh)) => {
+            Ok(cmd @ (AudioCmd::Volume { .. } | AudioCmd::VolumeBy { .. } | AudioCmd::LogVolume(_) | AudioCmd::Refresh)) => {
                 // The wheel's relative turn, resolved against the level this thread
                 // knows for the owner it was queued for; a speaker that connected
                 // since, or a retired one, leaves it nowhere to land.

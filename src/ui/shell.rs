@@ -2532,19 +2532,27 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str, bar_inset: f32) {
             let lists = &app.lists;
             let known: Vec<Option<std::sync::Arc<super::queue::Row>>> = (0..app.queue.tracks.len()).map(|i| app.queue.row(i)).collect();
             let own = |i: usize| known.get(i).cloned().flatten().filter(|r| editing && super::collections::own_row_in(lists, deleting.as_deref(), r).is_some());
+            // Read before the row's borrows take the app apart: a steered phone's
+            // queue is a mirror, a reorder there doesn't reach the phone, which
+            // restores the mirror on its next tick, so the drag grip stays off while
+            // steering — the drag would only look like it worked.
+            let steered = app.steered().is_some();
             let (queue, liked, acts, has_current, drag, sel, picked_click) = (&app.queue.tracks, &app.liked, &mut app.actions, app.queue.index.is_some(), &mut app.row_drag, &app.queue.sel, &mut picked_click);
             let dur_w = widgets::list_dur_w(queue.iter());
             // Songs can be dragged into another order, those played and the one playing
             // too, as in YouTube Music's queue, and songs dragged in from other lists land
             // where they're let go; in a room only the host drives, that's the relay's to
-            // say. Not while picking: the picks go by place, so nothing moves.
+            // say. Not while picking: the picks go by place, so nothing moves. And not
+            // a steered phone's mirror; songs dragged in from other lists are their own
+            // path.
             let (list, movable) = (egui::Id::unique(("queue", salt)), !app.jam.locked() && !picking);
+            let reorder = movable && !steered;
             let top = ui.cursor().top();
             // The whole queue: the songs already played stay above the one playing.
             widgets::visible_rows(ui, queue.len(), |ui, i| {
                 let t = &queue[i];
                 let current = i == start && has_current;
-                if movable {
+                if reorder {
                     row_drag::grip(ui, drag, list, i, t);
                 }
                 let remove = own(i).map(widgets::PlaylistRemove::Queued);
