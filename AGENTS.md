@@ -36,17 +36,28 @@ takes the token as `GH_TOKEN` set in the same command as the call
 unless something truly feeds its stdin: it reads the token from
 standard input, and headless with nothing arriving it waits, then
 falls into the device-code web flow — either way the command hangs.
+`gh` itself is optional on this host (bootstrap's install of it is
+best-effort, and a session has started without it): everything it
+would do goes through the REST API with the token as a header —
+`curl -s -H "Authorization: token $GH_TOKEN" https://api.github.com/…`
+— pulls, reviews, review and issue comments, check-runs and job logs
+alike, with the same never-in-the-repo rule. A PR pushed with the
+token runs the gates on GitHub Actions (see *Quick commands*): push,
+then read the checks back that way rather than running them here.
 One logical change per commit; lowercase prefixes (`feat:`, `fix:`, `perf:`,
 `port:`, `docs:`). Ports read `port: <subject> (ytm-rs <short-sha>, #<PR>)`
 — see the recent log.
 
 ---
 
-## Session start (this disk is wiped between sessions)
+## Session start (a small disk, kept between sessions)
 
-The workspace starts empty every session: no Rust toolchain, no `gh`, no
-`~/gtk-local`, nothing in `/tmp`. Only the repo survives (via clone), so
-everything the environment needs lives in the repo:
+The host keeps its `$HOME` between sessions — the toolchain,
+`~/.cargo`'s registry cache and `~/gtk-local` may already be there — but
+`gh` may be missing and the disk is small (~10 GB, a few GB free), so
+nothing may be left growing in `target/`. Only the repo comes back
+cleanly (via clone), so everything the environment needs lives in the
+repo:
 
 ```bash
 scripts/bootstrap.sh   # once per session, ~3–5 min: Rust (+ clippy), gh, ~/gtk-local
@@ -85,7 +96,21 @@ cargo test module_name:: # one module's tests
 cargo build              # target/debug/bitchord — run it with env.sh sourced
 ```
 
-The clippy gate above is the CI lint contract: run it before handing work over.
+The clippy gate above is the CI lint contract: `.github/workflows/check.yml`
+runs it — and the tests, and the release builds, on all three desktops — on
+every PR push. **Work handed over as a PR is verified there, not here**: the
+user's standing instruction is to push and let GitHub Actions run the gates
+(a local clippy or test on this host is a slow, disk-filling duplicate — a CI
+round costs less than the toolchain time it saves). Read the runs back through
+the API (`commits/<sha>/check-runs`, then the failing job's log) and fix what
+they name. The local gate stands for the patch hand-over, which no CI run
+follows, and for a warm quick check when one is already wanted.
+
+A syntax slip is the one thing worth catching before the push, and a
+parse-only pass finds it in seconds without building anything:
+`rustc --edition 2024 --crate-type lib --emit=metadata src/<file>.rs` — its
+unresolved-import errors are expected (it compiles the file alone); only
+`error: expected …` / `unclosed` lines mean a real slip.
 
 The gate cannot bite a plain warning, though. The bin carries pre-existing
 crate-level `#![allow(warnings)]` / `#![allow(clippy::all)]` (upstream debt,
@@ -149,7 +174,7 @@ test gates. When 0.5.x publishes, drop the vendor for the registry dep.
 
 ## The other docs (loaded only on demand — read the one you need)
 
-- `docs/sandbox.md` — the wiped-disk sandbox: what bootstrap installs, the
+- `docs/sandbox.md` — the small-disk sandbox: what bootstrap installs, the
   OOM flag, the 9p filesystem, expected durations. Read at session start.
 - `docs/repo-map.md` — which file owns what, plus the trap for new
   Settings sections. Read before exploring `src/`.
@@ -388,6 +413,13 @@ switches both.
   closed with no visible commit reads as if the comment was dismissed
   with no code change. GitHub-side comments that CodeRabbit does not own
   still need a reply-and-resolve after the fixing push.
+- **A PR whose branch has fallen behind main (mergeable: false) takes a
+  merge of main into it, never a rebase.** The review threads anchor to the
+  pushed commits; the merge keeps them, and the conflicts are resolved by
+  hand like a port's: keep the fork's hunk and re-apply main's change on
+  it, so neither feature is lost. The same port carried by two open PRs
+  (overlapping batches) takes its fixes on both branches — each is
+  reviewed on its own diff.
 - **One logical change per commit.** Do not bundle unrelated fixes (for
   example a retry, a seek fix, a reopen fix and a lint allow) into one
   "resolve review" commit. Split by concern.
