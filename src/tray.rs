@@ -21,7 +21,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cmd {
     /// A left click on the icon, stamped when it was queued: shows or hides the window, or
     /// plays/pauses if the setting says so. A double-click is two of these close together
