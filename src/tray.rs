@@ -29,6 +29,11 @@ pub enum Cmd {
     Click(std::time::Instant),
     /// The menu's "Show" item: brings the window back.
     Show,
+    /// The wheel over the icon turned the volume, in thousandths (up or down). Only
+    /// queued while a steered phone owns the volume — the tray's own thread can't
+    /// reach the pairing, so the UI sends it — and relative, so turns that queue up
+    /// before the UI applies the first still add up.
+    Volume(i32),
     PlayPause,
     Next,
     Prev,
@@ -43,6 +48,12 @@ static INTERACTING: AtomicBool = AtomicBool::new(false);
 /// How far a notch of the wheel over the icon moves the volume, in percent (Settings › Sound).
 #[cfg(target_os = "linux")]
 pub static VOLUME_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether the wheel over the icon turns a steered phone's volume rather than this
+/// computer's own: the tray's own thread can't reach the pairing, so its turns are
+/// queued for the UI to send. Kept up by the UI each frame.
+#[cfg(target_os = "linux")]
+pub static VOLUME_TO_PHONE: AtomicBool = AtomicBool::new(false);
 
 /// How soon a second click makes a double-click: the system's on Windows, macOS's default there.
 pub fn double_click_time() -> std::time::Duration {
@@ -621,7 +632,8 @@ impl ksni::Tray for LinuxTray {
     }
 }
 
-fn push(cmd: Cmd, wake: &impl Fn()) {
+/// Queue `cmd` for the UI's frame, and wake it.
+pub(crate) fn push(cmd: Cmd, wake: &impl Fn()) {
     INTERACTING.store(true, Ordering::Relaxed);
     PENDING.lock().unwrap().push(cmd);
     wake();

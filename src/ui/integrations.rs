@@ -969,9 +969,17 @@ impl App {
             let wake = move || c.request_repaint();
             let show = wake.clone();
             // The wheel over the icon, straight to the player: a hidden window's next frame
-            // can be a second away. And the turn is relative, so two before the player
-            // applied the first still add up.
+            // can be a second away. A steered phone owns the volume instead, and only the
+            // UI can reach the pairing, so its turns wait for a frame; and the turn is
+            // relative, so two before the player applied the first still add up.
             let turn = move |by: f32| {
+                #[cfg(target_os = "linux")]
+                {
+                    if crate::tray::VOLUME_TO_PHONE.load(std::sync::atomic::Ordering::Relaxed) {
+                        crate::tray::push(crate::tray::Cmd::Volume((by * 1000.0).round() as i32), &show);
+                        return;
+                    }
+                }
                 if by != 0.0 {
                     audio.volume_by(by);
                     show();
