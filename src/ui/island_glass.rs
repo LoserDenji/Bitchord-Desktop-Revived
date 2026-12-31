@@ -140,11 +140,14 @@ impl Glass {
     /// caller paints the opaque popover surface.
     pub fn prepare(&mut self, ui: &egui::Ui, pill: Rect, on: bool, tint: Color32, full_rate: bool) -> Option<egui::TextureId> {
         if !on {
-            // Drop the last read: turning blur back on must not paint pixels from
-            // before it went off. The fill stands there until a fresh capture lands.
+            // Drop the last read and the texture it frosted into: turning blur back
+            // on must not paint pixels from before it went off. The fill stands
+            // there until a fresh capture lands; between two ordinary samples the
+            // texture is still kept and re-filled in place.
             self.slot.lock().unwrap().take();
             self.last = None;
             self.drawn = None;
+            self.tex = None;
             return None;
         }
         if !self.gl || pill.any_nan() || pill.width() < 40.0 || pill.height() < 20.0 {
@@ -521,6 +524,26 @@ mod tests {
             // No input and the last read just landed, but the pill has moved on
             // since the capture: the new position still reads.
             assert!(g.reads_again(&ui, moved, 1.0, Color32::WHITE, false));
+        });
+        out.textures_delta.clear();
+    }
+
+    /// Turning the frost off drops the texture it frosted into, so turning it back
+    /// on stands on the fill until a fresh capture lands, never on the art from
+    /// before it went off.
+    #[test]
+    fn turning_the_frost_off_drops_its_texture() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_pass(egui::RawInput::default(), |ctx| {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+            let ui = egui::Ui::new(ctx.clone(), egui::Id::new("island"), egui::UiBuilder::new().max_rect(rect));
+
+            let mut g = Glass::new(true);
+            *g.slot.lock().unwrap() = Some(grab());
+            let _ = g.prepare(&ui, pill(), true, Color32::WHITE, false);
+            assert!(g.tex.is_some(), "a first read frosted into the texture");
+            let _ = g.prepare(&ui, pill(), false, Color32::WHITE, false);
+            assert!(g.tex.is_none(), "the off frame dropped the texture");
         });
         out.textures_delta.clear();
     }
