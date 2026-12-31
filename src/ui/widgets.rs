@@ -3015,6 +3015,9 @@ fn h_scroll_with<R>(ui: &mut Ui, id: &str, nudge: i32, full: f32, content_width:
         if (v - t).abs() < 0.5 {
             stop_glide(ui.ctx());
         }
+        // The glide's frames carry no input event either; the frost under the island
+        // reads them at full rate while the glide lasts (shell.rs).
+        page_glides_for(std::time::Duration::from_millis(50));
     }
     let out = area.show(ui, |ui| ui.horizontal_top(|ui| {
         ui.set_min_width(content_width);
@@ -3040,6 +3043,26 @@ enum ShelfDrag {
     Idle,
     Move(f32),
     Coast(f32),
+}
+
+/// The instant a page's running glide ends, if one is: a shelf let go (its flick
+/// coasting the page) or an arrow's page-on moves the page under the player island
+/// through frames that carry no input event, so the island's frost would sample them
+/// only at its refresh pace and could miss the frame the glide lands on. The shelf
+/// sets it while it glides; `shell::island_full_rate` reads those frames at full
+/// rate and `shell::player_bar` keeps a frame coming until the landing read is
+/// frosted in (island_glass.rs).
+static PAGE_GLIDE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// A page's glide — a shelf's coast, an arrow's page-on — runs for `dur` from now.
+fn page_glides_for(dur: std::time::Duration) {
+    *PAGE_GLIDE.lock().unwrap() = Some(std::time::Instant::now() + dur);
+}
+
+/// Whether a page's glide runs now, moving the page under the player island with no
+/// input event to show for it.
+pub fn page_gliding() -> bool {
+    PAGE_GLIDE.lock().unwrap().is_some_and(|end| std::time::Instant::now() < end)
 }
 
 /// A drag on a shelf. A finger, once it has gone a few points, scrolls only the way it
@@ -3091,6 +3114,10 @@ fn shelf_drag(ui: &Ui, resp: &Response, state_id: egui::Id) -> ShelfDrag {
                 out = ShelfDrag::Coast(speed + ui.input(|i| i.pointer.delta().x));
             } else if speed.abs() > 1.0 {
                 ui.scroll_with_delta_animation(vec2(0.0, speed), ScrollAnimation::duration(0.6));
+                // The coast runs the page under the island through frames with no input
+                // event in them: the frost reads them at full rate until it lands —
+                // 0.6 s of coast and a frame or two for the landing (shell.rs).
+                page_glides_for(std::time::Duration::from_millis(650));
             }
         }
         (moved, axis) = (Vec2::ZERO, None);

@@ -121,15 +121,21 @@ pub fn np_moves(app: &App) -> bool {
     (drifts || swells) && app.playing()
 }
 
-/// The part of `browse_moves` that runs too fast for the player island's frost to
-/// sample between its refreshes: the background swelling with the music, which
-/// rides the beat, and the 1.4 s crossfade to new art, whose eased tail would
+/// Whether the player island's frost must read the page at the frame's own pace
+/// instead of sampling it at the refresh: the background swelling with the music,
+/// which rides the beat; the 1.4 s crossfade to new art, whose eased tail would
 /// otherwise stand un-sampled on the frost once the repaints it asked for stop
-/// (`App::update`). The drift is the other side of that judgement and is left
-/// out — it moves a few pixels a second, which the frost's own blur hides
-/// between samples (island_glass.rs).
+/// (`App::update`); and a shelf let go or an arrow's page-on gliding the page,
+/// which runs through frames with no input event in them and lands on one that
+/// asks for no repaint (`widgets::page_gliding`) — whatever page is under the
+/// pill, flat fill or art. The background's drift is the other side of that
+/// judgement and is left out — it moves a few pixels a second, which the frost's
+/// own blur hides between samples (island_glass.rs).
 fn island_full_rate(app: &App) -> bool {
     use crate::preset::BgMode;
+    if widgets::page_gliding() {
+        return true;
+    }
     let look = app.look();
     let b = &look.background;
     let mode = page_mode(look);
@@ -1525,7 +1531,17 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     // The island keeps its own glass (island_glass.rs), not the material system's: the
     // pill's backdrop is the page itself, and only a read of the framebuffer frosts it.
     // Read the bare page before the shadow; the glass covers the shadow's interior.
-    let glass = if frosted { app.island_glass.prepare(ui, cap, !app.disable_blur, fill, island_full_rate(app)) } else { None };
+    let glass = if frosted {
+        // A gliding page (a shelf let go, an arrow's page-on) asks for its own frames
+        // while it runs, but not for the one after it lands — the frame that frosts
+        // the landing read in (island_glass.rs).
+        if widgets::page_gliding() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        app.island_glass.prepare(ui, cap, !app.disable_blur, fill, island_full_rate(app))
+    } else {
+        None
+    };
     widgets::soft_shadow(ui, cap, BAR_H / 2.0, 14.0, 0.3);
     if let Some(tex) = glass {
         let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
