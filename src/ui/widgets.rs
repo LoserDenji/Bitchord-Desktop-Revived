@@ -3062,7 +3062,7 @@ static PAGE_MOTION: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mu
 /// The page moves — a shelf's coast or page-on, a thumbnail's fade — for `dur` from
 /// now. A longer one already running stands: a shelf's arrows can page on while its
 /// flick still coasts, and the shorter refresh must not end the other's full rate.
-fn page_in_motion(dur: std::time::Duration) {
+pub fn page_in_motion(dur: std::time::Duration) {
     let end = std::time::Instant::now() + dur;
     let mut motion = PAGE_MOTION.lock().unwrap();
     *motion = (*motion).max(Some(end));
@@ -3123,10 +3123,8 @@ fn shelf_drag(ui: &Ui, resp: &Response, state_id: egui::Id) -> ShelfDrag {
                 out = ShelfDrag::Coast(speed + ui.input(|i| i.pointer.delta().x));
             } else if speed.abs() > 1.0 {
                 ui.scroll_with_delta_animation(vec2(0.0, speed), ScrollAnimation::duration(0.6));
-                // The coast runs the page under the island through frames with no input
-                // event in them: the frost reads them at full rate until it lands —
-                // 0.6 s of coast and a frame or two for the landing (shell.rs).
-                page_in_motion(std::time::Duration::from_millis(650));
+                // The coast's frames — its landing one too, however late a stall makes
+                // it — arm the frost through the page's own scroll (pages.rs).
             }
         }
         (moved, axis) = (Vec2::ZERO, None);

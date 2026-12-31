@@ -110,6 +110,14 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
         // Room to scroll the last rows clear of the player's frosted strip.
         ui.add_space(96.0);
     });
+    // A frame that moved the page's scroll with no input in it — a shelf's flick
+    // coasting home, its landing frame wherever a stall left it — arms the player
+    // island's frost: the page moved under the pill, and that frame is one that must
+    // be read (widgets.rs, island_glass.rs).
+    let scrolled = out.state.clamped_offset().y;
+    if ui.ctx().data_mut(|d| d.insert_temp(out.id.with("scrolled"), scrolled)) != Some(scrolled) {
+        widgets::page_in_motion(std::time::Duration::from_millis(50));
+    }
     selection_bar(app, ui.ctx(), &page, out.inner_rect);
     // Infinite scroll on home: fetch the next shelves when nearing the bottom.
     if page == Page::Home {
