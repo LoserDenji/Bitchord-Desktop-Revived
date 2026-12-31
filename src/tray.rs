@@ -29,11 +29,13 @@ pub enum Cmd {
     Click(std::time::Instant),
     /// The menu's "Show" item: brings the window back.
     Show,
-    /// The wheel over the icon turned the volume, in thousandths (up or down). Only
-    /// queued while a steered phone owns the volume — the tray's own thread can't
-    /// reach the pairing, so the UI sends it — and relative, so turns that queue up
-    /// before the UI applies the first still add up.
-    Volume(i32),
+    /// The wheel over the icon turned the volume, in thousandths (up or down), for
+    /// the named phone that owned it when the turn was queued. Only queued while a
+    /// steered phone owns the volume — the tray's own thread can't reach the
+    /// pairing, so the UI sends it — and relative, so turns that queue up before
+    /// the UI applies the first still add up. A turn whose phone no longer owns the
+    /// volume by the time it lands is dropped.
+    Volume(i32, String),
     PlayPause,
     Next,
     Prev,
@@ -49,11 +51,19 @@ static INTERACTING: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "linux")]
 pub static VOLUME_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Whether the wheel over the icon turns a steered phone's volume rather than this
-/// computer's own: the tray's own thread can't reach the pairing, so its turns are
-/// queued for the UI to send. Kept up by the UI each frame.
+/// The phone whose volume the wheel over the icon turns, rather than this computer's
+/// own: the tray's own thread can't reach the pairing, so its turns are queued for
+/// the UI to send, each naming this phone back so a turn whose phone stopped owning
+/// the volume before it landed is dropped instead of spent on whoever owns it then.
+/// Kept up by the UI each frame.
 #[cfg(target_os = "linux")]
-pub static VOLUME_TO_PHONE: AtomicBool = AtomicBool::new(false);
+pub static VOLUME_PHONE: Mutex<Option<String>> = Mutex::new(None);
+
+/// The phone whose volume the tray's wheel turns right now, if a steered one owns it.
+#[cfg(target_os = "linux")]
+pub fn volume_phone() -> Option<String> {
+    VOLUME_PHONE.lock().unwrap().clone()
+}
 
 /// The fraction of a queued turn that wasn't a whole thousandth of the volume yet (a
 /// touchpad's notches are fractions of a wheel's), kept until it makes one up.

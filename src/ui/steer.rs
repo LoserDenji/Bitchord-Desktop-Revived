@@ -428,23 +428,32 @@ impl App {
         steer.remote_fill = (!done).then_some(pending.fill);
     }
 
-    /// The volume the wheel and the mute turn from while a phone is steered:
-    /// the level this side last asked for, held only until the phone could
-    /// have answered it, and its own last say otherwise. None when no phone is
-    /// steered or one too old to say its volume.
-    pub(super) fn steer_volume_now(&self) -> Option<f32> {
+    /// The phone that owns the volume while one is steered, with the level it stands
+    /// at: the level this side last asked for, held only until the phone could have
+    /// answered it, and its own last say otherwise. None when no phone is steered or
+    /// one too old to say its volume — the wheel and the mute turn this computer's
+    /// own speaker then.
+    pub(super) fn steer_volume_owner(&self) -> Option<(String, f32)> {
         let steer = self.steer.as_ref()?;
         let view = self.raw_remote_view();
         // The pending only holds as long as a poll or two would take to hear it
         // back: past that, the phone's say is the fresher one. And only the phone
         // it was asked of owes it: steering moved on to another phone means that
         // one's own say is the level, not the holdover of the one before it.
-        steer
+        let level = steer
             .volume_pending
             .as_ref()
             .filter(|(id, _, at)| (unix_ms() - at).abs() <= VOLUME_PENDING_MS && view.as_ref().is_some_and(|r| &r.id == id))
             .map(|(_, level, _)| *level)
-            .or_else(|| view.and_then(|r| r.volume))
+            .or_else(|| view.as_ref().and_then(|r| r.volume))?;
+        Some((view?.id.clone(), level))
+    }
+
+    /// The volume the wheel and the mute turn from while a phone is steered
+    /// ([`Self::steer_volume_owner`]'s level). None when no phone is steered or one
+    /// too old to say its volume.
+    pub(super) fn steer_volume_now(&self) -> Option<f32> {
+        self.steer_volume_owner().map(|(_, level)| level)
     }
 
     /// A volume asked of the steered phone, remembered with the phone so the

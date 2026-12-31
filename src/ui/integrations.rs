@@ -942,7 +942,7 @@ impl App {
         #[cfg(target_os = "linux")]
         {
             crate::tray::VOLUME_STEP.store(self.volume_step, std::sync::atomic::Ordering::Relaxed);
-            crate::tray::VOLUME_TO_PHONE.store(self.steer_volume_now().is_some(), std::sync::atomic::Ordering::Relaxed);
+            *crate::tray::VOLUME_PHONE.lock().unwrap() = self.steer_volume_owner().map(|(id, _)| id);
         }
         // Shells mid-refresh have been seen to drop a single show request: keep
         // re-asserting it for a few frames, focus last, once. (Before the early
@@ -970,15 +970,16 @@ impl App {
             let show = wake.clone();
             // The wheel over the icon, straight to the player: a hidden window's next frame
             // can be a second away. A steered phone owns the volume instead, and only the
-            // UI can reach the pairing, so its turns wait for a frame; and the turn is
-            // relative, so two before the player applied the first still add up.
+            // UI can reach the pairing, so its turns wait for a frame, each naming the
+            // phone it was turned for; and the turn is relative, so two before the player
+            // applied the first still add up.
             let turn = move |by: f32| {
                 #[cfg(target_os = "linux")]
                 {
-                    if crate::tray::VOLUME_TO_PHONE.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Some(phone) = crate::tray::volume_phone() {
                         let by = crate::tray::volume_turned(by);
                         if by != 0 {
-                            crate::tray::push(crate::tray::Cmd::Volume(by), &show);
+                            crate::tray::push(crate::tray::Cmd::Volume(by, phone), &show);
                         }
                         return;
                     }
@@ -1085,10 +1086,15 @@ impl App {
                 }
                 crate::tray::Cmd::Show => self.bring_back(ctx, is_wayland(frame)),
                 // The wheel over the icon while a steered phone owns the volume, sent
-                // the same way the player bar's controls send one.
-                crate::tray::Cmd::Volume(by) => {
-                    let level = (super::shell::volume_now(self) + by as f32 / 1000.0).clamp(0.0, 1.0);
-                    super::shell::set_volume(self, level);
+                // the same way the player bar's controls send one. The turn was for
+                // the phone it names: steering can have ended or moved on between the
+                // queue and this frame, and a retired phone's turn is dropped rather
+                // than spent on whoever owns the volume now.
+                crate::tray::Cmd::Volume(by, phone) => {
+                    if self.steer_volume_owner().is_some_and(|(id, _)| id == phone) {
+                        let level = (super::shell::volume_now(self) + by as f32 / 1000.0).clamp(0.0, 1.0);
+                        super::shell::set_volume(self, level);
+                    }
                 }
                 crate::tray::Cmd::PlayPause => {
                     let playing = assumed_playing.unwrap_or_else(|| self.playing());
