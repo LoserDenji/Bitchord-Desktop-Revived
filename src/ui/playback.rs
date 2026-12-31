@@ -2149,7 +2149,7 @@ mod tests {
         make_room(&mut map, &["7", "500"]);
         let mut left: Vec<String> = map.into_keys().collect();
         left.sort();
-        assert_eq!(left, vec!["7".to_owned(), "500".to_owned()]);
+        assert_eq!(left, vec!["500".to_owned(), "7".to_owned()]);
     }
 
     fn segment_track(id: &str, music_video: bool, video: bool) -> Track {
