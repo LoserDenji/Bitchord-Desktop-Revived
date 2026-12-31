@@ -385,6 +385,12 @@ mod tests {
         Rect::from_min_size(egui::pos2(100.0, 700.0), egui::vec2(668.0, 64.0))
     }
 
+    /// A grab as the pill's own read would queue it: a flat page under a pill-sized
+    /// patch of screen with room for the blur on every side.
+    fn grab() -> Grab {
+        Grab { rgba: vec![77u8; 716 * 112 * 4], w: 716, h: 112, ppp: 1.0, pill: pill(), at: (24, 24) }
+    }
+
     fn glass(last: Option<Read>, drawn: Option<u64>) -> Glass {
         Glass { last, drawn, ..Default::default() }
     }
@@ -492,7 +498,6 @@ mod tests {
     /// changed frosts the page under the pill.
     #[test]
     fn a_read_frosts_only_when_it_changed() {
-        let grab = || Grab { rgba: vec![77u8; 716 * 112 * 4], w: 716, h: 112, ppp: 1.0, pill: pill(), at: (24, 24) };
         let ctx = egui::Context::default();
         let mut out = ctx.run_pass(egui::RawInput::default(), |ctx| {
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
