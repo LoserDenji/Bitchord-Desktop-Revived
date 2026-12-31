@@ -4829,7 +4829,6 @@ fn about_row(ui: &mut Ui, title: &str, desc: &str, label: &str, url: &str) {
 /// Settings › Mini player.
 fn settings_mini(app: &mut App, ui: &mut Ui) {
     use super::mini;
-    let dir = app.backend.data_dir().to_owned();
     let opengl = crate::renderer::active() == crate::renderer::Renderer::OpenGl;
     let desc = if opengl {
         "Experimental. A small pill that shows its controls when you point at it."
@@ -4845,9 +4844,7 @@ fn settings_mini(app: &mut App, ui: &mut Ui) {
             setting_row(ui, tr!("settings-pill-mini-player"), Some(desc), |ui| {
                 let mut on = opengl && app.pill_saved;
                 if toggle(ui, &mut on, tr!("settings-pill-mini-player")).changed() {
-                    // The saved cache follows the write, so a failed one leaves the
-                    // toggle standing on what startup reads back.
-                    match mini::save_pill(&dir, on) {
+                    match mini::save_pill(app.backend.data_dir(), on) {
                         Ok(()) => app.pill_saved = on,
                         Err(e) => log::warn!("mini player: couldn't save the style: {e}"),
                     }
@@ -5707,9 +5704,7 @@ fn settings_advanced(app: &mut App, ui: &mut Ui) {
     settings_section(ui, tr!("settings-advanced"), None, None, |ui| {
         if cfg!(target_os = "linux") {
             use super::titlebar::Choice;
-            let dir = app.backend.data_dir().to_owned();
             let saved = app.titlebar_saved;
-            let mut pick: Option<Choice> = None;
             setting_row(ui, tr!("settings-title-bar"), Some("Who draws the window's title bar and buttons. Automatic uses Bitchord's where the desktop draws none (GNOME on Wayland)."), |ui| {
                 let btn = dropdown_button(ui, saved.label(), 120.0, tr!("settings-title-bar"));
                 glass::popup(egui::Popup::menu(&btn), |ui| {
@@ -5718,10 +5713,8 @@ fn settings_advanced(app: &mut App, ui: &mut Ui) {
                     ui.add_space(4.0);
                     for c in Choice::ALL {
                         if option_row(ui, c.label(), c == saved).clicked() {
-                            // The saved cache follows the write, so a failed one leaves
-                            // the dropdown standing on what startup reads back.
-                            match c.save(&dir) {
-                                Ok(()) => pick = Some(c),
+                            match c.save(app.backend.data_dir()) {
+                                Ok(()) => app.titlebar_saved = c,
                                 Err(e) => log::warn!("title bar: couldn't save the setting: {e}"),
                             }
                             ui.close();
@@ -5730,9 +5723,6 @@ fn settings_advanced(app: &mut App, ui: &mut Ui) {
                     ui.add_space(4.0);
                 });
             });
-            if let Some(c) = pick {
-                app.titlebar_saved = c;
-            }
             divider(ui);
         }
         let api = crate::renderer::api_name();

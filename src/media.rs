@@ -4,7 +4,7 @@
 #[cfg(windows)]
 mod thumbbar;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -32,21 +32,22 @@ const MPRIS: bool = cfg!(all(unix, not(any(target_os = "macos", target_os = "ios
 /// spotify-player and festival handle souvlaki's events, rather than waiting for a frame
 /// of the window: one that's covered or in the tray can be held back for up to a second
 /// (Xwayland under GNOME, #144). Only while the plain player is what they'd reach anyway.
-/// The volume goes the same way (#1385), and always: `AudioHandle::set_volume` knows whose
+/// The volume goes the same way (#1385), and always: the slider's set_volume knows whose
 /// it is, this computer's or a phone's.
 #[derive(Clone)]
 pub struct Direct {
     audio: crate::audio::AudioHandle,
     open: Arc<AtomicBool>,
-    /// What an outside write just set MPRIS to (it reads its own write back at once,
-    /// interfaces.rs), for `Media`'s sync to take as what the OS shows rather than what
-    /// this side last sent: shared between this event thread and the sync.
-    os_volume: Arc<std::sync::Mutex<Option<f32>>>,
+    /// An outside write just set MPRIS to this volume (it reads its own write back at
+    /// once, interfaces.rs): what MPRIS reads now, not what this side last sent, which
+    /// `Media`'s sync stops trusting until its next report goes out. Shared between
+    /// this event thread and the sync.
+    os_volume: Arc<Mutex<Option<f32>>>,
 }
 
 impl Direct {
     pub fn new(audio: crate::audio::AudioHandle) -> Self {
-        Self { audio, open: Arc::new(AtomicBool::new(false)), os_volume: Arc::new(std::sync::Mutex::new(None)) }
+        Self { audio, open: Arc::new(AtomicBool::new(false)), os_volume: Arc::new(Mutex::new(None)) }
     }
 
     /// Whether play and pause are only the player's now: something is queued and loaded,
@@ -55,13 +56,11 @@ impl Direct {
         self.open.store(open, Ordering::Relaxed);
     }
 
-    /// Handles `ev` if it's the volume, or play or pause and those are the player's: whether
-    /// it did.
+    /// Handles `ev` if it's the volume, or play or pause and those are the player's:
+    /// whether it did.
     fn handle(&self, ev: &MediaControlEvent) -> bool {
         use crate::audio::AudioCmd;
         if let MediaControlEvent::SetVolume(v) = *ev {
-            // The volume always goes straight to the player (#1385): `set_volume` knows whose
-            // it is, this computer's or a phone's.
             if let Some(v) = volume_from_os(v) {
                 *self.os_volume.lock().unwrap() = Some(v);
                 self.audio.set_volume(v);
@@ -108,7 +107,7 @@ pub struct Media {
     /// The volume last reported.
     reported: Option<f32>,
     /// An outside write's volume, waiting for the sync (shared with `Direct`).
-    os_volume: Arc<std::sync::Mutex<Option<f32>>>,
+    os_volume: Arc<Mutex<Option<f32>>>,
     /// The song the OS was last told about.
     track: Option<Track>,
     /// Shuffle and repeat as the OS was last told them (only MPRIS shows them).
@@ -328,12 +327,13 @@ impl Media {
         }
         let now = Instant::now();
         // An outside write set MPRIS without this side sending it, so what was last
-        // reported is no longer what it reads: take the write as the last reported, and
-        // forget when the app's volume was last seen — the write's own command may still
-        // be on its way to the audio, and any other volume settles before it goes back
-        // out, rather than being skipped as one MPRIS already has.
-        if let Some(v) = self.os_volume.lock().unwrap().take() {
-            self.reported = Some(v);
+        // reported is no longer what it reads — a report queued before the write can
+        // land after it, so the write's own value can't stand in for the last reported
+        // either. Forget it, and when the app's volume was last seen: the write's own
+        // command may still be on its way to the audio, and any volume settles before
+        // it goes back out, rather than being skipped as one MPRIS already has.
+        if self.os_volume.lock().unwrap().take().is_some() {
+            self.reported = None;
             self.volume = None;
         }
         let since = match self.volume {
@@ -632,12 +632,12 @@ mod tests {
     #[test]
     fn the_os_sets_the_volume_without_waiting_for_the_window() {
         let (audio, cmds) = crate::audio::AudioHandle::unplayed();
-        let direct = Direct::new(audio);
+        let direct = Direct::new(audio.clone());
         // Nothing loaded, or a jam guest: play waits for the window, the volume doesn't (#1385).
         direct.set_open(false);
         assert!(!direct.handle(&MediaControlEvent::Play));
         assert!(direct.handle(&MediaControlEvent::SetVolume(0.25)));
-        assert!(matches!(cmds.try_recv(), Ok(crate::audio::AudioCmd::Volume { value, .. }) if (value - 0.25).abs() < f32::EPSILON));
+        assert!(matches!(cmds.try_recv(), Ok(crate::audio::AudioCmd::Volume { value: v, .. }) if v == 0.25));
         assert_eq!(*direct.os_volume.lock().unwrap(), Some(0.25));
         // One that's no volume changes nothing.
         assert!(direct.handle(&MediaControlEvent::SetVolume(f64::NAN)));
@@ -645,9 +645,10 @@ mod tests {
         assert_eq!(*direct.os_volume.lock().unwrap(), Some(0.25));
     }
 
-    /// The outside write's volume is what MPRIS reads (its own readback): an app volume
-    /// equal to what was last reported is skipped, but not after an outside write made
-    /// it read something else — then it goes back out once it settles.
+    /// The sync skips a volume it believes MPRIS already has, but not after an outside
+    /// write: its own report may have landed after the write (the D-Bus service applies
+    /// in order, not by source), so the last reported no longer says what MPRIS reads
+    /// and the app's volume goes back out once it settles.
     #[test]
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
     fn an_outside_write_sends_the_app_volume_back_out() {
@@ -655,7 +656,8 @@ mod tests {
         let direct = Direct::new(audio);
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut m = Media::new(None, tx, direct.clone(), || ());
-        *direct.os_volume.lock().unwrap() = Some(0.5);
+        // Settled: MPRIS was told 0.5 and the app asks for 0.5 — nothing to send.
+        m.reported = Some(0.5);
         assert_eq!(m.sync_volume(0.5), None);
         // The slider returns to 0.5 while MPRIS reads the outside write's 0.75.
         *direct.os_volume.lock().unwrap() = Some(0.75);

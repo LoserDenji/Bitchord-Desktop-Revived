@@ -326,7 +326,27 @@ fn update_card(app: &mut App, ui: &mut Ui, icon_x: f32, a: f32, collapsed: bool,
         ui.painter().text(pos2(rect.left() + 46.0, rect.top() + 17.0), Align2::LEFT_CENTER, title, theme::semibold(13.5), theme::with_alpha(theme::text(), a));
         ui.painter().text(pos2(rect.left() + 46.0, rect.top() + 35.0), Align2::LEFT_CENTER, format!("BitChord {v}"), theme::regular(12.0), theme::with_alpha(theme::text(), 0.75 * a));
     }
-    if resp.clicked() && available {
+    let mut dismiss = false;
+    if a > 0.5 && widgets::pointer_on(&resp) {
+        let x = Rect::from_center_size(pos2(rect.right() - 15.0, rect.top() + 15.0), Vec2::splat(20.0));
+        let xr = named(ui.interact(x, resp.id.with("dismiss"), Sense::click()), tr!("window-dismiss"))
+            .on_hover_text(tr!("window-dismiss"))
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if xr.hovered() {
+            ui.painter().circle_filled(x.center(), 10.0, theme::glass(0.18));
+        }
+        icon_at(ui, x.center(), icon::X, 12.0, if xr.hovered() { theme::text() } else { theme::with_alpha(theme::text(), 0.72) });
+        dismiss |= xr.clicked();
+    }
+    glass::popup(widgets::right_click_menu(&resp), |ui| {
+        widgets::menu_body(ui, 150.0);
+        if widgets::menu_action(ui, Some(icon::X), tr!("window-dismiss")) {
+            dismiss = true;
+        }
+    });
+    if dismiss {
+        app.update_dismissed = Some(v.to_owned());
+    } else if resp.clicked() && available {
         app.notes_dialog = Some(super::notes::NotesDialog { version: v.to_owned(), ready: true });
     }
     resp.clicked() && !available
@@ -479,6 +499,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         Some(crate::update::State::Available { version, .. }) => (Some(version), true),
         _ => (None, false),
     };
+    let ready = ready.filter(|v| app.update_dismissed.as_deref() != Some(v.as_str()));
     // Settings' 42 pt row, 8 pt of clearance above it, the divider on top of that, then
     // the transfer card and the update's: the list ends above them rather than run under
     // them. Each card is 6 pt and the gap egui leaves below its row, then the card: the
@@ -1855,16 +1876,11 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         .on_hover_cursor(egui::CursorIcon::PointingHand);
         // Held, the star drains and the like goes only once the hold is done (see `ratings`).
         let gesture = super::ratings::like_gesture(ui, &base, heard.as_ref().map(|t| (t.id.clone(), app.generation)), liked, None);
-        // Named on hover like the bar's other buttons, but not over "hold to remove"; with
-        // how many like it, when that's the count for the version the heart rates.
-        let likes = app.playing_likes().filter(|_| heard.as_ref().is_some_and(|t| app.playing_id() == Some(t.id.as_str())));
-        let r = if gesture.hint {
-            base
-        } else if let Some(n) = likes {
-            base.on_hover_text(tr!("player-likes", shown = crate::i18n::count(n)))
-        } else {
-            base.on_hover_text(like_name)
-        };
+        let rated = heard.as_ref().filter(|t| app.playing_id() == Some(t.id.as_str())).map(|t| t.id.as_str()).unwrap_or("");
+        // What plays has its count already: screen readers get it without the pointer there.
+        let likes = app.playing_likes().filter(|_| !rated.is_empty()).map(super::ratings::likes_text);
+        super::ratings::likes_tip(&base, rated, Some(likes.as_deref().unwrap_or(like_name)), gesture.hint);
+        let r = base;
         let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.15);
         let pop = heard.as_ref().map_or(0.0, |t| theme::anim_bool(&ctx, ("liked", &t.id), liked, 0.3));
         let dim = if heard.is_some() { 1.0 } else { 0.4 };

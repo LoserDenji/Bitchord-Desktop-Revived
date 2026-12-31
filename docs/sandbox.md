@@ -1,10 +1,25 @@
-# The wiped-disk sandbox
+# The small-disk sandbox
 
-The hosted sandbox this repo is developed in wipes its disk between
-sessions and always comes back identical. Everything outside the repo is
-gone each session: the Rust toolchain, `gh`, `~/gtk-local`, `/tmp`. The
-repo comes back with the clone — which is why everything the environment
-needs lives in the repo.
+The hosted sandbox this repo is developed in keeps its `$HOME` between
+sessions now (the toolchain, `~/.cargo`'s registry cache and `~/gtk-local`
+carry over), on a small shared disk (~10 GB, with a few GB free at a
+session's start). Treat the disk as the scarce thing it is: no `target/`
+may be left growing, and a session that reads the disk near full cleans
+up before starting. `gh` may or may not be installed — bootstrap's
+install of it is best-effort (its checksum fetch can fail), and a
+session has started without it; when it's missing, the REST API with
+`curl` covers everything (see the top of AGENTS.md). The repo comes back
+with the clone — which is why everything the environment needs lives in
+the repo.
+
+**The gates run on GitHub Actions, not here, for PR work**: pushing the
+branch runs `.github/workflows/check.yml` (clippy; the tests and the
+release builds on all three desktops) against the PR, and reading the
+runs back through the API costs nothing. A local clippy or test is a
+slow, disk-filling duplicate of what CI already does — the user's
+standing instruction is to push and let CI run them, and to spend local
+time only on the parse-only rustc pass described in AGENTS.md. The
+patch hand-over (no token, no CI run) keeps the local gates.
 
 ## First commands of a session
 
@@ -14,10 +29,11 @@ git clone https://github.com/LoserDenji/Bitchord-Desktop-Revived.git bitchord &&
 . scripts/env.sh
 ```
 
-One sanity check, then start working:
+One sanity check, then start working — `gh` isn't part of it (its install
+is best-effort, and the REST API covers everything without it):
 
 ```bash
-cargo --version && gh --version && test -d ~/gtk-local/usr/lib/x86_64-linux-gnu/pkgconfig
+cargo --version && test -d ~/gtk-local/usr/lib/x86_64-linux-gnu/pkgconfig
 ```
 
 Do NOT spend turns probing the environment (`which cargo`, `pkg-config

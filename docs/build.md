@@ -13,7 +13,7 @@ With sudo, that's all you need — OpenSSL is vendored (the `openssl` crate
 builds its own), so there's no `libssl-dev` anymore, and the Linux release
 job even checks the built binary doesn't link the system's. The rest of
 this section is the no-sudo case (a container, a hosted workspace, the
-wiped-disk sandbox), from nothing:
+small-disk sandbox), from nothing:
 
 1. `scripts/bootstrap.sh` — installs Rust and gh, builds the local prefix
    `~/gtk-local` (idempotent, safe to re-run)

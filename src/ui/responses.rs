@@ -230,8 +230,6 @@ impl App {
                         m.resend_repeat();
                     }
                 }
-                // The volume never waits for the window: the media controls' own path takes
-                // it to the player at once (#1385).
                 // Seeks go the way the seek bar's do: to the host in a jam, to the start
                 // point of a song not loaded yet, and none without a length to keep them in.
                 ev => {
