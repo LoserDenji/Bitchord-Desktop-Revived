@@ -3960,10 +3960,14 @@ impl eframe::App for App {
             pace::repaint_after(ctx, every_frame.unwrap_or(Duration::from_millis(33)));
         } else if self.np_open && playing && !self.mini.busy() {
             // Blur off halves the rate — but the record's spin and a moving cover
-            // read as stutter at half of it, so they keep the full one.
+            // read as stutter at half of it, so they keep the full one. So does the
+            // background's own drift and swell; a view that stands still wears only
+            // the progress line's glide, which the browsing tier below already paces
+            // at 10 (see `shell::np_moves`).
             let spinning = !self.reduce_motion && self.look().cover.shape == crate::preset::Shape::Record;
             let clip = self.animated_covers && self.clip_leads.as_deref() == self.current_id();
-            let wait = if self.disable_blur && !self.lyrics_full_rate && !spinning && !clip {
+            let still = self.disable_blur || !shell::np_moves(self);
+            let wait = if !self.lyrics_full_rate && !spinning && !clip && still {
                 Duration::from_millis(66)
             } else {
                 Duration::from_millis(33)

@@ -163,6 +163,13 @@ the truth.
 
   Bootstrap writes `~/gtk-local/.bootstrap-ready` only after the prefix is
   complete; reruns always repair the `.so` links and stub `.pc` files.
+- **The image as of 2026-12 is Debian 13 (trixie), not the Ubuntu noble the
+  private-apt fallback above is written for** — and its system apt lists are
+  already populated, so bootstrap's *first* `apt-get download` (deb.debian.org,
+  trixie) succeeds and the fallback never runs; bootstrap takes about a minute.
+  A future image with empty lists again may need the fallback's `sources.list`
+  pointed at the distro it actually is. The system `libcrypto.a` hijack below
+  is unchanged: trixie's image ships `/usr/lib/x86_64-linux-gnu/libcrypto.a`.
 - **Some GTK .pc files need extra -dev debs.** The listed packages are only
   the direct ones; pkg-config also asks for private deps (mount, libselinux,
   libbrotli, graphite2, fontconfig's expat, …) whose .pc files live in
@@ -200,16 +207,21 @@ the truth.
   `command not found`.
 - **The full test gate outlives a single command window.** Cold, it takes
   more than ten minutes; instead of retrying inline, run it detached and
-  poll — remove a stale `/tmp/test.status` first, then
-  `nohup sh -c 'cd <repo> && . scripts/env.sh && CARGO_PROFILE_TEST_DEBUG=false cargo test --locked -j1; echo $? > /tmp/test.status' > /tmp/test.log 2>&1 &`
-  — `nohup` runs a program, not a shell chain, so the `sh -c` is what
-  carries the cd/source/cargo sequence — then `tail /tmp/test.log` between
-  other work. (An `&` at the end of a tool command backgrounds the whole
-  `cd && … && nohup …` chain, not just the `nohup`: the chain dies with the
-  command window, half-deleting whatever it was doing. Keep the `nohup sh
-  -c` as its own statement, after the synchronous parts have finished.)
-  The redirect alone loses cargo's exit status — a run interrupted halfway
-  reads as a finished one — which is why the chain writes it to
+  poll. On the 2026-12 image a `nohup … &` does not survive — the `nohup`'d
+  shell is killed with the tool window that launched it (observed: an empty
+  log, no status file, no process left) — so the gate goes through the
+  session runner's own background-command mechanism, which keeps the
+  process alive between commands and captures its output: remove a stale
+  `/tmp/test.status` first, then submit
+  `cd <repo> && . scripts/env.sh && CARGO_PROFILE_TEST_DEBUG=false cargo test --locked -j1; echo $? > /tmp/test.status`
+  as one background command — the runner runs it through a shell of its
+  own, so the whole cd/source/cargo sequence travels together — and read
+  the output it captures between other work. (A plain `&` at the end of a
+  tool command is not that mechanism: it backgrounds the whole
+  `cd && … && cargo …` chain inside the tool window, and the chain dies
+  with it, half-deleting whatever it was doing.) The captured output alone
+  loses cargo's exit status — a run interrupted halfway reads as a
+  finished one — which is why the chain still writes it to
   `/tmp/test.status`: 0 passes, nonzero fails, and a file still missing
   means the run is going or was interrupted. The last thing the gate runs
   is build.rs's own smoke binary
@@ -261,7 +273,10 @@ the truth.
   `/tmp/profile` or `/tmp/shots` from docs/headless.md),
   `pip cache purge`, `npm cache clean --force`, `apt-get clean` where the
   user can run it, the browser tool caches (`~/.cache/ms-playwright`,
-  `~/.cache/puppeteer` — over 1 GB together on one image), and
+  `~/.cache/puppeteer` — over 1 GB together on one image),
+  `~/.cargo/registry/cache` (the `.crate` tarballs — the sources are
+  already extracted beside them in `registry/src`, so builds never read
+  the tarballs again; ~150 MB), and
   `~/gtk-local/debs` — the `.deb` files bootstrap downloads are only read
   while the prefix is being built; once `~/gtk-local/.bootstrap-ready`
   exists a rerun skips the download wholesale, so the folder (~40 MB) is
@@ -280,7 +295,17 @@ the truth.
   starts — `collect2: fatal error: ld terminated with signal 7 [Bus
   error]` is the linker's mmap failing on a full filesystem, not memory
   and not a broken binary: free the incremental cache and rerun with
-  `CARGO_INCREMENTAL=0`.
+  `CARGO_INCREMENTAL=0`. The 2026-12 image has less room than that math
+  assumed (a 4.1 GB `/usr` before anything of the session's) *and* a
+  transient platform job — a `tar -xzpf -` extraction run as the user —
+  that takes ~3.5 GB for a minute or two and can ENOSPC a build in flight
+  (`couldn't create a temp dir … No space left on device` at a crate's
+  rmeta): that one frees itself, but ~2 GB of headroom does not cover it —
+  a build with 2 GB free still dies when the extraction starts. Reserve
+  the extraction's ~3.5 GB on top of the build's own room (start the gate
+  with ~5.5 GB free, or accept that a build can die mid-flight through no
+  fault of its own while the transient job runs) and rerun the gate, the
+  built deps are still warm.
 - Running the app for real (docs/headless.md) needs Xvfb, which isn't
   preinstalled either — fetch it the same way (apt-get download xvfb, its
   missing .so deps by `ldd`, into ~/gtk-local) or stick to

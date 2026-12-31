@@ -3026,8 +3026,15 @@ fn h_scroll_with<R>(ui: &mut Ui, id: &str, nudge: i32, full: f32, content_width:
     } else if let Some(t) = target.or(coast) {
         let v = ui.ctx().animate_value_with_time(anim_id, t, 0.35 * theme::speed());
         area = area.horizontal_scroll_offset(v);
+        // The glide's frames carry no input event either; the frost under the island
+        // reads them at full rate while the glide lasts (shell.rs).
+        page_in_motion(std::time::Duration::from_millis(50));
         if (v - t).abs() < 0.5 {
             stop_glide(ui.ctx());
+            // The glide lands on this frame, which asks for no repaint of its own:
+            // arm the motion long enough for the read it needs and the frame that
+            // frosts it in, however late this one came (shell.rs).
+            page_in_motion(std::time::Duration::from_millis(150));
         }
     }
     let out = area.show(ui, |ui| ui.horizontal_top(|ui| {
@@ -3054,6 +3061,31 @@ enum ShelfDrag {
     Idle,
     Move(f32),
     Coast(f32),
+}
+
+/// The instant the page's running motion ends, if one is: a shelf let go (its flick
+/// coasting the page) or an arrow's page-on gliding it, a thumbnail fading in —
+/// anything that moves the page under the player island through frames that carry
+/// no input event, so the island's frost would sample it only at its refresh pace
+/// and could miss the frame the motion lands on. The page sets it while it moves;
+/// `shell::island_full_rate` reads those frames at full rate and
+/// `shell::player_bar` keeps a frame coming until the landing read is frosted in
+/// (island_glass.rs).
+static PAGE_MOTION: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// The page moves — a shelf's coast or page-on, a thumbnail's fade — for `dur` from
+/// now. A longer one already running stands: a shelf's arrows can page on while its
+/// flick still coasts, and the shorter refresh must not end the other's full rate.
+pub fn page_in_motion(dur: std::time::Duration) {
+    let end = std::time::Instant::now() + dur;
+    let mut motion = PAGE_MOTION.lock().unwrap();
+    *motion = (*motion).max(Some(end));
+}
+
+/// Whether the page moves now, under the player island, with no input event to
+/// show for it.
+pub fn page_moving() -> bool {
+    PAGE_MOTION.lock().unwrap().is_some_and(|end| std::time::Instant::now() < end)
 }
 
 /// A drag on a shelf. A finger, once it has gone a few points, scrolls only the way it
@@ -3105,6 +3137,8 @@ fn shelf_drag(ui: &Ui, resp: &Response, state_id: egui::Id) -> ShelfDrag {
                 out = ShelfDrag::Coast(speed + ui.input(|i| i.pointer.delta().x));
             } else if speed.abs() > 1.0 {
                 ui.scroll_with_delta_animation(vec2(0.0, speed), ScrollAnimation::duration(0.6));
+                // The coast's frames — its landing one too, however late a stall makes
+                // it — arm the frost through the page's own scroll (pages.rs).
             }
         }
         (moved, axis) = (Vec2::ZERO, None);
@@ -3142,8 +3176,21 @@ fn paint_remote_uv_for(ui: &Ui, url: &str, rect: Rect, radius: f32, tint: Color3
             // Fade only what was seen loading; Some(None) = waiting, Some(Some(t)) = fading since t.
             let a = match ctx.data(|d| d.get_temp::<Option<f64>>(id)) {
                 Some(Some(t0)) if now - t0 < FADE => ((now - t0) / FADE) as f32,
+                // The fade's landing frame, at full strength for the first time: arm
+                // the page's motion long enough for the read this frame needs and the
+                // one after it that frosts the read in, however late this frame came
+                // (shell.rs).
+                Some(Some(_)) => {
+                    ctx.data_mut(|d| d.remove_temp::<Option<f64>>(id));
+                    page_in_motion(std::time::Duration::from_millis(150));
+                    1.0
+                }
                 Some(None) => {
                     ctx.data_mut(|d| d.insert_temp(id, Some(now)));
+                    // The fade runs under the player island through frames with no
+                    // input event in them, wherever on the page the thumbnail sits:
+                    // the frost reads them at full rate until it lands (shell.rs).
+                    page_in_motion(std::time::Duration::from_secs_f32(FADE as f32 + 0.1));
                     0.0
                 }
                 _ => 1.0,
