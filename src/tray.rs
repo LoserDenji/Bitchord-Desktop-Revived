@@ -55,6 +55,23 @@ pub static VOLUME_STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomic
 #[cfg(target_os = "linux")]
 pub static VOLUME_TO_PHONE: AtomicBool = AtomicBool::new(false);
 
+/// The fraction of a queued turn that wasn't a whole thousandth of the volume yet (a
+/// touchpad's notches are fractions of a wheel's), kept until it makes one up.
+#[cfg(target_os = "linux")]
+static VOLUME_REST: Mutex<f32> = Mutex::new(0.0);
+
+/// The wheel turned the volume by `by`, as whole thousandths (up or down): a
+/// touchpad's fractional turns are held back here until they add up to one, so the
+/// many small events of a drag change the volume as one equivalent large one does.
+#[cfg(target_os = "linux")]
+pub fn volume_turned(by: f32) -> i32 {
+    let mut rest = VOLUME_REST.lock().unwrap();
+    *rest += by * 1000.0;
+    let whole = rest.trunc();
+    *rest -= whole;
+    whole as i32
+}
+
 /// How soon a second click makes a double-click: the system's on Windows, macOS's default there.
 pub fn double_click_time() -> std::time::Duration {
     #[cfg(windows)]
@@ -696,6 +713,19 @@ mod tests {
         assert_eq!(turned(true, 8, &[120, -120, 12]), [1.0, -1.0, 0.1]);
         // A Qt panel on another desktop is known by its first notch.
         assert_eq!(turned(false, 8, &[120, 12]), [1.0, 0.1]);
+    }
+
+    /// The queued thousandths keep a touchpad's fractional turns: many small ones add
+    /// up to what one equivalent large one does, instead of each rounding away.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_touchpads_fractional_turns_add_up_to_a_wheels() {
+        *VOLUME_REST.lock().unwrap() = 0.0;
+        let small = 1.0 / 120.0 * 0.05; // one Qt frame of a 5% step
+        assert_eq!((0..3).map(|_| volume_turned(small)).sum::<i32>(), 1);
+        assert_eq!(volume_turned(0.05), 50);
+        // Held-back fractions don't spill into an unrelated later turn.
+        assert_eq!(volume_turned(1.0), 1000);
     }
 
     #[cfg(target_os = "linux")]

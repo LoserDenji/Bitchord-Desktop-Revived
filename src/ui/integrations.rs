@@ -976,7 +976,10 @@ impl App {
                 #[cfg(target_os = "linux")]
                 {
                     if crate::tray::VOLUME_TO_PHONE.load(std::sync::atomic::Ordering::Relaxed) {
-                        crate::tray::push(crate::tray::Cmd::Volume((by * 1000.0).round() as i32), &show);
+                        let by = crate::tray::volume_turned(by);
+                        if by != 0 {
+                            crate::tray::push(crate::tray::Cmd::Volume(by), &show);
+                        }
                         return;
                     }
                 }
