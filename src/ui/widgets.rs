@@ -3055,8 +3055,12 @@ enum ShelfDrag {
 static PAGE_GLIDE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
 /// A page's glide — a shelf's coast, an arrow's page-on — runs for `dur` from now.
+/// A longer one already running stands: a shelf's arrows can page on while its
+/// flick still coasts, and the shorter refresh must not end the other's full rate.
 fn page_glides_for(dur: std::time::Duration) {
-    *PAGE_GLIDE.lock().unwrap() = Some(std::time::Instant::now() + dur);
+    let end = std::time::Instant::now() + dur;
+    let mut glide = PAGE_GLIDE.lock().unwrap();
+    *glide = (*glide).max(Some(end));
 }
 
 /// Whether a page's glide runs now, moving the page under the player island with no
