@@ -609,6 +609,9 @@ pub fn pill(ui: &mut Ui, label: &str, glyph: Option<char>, primary: bool) -> Res
     };
     let r = rect.shrink(if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 });
     ui.painter().rect_filled(r, 19.0, fill);
+    if !primary {
+        ui.painter().rect_stroke(r, 19.0, egui::Stroke::new(1.0, theme::glass(0.11 + 0.08 * h)), egui::StrokeKind::Inside);
+    }
     let mut x = r.left() + 18.0;
     if let Some(g) = glyph {
         icon_at(ui, pos2(x + 8.0, r.center().y), g, 17.0, fg);
@@ -656,6 +659,7 @@ fn pill_labelled(ui: &mut Ui, label: &str, glyph: Option<char>, labelled: bool) 
     let (fill, fg) = (theme::glass(0.10 + 0.08 * h), theme::text());
     let r = rect.shrink(if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 });
     ui.painter().rect_filled(r, 19.0, fill);
+    ui.painter().rect_stroke(r, 19.0, egui::Stroke::new(1.0, theme::glass(0.11 + 0.08 * h)), egui::StrokeKind::Inside);
     if let Some(g) = glyph {
         icon_at(ui, if labelled { pos2(r.left() + 26.0, r.center().y) } else { r.center() }, g, 17.0, fg);
     }
@@ -679,6 +683,9 @@ pub fn pill_at(ui: &mut Ui, rect: Rect, salt: &str, label: &str, glyph: Option<c
     };
     let r = rect.shrink(if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 });
     ui.painter().rect_filled(r, 19.0, fill);
+    if !primary {
+        ui.painter().rect_stroke(r, 19.0, egui::Stroke::new(1.0, theme::glass(0.11 + 0.08 * h)), egui::StrokeKind::Inside);
+    }
     let text = ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(14.0), Color32::PLACEHOLDER);
     let icon_w = if glyph.is_some() { 24.0 } else { 0.0 };
     let mut x = r.left() + (r.width() - text.size().x - icon_w) / 2.0;
@@ -1325,13 +1332,18 @@ pub fn card_sized(ui: &mut Ui, c: &Card, size: Vec2, wide: bool, liked: bool, pi
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), pointer_on(&resp), 0.22);
     let img = Rect::from_min_size(rect.min, size);
     let radius = if c.round { img_h / 2.0 } else { theme::card_radius().min(img_h / 2.0) };
+    // Subtle elevation shadow only while hovering (zero cost at rest).
+    if h > 0.01 {
+        soft_shadow(ui, img, radius, 12.0 * h, 0.28 * h);
+    }
     if wide {
         paint_cover_wide(ui, img, &c.thumbs, radius, 1.0 + 0.06 * h * theme::hover_k());
     } else {
         paint_cover(ui, img, &c.thumbs, radius, 1.0 + 0.06 * h * theme::hover_k());
     }
     if h > 0.0 && !c.round {
-        ui.painter().rect_filled(img, radius, theme::shade(0.28 * h));
+        ui.painter().rect_filled(img, radius, theme::shade(0.24 * h));
+        ui.painter().rect_stroke(img, radius, egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, 0.14 * h)), egui::StrokeKind::Inside);
     }
     if let Target::Album(id) | Target::Playlist(id) = &c.target {
         download_veil(ui, img, radius, id);
@@ -1362,7 +1374,9 @@ pub fn card_sized(ui: &mut Ui, c: &Card, size: Vec2, wide: bool, liked: bool, pi
         let playing = active == Some(true);
         let p = named(p, &format!("{} {}", if playing { tr!("ui-pause") } else { tr!("ui-play") }, c.title)).on_hover_cursor(egui::CursorIcon::PointingHand);
         let ph = theme::anim_bool(ui.ctx(), p.id.with("h"), p.hovered(), 0.12);
-        ui.painter().circle_filled(center, 22.0 + 2.0 * ph, theme::shade(0.62 * h));
+        let btn_r = 22.0 + 2.5 * ph;
+        ui.painter().circle_filled(center, btn_r, theme::shade(0.52 * h));
+        ui.painter().circle_stroke(center, btn_r, egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, (0.20 + 0.14 * ph) * h)));
         play_pause_glyph(ui, center, 10.0, theme::with_alpha(Color32::WHITE, h), playing);
         play_hit = p.clicked();
     }
@@ -1405,9 +1419,15 @@ pub fn video_card(ui: &mut Ui, c: &Card, width: f32, acts: &mut Vec<Action>) {
     let resp = named(resp, &c.title).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), pointer_on(&resp), 0.22);
     let radius = theme::card_radius().min(width / 2.0);
+    if h > 0.01 {
+        soft_shadow(ui, rect, radius, 12.0 * h, 0.28 * h);
+    }
     paint_cover(ui, rect, &c.thumbs, radius, 1.0 + 0.04 * h * theme::hover_k());
     // dark at the top where the words sit, clear by the middle so the frame itself shows
     scrim(ui, rect, radius, 0.60);
+    if h > 0.01 {
+        ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, 0.15 * h)), egui::StrokeKind::Inside);
+    }
     // Play rises into the corner on hover; on the playing item it stays up and shows pause
     let active = active_state(ui, &c.target);
     let h = if active.is_some() { 1.0 } else { h };
@@ -1419,7 +1439,9 @@ pub fn video_card(ui: &mut Ui, c: &Card, width: f32, acts: &mut Vec<Action>) {
         let playing = active == Some(true);
         let p = named(p, &format!("{} {}", if playing { tr!("ui-pause") } else { tr!("ui-play") }, c.title)).on_hover_cursor(egui::CursorIcon::PointingHand);
         let ph = theme::anim_bool(ui.ctx(), p.id.with("h"), p.hovered(), 0.12);
-        ui.painter().circle_filled(center, 20.0 + 2.0 * ph, theme::shade(0.55 * h));
+        let btn_r = 20.0 + 2.5 * ph;
+        ui.painter().circle_filled(center, btn_r, theme::shade(0.50 * h));
+        ui.painter().circle_stroke(center, btn_r, egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, (0.20 + 0.14 * ph) * h)));
         play_pause_glyph(ui, center, 9.0, theme::with_alpha(Color32::WHITE, h), playing);
         play_hit = p.clicked();
     }
