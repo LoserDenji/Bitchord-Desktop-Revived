@@ -1313,7 +1313,11 @@ mod tests {
             let resp = format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             let _ = stream.write_all(resp.as_bytes()).await;
         });
-        let err = reqwest::Client::new()
+        let err = reqwest::Client::builder()
+            // a machine's proxy env vars would kidnap the loopback request
+            .no_proxy()
+            .build()
+            .unwrap()
             .get(format!("http://{addr}/"))
             .send()
             .await
@@ -1381,7 +1385,10 @@ mod tests {
             }
         });
         let err = anyhow::Error::new(
-            reqwest::Client::new()
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
                 .get(format!("http://{addr}/"))
                 .timeout(Duration::from_millis(100))
                 .send()
