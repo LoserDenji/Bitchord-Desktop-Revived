@@ -42,6 +42,7 @@ pub const EXPLORE: &[u8] = include_bytes!("../../assets/icon/glyphs/explore.png"
 pub const LIBRARY: &[u8] = include_bytes!("../../assets/icon/glyphs/library.png");
 pub const SEARCH: &[u8] = include_bytes!("../../assets/icon/glyphs/search.png");
 pub const DOWNLOAD: &[u8] = include_bytes!("../../assets/icon/glyphs/download.png");
+pub const USERS: &[u8] = include_bytes!("../../assets/icon/glyphs/users.png");
 /// The Recap's mark: Lucide's chart-no-axes-column, like the desktop app's Lucide set.
 pub const CHART: &[u8] = include_bytes!("../../assets/icon/glyphs/chart.png");
 pub const SETTINGS: &[u8] = include_bytes!("../../assets/icon/glyphs/settings.png");
