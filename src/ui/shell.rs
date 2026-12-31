@@ -336,6 +336,15 @@ fn update_card(app: &mut App, ui: &mut Ui, icon_x: f32, a: f32, collapsed: bool,
 pub const SIDEBAR_W: f32 = 236.0;
 pub const RAIL_W: f32 = 76.0;
 
+/// Shared top-row Y coordinate so the left logo badge and top-right controls stay level.
+pub fn top_row_y(ctx: &egui::Context) -> f32 {
+    (if super::titlebar::notch_shown(ctx) {
+        super::titlebar::notch_height() + 10.0
+    } else {
+        14.0
+    }) + super::titlebar::below_lights(ctx)
+}
+
 /// The rail's width: the panel's own, or wider where the window buttons sit over its
 /// top (macOS), so its edge doesn't run up against them.
 pub fn rail_w() -> f32 {

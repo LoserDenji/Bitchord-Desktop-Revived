@@ -1486,6 +1486,8 @@ pub struct App {
     good_window: Option<String>,
     /// The sidebar is a narrow icon rail.
     sidebar_collapsed: bool,
+    /// The unified floating dock is tucked away (auto-hide + hover left edge to peek).
+    dock_hidden: bool,
     /// The sidebar playlists' order (by id), and the ones hidden from it.
     playlist_order: Vec<String>,
     hidden_playlists: HashSet<String>,
@@ -2100,6 +2102,7 @@ impl App {
             hidden_to_tray: false,
             good_window: get("window"),
             sidebar_collapsed: get("sidebar_collapsed").is_none_or(|v| v == "1"),
+            dock_hidden: get("dock_hidden").is_some_and(|v| v == "1"),
             playlist_order: get("playlist_order").map(|v| v.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()).unwrap_or_default(),
             hidden_playlists: get("hidden_playlists").map(|v| v.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()).unwrap_or_default(),
             pinned: get("pinned_playlists").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
@@ -4164,9 +4167,21 @@ impl eframe::App for App {
             if docked {
                 dock::drops(self, ui);
             }
-            // The dock floats over the page beside a rail's clearance; the other
-            // styles take the width they draw.
-            let side_w = if docked { shell::rail_w() } else { shell::SIDEBAR_W - (shell::SIDEBAR_W - shell::rail_w()) * shell::sidebar_collapse(self, &ctx) };
+            // The dock floats over the page beside a rail's clearance (smoothly 0 when hidden);
+            // the other styles take the width they draw.
+            let toggle_dock = docked
+                && !self.np_open
+                && !ctx.egui_wants_keyboard_input()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B));
+            if toggle_dock {
+                self.dock_hidden = !self.dock_hidden;
+                ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::unique("dock-just-hid"), self.dock_hidden);
+                    d.insert_temp(egui::Id::unique("dock-peek-active"), false);
+                    d.remove::<f64>(egui::Id::unique("dock-peek-leave-at"));
+                });
+            }
+            let side_w = if docked { dock::gutter_w(self, &ctx) } else { shell::SIDEBAR_W - (shell::SIDEBAR_W - shell::rail_w()) * shell::sidebar_collapse(self, &ctx) };
             // The sidebar first, so it runs the window's full height: the player floats
             // over the main section only, and the page content scrolls under it.
             egui::Panel::left("nav").resizable(false)
@@ -4492,6 +4507,7 @@ impl App {
         storage.set_string("song_notifications", b(self.song_notifications));
         storage.set_string("media_controls", b(self.media_controls));
         storage.set_string("sidebar_collapsed", b(self.sidebar_collapsed));
+        storage.set_string("dock_hidden", b(self.dock_hidden));
         // The sidebar's playlist order, completed with any playlist that appeared since
         // it was last changed (so a drag can place them all).
         if let Some(l) = &self.library {

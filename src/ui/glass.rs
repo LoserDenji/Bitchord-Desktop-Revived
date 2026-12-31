@@ -238,6 +238,13 @@ impl Material {
         self
     }
 
+    /// Suppress the directional top bevel highlight so a caller can draw a uniform
+    /// hairline rim on all four sides.
+    pub fn flat_rim(mut self) -> Self {
+        self.sheen = 0.0;
+        self
+    }
+
     fn resolved(self, rect: Rect) -> Self {
         let max_r = rect.width().min(rect.height()) / 2.0;
         Self {

@@ -1539,10 +1539,10 @@ fn visuals() -> egui::Visuals {
     let pr = egui::CornerRadius::same(p.app.panel_radius.clamp(0.0, 32.0) as u8);
     v.window_corner_radius = pr;
     v.menu_corner_radius = egui::CornerRadius::same(menu_radius() as u8);
-    // egui's own popups (context menus, combo lists) sit on the glass language's hairline
-    // and a shadow that starts wide and quiet, not a hard drop.
-    v.window_stroke = egui::Stroke::new(1.0, glass(0.10));
-    v.popup_shadow = egui::epaint::Shadow { offset: [0, 14], blur: 40, spread: 0, color: shade(if light() { 0.14 } else { 0.46 }) };
+    // Avoid epaint 0.37's large-blur Shadow tessellation spokes on small hover tooltips;
+    // glass::popup menus already manage their own frosted depth and rim cleanly.
+    v.window_stroke = egui::Stroke::new(1.0, glass(0.12));
+    v.popup_shadow = egui::epaint::Shadow::NONE;
     let r = egui::CornerRadius::same(p.chrome.radius.clamp(2.0, 28.0) as u8);
     for (w, fill) in [
         (&mut v.widgets.inactive, glass(0.06)),

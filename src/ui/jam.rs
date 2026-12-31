@@ -134,6 +134,10 @@ impl Session {
         self.conn.is_some()
     }
 
+    pub fn member_count(&self) -> usize {
+        self.party.members.len()
+    }
+
     /// The room's code, or empty outside one: the Discord card's Listen together button.
     pub fn code(&self) -> String {
         self.conn.as_ref().map(|c| c.code()).unwrap_or_default()
