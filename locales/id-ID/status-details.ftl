@@ -20,16 +20,22 @@ status-library-saved = Disimpan ke koleksi
 status-library-removed = Dihapus dari koleksi
 status-speed-dial-pinned = Disematkan ke Dengarkan lagi
 status-speed-dial-unpinned = Sematan dilepas dari Dengarkan lagi
-status-unsubscribed = Unsubscribe
-status-subscribe-failed = Gagal subscribe
-status-unsubscribe-failed = Gagal unsubscribe
+status-unsubscribed = Berhenti berlangganan
+status-subscribe-failed = Gagal berlangganan
+status-unsubscribe-failed = Gagal berhenti berlangganan
 status-removed-liked = Dihapus dari lagu yang disukai
 status-download-already = Sudah diunduh
 status-age-restricted = dibatasi usia
 status-upload-premium = lagu yang diunggah memerlukan YouTube Music Premium di aplikasi ini untuk saat ini
 # { $shown } is { $count } written short: "1.2M".
-status-plays = { $shown } pemutaran
-status-subscribers = { $shown } subscriber
+status-plays =
+    { $count ->
+       *[other] { $shown } pemutaran
+    }
+status-subscribers =
+    { $count ->
+       *[other] { $shown } pengikut
+    }
 status-monthly-audience = { $count ->
    *[other] { $shown } pendengar bulanan
     }

@@ -36,5 +36,5 @@ widget-unpin-speed-dial = Lepas sematan dari Dengarkan lagi
 widget-show-in-folder = Tampilkan di folder
 palette-pages = Halaman
 palette-actions = Aksi
-palette-title = Command palette
+palette-title = Palet perintah
 palette-search = Cari halaman, pengaturan, playlist, dan tindakan
