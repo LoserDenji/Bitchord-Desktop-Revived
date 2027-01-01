@@ -26,7 +26,11 @@ regularly. The fork's own features sit on top and must never be lost.
 Work lands as a **pull request** when the user hands a GitHub token
 (the message that starts the session, or the one that asks for the PR):
 push a branch, open the PR against `main`, and never push to `main`
-directly. Without a token, work is handed over as patches instead:
+directly. Where github.com's own host is unreachable — the sandbox's
+egress sometimes blocks it while the API answers (docs/sandbox.md has
+the recipes) — the branch, its commits and the PR go through the REST
+API's git data instead, the same PR-only flow. Without a token, work
+is handed over as patches instead:
 commit on top of the branch, then `git format-patch -1 <sha>` (applied
 on the receiving end with `git am`). The token never goes into the
 repo, the remote URL or a log line — use it inline in the push/pull
@@ -360,11 +364,17 @@ Deliberate divergences a port or a cleanup must not quietly take out
   matching. The idle backdrop over those pages never changes colour, and
   the per-frame pass over it was the homepage lag that only "disable
   heavy blur" used to hide.
-- **A panel's backdrop blur is skipped where the page behind it is flat**
-  (`glass::set_page_backdrop_flat`, mirrored by `shell::background`):
-  a frost of one colour reads exactly as the fallback film, so the
-  sidebar and the queue drawer don't pay for the grab pass there. The
-  island, dialogs, menus and cards always keep their blur.
+- **A panel's backdrop blur is skipped where the page behind it is flat, and
+  sampled — not streamed — where it can't have moved** (`glass.rs`'s two
+  page flags, both mirrored by `shell::background`): a frost of one colour
+  reads exactly as the fallback film, so the sidebar and the queue drawer
+  don't pay for the grab pass there; and where the page stands still — no
+  input, no motion under the panel, the background's own drift the only
+  mover, bounded by its 100 ms tick — the frost serves the provider's
+  captured composite back instead of re-running the grab and the blur
+  pyramid (`vendor/egui-prismglass`'s `blur_glow`), the exact pixels the
+  live pass would have produced over an unchanged page. The island,
+  dialogs, menus and cards always keep their live blur.
 - **The player island's frost is sampled, not streamed** (`island_glass.rs`):
   the pill re-reads the page under it only where that page can have moved —
   input this frame, the pill's own glide, a zoom or a new tint, the frames
@@ -374,10 +384,13 @@ Deliberate divergences a port or a cleanup must not quietly take out
   page-on — or a thumbnail fading in; frames with no input event in them,
   landing on one that asks for no repaint) —
   and otherwise once every 100 ms, the drift's own pace; the blur and the
-  upload are spared again when the read comes back the same. The read, the
-  blur and the upload ran on every frame before and were most of what the
-  browse view cost the CPU, so a port or a cleanup must not put them back
-  on every frame.
+  upload are spared again when the read comes back the same. The read runs a
+  frame ahead through a pack buffer, so issuing it never stalls the render
+  pipeline — a synchronous `read_pixels` waited for the whole queue on
+  integrated GPUs, which was the browse pages' lag with the glass on. The
+  read, the blur and the upload ran on every frame before and were most of
+  what the browse view cost the CPU, so a port or a cleanup must not put
+  them back on every frame.
 - **Now playing's spectrum drops out the instant its close flight
   begins** (`nowplaying::overlay`): its strip is pinned to the sheet's
   foot and floored at 160 pt, so easing out over the 100 ms sink would

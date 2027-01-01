@@ -69,6 +69,27 @@ the truth.
 
 ## Sandbox-specific gotchas (confirmed, not guesses)
 
+- **github.com itself can be unreachable while its API and content hosts
+  answer.** A session on the 2027-01 image saw `git clone` and `git push`
+  to `https://github.com/…` time out (~130 s, "Could not connect to
+  server") while `api.github.com` with the token, `codeload.github.com`
+  and `raw.githubusercontent.com` all answered — and intermittently:
+  roughly one call in five times out or answers `Bad credentials` with a
+  VALID token, so every API call goes through a retry loop (eight tries,
+  a few seconds apart) rather than being taken at face value. Where
+  github.com is unreachable:
+  - the repo arrives as a tarball — `curl -L
+    https://codeload.github.com/LoserDenji/Bitchord-Desktop-Revived/tar.gz/refs/heads/main`
+    — extract it, `git init`, `git add .`, one commit to give the work a
+    history to diff against;
+  - a push goes through the REST API's git data instead of git: fetch
+    main's HEAD (`GET /repos/…/git/ref/heads/main`), create a blob per
+    changed file (`POST /repos/…/git/blobs`), a tree on HEAD's tree
+    (`POST /repos/…/git/trees` with `base_tree`), a commit on HEAD
+    (`POST /repos/…/git/commits`), the branch ref (`POST
+    /repos/…/git/refs`), then the PR (`POST /repos/…/pulls`) — the same
+    PR-only flow as the top of AGENTS.md, never touching `main` directly.
+    The tarball and this route cost minutes, not the session.
 - **`cargo test` OOMs on the final crate — at rustc, not just the linker.**
   The last crate starts two big rustc's at once (the bin and its test
   harness; ~1.7 GB each at default debuginfo) and the 4 GB sandbox kills
