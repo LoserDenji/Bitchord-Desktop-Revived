@@ -277,6 +277,7 @@ settings-download-folder = Dosar de descărcări
 settings-file-format-mp3 = MP3 (convertit)
 settings-change = Schimbă
 settings-open = Deschide
+settings-file-format-aac = AAC (.m4a)
 
 ## Network
 

@@ -21,6 +21,7 @@ player-timing-reset = סנכרון המילים של השיר הזה. לחיצה
 player-nothing-playing = שום דבר לא מתנגן
 player-more = יותר
 player-less = פחות
+player-reverb-amount = הדהוד { $percent }%
 player-sound-saved = נשמר לשיר הזה
 player-remember-song = זכור לשיר הזה
 player-repeat-off = חזרה כבויה

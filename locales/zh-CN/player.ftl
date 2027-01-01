@@ -21,6 +21,7 @@ player-timing-reset = 这首歌的歌词时序。双击即可重置。
 player-nothing-playing = 没有播放
 player-more = 更多
 player-less = 少
+player-reverb-amount = 混响 { $percent }%
 player-sound-saved = 已为此歌曲保存
 player-remember-song = 为此歌曲记住
 player-repeat-off = 重复关闭

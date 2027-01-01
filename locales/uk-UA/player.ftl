@@ -21,6 +21,7 @@ player-timing-reset = Зсув тексту цього треку. Подвій�
 player-nothing-playing = Нічого не грає
 player-more = Більше
 player-less = Менше
+player-reverb-amount = Реверберація { $percent }%
 player-sound-saved = Збережено для цього треку
 player-remember-song = Запам’ятати для цього треку
 player-repeat-off = Вимкнути повтор

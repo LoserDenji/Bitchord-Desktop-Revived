@@ -86,6 +86,7 @@ transfer-stopped-status = 중지됨
 transfer-short-title = Spotify 전송
 transfer-sidebar-review-tip = 일부 노래를 추가하기 전에 확인이 필요합니다.
 transfer-failed-notice = Spotify 전송이 중지되었습니다. 열어서 다시 시도해 보세요.
+transfer-numbered-label = { $label } ({ $count })
 transfer-readding = 다시 추가
 # Beside the progress while it looks over Liked Music for likes YouTube Music dropped.
 transfer-checking-liked = 좋아요 표시한 음악 확인 중

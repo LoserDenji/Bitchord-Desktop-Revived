@@ -21,6 +21,7 @@ player-timing-reset = Bu şarkının sözlerinin zamanlaması. Sıfırlamak içi
 player-nothing-playing = Hiçbir şey oynatılmıyor
 player-more = Daha Fazla
 player-less = Daha az
+player-reverb-amount = Yankı { $percent }%
 player-sound-saved = Bu şarkı için kaydedildi
 player-remember-song = Bu şarkı için hatırla
 player-repeat-off = Tekrarlama kapalı

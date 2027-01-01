@@ -21,6 +21,7 @@ player-timing-reset = Timing van dit nummer. Dubbelklik om te herstellen.
 player-nothing-playing = Er speelt niets
 player-more = Meer
 player-less = Minder
+player-reverb-amount = Galm { $percent }%
 player-sound-saved = Opgeslagen voor dit nummer
 player-remember-song = Onthouden voor dit nummer
 player-repeat-off = Herhalen uit

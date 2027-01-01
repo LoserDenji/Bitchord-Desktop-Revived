@@ -21,6 +21,7 @@ player-timing-reset = Scostamento del testo. Fai doppio clic per ripristinarlo.
 player-nothing-playing = Nessun brano in riproduzione
 player-more = Altro
 player-less = Meno
+player-reverb-amount = Riverbero { $percent }%
 player-sound-saved = Salvato per questo brano
 player-remember-song = Ricorda per questo brano
 player-repeat-off = Disattiva ripetizione

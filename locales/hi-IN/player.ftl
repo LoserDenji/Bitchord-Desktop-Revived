@@ -21,6 +21,7 @@ player-timing-reset = इस गाने के बोल की टाइम�
 player-nothing-playing = कुछ भी नहीं चल रहा है
 player-more = और अधिक
 player-less = कम
+player-reverb-amount = रिवर्ब { $percent }%
 player-sound-saved = इस गाने के लिए सहेजा गया
 player-remember-song = इस गाने के लिए याद रखें
 player-repeat-off = दोहराएँ

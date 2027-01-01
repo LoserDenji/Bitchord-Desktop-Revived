@@ -21,6 +21,7 @@ player-timing-reset = 이 노래의 가사 타이밍입니다. 재설정하려�
 player-nothing-playing = 재생 중인 항목이 없습니다.
 player-more = 더보기
 player-less = 덜
+player-reverb-amount = 리버브 { $percent }%
 player-sound-saved = 이 곡에 저장됨
 player-remember-song = 이 곡에 기억하기
 player-repeat-off = 반복 안함

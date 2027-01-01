@@ -86,6 +86,7 @@ transfer-stopped-status = Durduruldu
 transfer-short-title = Spotify aktarımı
 transfer-sidebar-review-tip = Bazı şarkıların eklenmeden önce bir göz atması gerekiyor
 transfer-failed-notice = Spotify aktarımı durduruldu. Tekrar denemek için açın
+transfer-numbered-label = { $label } ({ $count })
 transfer-readding = Yeniden ekleniyor
 # Beside the progress while it looks over Liked Music for likes YouTube Music dropped.
 transfer-checking-liked = Beğenilen Müzikler kontrol ediliyor

@@ -21,6 +21,7 @@ player-timing-reset = Pewaktuan lirik untuk lagu ini. Klik dua kali untuk mengat
 player-nothing-playing = Tidak ada yang diputar
 player-more = Selengkapnya
 player-less = Lebih sedikit
+player-reverb-amount = Reverb { $percent }%
 player-sound-saved = Tersimpan untuk lagu ini
 player-remember-song = Ingat untuk lagu ini
 player-repeat-off = Pengulangan nonaktif

@@ -21,6 +21,7 @@ player-timing-reset = 這首歌的歌詞時間。連按兩下可重設。
 player-nothing-playing = 沒有在播放
 player-more = 更多
 player-less = 更少
+player-reverb-amount = 殘響 { $percent }%
 player-sound-saved = 已為這首歌儲存
 player-remember-song = 為這首歌記住
 player-repeat-off = 關閉重複播放

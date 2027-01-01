@@ -21,6 +21,7 @@ player-timing-reset = توقيت كلمات هذه الأغنية. انقر مر
 player-nothing-playing = لا يوجد شيء قيد التشغيل
 player-more = المزيد
 player-less = أقل
+player-reverb-amount = الصدى { $percent }%
 player-sound-saved = محفوظ لهذه الأغنية
 player-remember-song = تذكّر لهذه الأغنية
 player-repeat-off = التكرار متوقف

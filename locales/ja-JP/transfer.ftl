@@ -72,6 +72,7 @@ transfer-stopped-status = 停止
 transfer-short-title = Spotify の移行
 transfer-sidebar-review-tip = 追加前に確認が必要な曲があります
 transfer-failed-notice = Spotify の移行が停止しました。開いて再試行してください
+transfer-numbered-label = { $label }（{ $count }）
 transfer-readding = 再追加中
 # Beside the progress while it looks over Liked Music for likes YouTube Music dropped.
 transfer-checking-liked = 高く評価した音楽を確認中

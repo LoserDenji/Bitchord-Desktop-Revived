@@ -21,6 +21,7 @@ player-timing-reset = Deslocamento da letra. Clique duas vezes para redefinir.
 player-nothing-playing = Nada tocando
 player-more = Mais
 player-less = Menos
+player-reverb-amount = Reverb { $percent }%
 player-sound-saved = Salvo para esta música
 player-remember-song = Lembrar para esta música
 player-repeat-off = Desativar repetição

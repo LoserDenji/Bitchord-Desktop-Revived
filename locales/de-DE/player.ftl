@@ -21,6 +21,7 @@ player-timing-reset = Zeitversatz für diesen Liedtext. Doppelklick setzt ihn zu
 player-nothing-playing = Keine Wiedergabe
 player-more = Mehr
 player-less = Weniger
+player-reverb-amount = Hall { $percent }%
 player-sound-saved = Für diesen Titel gespeichert
 player-remember-song = Für diesen Titel merken
 player-repeat-off = Wiederholen aus

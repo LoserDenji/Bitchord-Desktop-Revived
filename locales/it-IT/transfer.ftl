@@ -86,6 +86,7 @@ transfer-stopped-status = Interrotto
 transfer-short-title = Trasferimento Spotify
 transfer-sidebar-review-tip = Alcuni brani vanno verificati prima dell’aggiunta
 transfer-failed-notice = Il trasferimento Spotify si è fermato. Aprilo per riprovare
+transfer-numbered-label = { $label } ({ $count })
 transfer-readding = Nuova aggiunta
 # Beside the progress while it looks over Liked Music for likes YouTube Music dropped.
 transfer-checking-liked = controllo di Musica che ti piace

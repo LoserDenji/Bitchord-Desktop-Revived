@@ -21,6 +21,7 @@ player-timing-reset = Thời điểm viết lời của bài hát này. Bấm đ
 player-nothing-playing = Không có gì đang phát
 player-more = Thêm
 player-less = Ít hơn
+player-reverb-amount = Vang { $percent }%
 player-sound-saved = Đã lưu cho bài hát này
 player-remember-song = Nhớ cho bài hát này
 player-repeat-off = Tắt lặp lại

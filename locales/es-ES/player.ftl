@@ -21,6 +21,7 @@ player-timing-reset = Desfase de la letra. Haz doble clic para restablecerlo.
 player-nothing-playing = No se está reproduciendo nada
 player-more = Más
 player-less = Menos
+player-reverb-amount = Reverberación { $percent }%
 player-sound-saved = Guardado para esta canción
 player-remember-song = Recordar para esta canción
 player-repeat-off = Desactivar repetición

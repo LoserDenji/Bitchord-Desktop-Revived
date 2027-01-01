@@ -21,6 +21,7 @@ player-timing-reset = Przesunięcie tekstu tego utworu. Kliknij dwukrotnie, aby 
 player-nothing-playing = Nic nie jest odtwarzane
 player-more = Więcej
 player-less = Mniej
+player-reverb-amount = Pogłos { $percent }%
 player-sound-saved = Zapisano dla tego utworu
 player-remember-song = Zapamiętaj dla tego utworu
 player-repeat-off = Wyłącz powtarzanie

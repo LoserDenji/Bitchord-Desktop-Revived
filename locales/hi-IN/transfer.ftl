@@ -86,6 +86,7 @@ transfer-stopped-status = रुक गया
 transfer-short-title = Spotify स्थानांतरण
 transfer-sidebar-review-tip = कुछ गानों को जोड़ने से पहले उन पर एक नज़र डालने की ज़रूरत होती है
 transfer-failed-notice = Spotify स्थानांतरण रुक गया। पुनः प्रयास करने के लिए इसे खोलें
+transfer-numbered-label = { $label } ({ $count })
 transfer-readding = पुनः जोड़ना
 # Beside the progress while it looks over Liked Music for likes YouTube Music dropped.
 transfer-checking-liked = पसंद किए गए संगीत की जाँच हो रही है

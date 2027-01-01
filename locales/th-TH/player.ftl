@@ -21,6 +21,7 @@ player-timing-reset = เนื้อเพลงของเพลงนี้�
 player-nothing-playing = ไม่มีอะไรเล่น
 player-more = เพิ่มเติม
 player-less = น้อยลง
+player-reverb-amount = รีเวิร์บ { $percent }%
 player-sound-saved = บันทึกไว้สำหรับเพลงนี้แล้ว
 player-remember-song = จดจำสำหรับเพลงนี้
 player-repeat-off = ปิดซ้ำ

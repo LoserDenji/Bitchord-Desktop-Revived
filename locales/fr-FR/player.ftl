@@ -21,6 +21,7 @@ player-timing-reset = Décalage des paroles. Double-cliquez pour le réinitialis
 player-nothing-playing = Aucune lecture en cours
 player-more = Plus
 player-less = Moins
+player-reverb-amount = Réverbération { $percent }%
 player-sound-saved = Enregistré pour ce titre
 player-remember-song = Mémoriser pour ce titre
 player-repeat-off = Désactiver la répétition
