@@ -141,6 +141,8 @@ settings-skip-non-music-parts = Omite secvențele fără muzică
 ## Lyrics
 
 settings-romanization = Transliterare în alfabetul latin
+settings-skip-romanization = Nu translitera aceste limbi
+settings-skip-romanization-desc = Păstrează scrierea originală când sursa versurilor indică una dintre aceste limbi. Traducerea rămâne disponibilă.
 settings-roman-only = Doar versuri transliterate
 settings-translation = Traducere
 settings-translate-into = Tradu în
@@ -184,6 +186,8 @@ settings-artist-column-desc = În listele de piese suficient de late, artiștii 
 settings-hide-covers = Ascunde coperțile
 settings-hide-covers-desc = Lasă fiecare copertă ca o dală neutră și nu descarcă imagini, astfel încât fundalul și culorile de accent să vină din temă, nu din piesă.
 settings-animated-background = Fundal animat
+settings-high-refresh = Rată de reîmprospătare ridicată
+settings-high-refresh-desc = Redarea și animațiile urmează rata de reîmprospătare a ecranului, de exemplu 120 de cadre pe secundă. Consumul de energie crește cât timp fereastra este vizibilă.
 settings-rubber-band-scrolling = Derulare elastică
 settings-rubber-band-scrolling-desc = Pagina trece puțin de marginea de sus sau de jos și revine. Dacă dezactivezi opțiunea, se oprește la margine.
 settings-pulse-with-the-music = Pulsează în ritmul muzicii
