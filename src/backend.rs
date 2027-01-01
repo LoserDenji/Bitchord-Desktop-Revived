@@ -2154,6 +2154,11 @@ impl Backend {
             Req::SearchMore { query, scope, section, token } => Some((query.clone(), *scope, *section, token.clone())),
             _ => None,
         };
+        // Autoplay's radio fails quietly, but always answers, empty, so the app stops waiting.
+        let auto_radio = match &req {
+            Req::AutoRadio { seed, .. } => Some(seed.clone()),
+            _ => None,
+        };
         let this = self.clone();
         let t0 = std::time::Instant::now();
         let epoch = self.api.epoch();
@@ -2217,6 +2222,12 @@ impl Backend {
                 && !matches!(resp, Some(Resp::SearchMore { .. }))
             {
                 let _ = this.tx.send(Resp::SearchMore { query, scope, section, token, tracks: Vec::new(), continuation: None });
+            }
+            if let Some(seed) = auto_radio
+                && !matches!(resp, Some(Resp::Radio { .. }))
+            {
+                let _ = this.tx.send(Resp::Radio { seed, tracks: Vec::new(), autoplay: true });
+                this.wake();
             }
             if let Some(resp) = resp {
                 let resp = match scope {

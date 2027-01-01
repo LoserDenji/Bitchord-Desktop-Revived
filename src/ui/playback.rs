@@ -1346,6 +1346,7 @@ impl App {
                 .cloned();
             if let Some(t) = seed {
                 self.radio_pending = true;
+                self.radio_seed = Some(t.id.clone());
                 self.used_radio_seeds.push_back(t.id.clone());
                 if self.used_radio_seeds.len() > 100 {
                     self.used_radio_seeds.pop_front();
