@@ -134,8 +134,10 @@ impl FrostCache {
     /// captured, and the entry was served the frame before, with no skipped frame
     /// in between whose unchecked page could hide behind the capture.
     fn serve(&mut self, rect: Rect, ppp: f32, frame: u64, served: &BackdropRequest, moved: bool) -> bool {
+        // Read before the entry borrow: the hit check reads both.
+        let dead = self.dead;
         let entry = self.entry_for(rect, ppp, frame);
-        let hit = !moved && !self.dead && entry.tex.is_some() && entry.served == Some(*served) && entry.frame + 1 == frame;
+        let hit = !moved && !dead && entry.tex.is_some() && entry.served == Some(*served) && entry.frame + 1 == frame;
         entry.frame = frame;
         hit
     }
@@ -143,8 +145,10 @@ impl FrostCache {
     /// The entry for a surface, created when it is new; a full cache gives its room
     /// back first, dropping every entry but the ones served this same frame.
     fn entry_for(&mut self, rect: Rect, ppp: f32, frame: u64) -> &mut Entry {
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.key == (rect, ppp)) {
-            return entry;
+        // Found by position, so the search's borrow ends before the fallback below
+        // takes its own.
+        if let Some(at) = self.entries.iter().position(|e| e.key == (rect, ppp)) {
+            return &mut self.entries[at];
         }
         if self.entries.len() >= 16 {
             self.entries.retain(|e| e.frame == frame);
