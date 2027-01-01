@@ -27,3 +27,5 @@ recognize-play = Afspelen
 recognize-playlist = Toevoegen aan afspeellijst
 recognize-cancel = Annuleren
 recognize-dismiss = Sluiten
+toast-lyrics-saved = Songtekst opgeslagen
+toast-lyrics-reset-failed = Kan de songtekst niet herstellen

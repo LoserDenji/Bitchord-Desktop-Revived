@@ -61,3 +61,5 @@ dialog-lyrics-field-artist = アーティスト
 dialog-lyrics-hint-title = 曲名
 dialog-lyrics-field-title = 曲名
 dialog-lyrics-title = 歌詞を検索
+dialog-clear-history-title = 再生履歴を消去しますか？
+dialog-clear-history-body = このパソコンに記録された再生は、すべてのアカウント分が削除されます。この操作は取り消せません。

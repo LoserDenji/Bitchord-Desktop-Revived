@@ -30,3 +30,13 @@ recognize-dismiss = Dismiss
 toast-lyrics-saved = Lyrics saved
 toast-lyrics-save-failed = Couldn't save the lyrics
 toast-lyrics-reset-failed = Couldn't reset the lyrics
+
+toasts-local-none = No new songs in those files
+toasts-local-added =
+    { $count ->
+        [one] Added 1 song to Local music
+       *[other] Added { $count } songs to Local music
+    }
+toasts-discord-saved = Discord account saved
+toasts-discord-saved-as = Discord account saved as { $name }
+toasts-discord-failed = Connecting Discord failed: { $error }

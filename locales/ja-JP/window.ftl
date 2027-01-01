@@ -2,6 +2,7 @@
 
 ui-off = オフ
 ui-none = なし
+ui-loud = ラウド
 ui-normal = 標準
 ui-quiet = 静か
 ui-mode-light = ライト

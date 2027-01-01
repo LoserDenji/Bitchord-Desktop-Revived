@@ -4,6 +4,7 @@
 player-full-screen = 全画面表示
 player-pip = ピクチャーインピクチャー
 player-comments = コメント
+player-likes = 高評価 · { $shown }
 player-most-replayed = 最も繰り返し再生された部分
 player-no-lyrics = この曲の歌詞はありません
 player-loading-lyrics = 歌詞を読み込み中…
@@ -26,6 +27,8 @@ player-nothing-playing = 再生中の曲はありません
 player-more = もっと見る
 player-less = 折りたたむ
 player-reverb-amount = リバーブ { $percent }%
+player-sound-saved = この曲用に保存済み
+player-remember-song = この曲用に記憶する
 player-repeat-off = リピートをオフ
 player-repeat-all = すべてリピート
 player-repeat-one = この曲をリピート

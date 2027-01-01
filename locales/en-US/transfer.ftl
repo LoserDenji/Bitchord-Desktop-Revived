@@ -169,3 +169,12 @@ sync-notice-removed = { $count ->
 sync-error-empty = Spotify returned an empty playlist, so nothing was removed
 sync-error-remove = Couldn't remove songs from the YouTube Music playlist
 sync-tag = Synced from Spotify
+
+transfer-intro = Copy your Liked Songs or any playlist into YouTube Music. It runs in the background, so you can keep listening.
+transfer-spotify-public = Sign in to Spotify to pick from your playlists and Liked Songs. Public playlists work without signing in: paste a link below.
+transfer-search-playlists = Search playlists
+transfer-unclear-desc = These didn't match cleanly. Pick the right one, skip it, or keep the current pick. Click a cover to play it.
+transfer-pick-right = PICK THE RIGHT ONE ON YOUTUBE MUSIC
+transfer-choosing = CHOOSING A MATCH FOR
+transfer-complete = TRANSFER COMPLETE
+transfer-open-liked = Open Liked Music

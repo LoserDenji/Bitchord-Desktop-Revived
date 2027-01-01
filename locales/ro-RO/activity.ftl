@@ -18,6 +18,12 @@ status-sign-in-upload = Conectează-te pentru a încărca muzică
 status-upload-formats = YouTube Music acceptă doar fișiere MP3, M4A, FLAC, OGG și WMA
 status-playlist-exported = S-a exportat „{ $title }”
 status-export-repeated-page = YouTube Music a trimis de două ori aceeași pagină din playlist, așa că exportul a fost anulat. Încearcă din nou mai târziu.
+status-song-sound-forgotten =
+    { RO_PLURAL($count) ->
+        [one] Sunetul salvat al acestei piese a fost uitat
+        [few] Sunetul salvat a { $count } piese a fost uitat
+       *[other] Sunetul salvat a { $count } de piese a fost uitat
+    }
 status-queue-changed = Lista de redare s-a schimbat între timp. Nu mai poți anula acțiunea
 status-video-unavailable = Acest videoclip nu poate fi afișat
 status-explicit-skipped = S-a omis o piesă cu conținut explicit

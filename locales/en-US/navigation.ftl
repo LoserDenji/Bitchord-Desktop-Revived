@@ -59,3 +59,7 @@ nav-library-sign-in = Sign in to see your playlists, liked songs and history.
 nav-upload-music = Upload music
 nav-no-uploads = No uploads yet
 nav-open-folder = Open folder
+
+nav-search-hint = Search for artists, songs, albums and playlists.
+nav-recent-searches = Recently Searched
+nav-remove-recent-search = Remove from Recently Searched

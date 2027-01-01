@@ -16,6 +16,14 @@ status-sign-in-save = יש להתחבר כדי לשמור בספרייה
 status-sign-in-subscribe = יש להתחבר כדי להירשם
 status-sign-in-upload = יש להתחבר כדי להעלות מוזיקה
 status-upload-formats = YouTube Music מקבל רק קובצי MP3, M4A, FLAC, OGG ו־WMA
+status-playlist-exported = “{ $title }” יוצא
+status-export-repeated-page = YouTube Music שלח את אותו עמוד של הפלייליסט הזה פעמיים, ולכן הוא לא יוצא. אפשר לנסות שוב מאוחר יותר.
+status-song-sound-forgotten =
+    { $count ->
+        [one] השמע המותאם של השיר הזה נשכח
+        [two] השמע המותאם של שני שירים נשכח
+       *[other] השמע המותאם של { $count } שירים נשכח
+    }
 status-queue-changed = התור השתנה מאז, ולכן אי אפשר לבטל את הפעולה
 status-video-unavailable = אי אפשר להציג את הסרטון הזה
 status-explicit-skipped = דילוג על שיר עם תוכן בוטה

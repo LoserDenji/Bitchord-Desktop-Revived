@@ -32,3 +32,34 @@ dialog-remove-picture = 제거
 dialog-add-duplicates-title = 이미 재생목록에 있음
 dialog-add-anyway = 그래도 추가
 dialog-skip-duplicates = 중복 건너뛰기
+dialog-lyrics-title = 가사 검색
+dialog-lyrics-field-title = 제목
+dialog-lyrics-hint-title = 곡 제목
+dialog-lyrics-field-artist = 아티스트
+dialog-lyrics-hint-artist = 아티스트 이름
+dialog-lyrics-field-album = 앨범
+dialog-lyrics-hint-album = 선택 사항
+dialog-lyrics-field-duration = 길이
+dialog-lyrics-hint-duration = 예: 3:45
+dialog-lyrics-search = 검색
+dialog-lyrics-import = 파일 가져오기…
+dialog-lyrics-searching = 검색 중…
+dialog-lyrics-no-results = 가사를 찾지 못했습니다. 제목이나 아티스트를 바꿔 보거나 파일을 가져오세요.
+dialog-lyrics-import-empty = 그 파일에는 쓸 수 있는 가사가 없습니다.
+dialog-lyrics-import-failed = 파일을 읽지 못했습니다: { $error }
+dialog-lyrics-import-too-large = 가사 파일로는 너무 큽니다({ $limit } MB 초과).
+dialog-lyrics-import-not-utf8 = 그 파일은 UTF-8 또는 UTF-16 텍스트가 아니라서 가사로 읽을 수 없습니다.
+dialog-lyrics-search-failed = 가사 서비스에 연결하지 못했습니다. 연결을 확인한 뒤 다시 시도하세요.
+dialog-lyrics-file-filter = 가사
+lyrics-source-local-file = 로컬 파일
+dialog-lyrics-lines =
+    { $count ->
+        [one] { $count }줄
+       *[other] { $count }줄
+    }
+dialog-export-playlist = 재생목록 내보내기
+dialog-export-csv = CSV로 저장…
+dialog-export-json = JSON으로 저장…
+dialog-export-extension = 이 형식에는 .{ $extension } 확장자를 사용하세요.
+dialog-clear-history-title = 재생 기록을 지울까요?
+dialog-clear-history-body = 이 컴퓨터에 기록된 모든 재생이 모든 계정에서 삭제됩니다. 이 작업은 되돌릴 수 없습니다.

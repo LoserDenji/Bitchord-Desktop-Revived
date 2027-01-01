@@ -65,3 +65,13 @@ dialog-export-playlist = Export playlist
 dialog-export-csv = Save as CSV…
 dialog-export-json = Save as JSON…
 dialog-export-extension = Use the .{ $extension } file extension for this format.
+
+# The backup stream offer, in the compact form under the player.
+dialog-backup-heading = Some songs stop on this network
+dialog-backup-title = Use the backup stream?
+dialog-backup-body = YouTube refuses this network's usual stream partway through a song, on a VPN or the like. The backup stream plays through that; it needs a sign-in, and starts each song a little slower.
+dialog-backup-compact-body = It can resume this song. A sign-in is required.
+dialog-backup-short = Backup stream requires sign-in.
+dialog-backup-turn-on = Turn it on
+# A jam whose invite link can't take new collaborators.
+dialog-collaborators-closed = New collaborators can't join. Turn on Allow new collaborators for an invite link.

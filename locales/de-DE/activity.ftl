@@ -16,6 +16,13 @@ status-sign-in-save = Melde dich an, um in der Mediathek zu speichern
 status-sign-in-subscribe = Melde dich an, um zu abonnieren
 status-sign-in-upload = Melde dich an, um Musik hochzuladen
 status-upload-formats = YouTube Music akzeptiert nur MP3, M4A, FLAC, OGG und WMA
+status-playlist-exported = „{ $title }“ exportiert
+status-export-repeated-page = YouTube Music hat dieselbe Seite dieser Playlist zweimal gesendet, deshalb wurde sie nicht exportiert. Versuch es später noch einmal.
+status-song-sound-forgotten =
+    { $count ->
+        [one] Eigenen Klang dieses Titels vergessen
+       *[other] Eigenen Klang von { $count } Titeln vergessen
+    }
 status-queue-changed = Die Warteschlange hat sich geändert. Rückgängig machen ist nicht möglich.
 status-video-unavailable = Dieses Video kann nicht angezeigt werden
 status-explicit-skipped = Expliziter Titel übersprungen

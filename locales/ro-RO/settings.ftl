@@ -46,6 +46,7 @@ settings-sign-in = Conectează-te
 settings-another-channel = Alt canal
 settings-channel-not-during-transfer = Indisponibil în timpul transferului
 settings-switching = Se schimbă canalul…
+settings-music-premium = Contul meu are YouTube Music Premium
 
 ## Playback
 
@@ -88,6 +89,8 @@ settings-this-computer = Acest computer
 settings-on-your-network = În rețeaua ta
 settings-windows-default = Implicit în Windows
 settings-system-default = Implicit în sistem
+settings-normalization-off-desc = Piesele se redau la volumul original. Modul Normal le aduce pe toate la același nivel, modul Tare la un nivel comun mai ridicat, iar modul Încet la un nivel comun mai scăzut.
+settings-normalization-loud-desc = Piesele se redau la același nivel, mai ridicat, cu 3 dB peste Normal: volumul pieselor puternice scade mai puțin, iar al celor mai slabe crește cu până la 6 dB.
 
 ## Equalizer
 
@@ -108,6 +111,16 @@ settings-reverb-room = Cameră
 settings-reverb-hall = Sală
 settings-reverb-big-hall = Sală mare
 settings-playback-speed-jam-note = În timpul unei sesiuni se revine la redarea normală, ca toată lumea să audă aceeași piesă.
+settings-remembered-songs = Piese memorate
+settings-remembered-eq = Egalizator: { $preset }
+settings-remembered-forget = Uită
+settings-remembered-forget-all = Uită tot
+settings-remembered-count =
+    { RO_PLURAL($count) ->
+        [one] { $count } piesă
+        [few] { $count } piese
+       *[other] { $count } de piese
+    }
 
 ## Music videos
 
@@ -127,9 +140,14 @@ settings-skip-non-music-parts = Omite secvențele fără muzică
 ## Lyrics
 
 settings-romanization = Transliterare în alfabetul latin
+settings-skip-romanization = Nu translitera aceste limbi
+settings-skip-romanization-desc = Păstrează scrierea originală când sursa versurilor indică una dintre aceste limbi. Traducerea rămâne disponibilă.
 settings-roman-only = Doar versuri transliterate
 settings-translation = Traducere
 settings-translate-into = Tradu în
+settings-translate-fallback = Limbă de traducere de rezervă
+settings-translate-fallback-desc = Folosită când versurile piesei sunt deja în limba principală de traducere.
+settings-translate-fallback-none = Niciuna
 settings-skip-translation = Nu traduce din aceste limbi
 settings-skip-translation-desc = Păstrează versurile originale când sursa indică una dintre aceste limbi. Transliterarea rămâne disponibilă.
 settings-text-size = Dimensiunea textului
@@ -164,7 +182,12 @@ settings-higher = Mai sus
 settings-mode = Mod
 settings-artist-column = Coloană pentru artiști în listele de piese
 settings-artist-column-desc = În listele de piese suficient de late, artiștii apar într-o coloană separată în loc să apară sub titlu.
+settings-hide-covers = Ascunde coperțile
+settings-hide-covers-desc = Lasă fiecare copertă ca o dală neutră și nu descarcă imagini, astfel încât fundalul și culorile de accent să vină din temă, nu din piesă.
 settings-animated-background = Fundal animat
+settings-high-refresh = Rată de reîmprospătare ridicată
+settings-high-refresh-desc = Redarea și animațiile urmează rata de reîmprospătare a ecranului, de exemplu 120 de cadre pe secundă. Consumul de energie crește cât timp fereastra este vizibilă.
+settings-always-show-scrollbars = Afișează mereu barele de derulare
 settings-rubber-band-scrolling = Derulare elastică
 settings-rubber-band-scrolling-desc = Pagina trece puțin de marginea de sus sau de jos și revine. Dacă dezactivezi opțiunea, se oprește la margine.
 settings-pulse-with-the-music = Pulsează în ritmul muzicii
@@ -180,8 +203,10 @@ settings-auto-mini-player = Activează miniplayerul când fereastra devine inact
 settings-auto-mini-player-desc = Când treci la altă aplicație, fereastra devine miniplayer. Când revii la ytm-rs, se restabilește fereastra completă. Un clic pe miniplayer îl păstrează deschis.
 settings-pill-mini-player = Miniplayer în formă de capsulă
 settings-mini-autohide = Ascunde automat comenzile
-settings-mini-swipe = Glisează spre un colț
+settings-mini-swipe = Glisare în colț
 settings-mini-swipe-desc = Glisează cu două degete pe touchpad deasupra miniplayerului pentru a-l muta într-un colț al ecranului în loc să modifici volumul.
+settings-mini-next-line = Afișează versul următor
+settings-mini-next-line-desc = Dacă încap ambele versuri, următorul apare sub cel curent într-o nuanță mai estompată.
 settings-mini-translation = Afișează traducerea versurilor
 settings-mini-translation-desc = Dacă ai activat traducerea în secțiunea Versuri, aceasta apare sub fiecare vers pe card sau în locul lui în capsulă.
 settings-mini-pill-extended = Păstrează capsula extinsă în modul versuri
@@ -230,6 +255,7 @@ settings-hidden-home-show = Arată
 settings-window = Fereastră
 settings-home = Acasă
 settings-close-to-tray = Închide în zona de notificare
+settings-tray-no-host = Acest desktop nu are o zonă de notificare pentru pictogramă. Pe GNOME, extensia AppIndicator adaugă una.
 settings-song-notifications = Notificări despre piese
 settings-media-controls = Comenzi multimedia
 settings-media-controls-desc = Arată piesa în comenzile multimedia ale sistemului, de exemplu în panoul afișat de Windows la apăsarea tastelor multimedia și de volum. Dacă dezactivezi opțiunea, tastele multimedia nu mai controlează aplicația.
@@ -251,6 +277,7 @@ settings-download-folder = Dosar de descărcări
 settings-file-format-mp3 = MP3 (convertit)
 settings-change = Schimbă
 settings-open = Deschide
+settings-file-format-aac = AAC (.m4a)
 
 ## Network
 
@@ -283,6 +310,16 @@ settings-proxy-restart-desc = Noua setare proxy se aplică la următoarea pornir
 
 settings-storage = Stocare
 settings-clear-cache = Golește memoria cache
+settings-history = Păstrează istoricul de ascultare
+settings-history-data = Istoric de ascultare
+settings-clear-history = Golește istoricul
+settings-export-history = Exportă istoricul
+settings-history-cleared = Istoricul de ascultare a fost golit
+settings-history-exported = { RO_PLURAL($count) ->
+    [one] S-a exportat { $count } redare
+    [few] S-au exportat { $count } redări
+   *[other] S-au exportat { $count } de redări
+    }
 
 ## Keyboard shortcuts
 

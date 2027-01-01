@@ -5,6 +5,7 @@
 player-full-screen = Ecran complet
 player-pip = Imagine în imagine
 player-comments = Comentarii
+player-likes = Aprecieri · { $shown }
 player-most-replayed = Cel mai redat fragment
 player-no-lyrics = Nu sunt disponibile versuri pentru această piesă
 player-loading-lyrics = Se încarcă versurile…
@@ -28,6 +29,8 @@ player-nothing-playing = Nu se redă nimic
 player-more = Mai mult
 player-less = Mai puțin
 player-reverb-amount = Reverberație { $percent }%
+player-sound-saved = Salvat pentru această piesă
+player-remember-song = Memorează pentru această piesă
 player-repeat-off = Repetare dezactivată
 player-repeat-all = Repetă tot
 player-repeat-one = Repetă această piesă

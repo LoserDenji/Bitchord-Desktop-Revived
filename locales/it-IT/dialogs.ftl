@@ -32,3 +32,34 @@ dialog-remove-picture = Rimuovi
 dialog-add-duplicates-title = Già nella playlist
 dialog-add-anyway = Aggiungi comunque
 dialog-skip-duplicates = Salta i duplicati
+dialog-lyrics-title = Cerca testi
+dialog-lyrics-field-title = Titolo
+dialog-lyrics-hint-title = Titolo del brano
+dialog-lyrics-field-artist = Artista
+dialog-lyrics-hint-artist = Nome dell’artista
+dialog-lyrics-field-album = Album
+dialog-lyrics-hint-album = Facoltativo
+dialog-lyrics-field-duration = Durata
+dialog-lyrics-hint-duration = es. 3:45
+dialog-lyrics-search = Cerca
+dialog-lyrics-import = Importa file…
+dialog-lyrics-searching = Ricerca in corso…
+dialog-lyrics-no-results = Nessun testo trovato. Prova a modificare titolo o artista, oppure importa un file.
+dialog-lyrics-import-empty = Quel file non contiene testi utilizzabili.
+dialog-lyrics-import-failed = Impossibile leggere il file: { $error }
+dialog-lyrics-import-too-large = Quel file è troppo grande per i testi (oltre { $limit } MB).
+dialog-lyrics-import-not-utf8 = Quel file non è testo UTF-8 o UTF-16, quindi non si può leggere come testi.
+dialog-lyrics-search-failed = Impossibile raggiungere i servizi dei testi. Controlla la connessione e riprova.
+dialog-lyrics-file-filter = Testi
+lyrics-source-local-file = File locale
+dialog-lyrics-lines =
+    { $count ->
+        [one] { $count } riga
+       *[other] { $count } righe
+    }
+dialog-export-playlist = Esporta playlist
+dialog-export-csv = Salva come CSV…
+dialog-export-json = Salva come JSON…
+dialog-export-extension = Usa l’estensione .{ $extension } per questo formato.
+dialog-clear-history-title = Cancellare la cronologia di ascolto?
+dialog-clear-history-body = Tutte le riproduzioni annotate su questo computer vengono eliminate, per ogni account. L’operazione non si può annullare.

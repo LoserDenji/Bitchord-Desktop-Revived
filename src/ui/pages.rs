@@ -271,7 +271,7 @@ fn circle_action(ui: &mut Ui, glyph: CircleGlyph, name: &str, active: bool) -> e
 /// is playing, and toggles instead of restarting when it's already loaded.
 fn play_pill(ui: &mut Ui, acts: &mut Vec<Action>, target: &Target, tracks: &[Track], order: Option<&[usize]>, rows: Option<(&str, &[Option<String>])>) {
     let active = widgets::active_state(ui, target);
-    let (label, glyph) = if active == Some(true) { ("Pause", icon::PAUSE) } else { ("Play", icon::PLAY) };
+    let (label, glyph) = if active == Some(true) { (tr!("ui-pause"), icon::PAUSE) } else { (tr!("ui-play"), icon::PLAY) };
     if pill(ui, label, Some(glyph), true).clicked() {
         if active.is_some() {
             acts.push(Action::TogglePlay);
@@ -1575,7 +1575,7 @@ fn search_all(app: &mut App, ui: &mut Ui, q: &str, section: SearchSection, pick:
             close = true;
         }
         ui.label(RichText::new(title).font(theme::bold(24.0)));
-        if !pick && section == SearchSection::Songs && !found.is_empty() && pill(ui, "Play", Some(icon::PLAY), true).clicked() {
+        if !pick && section == SearchSection::Songs && !found.is_empty() && pill(ui, tr!("ui-play"), Some(icon::PLAY), true).clicked() {
             acts.push(Action::PlayFound(found.iter().map(|&t| t.clone()).collect()));
         }
     });
@@ -1633,10 +1633,10 @@ fn search_more(app: &mut App, q: &str, scope: crate::ytm::Scope, section: Search
 /// Apple's search landing: what was opened from the last few searches, with its artwork.
 fn recent_searches(ui: &mut Ui, app: &mut App) {
     if app.recent_searches.is_empty() {
-        ui.label(RichText::new("Search for artists, songs, albums and playlists.").font(theme::regular(15.0)).color(theme::text_dim()));
+        ui.label(RichText::new(tr!("nav-search-hint")).font(theme::regular(15.0)).color(theme::text_dim()));
         return;
     }
-    ui.label(RichText::new("Recently Searched").font(theme::bold(22.0)).color(theme::text()));
+    ui.label(RichText::new(tr!("nav-recent-searches")).font(theme::bold(22.0)).color(theme::text()));
     ui.add_space(12.0);
     let w = ui.available_width().min(620.0);
     // The rows are cloned so a removal can be applied after the list is drawn.
@@ -1663,7 +1663,7 @@ fn recent_searches(ui: &mut Ui, app: &mut App) {
         widgets::text_at(ui, pos2(x, rect.center().y + 4.0), &r.subtitle, theme::regular(13.0), theme::text_dim(), rect.right() - x - 12.0);
         glass::popup(egui::Popup::context_menu(&resp), |ui| {
             ui.set_min_width(200.0);
-            if ui.button("Remove from Recently Searched").clicked() {
+            if ui.button(tr!("nav-remove-recent-search")).clicked() {
                 remove = Some(i);
                 ui.close();
             }
@@ -1916,9 +1916,9 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 }
                 if let Some((.., true)) = run {
                     // Cancelled: the songs on their way finish first.
-                    pill(ui, "Stopping\u{2026}", None, false);
+                    pill(ui, tr!("ui-stopping"), None, false);
                 } else if let Some((done, total, _)) = run {
-                    if pill(ui, &format!("Downloading {done} of {total}"), Some(icon::X), false).on_hover_text(tr!("ui-cancel-download")).clicked() {
+                    if pill(ui, &tr!("ui-downloading-count", done = done, total = total), Some(icon::X), false).on_hover_text(tr!("ui-cancel-download")).clicked() {
                         acts.push(Action::CancelDownload(id.to_owned()));
                     }
                 } else if downloaded {
@@ -2018,7 +2018,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         let edit = ui.put(
             inner,
             egui::TextEdit::singleline(query)
-                .hint_text(egui::RichText::new("Search in this list").color(theme::text_faint()))
+                .hint_text(egui::RichText::new(tr!("ui-search-in-list")).color(theme::text_faint()))
                 .font(theme::regular(14.0))
                 .align(egui::Align2::LEFT_CENTER)
                 .frame(egui::Frame::NONE)
@@ -2616,7 +2616,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
             let liked = &o.c.tracks;
             if liked.is_empty() && !more {
                 ui.add_space(20.0);
-                ui.label(RichText::new("Nothing saved yet").color(theme::text_dim()));
+                ui.label(RichText::new(tr!("ui-nothing-saved")).color(theme::text_dim()));
             }
             if !liked.is_empty() {
                 ui.horizontal(|ui| {
@@ -2702,13 +2702,13 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
 /// computer, each file as it is.
 fn uploads_tab(app: &mut App, ui: &mut Ui, now: f64, rows: &Rows) {
     let plain = |_: usize, _: &Track| None;
-    ui.label(RichText::new("Upload to YouTube Music").font(theme::bold(15.0)).color(theme::text()));
+    ui.label(RichText::new(tr!("ui-upload-title")).font(theme::bold(15.0)).color(theme::text()));
     ui.add_space(4.0);
-    ui.label(RichText::new("Songs go into the account's cloud library, playable on any device. YouTube Music converts what it takes — MP3, M4A, FLAC, OGG and WMA — so a FLAC doesn't stay lossless.").font(theme::regular(13.0)).color(theme::text_dim()));
+    ui.label(RichText::new(tr!("ui-upload-desc")).font(theme::regular(13.0)).color(theme::text_dim()));
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        if pill(ui, "Upload to YouTube Music", Some(icon::UPLOAD), true).clicked() {
+        if pill(ui, tr!("ui-upload-title"), Some(icon::UPLOAD), true).clicked() {
             app.pick_uploads(ui.ctx());
         }
         if app.uploads.as_ref().is_some_and(|u| !u.is_empty()) {
@@ -2723,7 +2723,7 @@ fn uploads_tab(app: &mut App, ui: &mut Ui, now: f64, rows: &Rows) {
     });
     ui.add_space(12.0);
     if !app.logged_in {
-        ui.label(RichText::new("Sign in to upload. Local music below works without an account.").font(theme::regular(13.0)).color(theme::text_dim()));
+        ui.label(RichText::new(tr!("ui-upload-sign-in")).font(theme::regular(13.0)).color(theme::text_dim()));
     } else if app.uploads.is_none() {
         placeholder(app, ui, now, 1, 48.0);
     } else if let Some(up) = &app.uploads {
@@ -2740,17 +2740,17 @@ fn uploads_tab(app: &mut App, ui: &mut Ui, now: f64, rows: &Rows) {
         list(ui, rows, &app.liked, up, order.as_deref(), true, plain, ListCtx { sel: &mut app.selection, page: &app.page, own: false, album: None }, &mut app.row_drag, egui::Id::unique("uploads"), &mut app.actions);
     }
     ui.add_space(30.0);
-    ui.label(RichText::new("Local music").font(theme::bold(15.0)).color(theme::text()));
+    ui.label(RichText::new(tr!("ui-local-title")).font(theme::bold(15.0)).color(theme::text()));
     ui.add_space(4.0);
-    ui.label(RichText::new("Songs from this computer, played straight from their files: nothing is uploaded, and a FLAC plays as the FLAC it is. Add files or a folder, or drop them anywhere on the window.").font(theme::regular(13.0)).color(theme::text_dim()));
+    ui.label(RichText::new(tr!("ui-local-desc")).font(theme::regular(13.0)).color(theme::text_dim()));
     ui.add_space(10.0);
     let empty = app.local.is_empty();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        if pill(ui, "Add music", Some(icon::MUSIC), false).clicked() {
+        if pill(ui, tr!("ui-local-add-files"), Some(icon::MUSIC), false).clicked() {
             app.pick_local(ui.ctx());
         }
-        if pill(ui, "Add folder", Some(icon::FOLDER_OPEN), false).clicked() {
+        if pill(ui, tr!("ui-local-add-folder"), Some(icon::FOLDER_OPEN), false).clicked() {
             app.pick_local_folder(ui.ctx());
         }
         if !empty {
@@ -2772,7 +2772,7 @@ fn uploads_tab(app: &mut App, ui: &mut Ui, now: f64, rows: &Rows) {
     });
     ui.add_space(12.0);
     if empty {
-        ui.label(RichText::new("No local music yet").color(theme::text_dim()));
+        ui.label(RichText::new(tr!("ui-local-empty")).color(theme::text_dim()));
         return;
     }
     let order = app.sorts.order("local", &app.local);
@@ -2812,10 +2812,10 @@ fn downloads(app: &mut App, ui: &mut Ui, now: f64) {
     }
     ui.add_space(12.0);
     if songs.is_empty() {
-        ui.label(RichText::new("No downloads yet").font(theme::semibold(16.0)).color(theme::text()));
+        ui.label(RichText::new(tr!("ui-downloads-empty")).font(theme::semibold(16.0)).color(theme::text()));
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Right-click a song and choose Download, or a whole album or playlist from its page, to keep it on this computer, playable offline.")
+            RichText::new(tr!("ui-downloads-empty-desc"))
                 .font(theme::regular(13.0))
                 .color(theme::text_dim()),
         );
@@ -3868,9 +3868,9 @@ fn settings_audio_output(app: &mut App, ui: &mut Ui) {
                 .filter(|n| !n.is_empty())
                 .or_else(|| (!app.asio_device_name.is_empty()).then(|| app.asio_device_name.clone()))
                 .or_else(|| app.asio_devices.first().map(|d| d.name.clone()))
-                .unwrap_or_else(|| "No ASIO driver".to_owned());
-            setting_row_wide(ui, "ASIO driver", Some("Registered 64-bit ASIO driver used for direct low-latency output."), 320.0, |ui| {
-                if pill(ui, "Panel", None, false).clicked() {
+                .unwrap_or_else(|| tr!("settings-asio-none").to_owned());
+            setting_row_wide(ui, tr!("settings-asio-driver"), Some(tr!("settings-asio-driver-desc")), 320.0, |ui| {
+                if pill(ui, tr!("settings-asio-panel"), None, false).clicked() {
                     app.audio.open_asio_panel();
                 }
                 ui.add_space(6.0);
@@ -4350,7 +4350,7 @@ fn bitchord_addons_editor(app: &mut App, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 hires_test_button(app, ui, &typed);
                 if typed.is_empty() {
-                    ui.label(RichText::new("Enter a link, then Test it or press Enter to add it.").font(theme::regular(12.5)).color(theme::text_faint()));
+                    ui.label(RichText::new(tr!("ui-hires-link-hint")).font(theme::regular(12.5)).color(theme::text_faint()));
                 }
             });
             hires_test_line(app, ui, &typed);
@@ -4577,7 +4577,7 @@ fn settings_provider_add(app: &mut App, ui: &mut Ui) {
         let desc = "Paste an addon server's link and BitChord tries it as a Bitchord addon, adding it when it answers. The verdict tells you whether search really works there.";
         let adding_text = format!("Addon links {desc}");
         setting_row(ui, "Addon links", Some(desc), |ui| {
-            if !app.provider_adding && pill(ui, "+  Add a custom provider", None, false).clicked() {
+            if !app.provider_adding && pill(ui, tr!("ui-provider-add-custom"), None, false).clicked() {
                 app.provider_adding = true;
                 app.provider_focus = true;
                 app.provider_draft.clear();
@@ -4596,7 +4596,7 @@ fn settings_provider_add(app: &mut App, ui: &mut Ui) {
             let state = slot.lock().unwrap().clone();
             ui.horizontal(|ui| {
                 let running = matches!(state, Some(None));
-                if !typed.is_empty() && !running && pill(ui, "Add", None, true).clicked() {
+                if !typed.is_empty() && !running && pill(ui, tr!("ui-provider-add"), None, true).clicked() {
                     *slot.lock().unwrap() = Some(None);
                     let (slot, http, link) = (slot.clone(), app.backend.http(), typed.clone());
                     app.backend.spawn(async move {
@@ -4605,9 +4605,9 @@ fn settings_provider_add(app: &mut App, ui: &mut Ui) {
                     });
                 }
                 if typed.is_empty() {
-                    ui.label(RichText::new("Paste a link, then Add. Enter works too.").font(theme::regular(12.5)).color(theme::text_faint()));
+                    ui.label(RichText::new(tr!("ui-provider-paste-hint")).font(theme::regular(12.5)).color(theme::text_faint()));
                 } else if running {
-                    ui.label(RichText::new("Asking the server…").font(theme::regular(12.5)).color(theme::text_faint()));
+                    ui.label(RichText::new(tr!("ui-provider-asking")).font(theme::regular(12.5)).color(theme::text_faint()));
                 }
             });
             // Enter in the field adds, the same as the button.
@@ -4777,7 +4777,7 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
         let mut check = false;
         setting_row(ui, tr!("settings-check-now"), Some(&status), |ui| {
             ui.add_enabled_ui(super::updatable(), |ui| {
-                check = pill(ui, "Check for updates", None, false).clicked();
+                check = pill(ui, tr!("settings-check-updates"), None, false).clicked();
             });
         });
         if check {
@@ -5484,9 +5484,9 @@ fn settings_zoom(ui: &mut Ui) {
 /// Settings › General's first card: the project's Discord server — the same place the
 /// update catalogue's news lands first.
 fn settings_community(ui: &mut Ui) {
-    settings_section(ui, "Community", None, None, |ui| {
-        setting_row(ui, "Join the Discord server", Some("Release news as it happens, help with the app, and the talk the project runs on."), |ui| {
-            if pill(ui, "Join server", Some(icon::USERS), true).clicked() {
+    settings_section(ui, tr!("settings-community"), None, None, |ui| {
+        setting_row(ui, tr!("discord-join"), Some(tr!("settings-community-desc")), |ui| {
+            if pill(ui, tr!("settings-community-open"), Some(icon::USERS), true).clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(crate::discord::DISCORD_INVITE));
             }
         });
@@ -5841,7 +5841,7 @@ fn settings_connections(app: &mut App, ui: &mut Ui) {
                         egui::TextEdit::singleline(&mut app.listenbrainz_token_draft)
                             .password(true)
                             .align(egui::Align2::LEFT_CENTER)
-                            .hint_text("Paste User Token from listenbrainz.org/settings"),
+                            .hint_text(tr!("settings-listenbrainz-token-hint")),
                     );
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         submit = true;
@@ -6050,7 +6050,7 @@ fn font_picker(ui: &mut Ui, current: &str, label: &str, default: &str, latin_onl
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                ui.label(RichText::new("Installed on this computer").font(theme::semibold(12.0)).color(theme::text_faint()));
+                ui.label(RichText::new(tr!("ui-installed-fonts")).font(theme::semibold(12.0)).color(theme::text_faint()));
             });
             ui.add_space(4.0);
             let ctx = ui.ctx().clone();

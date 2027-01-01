@@ -17,6 +17,11 @@ status-sign-in-subscribe = チャンネル登録するにはログインして�
 status-sign-in-upload = 音楽をアップロードするにはログインしてください
 status-upload-formats = YouTube Music にアップロードできる形式は MP3、M4A、FLAC、OGG、WMA のみです
 status-export-repeated-page = YouTube Music からこのプレイリストの同じページが2回返されたため、エクスポートできませんでした。しばらくしてからもう一度お試しください。
+status-song-sound-forgotten =
+    { $count ->
+        [one] この曲のサウンド設定をリセットしました
+       *[other] { $count } 曲のサウンド設定をリセットしました
+    }
 status-playlist-exported = 「{ $title }」をエクスポートしました
 status-queue-changed = 再生キューが変わったため、元に戻せません
 status-video-unavailable = この動画は表示できません

@@ -956,9 +956,9 @@ fn lobby(app: &mut App, ui: &mut Ui) {
     dim(ui, &format!("Listen to the same music at the same moment, on up to {} devices. Anyone in the party can play, pause and skip, unless the host turns that off.", crate::jam::DEFAULT_MEMBERS));
     if app.account_name.is_none() {
         ui.add_space(8.0);
-        dim(ui, "A party uses your YouTube Music account for your name. Sign in in Settings to bring it along.");
+        dim(ui, tr!("jam-party-needs-signin"));
     }
-    section_label(ui, "Start a party", None);
+    section_label(ui, tr!("jam-start-party"), None);
     settings_card(ui, |ui| {
         setting_row(ui, "Whatever you're playing comes with you", Some("You get a code and a link to share."), |ui| {
             if pill(ui, tr!("jam-start-button"), Some(icon::USERS), true).clicked() {
@@ -966,10 +966,10 @@ fn lobby(app: &mut App, ui: &mut Ui) {
             }
         });
     });
-    section_label(ui, "Join with a code", None);
+    section_label(ui, tr!("jam-join-code-section"), None);
     settings_card(ui, |ui| {
         ui.add_space(12.0);
-        ui.label(RichText::new("Party code").font(theme::semibold(14.5)).color(theme::text()));
+        ui.label(RichText::new(tr!("jam-party-code")).font(theme::semibold(14.5)).color(theme::text()));
         ui.add_space(3.0);
         dim(ui, tr!("jam-join-desc"));
         ui.add_space(10.0);
@@ -1005,7 +1005,7 @@ fn lobby(app: &mut App, ui: &mut Ui) {
         }
         ui.add_space(14.0);
     });
-    section_label(ui, "You", None);
+    section_label(ui, tr!("jam-you-section"), None);
     settings_card(ui, |ui| {
         let hint = app.account_name.clone().unwrap_or_else(|| tr!("jam-guest").to_owned());
         setting_row(ui, "Name in parties", Some("What others see. Empty uses your account name."), |ui| {
@@ -1062,7 +1062,7 @@ fn room(app: &mut App, ui: &mut Ui) {
         ui.add_space(14.0);
     });
 
-    section_label(ui, "Party playback", None);
+    section_label(ui, tr!("jam-playback-section"), None);
     settings_card(ui, |ui| {
         if host {
             let mut on = app.jam.party.host_only;

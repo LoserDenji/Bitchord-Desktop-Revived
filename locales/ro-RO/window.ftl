@@ -3,6 +3,7 @@
 
 ui-off = Dezactivat
 ui-none = Niciuna
+ui-loud = Tare
 ui-normal = Normal
 ui-quiet = Încet
 ui-mode-light = Deschis

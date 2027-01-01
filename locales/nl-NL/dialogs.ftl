@@ -32,3 +32,34 @@ dialog-remove-picture = Verwijderen
 dialog-add-duplicates-title = Staat al in de afspeellijst
 dialog-add-anyway = Toch toevoegen
 dialog-skip-duplicates = Duplicaten overslaan
+dialog-lyrics-title = Songtekst zoeken
+dialog-lyrics-field-title = Titel
+dialog-lyrics-hint-title = Titel van het nummer
+dialog-lyrics-field-artist = Artiest
+dialog-lyrics-hint-artist = Naam van de artiest
+dialog-lyrics-field-album = Album
+dialog-lyrics-hint-album = Optioneel
+dialog-lyrics-field-duration = Duur
+dialog-lyrics-hint-duration = bijv. 3:45
+dialog-lyrics-search = Zoeken
+dialog-lyrics-import = Bestand importeren…
+dialog-lyrics-searching = Zoeken…
+dialog-lyrics-no-results = Geen songtekst gevonden. Pas de titel of artiest aan, of importeer een bestand.
+dialog-lyrics-import-empty = Dat bestand bevat geen bruikbare songtekst.
+dialog-lyrics-import-failed = Kan bestand niet lezen: { $error }
+dialog-lyrics-import-too-large = Dat bestand is te groot voor songteksten (meer dan { $limit } MB).
+dialog-lyrics-import-not-utf8 = Dat bestand is geen UTF-8- of UTF-16-tekst, dus kan het niet als songtekst worden gelezen.
+dialog-lyrics-search-failed = De songtekstbronnen waren niet bereikbaar. Controleer je verbinding en probeer het opnieuw.
+dialog-lyrics-file-filter = Songteksten
+lyrics-source-local-file = Lokaal bestand
+dialog-lyrics-lines =
+    { $count ->
+        [one] { $count } regel
+       *[other] { $count } regels
+    }
+dialog-export-playlist = Afspeellijst exporteren
+dialog-export-csv = Opslaan als CSV…
+dialog-export-json = Opslaan als JSON…
+dialog-export-extension = Gebruik de bestandsextensie .{ $extension } voor dit formaat.
+dialog-clear-history-title = Luistergeschiedenis wissen?
+dialog-clear-history-body = Elke afspeelbeurt die op deze computer is genoteerd, wordt gewist, voor elk account. Dit kan niet ongedaan worden gemaakt.

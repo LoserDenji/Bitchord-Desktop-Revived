@@ -2561,7 +2561,7 @@ pub fn phone_page(app: &mut App, ui: &mut Ui) {
                 }
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new("Connect to Phone")
+                    RichText::new(tr!("connect-phone-title"))
                         .font(theme::bold(28.0))
                         .color(theme::text()),
                 );
@@ -2823,7 +2823,7 @@ pub fn phone_settings(app: &mut App, ui: &mut Ui) {
                 {
                     ui.horizontal(|ui| {
                         ui.add_space(34.0);
-                        if pill(ui, "Prev", None, false).clicked() {
+                        if pill(ui, tr!("ui-previous"), None, false).clicked() {
                             app.connect.manager.send(
                                 &phone.id,
                                 SessionMessage::Control(ConnectControl {
@@ -2832,7 +2832,7 @@ pub fn phone_settings(app: &mut App, ui: &mut Ui) {
                                 }),
                             );
                         }
-                        let play_lbl = if st.playing { "Pause" } else { "Play" };
+                        let play_lbl = if st.playing { tr!("ui-pause") } else { tr!("ui-play") };
                         if pill(ui, play_lbl, None, false).clicked() {
                             app.connect.manager.send(
                                 &phone.id,
@@ -2842,7 +2842,7 @@ pub fn phone_settings(app: &mut App, ui: &mut Ui) {
                                 }),
                             );
                         }
-                        if pill(ui, "Next", None, false).clicked() {
+                        if pill(ui, tr!("ui-next"), None, false).clicked() {
                             app.connect.manager.send(
                                 &phone.id,
                                 SessionMessage::Control(ConnectControl {
@@ -2887,23 +2887,23 @@ pub fn phone_settings(app: &mut App, ui: &mut Ui) {
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if addon.kind == "module" {
                                             ui.label(
-                                                RichText::new("Phone only")
+                                                RichText::new(tr!("connect-phone-only"))
                                                     .font(theme::regular(12.0))
                                                     .color(theme::text_faint()),
                                             );
                                         } else if !is_valid_addon_url(&addon.url) {
                                             ui.label(
-                                                RichText::new("Invalid URL")
+                                                RichText::new(tr!("connect-invalid-url"))
                                                     .font(theme::regular(12.0))
                                                     .color(RED),
                                             );
                                         } else if has_desktop_addon(app, &addon.url) {
                                             ui.label(
-                                                RichText::new("Added")
+                                                RichText::new(tr!("connect-phone-added"))
                                                     .font(theme::regular(12.0))
                                                     .color(theme::text_dim()),
                                             );
-                                        } else if pill(ui, "+ Add", None, false).clicked() {
+                                        } else if pill(ui, tr!("connect-phone-add"), None, false).clicked() {
                                             install_phone_addon(app, addon);
                                         }
                                     });
@@ -3004,7 +3004,7 @@ pub fn phone_settings(app: &mut App, ui: &mut Ui) {
 
     ui.add_space(12.0);
     ui.label(
-        RichText::new("A paired phone reconnects by itself, after a restart or a new IP address. Its address is looked up again each time: by name on the network, where it was last, and as the gateway when this computer is on its hotspot or USB tether.")
+        RichText::new(tr!("connect-pairing-desc"))
             .font(theme::regular(12.5))
             .color(theme::text_dim()),
     );

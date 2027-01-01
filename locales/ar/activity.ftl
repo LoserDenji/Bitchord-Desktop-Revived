@@ -16,6 +16,17 @@ status-sign-in-save = سجّل الدخول للحفظ في المكتبة
 status-sign-in-subscribe = سجّل الدخول للاشتراك
 status-sign-in-upload = سجّل الدخول لرفع الموسيقى
 status-upload-formats = YouTube Music يقبل فقط ملفات MP3، M4A، FLAC، OGG وWMA
+status-playlist-exported = تم تصدير «{ $title }»
+status-export-repeated-page = أرسل YouTube Music الصفحة نفسها من قائمة التشغيل هذه مرتين، لذلك لم تُصدَّر. حاول مرة أخرى لاحقاً.
+status-song-sound-forgotten =
+    { $count ->
+        [zero] تم نسيان الصوت المحفوظ لـ { $count } أغنية
+        [one] تم نسيان الصوت الخاص بهذه الأغنية
+        [two] تم نسيان الصوت الخاص بأغنيتين
+        [few] تم نسيان الصوت الخاص بـ { $count } أغانٍ
+        [many] تم نسيان الصوت الخاص بـ { $count } أغنية
+       *[other] تم نسيان الصوت الخاص بـ { $count } أغنية
+    }
 status-queue-changed = تغيرت قائمة الانتظار منذ ذلك الحين، لذا لا يمكن التراجع عن ذلك
 status-video-unavailable = لا يمكن عرض هذا الفيديو
 status-explicit-skipped = تخطي أغنية صريحة

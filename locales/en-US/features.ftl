@@ -25,3 +25,11 @@ comment-reply = Reply
 comment-hide-replies = Hide replies
 comment-new-reply = Add a reply…
 comment-sign-in-reply = Sign in to reply
+
+## Connect to a phone: pairing this computer with the phone app.
+connect-phone-title = Connect to Phone
+connect-phone-only = Phone only
+connect-invalid-url = Invalid URL
+connect-phone-added = Added
+connect-phone-add = + Add
+connect-pairing-desc = A paired phone reconnects by itself, after a restart or a new IP address. Its address is looked up again each time: by name on the network, where it was last, and as the gateway when this computer is on its hotspot or USB tether.

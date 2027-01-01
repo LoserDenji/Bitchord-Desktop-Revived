@@ -304,3 +304,17 @@ settings-history-exported = { $count ->
     [one] Exported { $count } play
    *[other] Exported { $count } plays
 }
+
+settings-check-updates = Check for updates
+settings-community = Community
+# What the Discord and community rows offer.
+settings-community-desc = Release news as it happens, help with the app, and the talk the project runs on.
+settings-community-open = Join server
+settings-launch-at-login = Launch at login
+settings-press-shortcut = Press the new shortcut, or Esc to cancel.
+settings-app-data-usage = BitChord app data usage
+settings-listenbrainz-token-hint = Paste User Token from listenbrainz.org/settings
+settings-asio-driver = ASIO driver
+settings-asio-driver-desc = Registered 64-bit ASIO driver used for direct low-latency output.
+settings-asio-none = No ASIO driver
+settings-asio-panel = Panel

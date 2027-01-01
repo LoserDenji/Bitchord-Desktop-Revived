@@ -380,11 +380,11 @@ fn image_mode(app: &App, ui: &mut Ui, image: &mut discord_artwork::ImagePrefs, a
                 ui.add_enabled_ui(!app.discord_artwork.importing(), |ui| {
                     let image_set = image.file.is_some() || discord::web_url(&image.url, 256).is_some();
                     if image_set {
-                        if widgets::pill(ui, "Remove", None, false).clicked() {
+                        if widgets::pill(ui, tr!("ui-remove"), None, false).clicked() {
                             image.file = None;
                             image.url.clear();
                         }
-                    } else if widgets::pill(ui, "Choose image", None, false).clicked() {
+                    } else if widgets::pill(ui, tr!("presence-choose-image"), None, false).clicked() {
                         app.discord_artwork.import(&app.backend, slot);
                     }
                 });
@@ -953,15 +953,15 @@ fn full_uv() -> Rect {
 fn canvas_progress(ui: &mut Ui) {
     ui.add_space(12.0);
     let Some(s) = discord_artwork::progress::snapshot() else {
-        ui.label(RichText::new("Progress shows up here while a GIF is being made").font(theme::regular(12.0)).color(theme::text_dim()));
+        ui.label(RichText::new(tr!("presence-gif-idle")).font(theme::regular(12.0)).color(theme::text_dim()));
         return;
     };
     let head = if s.failed {
-        format!("Couldn't make the GIF for {}", s.title)
+        tr!("presence-gif-failed", title = s.title.clone())
     } else if s.finished {
-        format!("GIF ready for {}", s.title)
+        tr!("presence-gif-ready", title = s.title.clone())
     } else {
-        format!("Making the GIF for {}", s.title)
+        tr!("presence-gif-making", title = s.title.clone())
     };
     ui.label(RichText::new(head).font(theme::regular(13.0)));
     if !s.failed {
@@ -975,7 +975,7 @@ fn canvas_progress(ui: &mut Ui) {
     }
     // Rough time left, only there once the guess is worth anything.
     let detail = if s.failed {
-        "It'll try again in a few minutes, the still artwork shows meanwhile".to_owned()
+        tr!("presence-gif-retry").to_owned()
     } else if s.finished {
         String::new()
     } else {

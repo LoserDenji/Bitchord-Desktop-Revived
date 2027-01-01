@@ -16,6 +16,13 @@ status-sign-in-save = Log in om in de bibliotheek op te slaan
 status-sign-in-subscribe = Log in om te abonneren
 status-sign-in-upload = Log in om muziek te uploaden
 status-upload-formats = YouTube Music accepteert alleen MP3, M4A, FLAC, OGG en WMA
+status-playlist-exported = ‘{ $title }’ geëxporteerd
+status-export-repeated-page = YouTube Music stuurde dezelfde pagina van deze afspeellijst twee keer, dus is die niet geëxporteerd. Probeer het later opnieuw.
+status-song-sound-forgotten =
+    { $count ->
+        [one] Eigen geluid van dit nummer vergeten
+       *[other] Eigen geluid van { $count } nummers vergeten
+    }
 status-queue-changed = De wachtrij is veranderd. Ongedaan maken kan niet meer.
 status-video-unavailable = Deze video kan niet worden getoond
 status-explicit-skipped = Expliciet nummer overgeslagen

@@ -32,3 +32,33 @@ dialog-remove-picture = Remover
 dialog-add-duplicates-title = Já está na lista de reprodução
 dialog-add-anyway = Adicionar mesmo assim
 dialog-skip-duplicates = Ignorar repetidas
+dialog-lyrics-title = Pesquisar letras
+dialog-lyrics-field-title = Título
+dialog-lyrics-hint-title = Título da música
+dialog-lyrics-field-artist = Artista
+dialog-lyrics-hint-artist = Nome do artista
+dialog-lyrics-field-album = Álbum
+dialog-lyrics-hint-album = Opcional
+dialog-lyrics-field-duration = Duração
+dialog-lyrics-hint-duration = p. ex. 3:45
+dialog-lyrics-search = Pesquisar
+dialog-lyrics-import = Importar ficheiro…
+dialog-lyrics-searching = A pesquisar…
+dialog-lyrics-no-results = Nenhuma letra encontrada. Tente ajustar o título ou o artista, ou importe um ficheiro.
+dialog-lyrics-import-empty = Esse ficheiro não contém letras utilizáveis.
+dialog-lyrics-import-failed = Não foi possível ler o ficheiro: { $error }
+dialog-lyrics-import-too-large = Esse ficheiro é demasiado grande para uma letra (mais de { $limit } MB).
+dialog-lyrics-import-not-utf8 = Esse ficheiro não é texto UTF-8 nem UTF-16, pelo que não pode ser lido como letra.
+dialog-lyrics-search-failed = Não foi possível contactar os serviços de letras. Verifique a ligação e tente novamente.
+dialog-lyrics-file-filter = Letras
+lyrics-source-local-file = Ficheiro local
+dialog-lyrics-lines = { $count ->
+    [one] { $count } linha
+   *[other] { $count } linhas
+    }
+dialog-export-playlist = Exportar lista de reprodução
+dialog-export-csv = Guardar como CSV…
+dialog-export-json = Guardar como JSON…
+dialog-export-extension = Use a extensão .{ $extension } para este formato.
+dialog-clear-history-title = Limpar histórico de reprodução?
+dialog-clear-history-body = Todas as reproduções registadas neste computador serão eliminadas, de todas as contas. Isto não pode ser anulado.

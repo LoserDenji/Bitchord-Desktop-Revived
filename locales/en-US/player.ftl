@@ -107,3 +107,5 @@ player-sleep-off = Off
 player-sleep-song-end = End of song
 player-search-lyrics = Search lyrics…
 player-reset-lyrics = Reset to automatic lyrics
+
+player-no-lyrics-found = No lyrics found for this song

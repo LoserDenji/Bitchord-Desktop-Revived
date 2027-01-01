@@ -16,6 +16,13 @@ status-sign-in-save = 登入以儲存到媒體庫
 status-sign-in-subscribe = 登入以訂閱
 status-sign-in-upload = 登入以上傳音樂
 status-upload-formats = YouTube Music 只接受 MP3、M4A、FLAC、OGG 和 WMA 格式
+status-playlist-exported = 已匯出「{ $title }」
+status-export-repeated-page = YouTube Music 把這個播放清單的同一頁送了兩次，所以沒匯出。晚點再試。
+status-song-sound-forgotten =
+    { $count ->
+        [one] 已忘記這首歌的專屬音效設定
+       *[other] 已忘記 { $count } 首歌的專屬音效設定
+    }
 status-queue-changed = 待播清單已經變更，無法復原
 status-video-unavailable = 無法顯示這部影片
 status-explicit-skipped = 跳過了一首兒童不宜的歌曲

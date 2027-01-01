@@ -546,27 +546,27 @@ impl App {
             if compact {
                 ui.set_width(310.0_f32.min(ctx.content_rect().width() - 28.0).max(0.0));
                 if short {
-                    ui.label("Backup stream requires sign-in.");
+                    ui.label(tr!("dialog-backup-short"));
                 } else {
-                    ui.label(egui::RichText::new("Use the backup stream?").font(theme::bold(15.0)));
-                    ui.label("It can resume this song. A sign-in is required.");
+                    ui.label(egui::RichText::new(tr!("dialog-backup-title")).font(theme::bold(15.0)));
+                    ui.label(tr!("dialog-backup-compact-body"));
                 }
                 return ui.horizontal_wrapped(|ui| {
-                    let enable = ui.button("Turn it on").clicked();
+                    let enable = ui.button(tr!("dialog-backup-turn-on")).clicked();
                     let open = ui.button(tr!("settings-backup-stream-prompt-settings")).clicked();
                     let dismiss = ui.button(tr!("settings-backup-stream-prompt-dismiss")).clicked();
                     (enable, open, dismiss)
                 }).inner;
             }
             ui.set_width(400.0_f32.min(ctx.content_rect().width() - 48.0));
-            ui.label(egui::RichText::new("Some songs stop on this network").font(theme::bold(22.0)).color(theme::text()));
+            ui.label(egui::RichText::new(tr!("dialog-backup-heading")).font(theme::bold(22.0)).color(theme::text()));
             ui.add_space(10.0);
-            let body = "YouTube refuses this network's usual stream partway through a song, on a VPN or the like. The backup stream plays through that; it needs a sign-in, and starts each song a little slower.";
+            let body = tr!("dialog-backup-body");
             ui.add(egui::Label::new(egui::RichText::new(body).font(theme::regular(14.0)).color(theme::text_dim())).wrap().selectable(true));
             ui.add_space(22.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                let enable = widgets::pill(ui, "Turn it on", None, true).clicked();
+                let enable = widgets::pill(ui, tr!("dialog-backup-turn-on"), None, true).clicked();
                 let open = widgets::pill(ui, tr!("settings-shortcut-open-settings"), None, false).clicked();
                 let dismiss = widgets::pill(ui, tr!("settings-backup-stream-prompt-dismiss"), None, false).clicked();
                 (enable, open, dismiss)
@@ -654,7 +654,7 @@ impl App {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new(tr!("dialog-invite-instructions")).font(theme::regular(12.5)).color(theme::text_faint()));
                 } else {
-                    ui.label(egui::RichText::new("New collaborators can't join. Turn on Allow new collaborators for an invite link.").font(theme::regular(12.5)).color(theme::text_faint()));
+                    ui.label(egui::RichText::new(tr!("dialog-collaborators-closed")).font(theme::regular(12.5)).color(theme::text_faint()));
                 }
                 ui.add_space(16.0);
                 field_label(ui, tr!("dialog-collaborators"));
@@ -734,7 +734,7 @@ pub(super) fn search_field(ui: &mut Ui, query: &mut String, height: f32) -> bool
     let edit = ui.put(
         inner,
         egui::TextEdit::singleline(query)
-            .hint_text(egui::RichText::new("Search playlists").color(theme::text_faint()))
+            .hint_text(egui::RichText::new(tr!("transfer-search-playlists")).color(theme::text_faint()))
             .font(theme::regular(14.0))
             .frame(egui::Frame::NONE)
             .align(egui::Align2::LEFT_CENTER)

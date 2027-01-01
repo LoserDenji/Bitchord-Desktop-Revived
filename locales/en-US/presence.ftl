@@ -45,3 +45,13 @@ discord-token-saved = Saved. Rich Presence goes through the token, not the Disco
 discord-token-saved-named = Saved for { $name }. Rich Presence goes through the token, not the Discord desktop app.
 discord-token-invalid = Enter a valid Discord token.
 discord-token-save-failed = Couldn't save the Discord token. Try again.
+
+# The Discord invite in Settings and on the notes page.
+discord-join = Join the Discord server
+presence-choose-image = Choose image
+presence-gif-idle = Progress shows up here while a GIF is being made
+presence-gif-making = Making the GIF for { $title }
+presence-gif-ready = GIF ready for { $title }
+presence-gif-failed = Couldn't make the GIF for { $title }
+# After a GIF fails; the still artwork shows while the retry waits.
+presence-gif-retry = It'll try again in a few minutes, the still artwork shows meanwhile
