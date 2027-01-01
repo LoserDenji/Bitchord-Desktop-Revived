@@ -89,3 +89,25 @@ ui-newest-first = Newest first
 ui-oldest-first = Oldest first
 ui-recent = Recent
 ui-preview-album-cover = Preview album cover
+
+ui-stopping = Stopping…
+ui-downloading-count = Downloading { $done } of { $total }
+ui-search-in-list = Search in this list
+ui-nothing-saved = Nothing saved yet
+ui-upload-title = Upload to YouTube Music
+ui-upload-desc = Songs go into the account's cloud library, playable on any device. YouTube Music converts what it takes — MP3, M4A, FLAC, OGG and WMA — so a FLAC doesn't stay lossless.
+ui-upload-sign-in = Sign in to upload. Local music below works without an account.
+ui-local-title = Local music
+ui-local-desc = Songs from this computer, played straight from their files: nothing is uploaded, and a FLAC plays as the FLAC it is. Add files or a folder, or drop them anywhere on the window.
+ui-local-add-files = Add music
+ui-local-add-folder = Add folder
+ui-local-empty = No local music yet
+ui-downloads-empty = No downloads yet
+# What the empty Downloads page says under its heading.
+ui-downloads-empty-desc = Right-click a song and choose Download, or a whole album or playlist from its page, to keep it on this computer, playable offline.
+ui-hires-link-hint = Enter a link, then Test it or press Enter to add it.
+ui-provider-add-custom = +  Add a custom provider
+ui-provider-add = Add
+ui-provider-paste-hint = Paste a link, then Add. Enter works too.
+ui-provider-asking = Asking the server…
+ui-installed-fonts = Installed on this computer

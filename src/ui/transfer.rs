@@ -229,7 +229,7 @@ fn setup(app: &mut App, ui: &mut Ui) {
         ui.label(RichText::new(tr!("transfer-title")).font(theme::bold(30.0)).color(theme::text()));
     });
     ui.add_space(4.0);
-    dim(ui, "Copy your Liked Songs or any playlist into YouTube Music. It runs in the background, so you can keep listening.");
+    dim(ui, tr!("transfer-intro"));
     ui.add_space(18.0);
 
     if !app.logged_in {
@@ -334,7 +334,7 @@ fn setup(app: &mut App, ui: &mut Ui) {
                         });
                     }
                     Account::SignedOut | Account::Failed(_) | Account::Rejected(_) => {
-                        dim(ui, "Sign in to Spotify to pick from your playlists and Liked Songs. Public playlists work without signing in: paste a link below.");
+                        dim(ui, tr!("transfer-spotify-public"));
                     }
                 }
                 ui.add_space(14.0);
@@ -1102,7 +1102,7 @@ fn running(app: &mut App, ui: &mut Ui, _now: f64) {
         list_header(ui);
         if rows.is_empty() {
             ui.add_space(10.0);
-            dim(ui, "Nothing here yet.");
+            dim(ui, tr!("nav-empty"));
             ui.add_space(10.0);
         }
         widgets::visible_rows(ui, rows.len(), |ui, k| {
@@ -1265,7 +1265,7 @@ fn review(app: &mut App, ui: &mut Ui) {
             };
             ui.label(RichText::new(title).font(theme::bold(28.0)).color(theme::text()));
             ui.add_space(2.0);
-            dim(ui, "These didn't match cleanly. Pick the right one, skip it, or keep the current pick. Click a cover to play it.");
+            dim(ui, tr!("transfer-unclear-desc"));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             finish = pill(ui, tr!("transfer-keep-rest"), None, false).clicked();
@@ -1384,7 +1384,7 @@ fn review(app: &mut App, ui: &mut Ui) {
                 ui.painter().rect_filled(line, 0.0, theme::glass(0.10));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("PICK THE RIGHT ONE ON YOUTUBE MUSIC").font(theme::bold(11.5)).color(theme::text_faint()));
+                    ui.label(RichText::new(tr!("transfer-pick-right")).font(theme::bold(11.5)).color(theme::text_faint()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         search = pill(ui, tr!("transfer-search-youtube"), Some(icon::SEARCH), false).on_hover_text(tr!("transfer-find-yourself")).clicked();
                     });
@@ -1520,7 +1520,7 @@ pub fn pick_banner(app: &mut App, ui: &mut Ui) -> bool {
                 let text_w = (ui.available_width() - 200.0).max(120.0);
                 ui.vertical(|ui| {
                     ui.set_width(text_w);
-                    ui.label(RichText::new("CHOOSING A MATCH FOR").font(theme::bold(11.5)).color(theme::text_faint()));
+                    ui.label(RichText::new(tr!("transfer-choosing")).font(theme::bold(11.5)).color(theme::text_faint()));
                     ui.add(egui::Label::new(RichText::new(format!("{} · {}", sp.name, sp.artist_line())).font(theme::semibold(15.0)).color(theme::text())).truncate());
                     dim(ui, if matches!(app.page, Page::Search(_)) { tr!("transfer-pick-or-play") } else { tr!("transfer-pick-song") });
                 });
@@ -1753,7 +1753,7 @@ fn done_header(ui: &mut Ui, result: &CompletedTransfer, accent: Color32, actions
         ui.vertical(|ui| {
             ui.set_width((ui.available_width() - 330.0).max(200.0));
             ui.add_space(22.0);
-            ui.label(RichText::new("TRANSFER COMPLETE").font(theme::bold(13.0)).color(accent));
+            ui.label(RichText::new(tr!("transfer-complete")).font(theme::bold(13.0)).color(accent));
             ui.add_space(2.0);
             ui.label(RichText::new(&title).font(theme::bold(32.0)).color(theme::text()));
             ui.add_space(2.0);
@@ -1786,7 +1786,7 @@ fn done_header(ui: &mut Ui, result: &CompletedTransfer, accent: Color32, actions
 
 fn done_links(ui: &mut Ui, result: &CompletedTransfer, actions: &mut Vec<Action>) {
     if result.dest == Dest::Liked {
-        if pill(ui, "Open Liked Music", Some(icon::PLAY), true).clicked() {
+        if pill(ui, tr!("transfer-open-liked"), Some(icon::PLAY), true).clicked() {
             actions.push(Action::Go(Page::Library(LibTab::Songs)));
         }
     } else {

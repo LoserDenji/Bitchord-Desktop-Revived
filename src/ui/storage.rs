@@ -229,7 +229,7 @@ fn breakdown_card(ui: &mut Ui, id: egui::Id, usage: Option<&Usage>) {
         None => (0, 0, 0),
     };
     storage_card(ui, |ui| {
-        ui.label(egui::RichText::new("BitChord app data usage").font(theme::bold(17.0)).color(theme::text()));
+        ui.label(egui::RichText::new(tr!("settings-app-data-usage")).font(theme::bold(17.0)).color(theme::text()));
         ui.add_space(14.0);
         usage_bar(ui, id.with("bar"), &[(ORANGE, cache), (GREEN, songs), (BLUE, data)], cache + songs + data);
         ui.add_space(16.0);

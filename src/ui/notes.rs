@@ -1237,7 +1237,7 @@ pub fn dialog(app: &mut App, ctx: &egui::Context) {
                     close = widgets::pill(ui, tr!("ui-close"), None, true).clicked();
                 }
                 // Where the news lands first, beside whatever else the bar offers.
-                if widgets::pill(ui, "Join the Discord server", Some(icon::USERS), false).clicked() {
+                if widgets::pill(ui, tr!("discord-join"), Some(icon::USERS), false).clicked() {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(crate::discord::DISCORD_INVITE));
                 }
             });

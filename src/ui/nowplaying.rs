@@ -2326,7 +2326,7 @@ fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool
     } else {
         ui.add_space(rect.height() * 0.4);
         ui.vertical_centered(|ui| {
-            ui.label(egui::RichText::new("No lyrics found for this song").font(theme::semibold(20.0)).color(theme::text_dim()));
+            ui.label(egui::RichText::new(tr!("player-no-lyrics-found")).font(theme::semibold(20.0)).color(theme::text_dim()));
             ui.add_space(14.0);
             if widgets::pill(ui, tr!("player-search-lyrics"), Some(icon::SEARCH), false).clicked() {
                 open_search = true;

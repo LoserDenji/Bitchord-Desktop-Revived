@@ -590,7 +590,7 @@ pub(super) fn capture_dialog(app: &mut App, ctx: &egui::Context) {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             ui.label(egui::RichText::new(cmd.label()).font(theme::bold(22.0)).color(theme::text()));
             ui.add_space(6.0);
-            ui.label(egui::RichText::new("Press the new shortcut, or Esc to cancel.").font(theme::regular(13.0)).color(theme::text_dim()));
+            ui.label(egui::RichText::new(tr!("settings-press-shortcut")).font(theme::regular(13.0)).color(theme::text_dim()));
             ui.add_space(16.0);
             let mut names = Vec::new();
             if held.ctrl {
@@ -612,7 +612,7 @@ pub(super) fn capture_dialog(app: &mut App, ctx: &egui::Context) {
                 ui.label(egui::RichText::new(error).font(theme::regular(12.5)).color(theme::RED));
             }
             ui.add_space(20.0);
-            cancelled = widgets::pill(ui, "Cancel", None, false).clicked();
+            cancelled = widgets::pill(ui, tr!("ui-cancel"), None, false).clicked();
         });
     });
     if cancelled {

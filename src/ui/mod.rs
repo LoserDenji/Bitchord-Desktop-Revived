@@ -3732,11 +3732,9 @@ impl eframe::App for App {
         }
         if let Some(n) = self.take_local_added() {
             self.toast(if n == 0 {
-                "No new songs in those files".to_owned()
-            } else if n == 1 {
-                "Added 1 song to Local music".to_owned()
+                tr!("toasts-local-none")
             } else {
-                format!("Added {n} songs to Local music")
+                tr!("toasts-local-added", count = n)
             });
         }
         self.settings_file_picked(ctx, frame);
@@ -3802,13 +3800,13 @@ impl eframe::App for App {
                         self.discord_updates = Default::default();
                     }
                     self.toast(match &self.discord_link_user {
-                        Some(u) => format!("Discord account saved as {}", u.name),
-                        None => "Discord account saved".to_owned(),
+                        Some(u) => tr!("toasts-discord-saved-as", name = u.name.clone()),
+                        None => tr!("toasts-discord-saved"),
                     });
                 }
                 integrations::LinkOutcome::Failed(e) => {
                     self.discord_link_notice = Some(e.clone());
-                    self.toast(format!("Connecting Discord failed: {e}"));
+                    self.toast(tr!("toasts-discord-failed", error = e.to_string()));
                 }
             }
         }

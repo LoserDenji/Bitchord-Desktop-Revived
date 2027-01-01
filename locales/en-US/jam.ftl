@@ -17,3 +17,10 @@ jam-leave-button = Leave
 jam-people = People
 jam-host = Host
 jam-became-host = You're the host now
+
+jam-party-needs-signin = A party uses your YouTube Music account for your name. Sign in in Settings to bring it along.
+jam-start-party = Start a party
+jam-join-code-section = Join with a code
+jam-party-code = Party code
+jam-you-section = You
+jam-playback-section = Party playback

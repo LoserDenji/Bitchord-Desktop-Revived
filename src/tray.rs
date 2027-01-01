@@ -413,7 +413,7 @@ mod desktop {
         let play = MenuItem::with_id("play-pause", if playing { crate::tr!("ui-pause") } else { crate::tr!("ui-play") }, false, None);
         let next = MenuItem::with_id("next", crate::tr!("ui-next"), false, None);
         let recognize = MenuItem::with_id("recognize", crate::tr!("recognize-song"), true, None);
-        let autostart = CheckMenuItem::with_id("autostart", "Launch at login", true, autostart_on, None);
+        let autostart = CheckMenuItem::with_id("autostart", crate::tr!("settings-launch-at-login"), true, autostart_on, None);
         let quit = MenuItem::with_id("quit", crate::tr!("window-quit"), true, None);
         let menu = Menu::with_items(&[
             &song,
