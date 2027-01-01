@@ -39,6 +39,8 @@ struct State {
     folder: PathBuf,
     /// The format songs are downloaded in from now on.
     format: FileFormat,
+    /// When enabled, downloads try enabled Bitchord addons first (lossless FLAC/M4A).
+    allow_addons: bool,
     /// Songs whose file wasn't there when last looked for. They stay in the index: a
     /// folder on a drive that's away has them back when it's back.
     gone: HashSet<String>,
@@ -63,7 +65,7 @@ impl State {
 }
 
 static STATE: LazyLock<RwLock<State>> =
-    LazyLock::new(|| RwLock::new(State { index: HashMap::new(), file: PathBuf::new(), folder: default_folder(), format: FileFormat::Aac, gone: HashSet::new(), saved: Vec::new(), by_video: HashMap::new() }));
+    LazyLock::new(|| RwLock::new(State { index: HashMap::new(), file: PathBuf::new(), folder: default_folder(), format: FileFormat::Aac, allow_addons: false, gone: HashSet::new(), saved: Vec::new(), by_video: HashMap::new() }));
 
 /// The format songs are downloaded in.
 pub fn format() -> FileFormat {
@@ -73,6 +75,15 @@ pub fn format() -> FileFormat {
 /// For songs downloaded from now on; those downloaded already stay as they are.
 pub fn set_format(f: FileFormat) {
     STATE.write().unwrap().format = f;
+}
+
+/// Whether downloads try enabled Bitchord addons before YouTube Music.
+pub fn allow_addons() -> bool {
+    STATE.read().unwrap().allow_addons
+}
+
+pub fn set_allow_addons(on: bool) {
+    STATE.write().unwrap().allow_addons = on;
 }
 
 /// Music\BitChord.
@@ -534,8 +545,20 @@ pub fn open(video_id: &str) -> Option<Arc<Shared>> {
 pub fn save(t: &Track, audio: &[u8], duration_ms: u64, loudness_db: Option<f32>, cover: Option<Vec<u8>>, stands_for: Option<String>) -> anyhow::Result<PathBuf> {
     let folder = folder();
     std::fs::create_dir_all(&folder)?;
-    // MP3 arrives converted (the File format setting); the rest as YouTube sends it.
-    let ext = if audio.get(4..8) == Some(b"ftyp") { "m4a" } else if crate::mp3::is_mp3(audio) { "mp3" } else { "webm" };
+    // Preserve lossless addon formats (FLAC, WAV, OGG), MP3 when converted, else container/YouTube default.
+    let ext = if audio.starts_with(b"fLaC") {
+        "flac"
+    } else if audio.len() >= 12 && &audio[..4] == b"RIFF" && &audio[8..12] == b"WAVE" {
+        "wav"
+    } else if audio.starts_with(b"OggS") {
+        "ogg"
+    } else if audio.get(4..8) == Some(b"ftyp") {
+        "m4a"
+    } else if crate::mp3::is_mp3(audio) {
+        "mp3"
+    } else {
+        "webm"
+    };
     // A file already there for this song is replaced; another song's isn't.
     let mine = STATE.read().unwrap().index.get(&t.id).map(|e| e.path.clone());
     let stem = file_stem(t);

@@ -1813,6 +1813,8 @@ pub struct Backend {
     prefetch_for: Arc<std::sync::Mutex<PrefetchFor>>,
     /// The listener's hi-res addons, in the order their links were given.
     hires: Arc<std::sync::RwLock<Vec<Arc<hires::Client>>>>,
+    /// Per-addon quality overrides keyed by normalized addon link.
+    hires_qualities: Arc<std::sync::RwLock<std::collections::HashMap<String, String>>>,
     /// Which upgrade attempts hold the "Upgrading quality" indicator: aggregate, so
     /// an overlapping attempt (a manual ask during the automatic one) ending can't
     /// clear the one still preparing.
@@ -1919,7 +1921,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), music_premium: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), listed: Default::default(), ytdlp_runs: Default::default(), tv: Default::default(), tv_excluded: Default::default(), prefetch_for: Default::default(), hires: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), #[cfg(windows)] windows: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), addon_rows: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), music_premium: Default::default(), backup_stream_revision: Default::default(), clean: Default::default(), visionos_hls: Default::default(), listed: Default::default(), ytdlp_runs: Default::default(), tv: Default::default(), tv_excluded: Default::default(), prefetch_for: Default::default(), hires: Default::default(), hires_qualities: Default::default(), upgrading: Default::default(), published: Default::default(), pending_commit: Default::default(), pending_changed: Arc::new(tokio::sync::Notify::new()), jiosaavn: Arc::new(providers::JioSaavn::new()), sources: Arc::new(std::sync::RwLock::new(DEFAULT_SOURCES.to_vec())), atmos: Default::default(), #[cfg(windows)] windows: Default::default(), song_quality: Default::default(), disable_direct: Default::default(), reverted: Default::default(), addon_rows: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default(), canvas_spotify: Default::default(), canvas_cache: Default::default(), audio_cache: Default::default(), audio_cache_writes: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -4581,15 +4583,22 @@ impl Backend {
         }
         // As the setting is now: a change while this one downloads is for the next.
         let format = crate::downloads::format();
-        let found = self.resolve(&t.id, true, Some(t), false, false, &[], &mut None, &|| false).await?;
+        let allow_addon = crate::downloads::allow_addons() && self.source_on(MusicSource::Addons);
+        let mut found = self.resolve(&t.id, true, Some(t), allow_addon, false, &[], &mut None, &|| false).await?;
+        // Segmented addon streams (e.g., DASH Atmos) can't be saved as a single file;
+        // fall back cleanly to YouTube Music instead of failing the download.
+        if allow_addon && matches!(&found, Found::Url(Source::HiRes, s) if s.starts.is_some()) {
+            log::info!("download {}: addon stream is segmented, falling back to YouTube", t.id);
+            found = self.resolve(&t.id, true, Some(t), false, false, &[], &mut None, &|| false).await?;
+        }
         // `best` never reads the kept copy, so this is always the network's own stream.
         let (source, s) = match found {
             Found::Url(source, s) => (source, s),
             Found::Saved(_) => unreachable!("a download never takes the kept copy"),
         };
         log::info!("download {}: {} bytes from {source:?}", t.id, s.size);
-        // Downloads stay on the file stream: they're saved as the .m4a it is, or
-        // converted to an .mp3.
+        // Downloads stay on the file stream: they're saved as the .flac/.m4a it is, or
+        // converted to an .mp3 (YouTube downloads only — keep addon lossless untouched).
         anyhow::ensure!(s.starts.is_none(), "downloads need the file stream");
         // Saved as a tagged .m4a or .mp3, which a feed's MP3 isn't.
         anyhow::ensure!(!matches!(s.media, stream::Media::Feed(_)), "episodes of podcasts added by RSS can't be downloaded");
@@ -4604,7 +4613,7 @@ impl Backend {
             anyhow::bail!("{e}");
         }
         let mut audio = shared.bytes().ok_or_else(|| anyhow::anyhow!("the download stopped early"))?;
-        if format == crate::downloads::FileFormat::Mp3 {
+        if format == crate::downloads::FileFormat::Mp3 && !matches!(source, Source::HiRes) {
             // Encoding takes a core for a second or two a song: an album's worth at once
             // would take them all, playback's too.
             static ENCODING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -6568,7 +6577,11 @@ impl Backend {
                 continue;
             }
             match hires::Client::new(line) {
-                Some(client) => clients.push(Arc::new(client)),
+                Some(client) => {
+                    let q = self.hires_qualities.read().unwrap().get(client.link_key()).cloned();
+                    client.set_quality_override(q);
+                    clients.push(Arc::new(client));
+                }
                 None => rejected += 1,
             }
         }
@@ -6583,6 +6596,31 @@ impl Backend {
             log::warn!("hi-res sources: {rejected} entry(s) aren't http(s) links and were skipped");
         }
         *self.hires.write().unwrap() = clients;
+    }
+
+    /// Update per-addon quality picks (verbatim values declared by each addon's
+    /// `/manifest.json`) and apply them to live addon clients.
+    pub fn set_hires_qualities(&self, qualities: &std::collections::HashMap<String, String>) {
+        let mut normalized = std::collections::HashMap::new();
+        for (raw, q) in qualities {
+            let key = hires::normalize_base(raw);
+            let q = q.trim();
+            if !key.is_empty() && !q.is_empty() {
+                normalized.insert(key, q.to_owned());
+            }
+        }
+        for client in self.hires.read().unwrap().iter() {
+            client.set_quality_override(normalized.get(client.link_key()).cloned());
+        }
+        *self.hires_qualities.write().unwrap() = normalized;
+    }
+
+    /// Return cached manifest-declared quality choices for a live addon without
+    /// making any network request.
+    pub fn cached_hires_quality_choices(&self, raw: &str) -> Option<hires::QualityChoices> {
+        let key = hires::normalize_base(raw);
+        let clients = self.hires.read().unwrap();
+        clients.iter().find(|c| c.link_key() == key).and_then(|c| c.cached_quality_choices())
     }
 
     async fn set_like(&self, video_id: String, like: bool) -> Resp {
