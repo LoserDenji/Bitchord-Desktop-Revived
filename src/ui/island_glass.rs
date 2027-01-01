@@ -247,7 +247,7 @@ impl Glass {
             let opacity = ui.opacity();
             let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
                 let gl = painter.gl();
-                let screen = info.screen_size_px();
+                let screen = info.screen_size_px;
                 let mut s = state.lock().unwrap();
                 draw_frost(gl, &mut s, pill, ppp, screen, opacity);
             });
@@ -330,12 +330,14 @@ fn issue(gl: &eframe::glow::Context, s: &mut State, vp: egui::epaint::ViewportIn
     }
     let pbo = match s.pbo[s.cur] {
         Some(b) => b,
-        None => match gl.create_buffer() {
-            Ok(b) => {
-                s.pbo[s.cur] = Some(b);
-                b
+        None => unsafe {
+            match gl.create_buffer() {
+                Ok(b) => {
+                    s.pbo[s.cur] = Some(b);
+                    b
+                }
+                Err(_) => return,
             }
-            Err(_) => return,
         },
     };
     unsafe {
