@@ -1564,11 +1564,10 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         None
     };
     widgets::soft_shadow(ui, cap, BAR_H / 2.0, 14.0, 0.3);
-    if let Some(tex) = glass {
-        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-        ui.painter().image(tex, cap, uv, egui::Color32::WHITE);
-    } else {
-        // Without a frame of glass (or with blur off), the pill stands opaque.
+    if glass.is_none() {
+        // Without a frame of glass (or with blur off), the pill stands opaque; the
+        // frost itself is drawn by its own callback over the shadow, in the layer
+        // the painted image used to hold (island_glass.rs).
         ui.painter().rect_filled(cap, BAR_H / 2.0, fill);
     }
     // Sonora's island edge: one hairline border and the shadow, no lit top half — the
