@@ -5,23 +5,32 @@
 //! come through the fill as a glow, and mixes most of the way toward the popover
 //! colour. egui paints flat shapes and cannot re-filter what it has already drawn, so
 //! on the OpenGL renderer (the one the app starts with) the pill's rect is read back
-//! from the framebuffer whenever the page under it can have moved, blurred on the CPU
-//! the way art.rs spreads covers, frosted here, and painted back — one frame behind,
-//! which a blur hides. A page that hasn't moved keeps its last frost: the read, the
-//! blur and the upload were most of what the browse view cost, and a still page asked
-//! for them every frame (see [`REFRESH`]). The read itself runs a frame ahead through
-//! a pack buffer now: `read_pixels` into a bound PBO returns before the driver's DMA
-//! has finished, so the frame that issues it never waits for the render queue to
-//! drain — a synchronous read stalled the whole pipeline on integrated GPUs, which was
-//! the browse pages' lag with the glass on. The buffer is mapped in the next frame's
-//! callback, by when the DMA has had a whole frame to land, and the frost drawn there
-//! shows the page one frame behind, the same frame it always did. wgpu draws through
-//! eframe's own render pass and offers no read of its target, and Settings ›
-//! Appearance's heavy-blur switch turns the read off, so both leave the pill opaque
-//! on the popover colour the way sonora's non-translucent bar stands. GPUI's own
-//! `backdrop_blur` is the priciest thing sonora's renderer does per frame, and it
-//! keeps the same kind of escape hatch.
+//! from the framebuffer whenever the page under it can have moved, blurred the way
+//! art.rs spreads covers, frosted, and painted back — one frame behind, which a blur
+//! hides. A page that hasn't moved keeps its last frost: the read, the blur and the
+//! upload were most of what the browse view cost, and a still page asked for them
+//! every frame (see [`REFRESH`]).
+//!
+//! No part of that readback path may cost the frame thread its time — that was the
+//! scrolling lag with the glass on, and every piece of it ran on the frame thread at
+//! the start: the read itself (a synchronous `read_pixels` waited for the whole
+//! render queue to drain on integrated GPUs), the map, the checksum, the two box
+//! blurs, the frost loop, the upload. Now: the read runs a frame ahead into a pack
+//! buffer, and returns before the driver's DMA has even started; the buffer is
+//! mapped in a later callback only once a GL fence proves the DMA landed — never
+//! blocking, never half-written bytes; and the checksum, the blurs and the frost run
+//! on a worker thread of their own, over channels of plain bytes, so the GL thread
+//! pays only the copy off the mapped buffer and the upload of the finished frost.
+//! The frost drawn shows the page one frame behind, the same frame it always did.
+//!
+//! wgpu draws through eframe's own render pass and offers no read of its target, and
+//! Settings › Appearance's heavy-blur switch turns the read off, so both leave the
+//! pill opaque on the popover colour the way sonora's non-translucent bar stands.
+//! GPUI's own `backdrop_blur` is the priciest thing sonora's renderer does per frame,
+//! and it keeps the same kind of escape hatch.
 
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,32 +59,41 @@ const TINT: f32 = 0.5;
 /// crossfade to new art, the frames the bar wasn't even drawn for) reads at full rate
 /// instead of waiting this out; this only bounds the drift's frames.
 const REFRESH: Duration = Duration::from_millis(100);
+/// Reads in flight at once — two covers the ring of pack buffers: one behind its
+/// fence while the other is being read out.
+const MAX_IN_FLIGHT: usize = 2;
+/// A read whose fence never signals in this long is abandoned: its bytes are
+/// undefined to us, and the pack buffer goes back to the ring.
+const FENCE_WAIT: Duration = Duration::from_millis(250);
 
 /// The pill's blurred backdrop: read back on the GL thread through a pack buffer,
-/// blurred there, painted back by the same frame's draw callback.
+/// frosted on a worker thread, painted back by the draw callback.
 #[derive(Default)]
 pub struct Glass {
     /// The GL-side state, shared with the paint callbacks that touch GL: the ring of
-    /// pack buffers, the frost texture and its draw program, and the read
-    /// bookkeeping.
+    /// pack buffers, the reads in flight, the frost texture and its draw program,
+    /// and the read bookkeeping. The worker never sees it — it holds GL handles, and
+    /// a fence handle is a raw pointer the compiler will not prove `Send`.
     state: Arc<Mutex<State>>,
+    /// The frost's worker thread, spawned when the first read is issued. Its
+    /// channels carry plain bytes both ways; nothing GL-bound crosses the boundary.
+    worker: Arc<Mutex<Option<Worker>>>,
     /// Whether reads happen at all: OpenGL only, since wgpu gives no read of the
     /// surface it renders into.
     gl: bool,
 }
 
-/// The GL side of the frost, all of it reachable only where the context is current.
+/// The state around the frost, reachable from the UI thread and the GL callbacks.
+/// Every access is a short lock — none of them holds it across GL calls or the blur.
 #[derive(Default)]
 struct State {
-    /// Two pack buffers, alternated: one carries the read in flight while the other
-    /// is being mapped for this frame's frost.
+    /// Two pack buffers, the ring: one carries a read in flight while the other is
+    /// being mapped. A buffer is free exactly while no read in flight holds it.
     pbo: [Option<eframe::glow::Buffer>; 2],
-    /// Which buffer the next read is issued into.
-    cur: usize,
-    /// The read in flight: which buffer, and where and at what zoom it was taken.
-    in_flight: Option<InFlight>,
+    /// The reads issued but not yet read out, oldest first.
+    in_flight: VecDeque<InFlight>,
     /// The frosted pill as a GL texture, re-filled in place; `None` until the first
-    /// read lands, so the very first frames stand on the fill alone.
+    /// frost lands, so the very first frames stand on the fill alone.
     frost: Option<eframe::glow::Texture>,
     /// The frost texture's allocated size, px — reallocated only when the pill's own
     /// pixel size changes (a zoom, a resize).
@@ -89,11 +107,16 @@ struct State {
     /// The frame the pill was last drawn in: a gap since then (now playing over
     /// the bar, the window hidden) means whatever stands under it went unchecked.
     drawn: Option<u64>,
-    /// The box blur's scratch, kept between the reads that come back changed.
-    scratch: Scratch,
+    /// Whether a job is with the worker whose frost has not come back yet — the
+    /// signal that the next frame's draw callback is worth scheduling before any
+    /// frost exists at all.
+    awaiting: bool,
+    /// Bumped whenever the frost turns off: results still in the worker's hands
+    /// land as stale and drop, never frosted into the new run's texture.
+    epoch: u64,
 }
 
-/// A read issued last frame, waiting for the callback that maps it.
+/// A read issued last frame, waiting for its fence to signal.
 struct InFlight {
     /// The pack buffer the DMA is filling.
     pbo: eframe::glow::Buffer,
@@ -110,7 +133,23 @@ struct InFlight {
     /// The pill's top-left pixel within the read, so the crop follows it even where
     /// the screen's edges ate into the [`REACH`].
     at: (usize, usize),
+    /// Proves the read's DMA landed: the buffer is mapped only once it signals, so
+    /// the map never waits on the driver and never reads half-written bytes.
+    fence: Option<FenceHandle>,
+    /// When the read was issued — one that never signals is abandoned after
+    /// [`FENCE_WAIT`].
+    issued: Instant,
 }
+
+/// A GL fence handle that crosses threads: the handle is an opaque pointer the
+/// driver owns, and it is only ever named to GL on the render thread — sending the
+/// handle itself between threads dereferences nothing through it, which is all
+/// `Send` asks of it.
+#[derive(Clone, Copy)]
+struct FenceHandle(eframe::glow::Fence);
+// SAFETY: the raw `GLsync` pointer is never dereferenced on this side of glow; it is
+// only passed back to `client_wait_sync`/`delete_sync` on the render thread.
+unsafe impl Send for FenceHandle {}
 
 /// The frost draw's program and vertex array.
 struct Draw {
@@ -119,6 +158,7 @@ struct Draw {
 }
 
 /// What the last grab read, kept to judge whether the next one can be spared.
+#[derive(Clone, Copy)]
 struct Read {
     /// Where the pill stood when the read was taken, and at what zoom: a move or
     /// a zoom since reads anew.
@@ -131,8 +171,58 @@ struct Read {
     at: Instant,
 }
 
-/// The box blur's scratch, kept between frames: the blur runs only when a read comes
-/// back changed, but each run allocated its three buffers afresh before.
+/// The frost's worker: takes the reads the GL thread has mapped, frosts them off the
+/// frame thread, hands the finished frosts back for the draw callback to upload. Its
+/// channels carry plain data only — the worker never touches GL or its state.
+struct Worker {
+    sender: SyncSender<Job>,
+    results: Receiver<Frost>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Worker {
+    /// The frosts that have come back, in the order they were read.
+    fn drain(&mut self) -> impl Iterator<Item = Frost> + '_ {
+        self.results.try_iter()
+    }
+}
+
+/// One read's bytes, ready for the worker.
+struct Grab {
+    /// RGBA, rows bottom-up the way GL reads them, the pill's rect expanded by
+    /// [`REACH`].
+    rgba: Vec<u8>,
+    w: usize,
+    h: usize,
+    /// The scale the read ran at, so the crop and the radius ride the same zoom the
+    /// window draws with.
+    ppp: f32,
+    /// The pill's rect where the read was queued.
+    pill: Rect,
+    /// The pill's top-left pixel within the read.
+    at: (usize, usize),
+}
+
+/// The worker's unit: a grab to frost, the tint to frost it with, the epoch it was
+/// read under, and the last read it is to be judged against.
+struct Job {
+    grab: Grab,
+    tint: Color32,
+    epoch: u64,
+    last: Option<Read>,
+}
+
+/// The worker's answer: the read to record — the judgement every later read is
+/// spared or charged by — and the frost to upload where the page had moved. A read
+/// the driver handed back as all zero bytes answers with neither: the frost stands
+/// rather than paint a black pill out of them.
+struct Frost {
+    epoch: u64,
+    read: Option<Read>,
+    img: Option<egui::ColorImage>,
+}
+
+/// The box blur's scratch, kept between the reads that come back changed.
 #[derive(Default)]
 struct Scratch {
     tmp: Vec<u8>,
@@ -144,7 +234,7 @@ impl Glass {
     /// `gl` says this run draws through OpenGL, the only renderer that can hand the
     /// framebuffer's own pixels back.
     pub fn new(gl: bool) -> Self {
-        Self { gl, ..Default::default() }
+        Self { state: Default::default(), worker: Default::default(), gl }
     }
 
     /// Whether the page under the pill must be read again this frame. It can have
@@ -178,29 +268,36 @@ impl Glass {
     /// fill that frame.
     pub fn prepare(&mut self, ui: &egui::Ui, pill: Rect, on: bool, tint: Color32, full_rate: bool) -> Option<()> {
         if !on {
-            // Drop the read in flight, the last read and the draw bookkeeping: turning
-            // blur back on must not paint pixels from before it went off. The GL
-            // objects are freed by the callback below, where the context is current —
-            // enqueued only when there is a texture to free, so a frame that never
-            // runs a callback (blur off draws no glass at all) still forgets the frost.
-            let mut s = self.state.lock().unwrap();
-            s.in_flight = None;
-            s.last = None;
-            s.drawn = None;
-            s.dead = false;
-            let drop_tex = s.frost.is_some();
-            let state = self.state.clone();
-            if drop_tex {
-                let cb = eframe::egui_glow::CallbackFn::new(move |_info, painter| {
-                    let gl = painter.gl();
-                    let mut s = state.lock().unwrap();
-                    if let Some(t) = s.frost.take() {
-                        unsafe { gl.delete_texture(t) };
-                    }
-                    s.frost_at = (0, 0);
-                });
-                ui.painter().add(egui::PaintCallback { rect: pill, callback: Arc::new(cb) });
+            // Forget the frost wholesale: turning blur back on must not paint pixels
+            // from before it went off. The GL objects are freed by the callback
+            // below, where the context is current; the bookkeeping drops here, and
+            // the epoch bump drops whatever the worker still owes.
+            {
+                let mut s = self.state.lock().unwrap();
+                s.epoch = s.epoch.wrapping_add(1);
+                s.awaiting = false;
+                s.last = None;
+                s.drawn = None;
+                s.dead = false;
             }
+            let state = self.state.clone();
+            let cb = eframe::egui_glow::CallbackFn::new(move |_info, painter| {
+                let gl = painter.gl();
+                let mut s = state.lock().unwrap();
+                unsafe {
+                    for e in &s.in_flight {
+                        if let Some(f) = e.fence {
+                            gl.delete_sync(f.0);
+                        }
+                    }
+                    s.in_flight.clear();
+                    if let Some(t) = s.frost.take() {
+                        gl.delete_texture(t);
+                    }
+                }
+                s.frost_at = (0, 0);
+            });
+            ui.painter().add(egui::PaintCallback { rect: pill, callback: Arc::new(cb) });
             return None;
         }
         if !self.gl || pill.any_nan() || pill.width() < 40.0 || pill.height() < 20.0 {
@@ -208,23 +305,32 @@ impl Glass {
         }
         let ppp = ui.ctx().pixels_per_point();
         let read = self.reads_again(ui, pill, ppp, tint, full_rate);
-        // A read still in flight must land even on a frame that issues none: the
-        // ring would stall on it otherwise.
-        let pending = self.state.lock().unwrap().in_flight.is_some();
+        // A read still behind its fence must land even on a frame that issues none:
+        // the ring would stall on it otherwise.
+        let landing = !self.state.lock().unwrap().in_flight.is_empty();
         self.state.lock().unwrap().drawn = Some(ui.ctx().cumulative_frame_nr());
-        // The read callback: consumes the read that landed (a frame after it was
-        // issued, the DMA long done), frosts it into the texture, and issues the
-        // next read into the other buffer of the ring — the issue itself is the only
-        // GL cost on the read path now, and it never waits. A frame with neither a
-        // read to issue nor one to land spares the callback wholesale.
-        if read || pending {
+        // The worker exists before the callback that feeds it: its channels are the
+        // only thing crossing the thread.
+        if read || landing {
+            {
+                let mut w = self.worker.lock().unwrap();
+                if w.is_none() {
+                    *w = Some(spawn_worker());
+                }
+            }
+            // The read callback: drains the reads whose fences have signaled (the
+            // DMA long done), hands their bytes to the worker, and issues the next
+            // read into a free buffer — the issue itself is the only GL cost on the
+            // read path now, and it never waits.
             let state = self.state.clone();
+            let worker = self.worker.clone();
             let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
                 let gl = painter.gl();
                 let saved = SavedGlState::capture(gl);
                 {
+                    let sender = worker.lock().unwrap().as_ref().map(|w| w.sender.clone());
                     let mut s = state.lock().unwrap();
-                    consume(gl, &mut s, pill, tint);
+                    drain(gl, &mut s, sender.as_ref(), tint);
                     if read {
                         issue(gl, &mut s, info.viewport_in_pixels(), pill, ppp);
                     }
@@ -234,39 +340,77 @@ impl Glass {
             let rect = pill.expand(REACH);
             ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(cb) });
         }
-        let has_frost = self.state.lock().unwrap().frost.is_some();
-        if !has_frost {
+        let has = {
+            let s = self.state.lock().unwrap();
+            s.frost.is_some() || s.awaiting
+        };
+        if !has {
             return None;
         }
-        // The draw callback: paints the frosted texture over the pill's own rect, in
-        // the layer the painted image held — after the page's shadow, so the glass
-        // still covers the shadow's interior, and ahead of the pill's own rim and
-        // content.
+        // The draw callback: applies the frosts the worker finished — the read
+        // recorded, the frost uploaded — and paints the texture over the pill's own
+        // rect, in the layer the painted image held, after the page's shadow so the
+        // glass still covers the shadow's interior, and ahead of the pill's own rim
+        // and content. The GL state both the upload and the draw perturb is saved
+        // once, around the pair: the upload leaves the texture bound, and the save
+        // must not capture that as the state to restore.
         {
             let state = self.state.clone();
+            let worker = self.worker.clone();
             let opacity = ui.opacity();
             let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
                 let gl = painter.gl();
                 let screen = info.screen_size_px;
-                let mut s = state.lock().unwrap();
-                draw_frost(gl, &mut s, pill, ppp, screen, opacity);
+                let saved = SavedGlState::capture(gl);
+                let results = worker.lock().unwrap().as_mut().map(|w| w.drain().collect::<Vec<_>>());
+                {
+                    let mut s = state.lock().unwrap();
+                    for f in results.into_iter().flatten() {
+                        // A frost from before the blur turned off — or back on —
+                        // belongs to a run that is gone; it drops here whole.
+                        if f.epoch != s.epoch {
+                            continue;
+                        }
+                        if let Some(read) = f.read {
+                            s.last = Some(read);
+                        }
+                        if let Some(img) = f.img {
+                            upload(gl, &mut s, &img);
+                        }
+                    }
+                    s.awaiting = false;
+                    draw_frost(gl, &mut s, pill, ppp, screen, opacity);
+                }
+                saved.restore(gl);
             });
             ui.painter().add(egui::PaintCallback { rect: pill, callback: Arc::new(cb) });
         }
         Some(())
     }
 
-    /// Free the pack buffers, the frost texture and the draw program. eframe hands
-    /// the GL context back here while it's still current — the one moment the
-    /// delete calls are legal.
+    /// Free the pack buffers, the fences, the frost texture, the draw program, and
+    /// stop the worker. eframe hands the GL context back here while it's still
+    /// current — the one moment the delete calls are legal.
     pub fn destroy(&mut self, gl: &eframe::glow::Context) {
+        // The worker goes first: dropping its sender ends its loop, and joining it
+        // before stripping the state means no frost is still being made while the
+        // state it would return to goes.
+        if let Some(w) = self.worker.lock().unwrap().take() {
+            drop(w.sender);
+            let _ = w.thread.join();
+        }
         let mut s = self.state.lock().unwrap();
         unsafe {
+            for e in &s.in_flight {
+                if let Some(f) = e.fence {
+                    gl.delete_sync(f.0);
+                }
+            }
+            s.in_flight.clear();
             for b in s.pbo.iter_mut().flatten() {
                 gl.delete_buffer(*b);
             }
             s.pbo = [None, None];
-            s.in_flight = None;
             if let Some(t) = s.frost.take() {
                 gl.delete_texture(t);
             }
@@ -278,62 +422,98 @@ impl Glass {
     }
 }
 
-/// The read that landed: map its pack buffer (the DMA had a whole frame to finish),
-/// frost it into the texture when it came back changed, and record it where it was
-/// taken. A map that fails, or a buffer the driver hands back empty, leaves the last
-/// frost standing — a frame of stale blur beats a black pill out of zeroed bytes.
-fn consume(gl: &eframe::glow::Context, s: &mut State, pill: Rect, tint: Color32) {
-    let Some(f) = s.in_flight.take() else { return };
-    let len = f.w * f.h * 4;
-    unsafe {
-        gl.bind_buffer(eframe::glow::PIXEL_PACK_BUFFER, Some(f.pbo));
-        let ptr = gl.map_buffer_range(eframe::glow::PIXEL_PACK_BUFFER, 0, len as i32, eframe::glow::MAP_READ_BIT);
-        let bytes = if ptr.is_null() {
-            None
-        } else {
-            let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
-            gl.unmap_buffer(eframe::glow::PIXEL_PACK_BUFFER);
-            Some(bytes)
-        };
-        gl.bind_buffer(eframe::glow::PIXEL_PACK_BUFFER, None);
-        // A driver that mapped nothing back, or handed back all zero bytes, keeps the
-        // frame's frost standing rather than paint a black pill out of it.
-        let Some(rgba) = bytes else { return };
-        if rgba.iter().all(|&v| v == 0) {
-            return;
-        }
-        let sum = fnv1a(&rgba);
-        let same = s.last.as_ref().is_some_and(|l| same_as(l, f.pill, f.ppp, tint, sum));
-        if !same {
-            let grab = Grab { rgba, w: f.w, h: f.h, ppp: f.ppp, pill: f.pill, at: f.at };
-            if let Some(img) = blurred(grab, pill, tint, &mut s.scratch) {
-                upload(gl, s, &img);
+/// Spawn the frost's worker thread: it parks on the channel and frosts whatever
+/// arrives, with a scratch of its own — plain data in, plain data out, nothing of
+/// the GL state's.
+fn spawn_worker() -> Worker {
+    let (sender, receiver) = mpsc::sync_channel::<Job>(4);
+    let (results_tx, results) = mpsc::channel::<Frost>();
+    let thread = std::thread::Builder::new()
+        .name("island-frost".into())
+        .spawn(move || {
+            let mut scratch = Scratch::default();
+            while let Ok(job) = receiver.recv() {
+                let _ = results_tx.send(frost_job(job, &mut scratch));
+            }
+        })
+        .expect("the frost's worker thread");
+    Worker { sender, results, thread }
+}
+
+/// The reads that have landed, off their pack buffers and over to the worker. A read
+/// whose fence hasn't signaled yet stays in flight for a later frame — the map never
+/// waits; one whose fence never signals in [`FENCE_WAIT`] is abandoned, its bytes
+/// undefined to us. A full worker queue drops the job — the frost stands one frame
+/// older rather than block the GL thread on it.
+fn drain(gl: &eframe::glow::Context, s: &mut State, sender: Option<&SyncSender<Job>>, tint: Color32) {
+    while let Some(front) = s.in_flight.front() {
+        let (pbo, w, h, ppp, pill, at, fence, issued) =
+            (front.pbo, front.w, front.h, front.ppp, front.pill, front.at, front.fence, front.issued);
+        if let Some(f) = fence {
+            let status = unsafe { gl.client_wait_sync(f.0, 0, 0) };
+            if status == eframe::glow::TIMEOUT_EXPIRED {
+                if issued.elapsed() >= FENCE_WAIT {
+                    unsafe { gl.delete_sync(f.0) };
+                    s.in_flight.pop_front();
+                    continue;
+                }
+                // the oldest read isn't done; a younger one can't be readier.
+                return;
+            }
+            if status == eframe::glow::WAIT_FAILED {
+                unsafe { gl.delete_sync(f.0) };
+                s.in_flight.pop_front();
+                continue;
             }
         }
-        s.last = Some(Read { pill: f.pill, ppp: f.ppp, tint, sum, at: Instant::now() });
+        let len = w * h * 4;
+        let bytes = unsafe {
+            gl.bind_buffer(eframe::glow::PIXEL_PACK_BUFFER, Some(pbo));
+            let ptr = gl.map_buffer_range(eframe::glow::PIXEL_PACK_BUFFER, 0, len as i32, eframe::glow::MAP_READ_BIT);
+            let read = if ptr.is_null() {
+                None
+            } else {
+                let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
+                gl.unmap_buffer(eframe::glow::PIXEL_PACK_BUFFER);
+                Some(bytes)
+            };
+            gl.bind_buffer(eframe::glow::PIXEL_PACK_BUFFER, None);
+            if let Some(f) = fence {
+                gl.delete_sync(f.0);
+            }
+            read
+        };
+        s.in_flight.pop_front();
+        if let Some(rgba) = bytes
+            && let Some(sender) = sender
+        {
+            let job = Job { grab: Grab { rgba, w, h, ppp, pill, at }, tint, epoch: s.epoch, last: s.last.clone() };
+            if sender.try_send(job).is_ok() {
+                s.awaiting = true;
+            }
+        }
     }
 }
 
-/// Whether the landed read matches the last one — the same pixels, at the same place,
-/// for the same frost — so its blur and its upload can be spared.
-fn same_as(last: &Read, pill: Rect, ppp: f32, tint: Color32, sum: u64) -> bool {
-    last.pill == pill && last.ppp == ppp && last.tint == tint && last.sum == sum
-}
-
-/// Issue the next read into the ring's free buffer: the read returns as soon as it is
-/// queued, the driver's DMA fills the buffer while the rest of the frame draws, and
-/// the callback a frame later maps it — by then the DMA has long landed, so the map
-/// itself never waits either.
+/// Issue the next read into a free buffer of the ring: the read returns as soon as
+/// it is queued, the driver's DMA fills the buffer while the rest of the frame draws,
+/// and the fence taken after it is what a later callback waits on — never the frame.
 fn issue(gl: &eframe::glow::Context, s: &mut State, vp: egui::epaint::ViewportInPixels, pill: Rect, ppp: f32) {
     if vp.width_px <= 0 || vp.height_px <= 0 {
         return;
     }
-    let pbo = match s.pbo[s.cur] {
+    if s.in_flight.len() >= MAX_IN_FLIGHT {
+        return;
+    }
+    // A free buffer: one no read in flight holds.
+    let free = (0..2).find(|&i| s.in_flight.iter().all(|e| s.pbo[i].is_none_or(|b| b != e.pbo)));
+    let Some(i) = free else { return };
+    let pbo = match s.pbo[i] {
         Some(b) => b,
         None => unsafe {
             match gl.create_buffer() {
                 Ok(b) => {
-                    s.pbo[s.cur] = Some(b);
+                    s.pbo[i] = Some(b);
                     b
                 }
                 Err(_) => return,
@@ -352,32 +532,38 @@ fn issue(gl: &eframe::glow::Context, s: &mut State, vp: egui::epaint::ViewportIn
             eframe::glow::UNSIGNED_BYTE,
             eframe::glow::PixelPackData::BufferOffset(0),
         );
-        gl.bind_buffer(eframe::glow::PIXEL_PACK_BUFFER, None);
     }
+    // The fence after the read: once it signals, the read's bytes have landed.
+    let fence = unsafe { gl.fence_sync(eframe::glow::SYNC_GPU_COMMANDS_COMPLETE, 0).ok().map(FenceHandle) };
     // The pill's corner in the read, in the same whole-pixel rounding the viewport
     // was clamped with, so the crop rides the screen's edges.
     let at = (
         ((pill.left() * ppp).round() as i32 - vp.left_px).max(0) as usize,
         ((pill.top() * ppp).round() as i32 - vp.top_px).max(0) as usize,
     );
-    s.in_flight = Some(InFlight { pbo, w: vp.width_px as usize, h: vp.height_px as usize, ppp, pill, at });
-    s.cur ^= 1;
+    s.in_flight.push_back(InFlight { pbo, w: vp.width_px as usize, h: vp.height_px as usize, ppp, pill, at, fence, issued: Instant::now() });
 }
 
-/// One grab of the page under the pill: the mapped bytes and where they were taken.
-struct Grab {
-    /// RGBA, rows bottom-up the way GL reads them, the pill's rect expanded by
-    /// [`REACH`].
-    rgba: Vec<u8>,
-    w: usize,
-    h: usize,
-    /// The scale the read ran at, so the crop and the radius ride the same zoom the
-    /// window draws with.
-    ppp: f32,
-    /// The pill's rect where the read was queued.
-    pill: Rect,
-    /// The pill's top-left pixel within the read.
-    at: (usize, usize),
+/// One read's bytes frosted, off the frame thread: the checksum decides whether the
+/// blur runs at all, and the answer carries the read to record and the frost to
+/// upload wherever the page had moved. `None` on both — the driver handed back all
+/// zero bytes — keeps the frost standing rather than paint a black pill out of it.
+fn frost_job(job: Job, s: &mut Scratch) -> Frost {
+    let Job { grab, tint, epoch, last } = job;
+    if grab.rgba.iter().all(|&v| v == 0) {
+        return Frost { epoch, read: None, img: None };
+    }
+    let sum = fnv1a(&grab.rgba);
+    let (pill, ppp) = (grab.pill, grab.ppp);
+    let same = last.is_some_and(|l| same_as(&l, grab.pill, grab.ppp, tint, sum));
+    let img = if same { None } else { blurred(grab, pill, tint, s) };
+    Frost { epoch, read: Some(Read { pill, ppp, tint, sum, at: Instant::now() }), img }
+}
+
+/// Whether the landed read matches the last one — the same pixels, at the same place,
+/// for the same frost — so its blur and its upload can be spared.
+fn same_as(last: &Read, pill: Rect, ppp: f32, tint: Color32, sum: u64) -> bool {
+    last.pill == pill && last.ppp == ppp && last.tint == tint && last.sum == sum
 }
 
 /// A sampled FNV-1a over the read's bytes: every second pixel whole, all four of its
@@ -453,7 +639,9 @@ fn blurred(g: Grab, pill: Rect, tint: Color32, s: &mut Scratch) -> Option<egui::
 /// The frost drawn over the pill's rect: one textured quad, scissored to the pill,
 /// with the rounded rim's alpha already baked into the pixels — egui's viewport is
 /// the callback's rect, so it is reset to the whole framebuffer the way the blur
-/// provider's composite does it, and `gl_FragCoord` carries true window pixels.
+/// provider's composite does it, and `gl_FragCoord` carries true window pixels. The
+/// GL state around it is the caller's to save: the upload runs just before, and what
+/// it leaves bound must not become the state restored.
 fn draw_frost(gl: &eframe::glow::Context, s: &mut State, pill: Rect, ppp: f32, screen: [u32; 2], opacity: f32) {
     let Some(tex) = s.frost else { return };
     if s.dead {
@@ -472,7 +660,6 @@ fn draw_frost(gl: &eframe::glow::Context, s: &mut State, pill: Rect, ppp: f32, s
     if w <= 0 || h <= 0 {
         return;
     }
-    let saved = SavedGlState::capture(gl);
     unsafe {
         gl.viewport(0, 0, screen[0] as i32, screen[1] as i32);
         // The quad never rasterizes past the pill: the frost texture's edges must not
@@ -493,7 +680,6 @@ fn draw_frost(gl: &eframe::glow::Context, s: &mut State, pill: Rect, ppp: f32, s
         gl.bind_vertex_array(Some(d.vao));
         gl.draw_arrays(eframe::glow::TRIANGLES, 0, 3);
     }
-    saved.restore(gl);
 }
 
 /// Build the frost draw's program and vertex array: one fullscreen triangle, the
@@ -829,7 +1015,7 @@ mod tests {
     }
 
     fn glass(last: Option<Read>, drawn: Option<u64>) -> Glass {
-        Glass { state: Arc::new(Mutex::new(State { last, drawn, ..Default::default() })), gl: false }
+        Glass { state: Arc::new(Mutex::new(State { last, drawn, ..Default::default() })), worker: Arc::new(Mutex::new(None)), gl: false }
     }
 
     /// The first frame has nothing to stand on: it reads.
@@ -973,6 +1159,35 @@ mod tests {
         });
     }
 
+    /// The worker's own judgement, as `frost_job` runs it: zero bytes answer nothing;
+    /// a read with no last frosts and is recorded; the same read again spares its
+    /// blur and still refreshes the record; a moved pill frosts the same bytes.
+    #[test]
+    fn the_worker_frosts_only_changed_reads() {
+        let mut scratch = Scratch::default();
+        let job = |grab: Grab, last: Option<Read>, epoch: u64| Job { grab, tint: Color32::WHITE, epoch, last };
+        // zero bytes: a driver that handed nothing back keeps the frost standing
+        let zero = Grab { rgba: vec![0u8; 716 * 112 * 4], w: 716, h: 112, ppp: 1.0, pill: pill(), at: (24, 24) };
+        let f = frost_job(job(zero, None, 0), &mut scratch);
+        assert!(f.read.is_none() && f.img.is_none(), "zero bytes answered nothing");
+        // changed — no last read to spare it: frosts, and is recorded where taken
+        let f = frost_job(job(grab(), None, 0), &mut scratch);
+        assert!(f.img.is_some(), "a first read frosted");
+        let read = f.read.expect("the read is recorded");
+        assert_eq!(read.pill, pill(), "recorded where it was taken");
+        // the same read again: the blur is spared, the record refreshed
+        let f2 = frost_job(job(grab(), Some(read), 0), &mut scratch);
+        assert!(f2.img.is_none(), "an unchanged read spared its blur");
+        assert!(f2.read.is_some(), "and the record still stands");
+        // a read taken where the pill has glided frosts even unchanged bytes again:
+        // the record's place no longer matches where this one stands
+        let moved = Rect::from_min_size(egui::pos2(110.0, 700.0), pill().size());
+        let mut g2 = grab();
+        g2.pill = moved;
+        let f3 = frost_job(job(g2, Some(read), 0), &mut scratch);
+        assert!(f3.img.is_some(), "a read taken where the pill has glided frosts again");
+    }
+
     /// Turning the frost off drops what it frosted, so turning it back on stands on
     /// the fill until a fresh capture lands, never on the art from before it went off.
     #[test]
@@ -982,16 +1197,19 @@ mod tests {
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
             let ui = egui::Ui::new(ctx.clone(), egui::Id::new("island"), egui::UiBuilder::new().max_rect(rect));
 
-            let mut g = Glass { state: Arc::new(Mutex::new(State::default())), gl: false };
+            let mut g = Glass { state: Arc::new(Mutex::new(State::default())), worker: Arc::new(Mutex::new(None)), gl: false };
             // A frost's bookkeeping as a landed read would leave it:
             g.state.lock().unwrap().last = Some(Read { pill: pill(), ppp: 1.0, tint: Color32::WHITE, sum: 0, at: Instant::now() });
             g.state.lock().unwrap().drawn = Some(0);
+            g.state.lock().unwrap().awaiting = true;
             let _ = g.prepare(&ui, pill(), false, Color32::WHITE, false);
             let s = g.state.lock().unwrap();
             assert!(s.last.is_none(), "the off frame dropped the last read");
             assert!(s.drawn.is_none(), "and the draw bookkeeping");
-            assert!(s.in_flight.is_none(), "and any read still in flight");
+            assert!(s.in_flight.is_empty(), "and the reads still in flight");
             assert!(s.frost.is_none(), "and the texture (no callback ran, none was set)");
+            assert!(!s.awaiting, "and nothing is owed by the worker");
+            assert_eq!(s.epoch, 1, "the epoch moved, so the worker's stale frosts will drop");
         });
         out.textures_delta.clear();
     }
