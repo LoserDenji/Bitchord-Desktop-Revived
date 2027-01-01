@@ -3732,7 +3732,7 @@ impl eframe::App for App {
         }
         if let Some(n) = self.take_local_added() {
             self.toast(if n == 0 {
-                tr!("toasts-local-none")
+                tr!("toasts-local-none").to_owned()
             } else {
                 tr!("toasts-local-added", count = n)
             });
@@ -3801,7 +3801,7 @@ impl eframe::App for App {
                     }
                     self.toast(match &self.discord_link_user {
                         Some(u) => tr!("toasts-discord-saved-as", name = u.name.clone()),
-                        None => tr!("toasts-discord-saved"),
+                        None => tr!("toasts-discord-saved").to_owned(),
                     });
                 }
                 integrations::LinkOutcome::Failed(e) => {
