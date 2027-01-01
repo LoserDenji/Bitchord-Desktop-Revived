@@ -4,6 +4,7 @@
 player-full-screen = Ecrã inteiro
 player-pip = Picture-in-picture
 player-comments = Comentários
+player-most-replayed = Mais repetidos
 player-no-lyrics = Sem letra para esta faixa
 player-loading-lyrics = A carregar letra…
 player-lyrics-unsynced = Esta letra não está sincronizada
@@ -31,3 +32,5 @@ player-start-radio = Iniciar rádio
 player-sleep-timer = Timer de sono
 player-sleep-off = Desativado
 player-sleep-song-end = Fim da faixa
+player-search-lyrics = Pesquisar letras…
+player-reset-lyrics = Repor as letras automáticas

@@ -28,6 +28,7 @@ status-unsubscribe-failed = 登録を解除できませんでした
 status-removed-liked = 高く評価した曲から削除しました
 status-download-already = ダウンロード済みです
 status-age-restricted = 年齢制限があります
+status-upload-premium = アップロードした曲の再生には、このアプリでは当面 YouTube Music Premium が必要です
 # { $shown } is { $count } written short: "1.2M".
 status-plays = { $count ->
     [one] { $shown } 回再生

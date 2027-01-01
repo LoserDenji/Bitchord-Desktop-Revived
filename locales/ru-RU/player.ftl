@@ -4,6 +4,7 @@
 player-full-screen = Полноэкранный режим
 player-pip = Картинка в картинке
 player-comments = Комментарии
+player-most-replayed = Чаще всего переслушивают
 player-no-lyrics = Для этого трека нет текста
 player-loading-lyrics = Загрузка текста…
 player-lyrics-unsynced = Этот текст не синхронизирован
@@ -31,3 +32,5 @@ player-start-radio = Включить радио
 player-sleep-timer = Таймер сна
 player-sleep-off = Выкл.
 player-sleep-song-end = Конец трека
+player-search-lyrics = Поиск текста…
+player-reset-lyrics = Вернуть автоматический текст

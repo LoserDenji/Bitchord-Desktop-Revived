@@ -4,6 +4,7 @@
 player-full-screen = Volledig scherm
 player-pip = Beeld-in-beeld
 player-comments = Reacties
+player-most-replayed = Meest herhaald
 player-no-lyrics = Geen songtekst voor dit nummer
 player-loading-lyrics = Songtekst laden…
 player-lyrics-unsynced = Deze songtekst loopt niet gelijk
@@ -31,3 +32,5 @@ player-start-radio = Radio starten
 player-sleep-timer = Slaaptimer
 player-sleep-off = Uit
 player-sleep-song-end = Einde van het nummer
+player-search-lyrics = Songtekst zoeken…
+player-reset-lyrics = Terug naar automatische songtekst

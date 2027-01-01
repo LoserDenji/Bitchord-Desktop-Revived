@@ -4,6 +4,7 @@
 player-full-screen = Pełny ekran
 player-pip = Obraz w obrazie
 player-comments = Komentarze
+player-most-replayed = Najczęściej powtarzane
 player-no-lyrics = Brak tekstu tego utworu
 player-loading-lyrics = Wczytywanie tekstu…
 player-lyrics-unsynced = Ten tekst nie jest zsynchronizowany
@@ -31,3 +32,5 @@ player-start-radio = Uruchom radio
 player-sleep-timer = Wyłącznik czasowy
 player-sleep-off = Wył.
 player-sleep-song-end = Koniec utworu
+player-search-lyrics = Szukaj tekstu…
+player-reset-lyrics = Przywróć automatyczny tekst

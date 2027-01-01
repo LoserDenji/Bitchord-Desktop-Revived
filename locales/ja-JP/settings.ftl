@@ -75,6 +75,8 @@ settings-on-your-network = ネットワーク上
 settings-playing-on = { $name } で再生中
 settings-windows-default = Windows の既定
 settings-system-default = システムの既定
+settings-normalization-off-desc = 曲を元の音量で再生します。「ノーマル」は曲ごとの音量をそろえ、「ラウド」はさらに高い音量でそろえ、「静か」はさらに低い音量でそろえます。
+settings-normalization-loud-desc = 曲ごとの音量を高めにそろえます。ノーマルより 3 dB 大きく、音量の大きい曲は控えめに抑え、音量の小さい曲は最大 6 dB 増幅します。
 settings-equalizer = イコライザー
 settings-preset = プリセット
 settings-custom = カスタム
@@ -175,6 +177,7 @@ settings-hidden-home = ホームで非表示にした項目
 settings-window = ウィンドウ
 settings-home = ホーム
 settings-close-to-tray = 閉じると通知領域に格納
+settings-tray-no-host = このデスクトップにはアイコンを置く通知領域がありません。GNOME では AppIndicator 拡張機能が追加します。
 settings-song-notifications = 曲の切り替え通知
 settings-media-controls-desc = Windows のメディアキーや音量キーで表示されるオーバーレイなど、OS のメディアコントロールに曲の情報を表示します。オフにすると、キーボードのメディアキーでアプリを操作できなくなります。
 settings-media-controls = メディアコントロール
@@ -223,6 +226,15 @@ settings-proxy-not-found = そのプロキシのアドレスが見つかりま�
 settings-proxy-restart-desc = 新しいプロキシ設定は次回の起動時から使われます。
 settings-storage = ストレージ
 settings-clear-cache = キャッシュを削除
+settings-history = 再生履歴を残す
+settings-history-data = 再生履歴
+settings-clear-history = 履歴を消去
+settings-export-history = 履歴をエクスポート
+settings-history-cleared = 再生履歴を消去しました
+settings-history-exported = { $count ->
+    [one] 再生を { $count } 件エクスポートしました
+   *[other] 再生を { $count } 件エクスポートしました
+    }
 settings-space = Space
 settings-ctrl = Ctrl
 settings-shortcut-device = ピン留めした2つの出力デバイスを切り替える

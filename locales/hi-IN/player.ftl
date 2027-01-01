@@ -4,6 +4,7 @@
 player-full-screen = पूर्ण स्क्रीन
 player-pip = चित्र में चित्र
 player-comments = टिप्पणियाँ
+player-most-replayed = सबसे ज़्यादा दोहराया गया
 player-no-lyrics = इस गीत के लिए कोई गीत नहीं है
 player-loading-lyrics = गीत लोड हो रहे हैं...
 player-lyrics-unsynced = ये गीत समन्वयित नहीं हैं
@@ -31,3 +32,5 @@ player-start-radio = रेडियो प्रारंभ करें
 player-sleep-timer = स्लीप टाइमर
 player-sleep-off = बंद
 player-sleep-song-end = गाने का अंत
+player-search-lyrics = बोल खोजें…
+player-reset-lyrics = अपने आप वाले बोल पर लौटें

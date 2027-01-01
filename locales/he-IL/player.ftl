@@ -4,6 +4,7 @@
 player-full-screen = מסך מלא
 player-pip = תמונה בתוך תמונה
 player-comments = תגובות
+player-most-replayed = הכי הרבה חזרות
 player-no-lyrics = אין מילים לשיר הזה
 player-loading-lyrics = טוען מילים…
 player-lyrics-unsynced = המילים האלה אינן מסונכרנות
@@ -31,3 +32,5 @@ player-start-radio = התחלת רדיו
 player-sleep-timer = טיימר שינה
 player-sleep-off = כבוי
 player-sleep-song-end = סוף השיר
+player-search-lyrics = חיפוש מילים…
+player-reset-lyrics = חזרה למילים האוטומטיות

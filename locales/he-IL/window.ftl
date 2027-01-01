@@ -2,6 +2,7 @@
 
 ui-off = כבוי
 ui-none = ללא
+ui-loud = חזק
 ui-normal = רגיל
 ui-quiet = שקט
 ui-mode-light = בהיר
@@ -13,6 +14,8 @@ window-minimize = מזעור
 window-maximize = הגדלה
 window-restore = שחזור
 window-quit = יציאה
+window-startup-error-title = BitChord לא הצליח להיפתח
+window-startup-error-log = הפרטים נכתבו אל { $path }.
 window-update-available = יש עדכון זמין
 window-release-notes-github = הערות גרסה מלאות ב-GitHub
 window-current-version = הגרסה שבה אתם משתמשים כעת.
@@ -26,6 +29,9 @@ window-package-download = יש להוריד את ה-.deb החדש ולפתוח �
 window-package-appimage = יש להוריד את ה-AppImage החדש ולהשתמש בו במקום הקיים.
 widget-pin-playlist = הצמדת פלייליסט
 widget-unpin-playlist = ביטול הצמדת פלייליסט
+widget-hide-from-sidebar = הסתרה מסרגל הצד
+widget-pin-speed-dial = הצמדה אל להאזנה חוזרת
+widget-unpin-speed-dial = ביטול הצמדה מלהאזנה חוזרת
 widget-show-in-folder = הצגה בתיקייה
 palette-pages = דפים
 palette-actions = פעולות

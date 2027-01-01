@@ -2,6 +2,7 @@
 
 ui-off = متوقف
 ui-none = لا شيء
+ui-loud = عالٍ
 ui-normal = عادي
 ui-quiet = هادئ
 ui-mode-light = فاتح
@@ -13,6 +14,8 @@ window-minimize = تصغير
 window-maximize = تكبير
 window-restore = استعادة
 window-quit = إنهاء
+window-startup-error-title = تعذّر فتح BitChord
+window-startup-error-log = كُتبت التفاصيل في { $path }.
 window-update-available = يتوفّر تحديث
 window-release-notes-github = ملاحظات الإصدار الكاملة على GitHub
 window-current-version = الإصدار الذي تستخدمه حالياً.
@@ -26,6 +29,9 @@ window-package-download = نزّل ملف ‎.deb الجديد وافتحه لت
 window-package-appimage = نزّل ملف AppImage الجديد واستخدمه بدل هذا.
 widget-pin-playlist = تثبيت قائمة التشغيل
 widget-unpin-playlist = إلغاء تثبيت قائمة التشغيل
+widget-hide-from-sidebar = إخفاء من الشريط الجانبي
+widget-pin-speed-dial = تثبيت في استمع مجدداً
+widget-unpin-speed-dial = إلغاء التثبيت من استمع مجدداً
 widget-show-in-folder = إظهار في المجلد
 palette-pages = الصفحات
 palette-actions = الإجراءات

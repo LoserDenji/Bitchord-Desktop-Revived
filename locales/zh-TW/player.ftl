@@ -4,6 +4,7 @@
 player-full-screen = 全螢幕
 player-pip = 子母畫面
 player-comments = 留言
+player-most-replayed = 最多重播
 player-no-lyrics = 沒有歌詞
 player-loading-lyrics = 正在載入歌詞…
 player-lyrics-unsynced = 這些歌詞沒有對時
@@ -31,3 +32,5 @@ player-start-radio = 開始電台
 player-sleep-timer = 睡眠定時器
 player-sleep-off = 關閉
 player-sleep-song-end = 歌曲結束時
+player-search-lyrics = 搜尋歌詞…
+player-reset-lyrics = 回到自動歌詞

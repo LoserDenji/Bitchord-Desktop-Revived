@@ -27,3 +27,5 @@ recognize-play = Tocar
 recognize-playlist = Adicionar à playlist
 recognize-cancel = Cancelar
 recognize-dismiss = Fechar
+toast-lyrics-saved = Letras salvas
+toast-lyrics-reset-failed = Não foi possível redefinir as letras

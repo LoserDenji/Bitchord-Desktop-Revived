@@ -4,6 +4,7 @@
 player-full-screen = เต็มหน้าจอ
 player-pip = ภาพซ้อนภาพ
 player-comments = ความคิดเห็น
+player-most-replayed = เล่นซ้ำมากที่สุด
 player-no-lyrics = ไม่มีเนื้อเพลงสำหรับเพลงนี้
 player-loading-lyrics = กำลังโหลดเนื้อเพลง...
 player-lyrics-unsynced = เนื้อเพลงเหล่านี้ไม่ได้รับการซิงค์
@@ -31,3 +32,5 @@ player-start-radio = เริ่มวิทยุ
 player-sleep-timer = ตัวตั้งเวลาปิด
 player-sleep-off = ปิด
 player-sleep-song-end = จบเพลง
+player-search-lyrics = ค้นหาเนื้อเพลง…
+player-reset-lyrics = รีเซ็ตเป็นเนื้อเพลงอัตโนมัติ

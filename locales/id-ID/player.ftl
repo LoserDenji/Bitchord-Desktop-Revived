@@ -4,6 +4,7 @@
 player-full-screen = Layar penuh
 player-pip = Gambar dalam gambar
 player-comments = Komentar
+player-most-replayed = Paling sering diputar ulang
 player-no-lyrics = Lagu ini tidak memiliki lirik
 player-loading-lyrics = Memuat lirik…
 player-lyrics-unsynced = Lirik ini tidak disinkronkan
@@ -31,3 +32,5 @@ player-start-radio = Mulai radio
 player-sleep-timer = Pengatur waktu tidur
 player-sleep-off = Mati
 player-sleep-song-end = Akhir lagu
+player-search-lyrics = Cari lirik…
+player-reset-lyrics = Kembalikan ke lirik otomatis

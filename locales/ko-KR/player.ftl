@@ -4,6 +4,7 @@
 player-full-screen = 전체 화면
 player-pip = PIP(Picture in Picture)
 player-comments = 댓글
+player-most-replayed = 가장 많이 다시 들은 구간
 player-no-lyrics = 이 노래에는 가사가 없습니다.
 player-loading-lyrics = 가사 불러오는 중…
 player-lyrics-unsynced = 이 가사는 동기화되지 않습니다
@@ -31,3 +32,5 @@ player-start-radio = 라디오 시작
 player-sleep-timer = 취침 타이머
 player-sleep-off = 끄기
 player-sleep-song-end = 곡 끝
+player-search-lyrics = 가사 검색…
+player-reset-lyrics = 자동 가사로 되돌리기

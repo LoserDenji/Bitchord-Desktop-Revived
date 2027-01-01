@@ -4,6 +4,7 @@
 player-full-screen = Vollbild
 player-pip = Bild im Bild
 player-comments = Kommentare
+player-most-replayed = Am häufigsten wiederholt
 player-no-lyrics = Kein Liedtext für diesen Titel
 player-loading-lyrics = Liedtext wird geladen…
 player-lyrics-unsynced = Dieser Liedtext ist nicht synchronisiert
@@ -31,3 +32,5 @@ player-start-radio = Radio starten
 player-sleep-timer = Sleep-Timer
 player-sleep-off = Aus
 player-sleep-song-end = Ende des Songs
+player-search-lyrics = Liedtext suchen…
+player-reset-lyrics = Auf automatischen Liedtext zurücksetzen

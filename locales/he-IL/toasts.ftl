@@ -27,3 +27,5 @@ recognize-play = הפעלה
 recognize-playlist = הוספה לפלייליסט
 recognize-cancel = ביטול
 recognize-dismiss = סגירה
+toast-lyrics-saved = המילים נשמרו
+toast-lyrics-reset-failed = לא ניתן לאפס את המילים

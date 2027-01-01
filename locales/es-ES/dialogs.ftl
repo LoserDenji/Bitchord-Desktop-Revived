@@ -32,3 +32,33 @@ dialog-remove-picture = Quitar
 dialog-add-duplicates-title = Ya está en la lista
 dialog-add-anyway = Añadir de todos modos
 dialog-skip-duplicates = Omitir duplicados
+dialog-lyrics-title = Buscar letras
+dialog-lyrics-field-title = Título
+dialog-lyrics-hint-title = Título de la canción
+dialog-lyrics-field-artist = Artista
+dialog-lyrics-hint-artist = Nombre del artista
+dialog-lyrics-field-album = Álbum
+dialog-lyrics-hint-album = Opcional
+dialog-lyrics-field-duration = Duración
+dialog-lyrics-hint-duration = p. ej. 3:45
+dialog-lyrics-search = Buscar
+dialog-lyrics-import = Importar archivo…
+dialog-lyrics-searching = Buscando…
+dialog-lyrics-no-results = No se encontraron letras. Prueba a ajustar el título o el artista, o importa un archivo.
+dialog-lyrics-import-empty = Ese archivo no contiene letras utilizables.
+dialog-lyrics-import-failed = No se pudo leer el archivo: { $error }
+dialog-lyrics-import-too-large = Ese archivo es demasiado grande para una letra (más de { $limit } MB).
+dialog-lyrics-import-not-utf8 = Ese archivo no es texto UTF-8 ni UTF-16, así que no se puede leer como letra.
+dialog-lyrics-search-failed = No se pudo conectar con los servicios de letras. Comprueba la conexión e inténtalo de nuevo.
+dialog-lyrics-file-filter = Letras
+lyrics-source-local-file = Archivo local
+dialog-lyrics-lines = { $count ->
+    [one] { $count } línea
+   *[other] { $count } líneas
+    }
+dialog-export-playlist = Exportar lista
+dialog-export-csv = Guardar como CSV…
+dialog-export-json = Guardar como JSON…
+dialog-export-extension = Usa la extensión .{ $extension } para este formato.
+dialog-clear-history-title = ¿Borrar el historial de escucha?
+dialog-clear-history-body = Se eliminan todas las reproducciones anotadas en este equipo, de todas las cuentas. Esto no se puede deshacer.

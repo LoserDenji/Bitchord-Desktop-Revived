@@ -4,6 +4,7 @@
 player-full-screen = Tam ekran
 player-pip = Resim içinde resim
 player-comments = Yorumlar
+player-most-replayed = En çok yeniden çalınan
 player-no-lyrics = Bu şarkının sözleri yok
 player-loading-lyrics = Şarkı sözleri yükleniyor…
 player-lyrics-unsynced = Bu şarkı sözleri senkronize edilmiyor
@@ -31,3 +32,5 @@ player-start-radio = Radyoyu başlat
 player-sleep-timer = Uyku zamanlayıcısı
 player-sleep-off = Kapalı
 player-sleep-song-end = Şarkının sonu
+player-search-lyrics = Şarkı sözü ara…
+player-reset-lyrics = Otomatik şarkı sözlerine dön

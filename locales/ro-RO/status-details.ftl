@@ -28,6 +28,7 @@ status-unsubscribe-failed = Dezabonarea a eșuat
 status-removed-liked = S-a eliminat din piesele apreciate
 status-download-already = Deja descărcat
 status-age-restricted = există o restricție de vârstă
+status-upload-premium = piesele încărcate au nevoie de YouTube Music Premium în această aplicație deocamdată
 # { $shown } is { $count } written short: "1.2M".
 status-plays = { RO_PLURAL($count) ->
     [one] { $shown } redare

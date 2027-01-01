@@ -32,3 +32,37 @@ dialog-remove-picture = إزالة
 dialog-add-duplicates-title = موجودة بالفعل في قائمة التشغيل
 dialog-add-anyway = أضف على أي حال
 dialog-skip-duplicates = تخطّ التكرارات
+dialog-lyrics-title = البحث عن الكلمات
+dialog-lyrics-field-title = العنوان
+dialog-lyrics-hint-title = عنوان الأغنية
+dialog-lyrics-field-artist = الفنان
+dialog-lyrics-hint-artist = اسم الفنان
+dialog-lyrics-field-album = الألبوم
+dialog-lyrics-hint-album = اختياري
+dialog-lyrics-field-duration = المدة
+dialog-lyrics-hint-duration = مثلاً 3:45
+dialog-lyrics-search = بحث
+dialog-lyrics-import = استيراد ملف…
+dialog-lyrics-searching = جارٍ البحث…
+dialog-lyrics-no-results = لم يُعثر على كلمات. جرّب تعديل العنوان أو الفنان، أو استورد ملفاً.
+dialog-lyrics-import-empty = لا يحتوي ذلك الملف على كلمات يمكن استخدامها.
+dialog-lyrics-import-failed = تعذّرت قراءة الملف: { $error }
+dialog-lyrics-import-too-large = ذلك الملف أكبر من أن يُستخدم للكلمات (أكثر من { $limit } ميغابايت).
+dialog-lyrics-import-not-utf8 = ذلك الملف ليس نصاً بترميز UTF-8 أو UTF-16، لذا لا يمكن قراءته ككلمات.
+dialog-lyrics-search-failed = تعذّر الوصول إلى خدمات الكلمات. تحقق من اتصالك وحاول مرة أخرى.
+dialog-lyrics-file-filter = الكلمات
+lyrics-source-local-file = ملف محلي
+dialog-lyrics-lines = { $count ->
+    [zero] { $count } سطر
+    [one] سطر واحد
+    [two] سطران
+    [few] { $count } أسطر
+    [many] { $count } سطراً
+   *[other] { $count } سطر
+    }
+dialog-export-playlist = تصدير قائمة التشغيل
+dialog-export-csv = حفظ بصيغة CSV…
+dialog-export-json = حفظ بصيغة JSON…
+dialog-export-extension = استخدم امتداد الملف .{ $extension } لهذا التنسيق.
+dialog-clear-history-title = مسح سجل الاستماع؟
+dialog-clear-history-body = ستُحذف كل عمليات التشغيل المسجَّلة على هذا الجهاز، لجميع الحسابات. لا يمكن التراجع عن ذلك.

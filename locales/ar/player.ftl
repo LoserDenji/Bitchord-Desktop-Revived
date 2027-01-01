@@ -4,6 +4,7 @@
 player-full-screen = ملء الشاشة
 player-pip = صورة داخل صورة
 player-comments = التعليقات
+player-most-replayed = الأكثر إعادة
 player-no-lyrics = لا تتوفّر كلمات لهذه الأغنية
 player-loading-lyrics = جارٍ تحميل الكلمات…
 player-lyrics-unsynced = هذه الكلمات غير متزامنة
@@ -31,3 +32,5 @@ player-start-radio = بدء محطة راديو
 player-sleep-timer = مؤقت النوم
 player-sleep-off = متوقف
 player-sleep-song-end = نهاية الأغنية
+player-search-lyrics = البحث عن الكلمات…
+player-reset-lyrics = إعادة الكلمات التلقائية

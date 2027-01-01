@@ -88,6 +88,8 @@ settings-this-computer = Acest computer
 settings-on-your-network = În rețeaua ta
 settings-windows-default = Implicit în Windows
 settings-system-default = Implicit în sistem
+settings-normalization-off-desc = Piesele se redau la volumul original. Modul Normal le aduce pe toate la același nivel, modul Tare la un nivel comun mai ridicat, iar modul Încet la un nivel comun mai scăzut.
+settings-normalization-loud-desc = Piesele se redau la același nivel, mai ridicat, cu 3 dB peste Normal: volumul pieselor puternice scade mai puțin, iar al celor mai slabe crește cu până la 6 dB.
 
 ## Equalizer
 
@@ -182,6 +184,8 @@ settings-pill-mini-player = Miniplayer în formă de capsulă
 settings-mini-autohide = Ascunde automat comenzile
 settings-mini-swipe = Glisează spre un colț
 settings-mini-swipe-desc = Glisează cu două degete pe touchpad deasupra miniplayerului pentru a-l muta într-un colț al ecranului în loc să modifici volumul.
+settings-mini-next-line = Afișează versul următor
+settings-mini-next-line-desc = Dacă încap ambele versuri, următorul apare sub cel curent într-o nuanță mai estompată.
 settings-mini-translation = Afișează traducerea versurilor
 settings-mini-translation-desc = Dacă ai activat traducerea în secțiunea Versuri, aceasta apare sub fiecare vers pe card sau în locul lui în capsulă.
 settings-mini-pill-extended = Păstrează capsula extinsă în modul versuri
@@ -230,6 +234,7 @@ settings-hidden-home-show = Arată
 settings-window = Fereastră
 settings-home = Acasă
 settings-close-to-tray = Închide în zona de notificare
+settings-tray-no-host = Acest desktop nu are o zonă de notificare pentru pictogramă. Pe GNOME, extensia AppIndicator adaugă una.
 settings-song-notifications = Notificări despre piese
 settings-media-controls = Comenzi multimedia
 settings-media-controls-desc = Arată piesa în comenzile multimedia ale sistemului, de exemplu în panoul afișat de Windows la apăsarea tastelor multimedia și de volum. Dacă dezactivezi opțiunea, tastele multimedia nu mai controlează aplicația.
@@ -283,6 +288,16 @@ settings-proxy-restart-desc = Noua setare proxy se aplică la următoarea pornir
 
 settings-storage = Stocare
 settings-clear-cache = Golește memoria cache
+settings-history = Păstrează istoricul de ascultare
+settings-history-data = Istoric de ascultare
+settings-clear-history = Golește istoricul
+settings-export-history = Exportă istoricul
+settings-history-cleared = Istoricul de ascultare a fost golit
+settings-history-exported = { RO_PLURAL($count) ->
+    [one] S-a exportat { $count } redare
+    [few] S-au exportat { $count } redări
+   *[other] S-au exportat { $count } de redări
+    }
 
 ## Keyboard shortcuts
 

@@ -4,6 +4,7 @@
 player-full-screen = Toàn màn hình
 player-pip = Hình trong hình
 player-comments = Bình luận
+player-most-replayed = Được phát lại nhiều nhất
 player-no-lyrics = Không có lời cho bài hát này
 player-loading-lyrics = Đang tải lời bài hát…
 player-lyrics-unsynced = Những lời bài hát này chưa được đồng bộ hóa
@@ -31,3 +32,5 @@ player-start-radio = Bắt đầu đài
 player-sleep-timer = Hẹn giờ tắt
 player-sleep-off = Tắt
 player-sleep-song-end = Hết bài hát
+player-search-lyrics = Tìm lời bài hát…
+player-reset-lyrics = Đặt lại về lời bài hát tự động

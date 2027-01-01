@@ -72,6 +72,7 @@ settings-this-computer = Este equipo
 settings-on-your-network = En tu red
 settings-windows-default = Predeterminado de Windows
 settings-system-default = Predeterminado del sistema
+settings-normalization-off-desc = Las canciones suenan al volumen original. Normal las iguala, Alto las deja al mismo nivel, más alto, y Suave al mismo nivel, más bajo.
 settings-normalization-loud-desc = Las canciones suenan al mismo nivel, más alto, 3 dB por encima de Normal: las altas bajan menos y las bajas suben hasta 6 dB.
 settings-equalizer = Ecualizador
 settings-preset = Preajuste

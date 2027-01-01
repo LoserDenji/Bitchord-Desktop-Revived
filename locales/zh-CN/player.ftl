@@ -4,6 +4,7 @@
 player-full-screen = 全屏
 player-pip = 画中画
 player-comments = 评论
+player-most-replayed = 最多重播
 player-no-lyrics = 这首歌没有歌词
 player-loading-lyrics = 正在加载歌词...
 player-lyrics-unsynced = 这些歌词未同步
@@ -31,3 +32,5 @@ player-start-radio = 开始广播
 player-sleep-timer = 睡眠定时器
 player-sleep-off = 关闭
 player-sleep-song-end = 歌曲结束时
+player-search-lyrics = 搜索歌词…
+player-reset-lyrics = 恢复为自动歌词

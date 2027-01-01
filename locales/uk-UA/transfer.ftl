@@ -14,6 +14,21 @@ transfer-looking-up = Пошук…
 transfer-start = Почати перенесення
 transfer-sign-in-liked = Увійдіть у Spotify, щоб скопіювати вподобані треки.
 transfer-listen-while-running = Під час перенесення можна слухати музику.
+transfer-pick-playlist = Виберіть списки відтворення для копіювання або вставте посилання на список відтворення Spotify.
+transfer-start-batch = { $count ->
+    [one] Почати { $count } перенесення
+    [few] Почати { $count } перенесення
+    [many] Почати { $count } перенесень
+   *[other] Почати { $count } перенесення
+    }
+transfer-batch-destination = Кожен список відтворення отримує окремий приватний список. Уподобані треки Spotify потрапляють до вподобаної музики YouTube Music.
+transfer-batch-sequence = Перенесення йдуть по одному й зупиняються, коли збіг потрібно перевірити.
+transfer-batch-pending = { $count ->
+    [one] 1 перенесення в черзі
+    [few] { $count } перенесення в черзі
+    [many] { $count } перенесень у черзі
+   *[other] { $count } перенесення в черзі
+    }
 transfer-playlist = Список відтворення
 # Spotify's list of the songs you liked, as it shows among your playlists.
 transfer-liked-songs = Уподобані треки
@@ -22,6 +37,10 @@ transfer-signed-in-plan = Вхід виконано · працює з Free та
 transfer-checking-sign-in = Перевірка входу…
 transfer-private-sign-in = Вхід потрібний для вподобаних треків і приватних списків. Публічні доступні без входу.
 transfer-sign-in-spotify = Увійти в Spotify
+transfer-sp-dc-desc = Вставте cookie sp_dc з open.spotify.com у браузері.
+transfer-paste-sp-dc = Вставити cookie sp_dc
+transfer-sp-dc-instructions = Відкрийте open.spotify.com у браузері й відкрийте інструменти розробника (F12 або ⌥⌘I на Mac). У розділі «Застосунок» («Сховище» у Firefox) › Cookies скопіюйте значення sp_dc.
+transfer-sp-dc-hint = Значення cookie sp_dc
 transfer-dest-liked = Додати до вподобаних
 transfer-dest-new = Створити список
 transfer-private-playlist = Приватний список із цими треками.
@@ -54,8 +73,10 @@ transfer-skip-tip = Пропущені треки будуть наприкін�
 transfer-keep-current = Лишити поточний варіант
 transfer-leave-out = Вилучити
 transfer-pick-or-play = Клацніть трек для вибору або обкладинку для відтворення.
+transfer-pick-song = Клацніть трек, щоб використати його.
 transfer-back = Назад до перенесення
 transfer-another = Перенести ще
+transfer-open-playlist-part = Відкрити частину { $part }
 transfer-already-liked = Уже вподобані
 transfer-skipped-review = Пропущено під час перевірки
 transfer-not-on-youtube = Немає в YouTube Music
@@ -79,6 +100,7 @@ transfer-checking-liked = перевірка вподобаної музики
 transfer-waiting-for-likes = очікування завершення змін уподобань у застосунку
 transfer-adding = Додавання
 transfer-views = Перегляди: { $count }
+transfer-batch-complete = Пакетне перенесення завершено
 transfer-reviewing-doubtful = перевірка сумнівних збігів
 transfer-error-account-changed = Зупинено: змінився обліковий запис або канал YouTube Music
 transfer-error-none-found = Жодного треку не знайдено в YouTube Music
@@ -94,3 +116,79 @@ transfer-error-playlist-not-found = Spotify не знайшов цей плей�
 transfer-error-no-songs = У цьому плейлисті Spotify немає треків
 transfer-error-library-sign-in = Spotify не повернув вашу бібліотеку; увійдіть у Spotify знову
 transfer-error-liked-sign-in = Spotify не повернув уподобані треки; увійдіть у Spotify знову
+sync-title = Синхронізовані списки відтворення
+sync-keep = Синхронізувати
+sync-keep-desc = Треки, додані пізніше в Spotify, додаються й сюди.
+sync-check-now = Перевірити зараз
+sync-open-playlist = Відкрити список відтворення
+sync-stop = Зупинити синхронізацію
+sync-review = Перевірити
+sync-use-sign-in = Використати цей вхід
+sync-other-sign-in = Створено з іншим входом YouTube Music
+sync-checking = Перевірка Spotify…
+sync-up-to-date = Актуально
+sync-never-checked = ще не перевірялося
+sync-checked-now = перевірено щойно
+sync-checked-minutes = { $count ->
+    [one] перевірено { $count } хвилину тому
+    [few] перевірено { $count } хвилини тому
+    [many] перевірено { $count } хвилин тому
+   *[other] перевірено { $count } хвилини тому
+    }
+sync-checked-hours = { $count ->
+    [one] перевірено 1 годину тому
+    [few] перевірено { $count } години тому
+    [many] перевірено { $count } годин тому
+   *[other] перевірено { $count } години тому
+    }
+sync-checked-days = { $count ->
+    [one] перевірено вчора
+    [few] перевірено { $count } дні тому
+    [many] перевірено { $count } днів тому
+   *[other] перевірено { $count } дня тому
+    }
+sync-added = { $count ->
+    [one] Додано 1 трек
+    [few] Додано { $count } треки
+    [many] Додано { $count } треків
+   *[other] Додано { $count } треку
+    }
+sync-to-review = { $count ->
+    [one] 1 новий трек потрібно перевірити
+    [few] { $count } нові треки потрібно перевірити
+    [many] { $count } нових треків потрібно перевірити
+   *[other] { $count } нового треку потрібно перевірити
+    }
+sync-nothing-to-review = Немає треків, що чекають на перевірку
+sync-error-other-account = Цей список відтворення синхронізували з іншим входом YouTube Music
+sync-paused-sign-in = На паузі · увійдіть у Spotify знову
+sync-unreadable = Не можна прочитати: список відтворення Spotify видалено або зроблено приватним
+sync-playlist-gone = Список відтворення YouTube Music видалено
+sync-needs-you = Потрібна перевірка
+sync-notice = { $count ->
+    [one] Додано 1 трек до { $name }
+    [few] Додано { $count } треки до { $name }
+    [many] Додано { $count } треків до { $name }
+   *[other] Додано { $count } треку до { $name }
+    }
+sync-auto = Перевіряти синхронізовані списки відтворення
+sync-auto-desc = Шукає нові треки в Spotify, поки застосунок відкритий.
+sync-auto-off = Вимк.
+sync-auto-start = Під час запуску застосунку
+sync-auto-hours = Кожні 6 годин
+sync-remove = Видаляти треки, видалені в Spotify
+sync-removed = { $count ->
+    [one] Видалено 1 трек
+    [few] Видалено { $count } треки
+    [many] Видалено { $count } треків
+   *[other] Видалено { $count } треку
+    }
+sync-notice-removed = { $count ->
+    [one] Видалено 1 трек із { $name }
+    [few] Видалено { $count } треки з { $name }
+    [many] Видалено { $count } треків із { $name }
+   *[other] Видалено { $count } треку з { $name }
+    }
+sync-error-empty = Spotify повернув порожній список відтворення, тож нічого не видалено
+sync-error-remove = Не вдалося видалити треки зі списку відтворення YouTube Music
+sync-tag = Синхронізовано зі Spotify
