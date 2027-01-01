@@ -61,6 +61,24 @@ fn page_backdrop_flat() -> bool {
     FLAT_PAGE.load(Ordering::Relaxed)
 }
 
+/// Whether the page behind the fixed panels (the sidebar, the queue drawer, the
+/// dock's pills) can have moved this frame — mirrored by `shell::background` the
+/// same way the flat flag is. Where it can't have, the panels' frost serves from the
+/// provider's capture instead of re-running the grab and the blur pyramid
+/// (blur_glow.rs): the pixels are the ones the live pass would have produced over an
+/// unchanged page, and the page's one slow mover — the background's drift, a few
+/// pixels a second — is bounded by the 100 ms tick the publisher carries, the same
+/// pace the island's frost samples its own drift at (island_glass.rs).
+static PAGE_MOVED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_page_backdrop_moved(moved: bool) {
+    PAGE_MOVED.store(moved, Ordering::Relaxed);
+}
+
+fn page_backdrop_moved() -> bool {
+    PAGE_MOVED.load(Ordering::Relaxed)
+}
+
 /// The playing cover's accent, as the app publishes it each frame for surfaces that have
 /// no `App` at hand (the modals take a bare `Context`). The app's own pink until one
 /// arrives.
@@ -717,8 +735,13 @@ fn shapes(ui: &Ui, rect: Rect, m: &Material) -> Vec<Shape> {
         && let Some(p) = blur_provider(ctx)
     {
         // `presence` carries a fading surface's opacity to the GPU composite and the
-        // grab pass; the tokens' `blur_radius` is already the material's.
-        let req = BackdropRequest::from_tokens_with_mode(rect, &tokens, mode()).with_presence(ui.opacity());
+        // grab pass; the tokens' `blur_radius` is already the material's. A panel
+        // beside the page carries whether the page behind it can have moved, so the
+        // provider serves its captured frost while it can't (blur_glow.rs) — every
+        // other surface renders live, the way they always did.
+        let req = BackdropRequest::from_tokens_with_mode(rect, &tokens, mode())
+            .with_presence(ui.opacity())
+            .with_backdrop_moved(!m.over_page || page_backdrop_moved());
         if let Some(s) = p.render_glass_surface(ui, egui::Id::NULL, &req) {
             return s;
         }

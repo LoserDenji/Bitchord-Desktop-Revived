@@ -32,15 +32,26 @@ use backdrop_blur_core::{
     Scale, Tint,
 };
 use backdrop_blur_glow::{FramebufferSize, GlowBlur, current_draw_framebuffer};
-use egui::{Context, Id, PaintCallback, PaintCallbackInfo, Shape, Ui};
+use egui::{Context, Id, PaintCallback, PaintCallbackInfo, Rect, Shape, Ui};
+use glow::HasContext as _;
 
 use crate::blur::{BackdropBlurProvider, BackdropRequest, BlurCapability, set_blur_provider};
 use crate::painter::{exterior_shadow_shape, glass_bevel_and_shadow_shapes};
 use crate::tokens::GlassSurfaceTokens;
 
 /// Real GPU backdrop-blur provider powered by live-framebuffer OpenGL grab-pass (`glow`).
+///
+/// A surface whose request says the page behind it can't have moved
+/// ([`BackdropRequest::backdrop_moved`] set `false`) is served from a per-surface cache
+/// instead of re-running the grab and the blur pyramid: the last captured frost — the
+/// composite as it stands over the page's own pixels — is blitted back over the rect,
+/// one draw, and the pixels are exactly the ones the live pass would have produced over
+/// an unchanged page. A frame the surface skipped since its last serve (hidden, covered
+/// by an overlay) invalidates the cache: whatever now stands behind it went unchecked.
 pub struct GlowBlurProvider {
     blur: Arc<Mutex<GlowBlur>>,
+    /// The per-surface frost cache (`FrostCache`), shared with the paint callbacks.
+    cache: Arc<Mutex<FrostCache>>,
 }
 
 impl GlowBlurProvider {
@@ -54,6 +65,7 @@ impl GlowBlurProvider {
         let blur = GlowBlur::new(gl)?;
         Ok(Self {
             blur: Arc::new(Mutex::new(blur)),
+            cache: Arc::new(Mutex::new(FrostCache::default())),
         })
     }
 
@@ -69,6 +81,345 @@ impl GlowBlurProvider {
             }
         };
         guard.destroy(gl);
+        let mut cache = match self.cache.lock() {
+            Ok(cache) => cache,
+            Err(poisoned) => {
+                self.cache.clear_poison();
+                poisoned.into_inner()
+            }
+        };
+        cache.destroy(gl);
+    }
+}
+
+/// One captured frost per surface, keyed by the surface's rect and pixel scale.
+#[derive(Default)]
+struct FrostCache {
+    entries: Vec<Entry>,
+    /// The blit's program and vertex array, built on the first serve; `dead` when they
+    /// could not be built, so the provider always renders live.
+    draw: Option<BlitDraw>,
+    dead: bool,
+}
+
+struct Entry {
+    /// The surface's identity while it stands still: its rect in logical points and
+    /// the pixel scale it was served at.
+    key: (Rect, f32),
+    /// The request as it was last captured, its `backdrop_moved` cleared — any change
+    /// in the rest of it re-renders the frost. `None` until a capture has landed.
+    served: Option<BackdropRequest>,
+    /// The composite as it stands over the page's own pixels, captured right after the
+    /// live pass wrote it.
+    tex: Option<glow::Texture>,
+    /// The texture's allocated size, px — reallocated only when the region's size
+    /// changes (a resize, a zoom).
+    size: (u32, u32),
+    /// The captured region on the framebuffer: its origin, bottom-left px, and size.
+    origin: [u32; 2],
+    /// The frame this entry was last served in — a gap since then invalidates it.
+    frame: u64,
+}
+
+/// The cache blit's program and vertex array.
+struct BlitDraw {
+    program: glow::Program,
+    vao: glow::VertexArray,
+}
+
+impl FrostCache {
+    /// Mark the surface's entry served this frame — its gap rule — and say whether
+    /// this frame may be served from the cache: only when the host says the page
+    /// behind the surface can't have moved, the request is the one the cache
+    /// captured, and the entry was served the frame before, with no skipped frame
+    /// in between whose unchecked page could hide behind the capture.
+    fn serve(&mut self, rect: Rect, ppp: f32, frame: u64, served: &BackdropRequest, moved: bool) -> bool {
+        let entry = self.entry_for(rect, ppp, frame);
+        let hit = !moved && !self.dead && entry.tex.is_some() && entry.served == Some(*served) && entry.frame + 1 == frame;
+        entry.frame = frame;
+        hit
+    }
+
+    /// The entry for a surface, created when it is new; a full cache gives its room
+    /// back first, dropping every entry but the ones served this same frame.
+    fn entry_for(&mut self, rect: Rect, ppp: f32, frame: u64) -> &mut Entry {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.key == (rect, ppp)) {
+            return entry;
+        }
+        if self.entries.len() >= 16 {
+            self.entries.retain(|e| e.frame == frame);
+        }
+        self.entries.push(Entry {
+            key: (rect, ppp),
+            served: None,
+            tex: None,
+            size: (0, 0),
+            origin: [0, 0],
+            // Served this very frame for the first time; no capture has landed for
+            // it yet, so the entry cannot serve a hit until one does.
+            frame,
+        });
+        self.entries.last_mut().expect("just pushed")
+    }
+
+    /// Capture the frost the live pass just composited, as it stands over the page's
+    /// own pixels: the region copied out of the live framebuffer into the entry's
+    /// texture. The next frame that finds the page unchanged blits it back.
+    fn capture(&mut self, gl: &glow::Context, target: Option<glow::Framebuffer>, region: GlRegion, key: (Rect, f32), served: BackdropRequest) {
+        if self.dead {
+            return;
+        }
+        let size = region.size();
+        let origin = region.origin_bl();
+        if size[0] == 0 || size[1] == 0 {
+            return;
+        }
+        let entry = match self.entries.iter_mut().find(|e| e.key == key) {
+            Some(e) => e,
+            None => return,
+        };
+        let saved = SavedGlState::capture(gl);
+        unsafe {
+            if entry.tex.is_none() {
+                let Ok(tex) = gl.create_texture() else { return };
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                for (p, v) in [
+                    (glow::TEXTURE_MIN_FILTER, glow::NEAREST),
+                    (glow::TEXTURE_MAG_FILTER, glow::NEAREST),
+                    (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                    (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                ] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
+                }
+                entry.tex = Some(tex);
+                entry.size = (0, 0);
+            }
+            let tex = entry.tex.expect("set above");
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            if entry.size != (size[0], size[1]) {
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    size[0] as i32,
+                    size[1] as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(None),
+                );
+                entry.size = (size[0], size[1]);
+            }
+            // The composite's result, page and frost together, straight off the live
+            // framebuffer into the capture.
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target);
+            gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, origin[0] as i32, origin[1] as i32, size[0] as i32, size[1] as i32);
+            entry.origin = origin;
+            entry.served = Some(served);
+        }
+        saved.restore(gl);
+    }
+
+    /// Blit a captured frost back over its region — the one draw a still page's
+    /// panels pay instead of the grab and the blur pyramid.
+    fn blit(&mut self, gl: &glow::Context, fb_size: FramebufferSize, key: (Rect, f32)) {
+        if self.dead {
+            return;
+        }
+        if self.draw.is_none() && !self.build(gl) {
+            return;
+        }
+        let Some(entry) = self.entries.iter().find(|e| e.key == key) else { return };
+        let Some(tex) = entry.tex else { return };
+        let Some(d) = self.draw.as_ref() else { return };
+        let (origin, size) = (entry.origin, entry.size);
+        if size.0 == 0 || size.1 == 0 {
+            return;
+        }
+        let saved = SavedGlState::capture(gl);
+        unsafe {
+            gl.viewport(0, 0, fb_size.0[0] as i32, fb_size.0[1] as i32);
+            // The triangle never rasterizes past the region: the capture's edges must
+            // not smear across the screen.
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(origin[0] as i32, origin[1] as i32, size.0 as i32, size.1 as i32);
+            gl.disable(glow::BLEND);
+            gl.use_program(Some(d.program));
+            let loc = |name: &str| gl.get_uniform_location(d.program, name);
+            gl.uniform_2_f32(loc("u_origin").as_ref(), origin[0] as f32, origin[1] as f32);
+            gl.uniform_2_f32(loc("u_size").as_ref(), size.0 as f32, size.1 as f32);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.uniform_1_i32(loc("u_cache").as_ref(), 0);
+            gl.bind_vertex_array(Some(d.vao));
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        }
+        saved.restore(gl);
+    }
+
+    /// Build the blit's program and vertex array: one fullscreen triangle, the
+    /// fragment mapping framebuffer pixels 1:1 onto the capture. A build failure
+    /// stands the cache down — every surface renders live for the rest of the run,
+    /// which is exactly what ran before the cache existed.
+    fn build(&mut self, gl: &glow::Context) -> bool {
+        if self.dead {
+            return false;
+        }
+        if self.draw.is_some() {
+            return true;
+        }
+        let version = egui_glow::ShaderVersion::get(gl);
+        let header = format!("{}\n", version.version_declaration());
+        let defines = if version.is_new_shader_interface() {
+            "#define FRAG frag_color\n#define TEX texture\n"
+        } else {
+            "#define FRAG gl_FragColor\n#define TEX texture2D\n"
+        };
+        unsafe {
+            let Ok(program) = gl.create_program() else {
+                self.dead = true;
+                return false;
+            };
+            let mut shaders = Vec::new();
+            for (kind, src) in [
+                (glow::VERTEX_SHADER, format!("{header}{defines}{BLIT_VERTEX}")),
+                (glow::FRAGMENT_SHADER, format!("{header}{defines}{BLIT_FRAGMENT}")),
+            ] {
+                let Ok(shader) = gl.create_shader(kind) else {
+                    gl.delete_program(program);
+                    self.dead = true;
+                    return false;
+                };
+                gl.shader_source(shader, &src);
+                gl.compile_shader(shader);
+                if !gl.get_shader_compile_status(shader) {
+                    gl.delete_shader(shader);
+                    gl.delete_program(program);
+                    self.dead = true;
+                    return false;
+                }
+                gl.attach_shader(program, shader);
+                shaders.push(shader);
+            }
+            gl.link_program(program);
+            if !gl.get_program_link_status(program) {
+                gl.delete_program(program);
+                self.dead = true;
+                return false;
+            }
+            for shader in shaders {
+                gl.detach_shader(program, shader);
+                gl.delete_shader(shader);
+            }
+            let Ok(vao) = gl.create_vertex_array() else {
+                gl.delete_program(program);
+                self.dead = true;
+                return false;
+            };
+            self.draw = Some(BlitDraw { program, vao });
+        }
+        true
+    }
+
+    /// Free the captures and the blit's own objects. Idempotent.
+    fn destroy(&mut self, gl: &glow::Context) {
+        unsafe {
+            for entry in &self.entries {
+                if let Some(t) = entry.tex {
+                    gl.delete_texture(t);
+                }
+            }
+            if let Some(d) = self.draw.take() {
+                gl.delete_program(d.program);
+                gl.delete_vertex_array(d.vao);
+            }
+        }
+        self.entries.clear();
+    }
+}
+
+/// The fullscreen triangle the blit draws through — no attributes, the three
+/// positions derived from the vertex id.
+const BLIT_VERTEX: &str = r#"
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+"#;
+
+/// The capture sampled 1:1 at the region — its rows run bottom-up the way GL read
+/// them off the framebuffer, so no flip.
+const BLIT_FRAGMENT: &str = r#"
+precision mediump float;
+uniform sampler2D u_cache;
+uniform vec2 u_origin;
+uniform vec2 u_size;
+void main() {
+  vec2 uv = (gl_FragCoord.xy - u_origin) / u_size;
+  FRAG = TEX(u_cache, uv);
+}
+"#;
+
+/// The GL state the capture and the blit perturb, saved and restored around each —
+/// the same list the blur's own record saves.
+struct SavedGlState {
+    read_fbo: Option<glow::Framebuffer>,
+    viewport: [i32; 4],
+    scissor_box: [i32; 4],
+    scissor_enabled: bool,
+    blend_enabled: bool,
+    active_texture: i32,
+    texture_2d_unit0: Option<glow::Texture>,
+    program: Option<glow::Program>,
+    vao: Option<glow::VertexArray>,
+}
+
+impl SavedGlState {
+    fn capture(gl: &glow::Context) -> Self {
+        unsafe {
+            let mut viewport = [0_i32; 4];
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+            let mut scissor_box = [0_i32; 4];
+            gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut scissor_box);
+            let active_texture = gl.get_parameter_i32(glow::ACTIVE_TEXTURE);
+            gl.active_texture(glow::TEXTURE0);
+            let texture_2d_unit0 = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
+            gl.active_texture(active_texture as u32);
+            Self {
+                read_fbo: gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING),
+                viewport,
+                scissor_box,
+                scissor_enabled: gl.is_enabled(glow::SCISSOR_TEST),
+                blend_enabled: gl.is_enabled(glow::BLEND),
+                active_texture,
+                texture_2d_unit0,
+                program: gl.get_parameter_program(glow::CURRENT_PROGRAM),
+                vao: gl.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING),
+            }
+        }
+    }
+
+    fn restore(&self, gl: &glow::Context) {
+        unsafe {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, self.read_fbo);
+            gl.viewport(self.viewport[0], self.viewport[1], self.viewport[2], self.viewport[3]);
+            gl.scissor(self.scissor_box[0], self.scissor_box[1], self.scissor_box[2], self.scissor_box[3]);
+            if self.scissor_enabled {
+                gl.enable(glow::SCISSOR_TEST);
+            } else {
+                gl.disable(glow::SCISSOR_TEST);
+            }
+            if self.blend_enabled {
+                gl.enable(glow::BLEND);
+            } else {
+                gl.disable(glow::BLEND);
+            }
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, self.texture_2d_unit0);
+            gl.active_texture(self.active_texture as u32);
+            gl.use_program(self.program);
+            gl.bind_vertex_array(self.vao);
+        }
     }
 }
 
@@ -95,7 +446,7 @@ impl BackdropBlurProvider for GlowBlurProvider {
 
     fn render_glass_surface(
         &self,
-        _ui: &Ui,
+        ui: &Ui,
         _id: Id,
         request: &BackdropRequest,
     ) -> Option<Vec<Shape>> {
@@ -118,12 +469,37 @@ impl BackdropBlurProvider for GlowBlurProvider {
             }
         }
 
-        // 2. Enqueue live-framebuffer grab-pass blur + frosted tint composite.
+        // 2. Enqueue the frost: live grab-pass blur + frosted tint composite, or — where
+        //    the host says the page behind the surface can't have moved and the request
+        //    is the one the cache served — the blit of the captured frost.
         let blur = Arc::clone(&self.blur);
+        let cache = Arc::clone(&self.cache);
         let blur_radius = BlurRadius::new(request.blur_radius);
         let tint = Tint::from_srgb_unmultiplied(request.tint.to_srgba_unmultiplied());
         let mask_radius = BlurCornerRadius::new(r);
         let presence = Presence::new(request.presence);
+        // The signature the cache records and compares: the request with its `moved`
+        // bit cleared, so the still-page signal never masks a real change.
+        let mut served = *request;
+        served.backdrop_moved = true;
+        let rect = request.rect;
+        let ppp = ui.ctx().pixels_per_point();
+        let frame = ui.ctx().cumulative_frame_nr();
+        // Mark the entry served this frame (its gap rule), and decide whether this
+        // frame is served from the cache: only while the host says the page behind the
+        // surface can't have moved, the request is the one the cache captured, and the
+        // surface was served every frame since — a gap means whatever now stands
+        // behind it went unchecked, and it renders live.
+        let cached = {
+            let mut guard = match cache.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    cache.clear_poison();
+                    poisoned.into_inner()
+                }
+            };
+            guard.serve(rect, ppp, frame, &served, request.backdrop_moved)
+        };
 
         let callback = egui_glow::CallbackFn::new(move |info, painter| {
             let Some((region, fb_size)) = callback_region(&info) else {
@@ -131,24 +507,46 @@ impl BackdropBlurProvider for GlowBlurProvider {
             };
             let gl = painter.gl();
             let target = current_draw_framebuffer(gl);
+            if !cached {
+                let mut guard = match blur.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => {
+                        blur.clear_poison();
+                        poisoned.into_inner()
+                    }
+                };
 
-            let mut guard = match blur.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => {
-                    blur.clear_poison();
-                    poisoned.into_inner()
-                }
-            };
-
-            let blur_req = BlurRequest {
-                source_region: region.into_region(),
-                target_rect: region.into_region(),
-                blur_radius,
-                tint,
-                corner_radius: mask_radius,
-                presence,
-            };
-            let _ = guard.frost_region(gl, target, region, fb_size, &blur_req);
+                let blur_req = BlurRequest {
+                    source_region: region.into_region(),
+                    target_rect: region.into_region(),
+                    blur_radius,
+                    tint,
+                    corner_radius: mask_radius,
+                    presence,
+                };
+                let _ = guard.frost_region(gl, target, region, fb_size, &blur_req);
+                // Capture the composite as it stands over the page's own pixels —
+                // exactly what the blit redraws while the page behind stands still —
+                // and build the blit's own program while the pass is already live.
+                let mut guard = match cache.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => {
+                        cache.clear_poison();
+                        poisoned.into_inner()
+                    }
+                };
+                guard.build(gl);
+                guard.capture(gl, target, region, (rect, ppp), served);
+            } else {
+                let mut guard = match cache.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => {
+                        cache.clear_poison();
+                        poisoned.into_inner()
+                    }
+                };
+                guard.blit(gl, fb_size, (rect, ppp));
+            }
         });
 
         shapes.push(Shape::Callback(PaintCallback {

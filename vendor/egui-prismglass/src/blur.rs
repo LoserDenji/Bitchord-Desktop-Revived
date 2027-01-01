@@ -65,6 +65,15 @@ pub struct BackdropRequest {
     pub translucent_overlay: bool,
     /// How the perimeter is lit (3D rim or flat hairline).
     pub edge: EdgeStyle,
+    /// Whether the page behind the surface can have moved since its backdrop was last
+    /// rendered. `true` (the default) renders the backdrop live every frame, the way
+    /// the providers always did; a host that knows the page behind a fixed panel stands
+    /// still — no input, no animation under it, its background's own slow drift the only
+    /// mover — sets it `false`, and the glow provider serves the last captured frost
+    /// instead of re-running the grab and the blur pyramid. A surface that skipped frames
+    /// since its last serve (hidden, covered) is never served from the cache: the gap
+    /// itself re-renders it.
+    pub backdrop_moved: bool,
 }
 
 impl BackdropRequest {
@@ -99,6 +108,7 @@ impl BackdropRequest {
             is_dark: mode == ThemeMode::Dark,
             translucent_overlay: false,
             edge: resolved.edge,
+            backdrop_moved: true,
         }
     }
 
@@ -115,6 +125,12 @@ impl BackdropRequest {
         } else {
             1.0
         };
+        self
+    }
+
+    /// Marks the page behind the surface as moved or still (see [`BackdropRequest::backdrop_moved`]).
+    pub fn with_backdrop_moved(mut self, moved: bool) -> Self {
+        self.backdrop_moved = moved;
         self
     }
 }

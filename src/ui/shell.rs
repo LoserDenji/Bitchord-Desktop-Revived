@@ -156,6 +156,34 @@ fn island_full_rate(app: &App) -> bool {
     swells || fades
 }
 
+/// Whether the page behind the fixed panels (the sidebar, the queue drawer, the
+/// dock's pills) can have moved this frame — the judgement that lets their frost
+/// stand on its last capture (glass.rs, blur_glow.rs). Input may have scrolled or
+/// hovered the page (the dock and the queue drawer overlap it); the page's own
+/// input-less motions, the background's swell with the music and its crossfade to
+/// new art all move what shows through them (`island_full_rate`, the same judgement
+/// the island's read runs under); and the background's drift, the panels' one slow
+/// mover, is bounded by its own 100 ms tick — a frost as wide as the panels' shows no
+/// step between samples that far apart (island_glass.rs's REFRESH, the same argument).
+fn panels_backdrop_moved(app: &App, ui: &Ui) -> bool {
+    // A frame egui drew for input alone may still have changed the page under the
+    // panels (a scroll, a hover's highlight); their frost never lags behind what the
+    // user is doing.
+    if ui.input(|i| !i.raw.events.is_empty()) {
+        return true;
+    }
+    if island_full_rate(app) {
+        return true;
+    }
+    static TICK: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut tick = TICK.lock().unwrap();
+    let fire = tick.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(100));
+    if fire {
+        *tick = Some(std::time::Instant::now());
+    }
+    fire
+}
+
 pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Option<Rect>) {
     use crate::preset::BgMode;
     let dt = (now - app.last_frame).clamp(0.0, 0.1);
@@ -183,6 +211,9 @@ pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Opti
     // over it are told the same, so their frost has nothing to grab (glass.rs).
     let flat = art && !app.page_wears_art();
     glass::set_page_backdrop_flat(flat);
+    // The panels' frost renews only where the page behind it can have moved; a page
+    // that can't serves the captured frost back instead of re-frosting (glass.rs).
+    glass::set_page_backdrop_moved(panels_backdrop_moved(app, ui));
     let bg = app.bg.as_ref().filter(|_| art && !flat && !app.disable_blur);
     // The art is drawn opaque over all of it (alpha 1), and the flat branch fills the
     // whole screen itself: the base colour would never show under either.
