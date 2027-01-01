@@ -4,6 +4,7 @@
 player-full-screen = Vollbild
 player-pip = Bild im Bild
 player-comments = Kommentare
+player-likes = Likes · { $shown }
 player-most-replayed = Am häufigsten wiederholt
 player-no-lyrics = Kein Liedtext für diesen Titel
 player-loading-lyrics = Liedtext wird geladen…
@@ -20,6 +21,8 @@ player-timing-reset = Zeitversatz für diesen Liedtext. Doppelklick setzt ihn zu
 player-nothing-playing = Keine Wiedergabe
 player-more = Mehr
 player-less = Weniger
+player-sound-saved = Für diesen Titel gespeichert
+player-remember-song = Für diesen Titel merken
 player-repeat-off = Wiederholen aus
 player-repeat-all = Alles wiederholen
 player-repeat-one = Diesen Titel wiederholen

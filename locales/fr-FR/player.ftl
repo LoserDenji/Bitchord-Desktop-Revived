@@ -4,6 +4,7 @@
 player-full-screen = Plein écran
 player-pip = Image dans l’image
 player-comments = Commentaires
+player-likes = J’aime · { $shown }
 player-most-replayed = Les plus réécoutés
 player-no-lyrics = Pas de paroles pour ce titre
 player-loading-lyrics = Chargement des paroles…
@@ -20,6 +21,8 @@ player-timing-reset = Décalage des paroles. Double-cliquez pour le réinitialis
 player-nothing-playing = Aucune lecture en cours
 player-more = Plus
 player-less = Moins
+player-sound-saved = Enregistré pour ce titre
+player-remember-song = Mémoriser pour ce titre
 player-repeat-off = Désactiver la répétition
 player-repeat-all = Tout répéter
 player-repeat-one = Répéter ce titre

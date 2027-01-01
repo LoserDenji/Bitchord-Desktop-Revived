@@ -4,6 +4,7 @@
 player-full-screen = 全屏
 player-pip = 画中画
 player-comments = 评论
+player-likes = 点赞 · { $shown }
 player-most-replayed = 最多重播
 player-no-lyrics = 这首歌没有歌词
 player-loading-lyrics = 正在加载歌词...
@@ -20,6 +21,8 @@ player-timing-reset = 这首歌的歌词时序。双击即可重置。
 player-nothing-playing = 没有播放
 player-more = 更多
 player-less = 少
+player-sound-saved = 已为此歌曲保存
+player-remember-song = 为此歌曲记住
 player-repeat-off = 重复关闭
 player-repeat-all = 重复所有
 player-repeat-one = 重复这首歌

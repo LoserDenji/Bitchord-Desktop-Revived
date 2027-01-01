@@ -4,6 +4,7 @@
 player-full-screen = 全螢幕
 player-pip = 子母畫面
 player-comments = 留言
+player-likes = 喜歡 · { $shown }
 player-most-replayed = 最多重播
 player-no-lyrics = 沒有歌詞
 player-loading-lyrics = 正在載入歌詞…
@@ -20,6 +21,8 @@ player-timing-reset = 這首歌的歌詞時間。連按兩下可重設。
 player-nothing-playing = 沒有在播放
 player-more = 更多
 player-less = 更少
+player-sound-saved = 已為這首歌儲存
+player-remember-song = 為這首歌記住
 player-repeat-off = 關閉重複播放
 player-repeat-all = 全部重複播放
 player-repeat-one = 重複播放單一曲目

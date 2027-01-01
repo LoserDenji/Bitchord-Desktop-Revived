@@ -4,6 +4,7 @@
 player-full-screen = Pełny ekran
 player-pip = Obraz w obrazie
 player-comments = Komentarze
+player-likes = Polubienia · { $shown }
 player-most-replayed = Najczęściej powtarzane
 player-no-lyrics = Brak tekstu tego utworu
 player-loading-lyrics = Wczytywanie tekstu…
@@ -20,6 +21,8 @@ player-timing-reset = Przesunięcie tekstu tego utworu. Kliknij dwukrotnie, aby 
 player-nothing-playing = Nic nie jest odtwarzane
 player-more = Więcej
 player-less = Mniej
+player-sound-saved = Zapisano dla tego utworu
+player-remember-song = Zapamiętaj dla tego utworu
 player-repeat-off = Wyłącz powtarzanie
 player-repeat-all = Powtarzaj wszystko
 player-repeat-one = Powtarzaj ten utwór

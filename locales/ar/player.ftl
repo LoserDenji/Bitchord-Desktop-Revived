@@ -4,6 +4,7 @@
 player-full-screen = ملء الشاشة
 player-pip = صورة داخل صورة
 player-comments = التعليقات
+player-likes = الإعجابات · { $shown }
 player-most-replayed = الأكثر إعادة
 player-no-lyrics = لا تتوفّر كلمات لهذه الأغنية
 player-loading-lyrics = جارٍ تحميل الكلمات…
@@ -20,6 +21,8 @@ player-timing-reset = توقيت كلمات هذه الأغنية. انقر مر
 player-nothing-playing = لا يوجد شيء قيد التشغيل
 player-more = المزيد
 player-less = أقل
+player-sound-saved = محفوظ لهذه الأغنية
+player-remember-song = تذكّر لهذه الأغنية
 player-repeat-off = التكرار متوقف
 player-repeat-all = تكرار الكل
 player-repeat-one = تكرار هذه الأغنية

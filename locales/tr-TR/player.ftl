@@ -4,6 +4,7 @@
 player-full-screen = Tam ekran
 player-pip = Resim içinde resim
 player-comments = Yorumlar
+player-likes = Beğeniler · { $shown }
 player-most-replayed = En çok yeniden çalınan
 player-no-lyrics = Bu şarkının sözleri yok
 player-loading-lyrics = Şarkı sözleri yükleniyor…
@@ -20,6 +21,8 @@ player-timing-reset = Bu şarkının sözlerinin zamanlaması. Sıfırlamak içi
 player-nothing-playing = Hiçbir şey oynatılmıyor
 player-more = Daha Fazla
 player-less = Daha az
+player-sound-saved = Bu şarkı için kaydedildi
+player-remember-song = Bu şarkı için hatırla
 player-repeat-off = Tekrarlama kapalı
 player-repeat-all = Tümünü tekrarla
 player-repeat-one = Bu şarkıyı tekrarla

@@ -18,6 +18,11 @@ status-sign-in-upload = Entre para enviar músicas
 status-upload-formats = O YouTube Music só aceita MP3, M4A, FLAC, OGG e WMA
 status-playlist-exported = “{ $title }” exportada
 status-export-repeated-page = O YouTube Music enviou a mesma página desta playlist duas vezes, então ela não foi exportada. Tente de novo mais tarde.
+status-song-sound-forgotten =
+    { $count ->
+        [one] Som salvo desta música esquecido
+       *[other] Som salvo de { $count } músicas esquecido
+    }
 status-queue-changed = A fila mudou. Não é possível desfazer.
 status-video-unavailable = Não é possível exibir este vídeo
 status-explicit-skipped = Faixa explícita pulada

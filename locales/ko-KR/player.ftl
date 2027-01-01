@@ -4,6 +4,7 @@
 player-full-screen = 전체 화면
 player-pip = PIP(Picture in Picture)
 player-comments = 댓글
+player-likes = 좋아요 · { $shown }
 player-most-replayed = 가장 많이 다시 들은 구간
 player-no-lyrics = 이 노래에는 가사가 없습니다.
 player-loading-lyrics = 가사 불러오는 중…
@@ -20,6 +21,8 @@ player-timing-reset = 이 노래의 가사 타이밍입니다. 재설정하려�
 player-nothing-playing = 재생 중인 항목이 없습니다.
 player-more = 더보기
 player-less = 덜
+player-sound-saved = 이 곡에 저장됨
+player-remember-song = 이 곡에 기억하기
 player-repeat-off = 반복 안함
 player-repeat-all = 모두 반복
 player-repeat-one = 이 노래를 반복해 보세요

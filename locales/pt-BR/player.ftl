@@ -4,6 +4,7 @@
 player-full-screen = Tela cheia
 player-pip = Picture-in-picture
 player-comments = Comentários
+player-likes = Curtidas · { $shown }
 player-most-replayed = Mais repetidos
 player-no-lyrics = Sem letra para esta faixa
 player-loading-lyrics = Carregando letra…
@@ -20,6 +21,8 @@ player-timing-reset = Deslocamento da letra. Clique duas vezes para redefinir.
 player-nothing-playing = Nada tocando
 player-more = Mais
 player-less = Menos
+player-sound-saved = Salvo para esta música
+player-remember-song = Lembrar para esta música
 player-repeat-off = Desativar repetição
 player-repeat-all = Repetir tudo
 player-repeat-one = Repetir esta faixa

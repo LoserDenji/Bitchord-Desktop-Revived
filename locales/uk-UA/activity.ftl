@@ -18,6 +18,13 @@ status-sign-in-upload = Увійдіть, щоб завантажувати му
 status-upload-formats = YouTube Music приймає лише MP3, M4A, FLAC, OGG і WMA
 status-playlist-exported = Експортовано «{ $title }»
 status-export-repeated-page = YouTube Music двічі надіслав ту саму сторінку цього списку відтворення, тож його не експортовано. Спробуйте пізніше.
+status-song-sound-forgotten =
+    { $count ->
+        [one] Власні налаштування звуку цього треку забуто
+        [few] Власні налаштування звуку { $count } треків забуто
+        [many] Власні налаштування звуку { $count } треків забуто
+       *[other] Власні налаштування звуку { $count } треків забуто
+    }
 status-queue-changed = Черга змінилася, тому скасувати дію неможливо
 status-video-unavailable = Не вдалося показати відео
 status-explicit-skipped = Трек із позначкою E пропущено

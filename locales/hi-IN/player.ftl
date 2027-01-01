@@ -4,6 +4,7 @@
 player-full-screen = पूर्ण स्क्रीन
 player-pip = चित्र में चित्र
 player-comments = टिप्पणियाँ
+player-likes = लाइक · { $shown }
 player-most-replayed = सबसे ज़्यादा दोहराया गया
 player-no-lyrics = इस गीत के लिए कोई गीत नहीं है
 player-loading-lyrics = गीत लोड हो रहे हैं...
@@ -20,6 +21,8 @@ player-timing-reset = इस गाने के बोल की टाइम�
 player-nothing-playing = कुछ भी नहीं चल रहा है
 player-more = और अधिक
 player-less = कम
+player-sound-saved = इस गाने के लिए सहेजा गया
+player-remember-song = इस गाने के लिए याद रखें
 player-repeat-off = दोहराएँ
 player-repeat-all = सभी को दोहराएं
 player-repeat-one = इस गीत को दोहराएँ

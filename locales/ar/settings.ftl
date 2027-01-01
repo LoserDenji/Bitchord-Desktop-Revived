@@ -34,6 +34,8 @@ settings-sign-in-finish = أكمل تسجيل الدخول في النافذة �
 settings-another-channel = قناة أخرى
 settings-channel-not-during-transfer = غير متاح أثناء إجراء عملية نقل
 settings-switching = جارٍ التبديل…
+settings-music-premium = حسابي لديه YouTube Music Premium
+settings-music-premium-desc = فعّل هذا الخيار إذا كانت الأغاني تتأخر في البدء أثناء تسجيل الدخول بحساب Music Premium. ستبدأ عبر المشغّل المدمج الأسرع، وإذا رفض YouTube إحداها، فستعمل بالطريقة المعتادة.
 settings-autoplay = التشغيل التلقائي
 settings-autoplay-desc = الاستمرار في تشغيل أغانٍ مشابهة عند انتهاء قائمة الانتظار.
 settings-gapless-playback = تشغيل بلا فواصل
@@ -73,6 +75,19 @@ settings-prevent-clipping = منع التشويش
 settings-speed = السرعة
 settings-keep-pitch = الحفاظ على طبقة الصوت
 settings-playback-speed-jam-note = تعود إلى الوضع الطبيعي أثناء وجودك في جلسة مشتركة، حتى يسمع الجميع الأغنية نفسها.
+settings-remembered-songs = الأغاني المحفوظة
+settings-remembered-eq = المعادل الصوتي: { $preset }
+settings-remembered-forget = نسيان
+settings-remembered-forget-all = نسيان الكل
+settings-remembered-count =
+    { $count ->
+        [zero] { $count } أغنية
+        [one] أغنية واحدة
+        [two] أغنيتان
+        [few] { $count } أغانٍ
+        [many] { $count } أغنية
+       *[other] { $count } أغنية
+    }
 settings-songs-not-videos = تشغيل الأغاني بدلًا من مقاطع الفيديو الموسيقية
 settings-show-music-videos = عرض مقاطع الفيديو الموسيقية
 settings-video-quality = جودة الفيديو
@@ -89,6 +104,9 @@ settings-romanization = الكتابة بالحروف اللاتينية
 settings-roman-only = الكلمات بالحروف اللاتينية فقط
 settings-translation = الترجمة
 settings-translate-into = الترجمة إلى
+settings-translate-fallback = لغة الترجمة الاحتياطية
+settings-translate-fallback-desc = تُستخدم عندما تكون كلمات الأغنية بلغة الترجمة الرئيسية بالفعل.
+settings-translate-fallback-none = بلا
 settings-skip-translation = عدم ترجمة هذه اللغات
 settings-skip-translation-desc = الإبقاء على الكلمات الأصلية عندما يحدّد المصدر إحدى هذه اللغات. تبقى الكتابة بالحروف اللاتينية تعمل.
 settings-text-size = حجم النص
@@ -114,6 +132,8 @@ settings-higher = لأعلى
 settings-mode = الوضع
 settings-artist-column = عمود الفنان في قوائم الأغاني
 settings-artist-column-desc = إظهار الفنانين في عمود خاص بهم في قوائم الأغاني العريضة بدل وضعهم تحت العنوان.
+settings-hide-covers = إخفاء أغلفة الألبومات
+settings-hide-covers-desc = اترك كل غلاف كبطاقة محايدة ولا تجلب أي أغلفة، لتأتي ألوان الخلفية والتمييز من السمة بدلاً من الأغنية.
 settings-animated-background = خلفية متحركة
 settings-rubber-band-scrolling = تمرير مطاطي
 settings-rubber-band-scrolling-desc = تتجاوز الصفحة أعلاها أو أسفلها ثم ترتد. عند الإيقاف، تتوقف عند طرفيها.
@@ -129,6 +149,8 @@ settings-pill-mini-player = المشغّل المصغّر الكبسولي
 settings-mini-autohide = إخفاء عناصر التحكم تلقائياً
 settings-mini-swipe = السحب إلى زاوية
 settings-mini-swipe-desc = سحب بإصبعين على لوحة اللمس فوق المشغّل المصغّر يرسله إلى زاوية الشاشة، بدل تغيير مستوى الصوت.
+settings-mini-next-line = إظهار سطر الكلمات التالي
+settings-mini-next-line-desc = اعرض السطر التالي أسفل السطر الحالي بلون أخفت عندما يتسع المكان للسطرين.
 settings-mini-translation = إظهار ترجمات الكلمات
 settings-mini-translation-desc = عندما تكون الترجمة مفعّلة في الكلمات، أظهر الترجمة تحت كل سطر على البطاقة أو مكانه على الكبسولة.
 settings-mini-pill-extended = إبقاء الكبسولة ممتدة في وضع الكلمات

@@ -34,6 +34,8 @@ settings-sign-in-finish = יש להשלים את ההתחברות בחלון ש�
 settings-another-channel = ערוץ אחר
 settings-channel-not-during-transfer = לא בזמן העברה
 settings-switching = מחליף…
+settings-music-premium = לחשבון שלי יש YouTube Music Premium
+settings-music-premium-desc = הפעילו אם שירים מתחילים לאט כשמחוברים עם Music Premium. הם מתחילים דרך הנגן המובנה המהיר יותר, ואם YouTube דוחה שיר, הוא מתנגן כרגיל.
 settings-autoplay = הפעלה אוטומטית
 settings-autoplay-desc = להמשיך להשמיע שירים דומים כשהתור מסתיים.
 settings-gapless-playback = הפעלה ללא הפסקות
@@ -73,6 +75,16 @@ settings-prevent-clipping = מניעת עיוות
 settings-speed = מהירות
 settings-keep-pitch = שמירה על גובה הצליל
 settings-playback-speed-jam-note = חוזר לרגיל בזמן האזנה משותפת, כך שכולם שומעים את אותו שיר.
+settings-remembered-songs = שירים שנשמרו
+settings-remembered-eq = אקולייזר: { $preset }
+settings-remembered-forget = שכח
+settings-remembered-forget-all = שכח הכול
+settings-remembered-count =
+    { $count ->
+        [one] שיר אחד
+        [two] שני שירים
+       *[other] { $count } שירים
+    }
 settings-songs-not-videos = הפעלת שירים, לא קליפים
 settings-show-music-videos = הצגת קליפים
 settings-video-quality = איכות וידאו
@@ -89,6 +101,9 @@ settings-romanization = תעתיק לטינית
 settings-roman-only = מילים בתעתיק לטיני בלבד
 settings-translation = תרגום
 settings-translate-into = תרגום ל
+settings-translate-fallback = שפת תרגום חלופית
+settings-translate-fallback-desc = משמשת כשמילות השיר כבר כתובות בשפת התרגום הראשית.
+settings-translate-fallback-none = ללא
 settings-skip-translation = לא לתרגם את השפות האלה
 settings-skip-translation-desc = להשאיר את המילים המקוריות כשהמקור מזהה אחת מהשפות האלה. התעתיק עדיין עובד.
 settings-text-size = גודל טקסט
@@ -114,6 +129,8 @@ settings-higher = גבוה יותר
 settings-mode = מצב
 settings-artist-column = עמודת אומן ברשימות שירים
 settings-artist-column-desc = להציג אומנים בעמודה משלהם ברשימות שירים רחבות במקום מתחת לכותרת.
+settings-hide-covers = הסתרת עטיפות אלבומים
+settings-hide-covers-desc = משאיר כל עטיפה כאריח ניטרלי ולא טוען תמונות, כך שצבעי הרקע וההדגשה מגיעים מערכת העיצוב במקום מהשיר.
 settings-animated-background = רקע מונפש
 settings-rubber-band-scrolling = גלילה עם קפיצה חזרה
 settings-rubber-band-scrolling-desc = דף נמשך מעבר לראש או לתחתית וקופץ חזרה. כשהאפשרות כבויה, הוא נעצר בקצוות.
@@ -129,6 +146,8 @@ settings-pill-mini-player = נגן מוקטן בצורת כמוסה
 settings-mini-autohide = הסתרת בקרים אוטומטית
 settings-mini-swipe = החלקה לפינה
 settings-mini-swipe-desc = החלקה בשתי אצבעות על משטח המגע מעל הנגן המוקטן שולחת אותו לפינת המסך, במקום לשנות את עוצמת השמע.
+settings-mini-next-line = הצגת שורת המילים הבאה
+settings-mini-next-line-desc = מציג את השורה הבאה מתחת לנוכחית בצבע עמום יותר כששתי השורות נכנסות.
 settings-mini-translation = הצגת תרגומי מילים
 settings-mini-translation-desc = כשהתרגום פועל במילים, להציג את התרגום מתחת לכל שורה בכרטיס או במקומה בכמוסה.
 settings-mini-pill-extended = השארת הכמוסה מורחבת במצב מילים

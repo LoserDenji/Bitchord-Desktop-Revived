@@ -4,6 +4,7 @@
 player-full-screen = Layar penuh
 player-pip = Gambar dalam gambar
 player-comments = Komentar
+player-likes = Suka · { $shown }
 player-most-replayed = Paling sering diputar ulang
 player-no-lyrics = Lagu ini tidak memiliki lirik
 player-loading-lyrics = Memuat lirik…
@@ -20,6 +21,8 @@ player-timing-reset = Pewaktuan lirik untuk lagu ini. Klik dua kali untuk mengat
 player-nothing-playing = Tidak ada yang diputar
 player-more = Selengkapnya
 player-less = Lebih sedikit
+player-sound-saved = Tersimpan untuk lagu ini
+player-remember-song = Ingat untuk lagu ini
 player-repeat-off = Pengulangan nonaktif
 player-repeat-all = Ulangi semua
 player-repeat-one = Ulangi lagu ini

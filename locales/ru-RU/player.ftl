@@ -4,6 +4,7 @@
 player-full-screen = Полноэкранный режим
 player-pip = Картинка в картинке
 player-comments = Комментарии
+player-likes = Отметки «Нравится» · { $shown }
 player-most-replayed = Чаще всего переслушивают
 player-no-lyrics = Для этого трека нет текста
 player-loading-lyrics = Загрузка текста…
@@ -20,6 +21,8 @@ player-timing-reset = Сдвиг текста этого трека. Двойн�
 player-nothing-playing = Ничего не играет
 player-more = Больше
 player-less = Меньше
+player-sound-saved = Сохранено для этого трека
+player-remember-song = Запомнить для этого трека
 player-repeat-off = Выключить повтор
 player-repeat-all = Повторять всё
 player-repeat-one = Повторять этот трек

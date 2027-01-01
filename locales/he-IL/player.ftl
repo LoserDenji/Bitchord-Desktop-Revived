@@ -4,6 +4,7 @@
 player-full-screen = מסך מלא
 player-pip = תמונה בתוך תמונה
 player-comments = תגובות
+player-likes = לייקים · { $shown }
 player-most-replayed = הכי הרבה חזרות
 player-no-lyrics = אין מילים לשיר הזה
 player-loading-lyrics = טוען מילים…
@@ -20,6 +21,8 @@ player-timing-reset = סנכרון המילים של השיר הזה. לחיצה
 player-nothing-playing = שום דבר לא מתנגן
 player-more = יותר
 player-less = פחות
+player-sound-saved = נשמר לשיר הזה
+player-remember-song = זכור לשיר הזה
 player-repeat-off = חזרה כבויה
 player-repeat-all = חזרה על הכול
 player-repeat-one = חזרה על השיר הזה

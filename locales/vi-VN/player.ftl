@@ -4,6 +4,7 @@
 player-full-screen = Toàn màn hình
 player-pip = Hình trong hình
 player-comments = Bình luận
+player-likes = Lượt thích · { $shown }
 player-most-replayed = Được phát lại nhiều nhất
 player-no-lyrics = Không có lời cho bài hát này
 player-loading-lyrics = Đang tải lời bài hát…
@@ -20,6 +21,8 @@ player-timing-reset = Thời điểm viết lời của bài hát này. Bấm đ
 player-nothing-playing = Không có gì đang phát
 player-more = Thêm
 player-less = Ít hơn
+player-sound-saved = Đã lưu cho bài hát này
+player-remember-song = Nhớ cho bài hát này
 player-repeat-off = Tắt lặp lại
 player-repeat-all = Lặp lại tất cả
 player-repeat-one = Lặp lại bài hát này

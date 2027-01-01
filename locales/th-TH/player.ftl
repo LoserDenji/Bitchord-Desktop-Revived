@@ -4,6 +4,7 @@
 player-full-screen = เต็มหน้าจอ
 player-pip = ภาพซ้อนภาพ
 player-comments = ความคิดเห็น
+player-likes = ถูกใจ · { $shown }
 player-most-replayed = เล่นซ้ำมากที่สุด
 player-no-lyrics = ไม่มีเนื้อเพลงสำหรับเพลงนี้
 player-loading-lyrics = กำลังโหลดเนื้อเพลง...
@@ -20,6 +21,8 @@ player-timing-reset = เนื้อเพลงของเพลงนี้�
 player-nothing-playing = ไม่มีอะไรเล่น
 player-more = เพิ่มเติม
 player-less = น้อยลง
+player-sound-saved = บันทึกไว้สำหรับเพลงนี้แล้ว
+player-remember-song = จดจำสำหรับเพลงนี้
 player-repeat-off = ปิดซ้ำ
 player-repeat-all = ทำซ้ำทั้งหมด
 player-repeat-one = เล่นเพลงนี้ซ้ำ

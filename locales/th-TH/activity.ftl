@@ -18,6 +18,10 @@ status-sign-in-upload = ลงชื่อเข้าใช้เพื่อ�
 status-upload-formats = YouTube Music รับเฉพาะไฟล์ MP3, M4A, FLAC, OGG และ WMA
 status-playlist-exported = ส่งออก “{ $title }” แล้ว
 status-export-repeated-page = YouTube Music ส่งหน้าเดียวกันของเพลย์ลิสต์นี้มาสองครั้ง จึงไม่ได้ส่งออก ลองอีกครั้งในภายหลัง
+status-song-sound-forgotten =
+    { $count ->
+       *[other] ลืมการตั้งค่าเสียงของ { $count } เพลงแล้ว
+    }
 status-queue-changed = คิวเปลี่ยนไปตั้งแต่นั้นมา ดังนั้นจึงไม่สามารถยกเลิกได้
 status-video-unavailable = ไม่สามารถแสดงวิดีโอนี้ได้
 status-explicit-skipped = ข้ามเพลงที่อาจไม่เหมาะสม

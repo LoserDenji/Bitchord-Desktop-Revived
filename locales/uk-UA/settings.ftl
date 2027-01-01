@@ -41,6 +41,8 @@ settings-sign-in = Увійти
 settings-another-channel = Інший канал
 settings-channel-not-during-transfer = Недоступно під час перенесення
 settings-switching = Перемикання…
+settings-music-premium = Мій обліковий запис має YouTube Music Premium
+settings-music-premium-desc = Увімкніть, якщо треки довго запускаються після входу з Music Premium. Вони запускатимуться через швидший вбудований плеєр, а якщо YouTube відхилить трек, він відтвориться як зазвичай.
 settings-autoplay = Автовідтворення
 settings-autoplay-desc = Продовжує відтворювати схожі треки після завершення черги.
 settings-gapless-playback = Відтворення без пауз
@@ -82,6 +84,17 @@ settings-prevent-clipping = Запобігати кліпінгу
 settings-speed = Швидкість
 settings-keep-pitch = Зберігати висоту тону
 settings-playback-speed-jam-note = Під час спільного прослуховування швидкість повертається до звичайної, щоб усі чули ту саму пісню.
+settings-remembered-songs = Запам’ятані треки
+settings-remembered-eq = Еквалайзер: { $preset }
+settings-remembered-forget = Забути
+settings-remembered-forget-all = Забути всі
+settings-remembered-count =
+    { $count ->
+        [one] { $count } трек
+        [few] { $count } треки
+        [many] { $count } треків
+       *[other] { $count } треків
+    }
 settings-songs-not-videos = Надавати перевагу аудіоверсіям
 settings-show-music-videos = Показувати музичні кліпи
 settings-video-quality = Якість відео
@@ -98,6 +111,9 @@ settings-romanization = Транслітерація латиницею
 settings-roman-only = Лише транслітерація тексту
 settings-translation = Переклад
 settings-translate-into = Мова перекладу
+settings-translate-fallback = Запасна мова перекладу
+settings-translate-fallback-desc = Використовується, коли текст треку вже написаний основною мовою перекладу.
+settings-translate-fallback-none = Немає
 settings-skip-translation = Не перекладати ці мови
 settings-skip-translation-desc = Лишати початковий текст, якщо джерело вказує одну з цих мов. Транслітерація все одно працює.
 settings-text-size = Розмір тексту
@@ -123,6 +139,8 @@ settings-higher = Вище
 settings-mode = Режим
 settings-artist-column = Стовпець виконавця в списках треків
 settings-artist-column-desc = Показувати виконавців в окремому стовпці на широких списках треків, а не під назвою.
+settings-hide-covers = Приховати обкладинки
+settings-hide-covers-desc = Залишає кожну обкладинку нейтральною плиткою та не завантажує зображення, тож фон і кольори акценту беруться з теми, а не з треку.
 settings-animated-background = Анімоване тло
 settings-rubber-band-scrolling = Прокручування з відскоком
 settings-rubber-band-scrolling-desc = Сторінка виходить за верх чи низ і повертається. Якщо вимкнути, вона зупиняється на краях.
@@ -138,6 +156,8 @@ settings-pill-mini-player = Мініпрогравач у формі капсу�
 settings-mini-autohide = Ховати керування само
 settings-mini-swipe = Змахнути в кут
 settings-mini-swipe-desc = Змахування двома пальцями по тачпаду над мініпрогравачем надсилає його в кут екрана, а не змінює гучність.
+settings-mini-next-line = Показувати наступний рядок тексту
+settings-mini-next-line-desc = Показує наступний рядок під поточним тьмянішим кольором, коли вміщуються обидва.
 settings-mini-translation = Показувати переклад тексту
 settings-mini-translation-desc = Коли переклад увімкнено в розділі «Тексти пісень», показувати переклад під кожним рядком на картці або замість нього на капсулі.
 settings-mini-pill-extended = Лишати капсулу розгорнутою в режимі тексту

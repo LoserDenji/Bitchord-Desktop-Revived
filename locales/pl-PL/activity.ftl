@@ -18,6 +18,13 @@ status-sign-in-upload = Zaloguj się, aby przesyłać muzykę
 status-upload-formats = YouTube Music obsługuje tylko pliki MP3, M4A, FLAC, OGG i WMA
 status-playlist-exported = Wyeksportowano „{ $title }”
 status-export-repeated-page = YouTube Music wysłał tę samą stronę tej playlisty dwa razy, więc jej nie wyeksportowano. Spróbuj później.
+status-song-sound-forgotten =
+    { $count ->
+        [one] Zapomniano własny dźwięk tego utworu
+        [few] Zapomniano własny dźwięk { $count } utworów
+        [many] Zapomniano własny dźwięk { $count } utworów
+       *[other] Zapomniano własny dźwięk { $count } utworów
+    }
 status-queue-changed = Kolejka się zmieniła. Tej czynności nie można cofnąć.
 status-video-unavailable = Nie można wyświetlić tego filmu
 status-explicit-skipped = Pominięto utwór z oznaczeniem E

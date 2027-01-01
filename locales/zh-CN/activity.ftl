@@ -18,6 +18,11 @@ status-sign-in-upload = 登录以上传音乐
 status-upload-formats = YouTube Music 只接受 MP3、M4A、FLAC、OGG 和 WMA 文件
 status-playlist-exported = 已导出“{ $title }”
 status-export-repeated-page = YouTube Music 把这个播放列表的同一页发了两次，因此没有导出。请稍后再试。
+status-song-sound-forgotten =
+    { $count ->
+        [one] 已清除这首歌的专属音效设置
+       *[other] 已清除 { $count } 首歌的专属音效设置
+    }
 status-queue-changed = 队列自此发生更改，因此无法撤消
 status-video-unavailable = 该视频无法显示
 status-explicit-skipped = 跳过了一首露骨的歌曲

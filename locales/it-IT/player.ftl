@@ -4,6 +4,7 @@
 player-full-screen = Schermo intero
 player-pip = Picture-in-picture
 player-comments = Commenti
+player-likes = Mi piace · { $shown }
 player-most-replayed = Più riascoltati
 player-no-lyrics = Testo non disponibile
 player-loading-lyrics = Caricamento del testo…
@@ -20,6 +21,8 @@ player-timing-reset = Scostamento del testo. Fai doppio clic per ripristinarlo.
 player-nothing-playing = Nessun brano in riproduzione
 player-more = Altro
 player-less = Meno
+player-sound-saved = Salvato per questo brano
+player-remember-song = Ricorda per questo brano
 player-repeat-off = Disattiva ripetizione
 player-repeat-all = Ripeti tutto
 player-repeat-one = Ripeti questo brano

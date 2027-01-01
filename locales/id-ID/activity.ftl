@@ -18,6 +18,10 @@ status-sign-in-upload = Masuk untuk mengunggah musik
 status-upload-formats = YouTube Music hanya menerima file MP3, M4A, FLAC, OGG, dan WMA
 status-playlist-exported = “{ $title }” diekspor
 status-export-repeated-page = YouTube Music mengirim halaman playlist ini dua kali, jadi playlist tidak diekspor. Coba lagi nanti.
+status-song-sound-forgotten =
+    { $count ->
+       *[other] Melupakan pengaturan suara untuk { $count } lagu
+    }
 status-queue-changed = Antrean telah berubah, sehingga tidak dapat dibatalkan
 status-video-unavailable = Video ini tidak dapat ditampilkan
 status-explicit-skipped = Lagu eksplisit dilewati

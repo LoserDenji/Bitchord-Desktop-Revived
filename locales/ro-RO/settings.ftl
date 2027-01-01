@@ -46,6 +46,8 @@ settings-sign-in = Conectează-te
 settings-another-channel = Alt canal
 settings-channel-not-during-transfer = Indisponibil în timpul transferului
 settings-switching = Se schimbă canalul…
+settings-music-premium = Contul meu are YouTube Music Premium
+settings-music-premium-desc = Activează dacă piesele pornesc greu când ești conectat cu Music Premium. Vor porni prin playerul integrat mai rapid, iar dacă YouTube refuză una, se va reda ca de obicei.
 
 ## Playback
 
@@ -110,6 +112,16 @@ settings-reverb-room = Cameră
 settings-reverb-hall = Sală
 settings-reverb-big-hall = Sală mare
 settings-playback-speed-jam-note = În timpul unei sesiuni se revine la redarea normală, ca toată lumea să audă aceeași piesă.
+settings-remembered-songs = Piese memorate
+settings-remembered-eq = Egalizator: { $preset }
+settings-remembered-forget = Uită
+settings-remembered-forget-all = Uită tot
+settings-remembered-count =
+    { RO_PLURAL($count) ->
+        [one] { $count } piesă
+        [few] { $count } piese
+       *[other] { $count } de piese
+    }
 
 ## Music videos
 
@@ -132,6 +144,9 @@ settings-romanization = Transliterare în alfabetul latin
 settings-roman-only = Doar versuri transliterate
 settings-translation = Traducere
 settings-translate-into = Tradu în
+settings-translate-fallback = Limbă de traducere de rezervă
+settings-translate-fallback-desc = Folosită când versurile piesei sunt deja în limba principală de traducere.
+settings-translate-fallback-none = Niciuna
 settings-skip-translation = Nu traduce din aceste limbi
 settings-skip-translation-desc = Păstrează versurile originale când sursa indică una dintre aceste limbi. Transliterarea rămâne disponibilă.
 settings-text-size = Dimensiunea textului
@@ -166,6 +181,8 @@ settings-higher = Mai sus
 settings-mode = Mod
 settings-artist-column = Coloană pentru artiști în listele de piese
 settings-artist-column-desc = În listele de piese suficient de late, artiștii apar într-o coloană separată în loc să apară sub titlu.
+settings-hide-covers = Ascunde coperțile
+settings-hide-covers-desc = Lasă fiecare copertă ca o dală neutră și nu descarcă imagini, astfel încât fundalul și culorile de accent să vină din temă, nu din piesă.
 settings-animated-background = Fundal animat
 settings-rubber-band-scrolling = Derulare elastică
 settings-rubber-band-scrolling-desc = Pagina trece puțin de marginea de sus sau de jos și revine. Dacă dezactivezi opțiunea, se oprește la margine.

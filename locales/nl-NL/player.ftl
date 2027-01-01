@@ -4,6 +4,7 @@
 player-full-screen = Volledig scherm
 player-pip = Beeld-in-beeld
 player-comments = Reacties
+player-likes = Likes · { $shown }
 player-most-replayed = Meest herhaald
 player-no-lyrics = Geen songtekst voor dit nummer
 player-loading-lyrics = Songtekst laden…
@@ -20,6 +21,8 @@ player-timing-reset = Timing van dit nummer. Dubbelklik om te herstellen.
 player-nothing-playing = Er speelt niets
 player-more = Meer
 player-less = Minder
+player-sound-saved = Opgeslagen voor dit nummer
+player-remember-song = Onthouden voor dit nummer
 player-repeat-off = Herhalen uit
 player-repeat-all = Alles herhalen
 player-repeat-one = Dit nummer herhalen

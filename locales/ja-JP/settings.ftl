@@ -93,6 +93,15 @@ settings-reverb-room-size = 空間の大きさ
 settings-reverb-desc = 部屋やホールで演奏しているような残響を加えます。効果は自分の再生音にのみ適用され、ダウンロードした音源には含まれません。
 settings-reverb = リバーブ
 settings-playback-speed-jam-note = 「一緒に聴く」セッション中は通常の再生速度に戻り、全員が同じ曲を聴けるようにします。
+settings-remembered-songs = 設定を記憶した曲
+settings-remembered-eq = イコライザー: { $preset }
+settings-remembered-forget = 解除
+settings-remembered-forget-all = すべて解除
+settings-remembered-count =
+    { $count ->
+        [one] { $count } 曲
+       *[other] { $count } 曲
+    }
 settings-songs-not-videos = ミュージックビデオより音源を優先
 settings-show-music-videos = ミュージックビデオを表示
 settings-video-quality = 動画の画質
@@ -109,6 +118,9 @@ settings-romanization = ローマ字表記
 settings-roman-only = ローマ字表記のみ表示
 settings-translation = 翻訳
 settings-translate-into = 翻訳先の言語
+settings-translate-fallback = 代替の翻訳言語
+settings-translate-fallback-desc = 歌詞がすでにメインの翻訳言語である場合に使用されます。
+settings-translate-fallback-none = なし
 settings-skip-translation-desc = 配信元がこれらの言語と判定した歌詞は翻訳せず、原文を表示します。ローマ字表記は引き続き利用できます。
 settings-skip-translation = 翻訳しない言語
 settings-text-size = 文字サイズ
@@ -133,6 +145,8 @@ settings-lower = 下へ
 settings-higher = 上へ
 settings-mode = モード
 settings-artist-column-desc = 幅の広い曲一覧では、曲名の下ではなく独立した列にアーティスト名を表示します。
+settings-hide-covers = ジャケット画像を非表示
+settings-hide-covers-desc = すべてのジャケットを無地のタイルにし、画像を取得しません。背景色とアクセントカラーは曲ではなくテーマの色が使われます。
 settings-artist-column = 曲一覧にアーティスト列を表示
 settings-animated-background = アニメーション背景
 settings-rubber-band-scrolling-desc = ページの上下端を越えてスクロールすると、弾むように元の位置に戻ります。オフにすると端で停止します。
@@ -150,6 +164,8 @@ settings-mini-autohide = 操作ボタンを自動で隠す
 settings-mini-translation-desc = 歌詞設定で翻訳がオンの場合、カード型では各行の下に翻訳を表示し、カプセル型では歌詞の代わりに翻訳を表示します。
 settings-mini-translation = 歌詞の翻訳を表示
 settings-mini-swipe-desc = ミニプレーヤーの上でタッチパッドを2本指でスワイプすると、音量調整の代わりに画面の隅へ移動します。
+settings-mini-next-line = 次の歌詞行を表示
+settings-mini-next-line-desc = 2 行収まる場合、現在の行の下に次の行を控えめな色で表示します。
 settings-mini-swipe = スワイプで画面の隅へ移動
 settings-mini-pill-extended = 歌詞モードでカプセルを広げたままにする
 settings-mini-cover-bg = カバー画像を背景にする

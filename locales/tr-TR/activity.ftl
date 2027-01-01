@@ -18,6 +18,11 @@ status-sign-in-upload = Müzik yüklemek için oturum açın
 status-upload-formats = YouTube Music yalnızca MP3, M4A, FLAC, OGG ve WMA dosyalarını alır
 status-playlist-exported = “{ $title }” dışa aktarıldı
 status-export-repeated-page = YouTube Music bu çalma listesinin aynı sayfasını iki kez gönderdi, bu yüzden dışa aktarılmadı. Daha sonra yeniden deneyin.
+status-song-sound-forgotten =
+    { $count ->
+        [one] Bu şarkının kendi ses ayarı unutuldu
+       *[other] { $count } şarkının kendi ses ayarı unutuldu
+    }
 status-queue-changed = O zamandan beri sıra değişti, dolayısıyla bu işlem geri alınamaz
 status-video-unavailable = Bu video gösterilemiyor
 status-explicit-skipped = Müstehcen bir şarkıyı atladı

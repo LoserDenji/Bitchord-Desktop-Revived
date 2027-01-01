@@ -41,6 +41,8 @@ settings-sign-in = Zaloguj się
 settings-another-channel = Inny kanał
 settings-channel-not-during-transfer = Niedostępne podczas przenoszenia
 settings-switching = Przełączanie…
+settings-music-premium = Moje konto ma YouTube Music Premium
+settings-music-premium-desc = Włącz, jeśli utwory uruchamiają się wolno po zalogowaniu z Music Premium. Będą startować przez szybszy wbudowany odtwarzacz, a jeśli YouTube odrzuci utwór, odtworzy się jak zwykle.
 settings-autoplay = Autoodtwarzanie
 settings-autoplay-desc = Odtwarza podobne utwory po zakończeniu kolejki.
 settings-gapless-playback = Odtwarzanie bez przerw
@@ -82,6 +84,17 @@ settings-prevent-clipping = Zapobiegaj przesterowaniu
 settings-speed = Szybkość
 settings-keep-pitch = Zachowaj wysokość
 settings-playback-speed-jam-note = Podczas wspólnego słuchania prędkość wraca do normalnej, aby wszyscy słyszeli ten sam utwór.
+settings-remembered-songs = Zapamiętane utwory
+settings-remembered-eq = Korektor: { $preset }
+settings-remembered-forget = Zapomnij
+settings-remembered-forget-all = Zapomnij wszystkie
+settings-remembered-count =
+    { $count ->
+        [one] { $count } utwór
+        [few] { $count } utwory
+        [many] { $count } utworów
+       *[other] { $count } utworów
+    }
 settings-songs-not-videos = Preferuj utwory zamiast teledysków
 settings-show-music-videos = Pokazuj teledyski
 settings-video-quality = Jakość wideo
@@ -98,6 +111,9 @@ settings-romanization = Romanizacja
 settings-roman-only = Tylko zlatynizowane teksty
 settings-translation = Tłumaczenie
 settings-translate-into = Tłumacz na
+settings-translate-fallback = Zapasowy język tłumaczenia
+settings-translate-fallback-desc = Używany, gdy tekst utworu jest już w głównym języku tłumaczenia.
+settings-translate-fallback-none = Brak
 settings-skip-translation = Nie tłumacz tych języków
 settings-skip-translation-desc = Zostawia oryginalny tekst, gdy źródło rozpozna jeden z tych języków. Latynizacja nadal działa.
 settings-text-size = Rozmiar tekstu
@@ -123,6 +139,8 @@ settings-higher = Wyżej
 settings-mode = Tryb
 settings-artist-column = Kolumna wykonawcy na listach utworów
 settings-artist-column-desc = Pokazuje wykonawców w osobnej kolumnie na szerokich listach, zamiast pod tytułem.
+settings-hide-covers = Ukryj okładki
+settings-hide-covers-desc = Zostawia każdą okładkę jako neutralny kafelek i nie pobiera żadnych, dzięki czemu tło i kolory akcentów pochodzą z motywu zamiast z utworu.
 settings-animated-background = Animowane tło
 settings-rubber-band-scrolling = Elastyczne przewijanie
 settings-rubber-band-scrolling-desc = Strona wychodzi poza górę lub dół i wraca. Wyłączone, zatrzymuje się na końcach.
@@ -138,6 +156,8 @@ settings-pill-mini-player = Miniplayer w kształcie kapsuły
 settings-mini-autohide = Ukrywaj sterowanie automatycznie
 settings-mini-swipe = Przesuń do rogu
 settings-mini-swipe-desc = Przesunięcie dwoma palcami po gładziku nad mini odtwarzaczem przenosi go do rogu ekranu, zamiast zmieniać głośność.
+settings-mini-next-line = Pokaż następną linijkę tekstu
+settings-mini-next-line-desc = Pokazuje następną linijkę pod bieżącą w przygaszonym kolorze, gdy obie się mieszczą.
 settings-mini-translation = Pokazuj tłumaczenie tekstów
 settings-mini-translation-desc = Gdy tłumaczenie jest włączone w Tekstach, pokazuje tłumaczenie pod każdym wersem na karcie albo zamiast niego na pigułce.
 settings-mini-pill-extended = Zostaw kapsułę rozwiniętą w trybie tekstu
