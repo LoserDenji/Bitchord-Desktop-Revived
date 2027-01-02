@@ -5291,6 +5291,33 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
+        setting_row(ui, "Cover shape", Some("Switch Now playing's cover between a rounded sleeve, a circle, or a spinning vinyl record."), |ui| {
+            use crate::preset::Shape;
+            let label = |s: Option<Shape>| match s {
+                None => tr!("settings-theme-default").to_owned(),
+                Some(Shape::Rounded) => "Rounded square".to_owned(),
+                Some(Shape::Circle) => "Circle".to_owned(),
+                Some(Shape::Record) => "Vinyl record".to_owned(),
+            };
+            let mut pick: Option<Option<Shape>> = None;
+            let btn = dropdown_button(ui, &label(app.cover_shape), 220.0, "Cover shape");
+            glass::popup(egui::Popup::menu(&btn), |ui| {
+                ui.set_width(220.0);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                ui.add_space(4.0);
+                for option in [None, Some(Shape::Rounded), Some(Shape::Circle), Some(Shape::Record)] {
+                    if option_row(ui, &label(option), option == app.cover_shape).clicked() {
+                        pick = Some(option);
+                        ui.close();
+                    }
+                }
+                ui.add_space(4.0);
+            });
+            if let Some(s) = pick {
+                app.cover_shape = s;
+            }
+        });
+        divider(ui);
         setting_row(ui, "Reduce motion", Some("Every transition lands at once — panels, hover states, the now-playing slide — and a record cover stops spinning. The lyrics' own sweep keeps its timing; how fast it redraws is set in Lyrics."), |ui| {
             if toggle(ui, &mut app.reduce_motion, "Reduce motion").changed() {
                 theme::set_motion(!app.reduce_motion);

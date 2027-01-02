@@ -260,6 +260,25 @@ pub enum Shape {
     Record,
 }
 
+impl Shape {
+    pub fn name(self) -> &'static str {
+        match self {
+            Shape::Rounded => "rounded",
+            Shape::Circle => "circle",
+            Shape::Record => "record",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "rounded" => Some(Shape::Rounded),
+            "circle" => Some(Shape::Circle),
+            "record" => Some(Shape::Record),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct CoverStyle {
