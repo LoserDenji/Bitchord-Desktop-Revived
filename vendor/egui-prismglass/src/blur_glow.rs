@@ -96,6 +96,11 @@ impl GlowBlurProvider {
 #[derive(Default)]
 struct FrostCache {
     entries: Vec<Entry>,
+    /// The textures of evicted entries, waiting for the GL thread to delete them —
+    /// the eviction itself runs where the context is not current (the entry lookup,
+    /// at layout time), so the textures wait here rather than leak the way a bare
+    /// drop of their entries would leave them.
+    grave: Vec<glow::Texture>,
     /// The blit's program and vertex array, built on the first serve; `dead` when they
     /// could not be built, so the provider always renders live.
     draw: Option<BlitDraw>,
@@ -106,6 +111,11 @@ struct Entry {
     /// The surface's identity while it stands still: its rect in logical points and
     /// the pixel scale it was served at.
     key: (Rect, f32),
+    /// Whether the host has ever said the page behind this surface stands still: the
+    /// one thing that makes a capture worth taking, since only a still page can be
+    /// served one back. A surface that always renders live (menus, dialogs, cards)
+    /// never sets it, and never pays a capture.
+    still: bool,
     /// The request as it was last captured, its `backdrop_moved` cleared — any change
     /// in the rest of it re-renders the frost. `None` until a capture has landed.
     served: Option<BackdropRequest>,
@@ -117,8 +127,18 @@ struct Entry {
     size: (u32, u32),
     /// The captured region on the framebuffer: its origin, bottom-left px, and size.
     origin: [u32; 2],
-    /// The frame this entry was last served in — a gap since then invalidates it.
+    /// The framebuffer the capture was taken at: a resize moves where the same
+    /// logical rect lands, and a capture only answers for the geometry it was
+    /// captured at.
+    fb: [u32; 2],
+    /// The frame the surface last asked for its entry — the eviction's notion of an
+    /// active surface, marked at layout time.
     frame: u64,
+    /// The frame the entry's callback last drew in — the gap rule's notion of served:
+    /// a frame whose callback returned without drawing (clipped away offscreen)
+    /// leaves the gap, so the frame after it renders live rather than serve a
+    /// capture the page may have moved behind.
+    drawn: u64,
 }
 
 /// The cache blit's program and vertex array.
@@ -128,22 +148,28 @@ struct BlitDraw {
 }
 
 impl FrostCache {
-    /// Mark the surface's entry served this frame — its gap rule — and say whether
-    /// this frame may be served from the cache: only when the host says the page
-    /// behind the surface can't have moved, the request is the one the cache
-    /// captured, and the entry was served the frame before, with no skipped frame
-    /// in between whose unchecked page could hide behind the capture.
+    /// Mark the surface's entry asked-for this frame (the eviction's rule), and say
+    /// whether this frame may be served from the cache: only when the host says the
+    /// page behind the surface can't have moved, the request is the one the cache
+    /// captured, and the entry's callback drew the frame before — a frame that drew
+    /// nothing (a callback clipped away offscreen) leaves a gap whose unchecked page
+    /// could hide behind the capture.
     fn serve(&mut self, rect: Rect, ppp: f32, frame: u64, served: &BackdropRequest, moved: bool) -> bool {
         // Read before the entry borrow: the hit check reads both.
         let dead = self.dead;
         let entry = self.entry_for(rect, ppp, frame);
-        let hit = !moved && !dead && entry.tex.is_some() && entry.served == Some(*served) && entry.frame + 1 == frame;
+        // The host vouching the page still is what makes the surface cacheable —
+        // the gate `capture` waits for before it ever takes one.
+        if !moved {
+            entry.still = true;
+        }
+        let hit = !moved && !dead && entry.tex.is_some() && entry.served == Some(*served) && entry.drawn + 1 == frame;
         entry.frame = frame;
         hit
     }
 
     /// The entry for a surface, created when it is new; a full cache gives its room
-    /// back first, dropping every entry but the ones served this same frame.
+    /// back first, dropping every entry but the ones asked for this same frame.
     fn entry_for(&mut self, rect: Rect, ppp: f32, frame: u64) -> &mut Entry {
         // Found by position, so the search's borrow ends before the fallback below
         // takes its own.
@@ -151,25 +177,76 @@ impl FrostCache {
             return &mut self.entries[at];
         }
         if self.entries.len() >= 16 {
-            self.entries.retain(|e| e.frame == frame);
+            // The evicted entries' owned textures cannot be dropped here — this
+            // runs at layout, where no context is current — so they wait in the
+            // grave for the next capture or blit callback to delete them.
+            let grave = &mut self.grave;
+            self.entries.retain(|e| {
+                if e.frame == frame {
+                    true
+                } else {
+                    grave.extend(e.tex.take());
+                    false
+                }
+            });
         }
         self.entries.push(Entry {
             key: (rect, ppp),
+            still: false,
             served: None,
             tex: None,
             size: (0, 0),
             origin: [0, 0],
-            // Served this very frame for the first time; no capture has landed for
-            // it yet, so the entry cannot serve a hit until one does.
+            fb: [0, 0],
+            // Asked for this very frame for the first time; no capture has landed
+            // for it yet, so the entry cannot serve a hit until one does.
             frame,
+            drawn: 0,
         });
         self.entries.last_mut().expect("just pushed")
     }
 
+    /// Whether the entry's capture still answers for the region as it stands this
+    /// frame: the same origin and size it was captured at, on the same framebuffer.
+    /// A resize or a re-clipped surface moves the region even while the surface's
+    /// own key stands still, and the recorded origin would blit the frost where the
+    /// page no longer is.
+    fn matches(&self, key: (Rect, f32), region: GlRegion, fb_size: FramebufferSize) -> bool {
+        let Some(e) = self.entries.iter().find(|e| e.key == key) else { return false };
+        e.tex.is_some() && e.origin == region.origin_bl() && e.size == region.size() && e.fb == fb_size.0
+    }
+
+    /// A failed live pass leaves the entry nothing worth serving back: its last
+    /// capture — taken over a page whose frost never landed this frame — must not
+    /// answer the next still one either.
+    fn uncapture(&mut self, key: (Rect, f32)) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.key == key) {
+            e.served = None;
+        }
+    }
+
+    /// Delete the evicted entries' textures — the ones the grave holds — where the
+    /// context is current; called from the capture and blit callbacks and from
+    /// [`FrostCache::destroy`].
+    fn reap(&mut self, gl: &glow::Context) {
+        if self.grave.is_empty() {
+            return;
+        }
+        unsafe {
+            for tex in self.grave.drain(..) {
+                gl.delete_texture(tex);
+            }
+        }
+    }
+
     /// Capture the frost the live pass just composited, as it stands over the page's
     /// own pixels: the region copied out of the live framebuffer into the entry's
-    /// texture. The next frame that finds the page unchanged blits it back.
-    fn capture(&mut self, gl: &glow::Context, target: Option<glow::Framebuffer>, region: GlRegion, key: (Rect, f32), served: BackdropRequest) {
+    /// texture. The next frame that finds the page unchanged blits it back. Only a
+    /// surface whose host has vouched for its page standing still (`still`) is ever
+    /// captured — a surface that always renders live can never be served a capture
+    /// back, so taking one is pure copy cost for nothing.
+    fn capture(&mut self, gl: &glow::Context, target: Option<glow::Framebuffer>, region: GlRegion, key: (Rect, f32), served: BackdropRequest, fb_size: FramebufferSize, frame: u64) {
+        self.reap(gl);
         if self.dead {
             return;
         }
@@ -182,6 +259,9 @@ impl FrostCache {
             Some(e) => e,
             None => return,
         };
+        if !entry.still {
+            return;
+        }
         let saved = SavedGlState::capture(gl);
         unsafe {
             if entry.tex.is_none() {
@@ -219,14 +299,19 @@ impl FrostCache {
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target);
             gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, origin[0] as i32, origin[1] as i32, size[0] as i32, size[1] as i32);
             entry.origin = origin;
+            entry.fb = fb_size.0;
             entry.served = Some(served);
+            // The live pass drew and the capture landed: this frame stands served,
+            // the gap rule intact.
+            entry.drawn = frame;
         }
         saved.restore(gl);
     }
 
     /// Blit a captured frost back over its region — the one draw a still page's
     /// panels pay instead of the grab and the blur pyramid.
-    fn blit(&mut self, gl: &glow::Context, fb_size: FramebufferSize, key: (Rect, f32)) {
+    fn blit(&mut self, gl: &glow::Context, fb_size: FramebufferSize, key: (Rect, f32), frame: u64) {
+        self.reap(gl);
         if self.dead {
             return;
         }
@@ -259,6 +344,10 @@ impl FrostCache {
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
         saved.restore(gl);
+        // The blit drew: this frame stands served, the gap rule intact.
+        if let Some(e) = self.entries.iter_mut().find(|e| e.key == key) {
+            e.drawn = frame;
+        }
     }
 
     /// Build the blit's program and vertex array: one fullscreen triangle, the
@@ -273,12 +362,15 @@ impl FrostCache {
             return true;
         }
         let version = egui_glow::ShaderVersion::get(gl);
-        let header = format!("{}\n", version.version_declaration());
-        let defines = if version.is_new_shader_interface() {
-            "#define FRAG frag_color\n#define TEX texture\n"
-        } else {
-            "#define FRAG gl_FragColor\n#define TEX texture2D\n"
-        };
+        // The interface prologue is the island frost draw's own (island_glass.rs):
+        // `out vec4 frag_color` has to be declared for the modern contexts, and
+        // `gl_FragColor` is the only spelling the old ones have — one `#if`
+        // carrying both, declared in the fragment shader alone where it belongs.
+        let header = format!(
+            "{}\n#define NEW_SHADER_INTERFACE {}\n",
+            version.version_declaration(),
+            version.is_new_shader_interface() as i32,
+        );
         unsafe {
             let Ok(program) = gl.create_program() else {
                 self.dead = true;
@@ -286,8 +378,8 @@ impl FrostCache {
             };
             let mut shaders = Vec::new();
             for (kind, src) in [
-                (glow::VERTEX_SHADER, format!("{header}{defines}{BLIT_VERTEX}")),
-                (glow::FRAGMENT_SHADER, format!("{header}{defines}{BLIT_FRAGMENT}")),
+                (glow::VERTEX_SHADER, format!("{header}{BLIT_VERTEX}")),
+                (glow::FRAGMENT_SHADER, format!("{header}{BLIT_FRAGMENT}")),
             ] {
                 let Ok(shader) = gl.create_shader(kind) else {
                     gl.delete_program(program);
@@ -325,13 +417,17 @@ impl FrostCache {
         true
     }
 
-    /// Free the captures and the blit's own objects. Idempotent.
+    /// Free the captures, the evicted ones among them, and the blit's own objects.
+    /// Idempotent.
     fn destroy(&mut self, gl: &glow::Context) {
         unsafe {
             for entry in &self.entries {
                 if let Some(t) = entry.tex {
                     gl.delete_texture(t);
                 }
+            }
+            for t in self.grave.drain(..) {
+                gl.delete_texture(t);
             }
             if let Some(d) = self.draw.take() {
                 gl.delete_program(d.program);
@@ -352,12 +448,22 @@ void main() {
 "#;
 
 /// The capture sampled 1:1 at the region — its rows run bottom-up the way GL read
-/// them off the framebuffer, so no flip.
+/// them off the framebuffer, so no flip. The interface prologue declares the
+/// modern contexts' fragment output; without it the program never compiles there
+/// and the cache stands down on exactly the contexts it was meant for.
 const BLIT_FRAGMENT: &str = r#"
 precision mediump float;
 uniform sampler2D u_cache;
 uniform vec2 u_origin;
 uniform vec2 u_size;
+#if NEW_SHADER_INTERFACE
+out vec4 frag_color;
+#define FRAG frag_color
+#define TEX texture
+#else
+#define FRAG gl_FragColor
+#define TEX texture2D
+#endif
 void main() {
   vec2 uv = (gl_FragCoord.xy - u_origin) / u_size;
   FRAG = TEX(u_cache, uv);
@@ -489,11 +595,12 @@ impl BackdropBlurProvider for GlowBlurProvider {
         let rect = request.rect;
         let ppp = ui.ctx().pixels_per_point();
         let frame = ui.ctx().cumulative_frame_nr();
-        // Mark the entry served this frame (its gap rule), and decide whether this
-        // frame is served from the cache: only while the host says the page behind the
-        // surface can't have moved, the request is the one the cache captured, and the
-        // surface was served every frame since — a gap means whatever now stands
-        // behind it went unchecked, and it renders live.
+        // Mark the entry asked-for this frame (its eviction rule), and decide
+        // whether this frame may be served from the cache: only while the host says
+        // the page behind the surface can't have moved, the request is the one the
+        // cache captured, and the entry's callback drew the frame before — a frame
+        // that drew nothing (clipped away offscreen) leaves whatever now stands
+        // behind it unchecked, and it renders live.
         let cached = {
             let mut guard = match cache.lock() {
                 Ok(guard) => guard,
@@ -511,6 +618,21 @@ impl BackdropBlurProvider for GlowBlurProvider {
             };
             let gl = painter.gl();
             let target = current_draw_framebuffer(gl);
+            // A capture only answers for the geometry it was taken at: a resize or
+            // a re-clipped surface moves the region even while the surface's own
+            // key stands still, and the recorded origin would blit the frost where
+            // the page no longer is. A stale capture renders live and re-captures
+            // at the geometry that now stands.
+            let cached = cached && {
+                let mut guard = match cache.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => {
+                        cache.clear_poison();
+                        poisoned.into_inner()
+                    }
+                };
+                guard.matches((rect, ppp), region, fb_size)
+            };
             if !cached {
                 let mut guard = match blur.lock() {
                     Ok(guard) => guard,
@@ -528,19 +650,35 @@ impl BackdropBlurProvider for GlowBlurProvider {
                     corner_radius: mask_radius,
                     presence,
                 };
-                let _ = guard.frost_region(gl, target, region, fb_size, &blur_req);
-                // Capture the composite as it stands over the page's own pixels —
-                // exactly what the blit redraws while the page behind stands still —
-                // and build the blit's own program while the pass is already live.
-                let mut guard = match cache.lock() {
-                    Ok(guard) => guard,
-                    Err(poisoned) => {
-                        cache.clear_poison();
-                        poisoned.into_inner()
-                    }
-                };
-                guard.build(gl);
-                guard.capture(gl, target, region, (rect, ppp), served);
+                if guard.frost_region(gl, target, region, fb_size, &blur_req).is_ok() {
+                    // Capture the composite as it stands over the page's own pixels —
+                    // exactly what the blit redraws while the page behind stands
+                    // still — and build the blit's own program while the pass is
+                    // already live.
+                    let mut guard = match cache.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => {
+                            cache.clear_poison();
+                            poisoned.into_inner()
+                        }
+                    };
+                    guard.build(gl);
+                    guard.capture(gl, target, region, (rect, ppp), served, fb_size, frame);
+                } else {
+                    // A failed pass leaves the page unfrosted where it drew nothing:
+                    // the entry's last capture must not serve the next still frame
+                    // over it — clearing it is needed even though a capture for the
+                    // same request exists, for that capture shows a page whose frost
+                    // this frame never made.
+                    let mut guard = match cache.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => {
+                            cache.clear_poison();
+                            poisoned.into_inner()
+                        }
+                    };
+                    guard.uncapture((rect, ppp));
+                }
             } else {
                 let mut guard = match cache.lock() {
                     Ok(guard) => guard,
@@ -549,7 +687,7 @@ impl BackdropBlurProvider for GlowBlurProvider {
                         poisoned.into_inner()
                     }
                 };
-                guard.blit(gl, fb_size, (rect, ppp));
+                guard.blit(gl, fb_size, (rect, ppp), frame);
             }
         });
 

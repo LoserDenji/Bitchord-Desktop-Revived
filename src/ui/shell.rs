@@ -177,9 +177,18 @@ fn panels_backdrop_moved(app: &App, ui: &Ui) -> bool {
     }
     static TICK: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let mut tick = TICK.lock().unwrap();
-    let fire = tick.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(100));
+    let window = std::time::Duration::from_millis(100);
+    let fire = tick.is_none_or(|t| t.elapsed() >= window);
     if fire {
         *tick = Some(std::time::Instant::now());
+    } else {
+        // The window's remainder is the drift's own deadline: without a frame
+        // asked for there, a page that goes quiet after a change keeps serving
+        // its outdated frost until unrelated input — the 100 ms bound the tick
+        // promises would not hold. The follow-up frame fires the tick and asks
+        // for nothing further.
+        let left = window - tick.expect("set when not firing").elapsed();
+        ui.ctx().request_repaint_after(left);
     }
     fire
 }
