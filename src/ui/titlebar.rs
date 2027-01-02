@@ -694,7 +694,8 @@ fn edges(ctx: &egui::Context, sides_only: bool) {
 pub fn set_hwnd(hwnd: *mut std::ffi::c_void, gl_vendor: Option<&str>) {
     #[cfg(windows)]
     if custom() {
-        let var = |name| std::env::var(name).ok();
+        // Trimmed: Command Prompt's `set X=frame && bitchord.exe` leaves a space after it.
+        let var = |name| std::env::var(name).ok().map(|v| v.trim().to_owned());
         frame::init(hwnd, strip(gl_vendor, var("YTM_DROP_CAPTION").as_deref(), frame::windhawk(), var("YTM_CAPTION_FIX").as_deref()));
     }
 }
@@ -706,6 +707,8 @@ pub fn set_hwnd(hwnd: *mut std::ffi::c_void, gl_vendor: Option<&str>) {
 enum Strip {
     Nothing,
     Caption,
+    /// The caption and the resize frame.
+    Frame,
     SystemMenu,
 }
 
@@ -725,9 +728,14 @@ enum Strip {
 /// draws none on a window without the caption or the system menu style. Windows can't
 /// say whether something else extended the frame, so `windhawk` is whether a Windhawk
 /// mod is in the process. `YTM_CAPTION_FIX` tries the ways out anywhere: `caption` drops
-/// the caption (as with Windhawk), `menu` the system menu instead (the animations stay,
-/// the Alt+Space menu goes), `off` neither for Windhawk. `YTM_DROP_CAPTION=0` keeps the
-/// caption whatever this says, while `menu` keeps it anyway.
+/// the caption (as with Windhawk), `frame` the resize frame too, `menu` the system menu
+/// instead (the animations stay, the Alt+Space menu goes), `off` neither for Windhawk.
+/// `YTM_DROP_CAPTION=0` keeps the caption whatever this says, while `menu` keeps it anyway.
+///
+/// Some of those chips (HD 4000 and 4600) then still put it a resize frame's width, 7
+/// pixels, too low and too far right, which leaves black lines along the top and left
+/// (#787, #1306). `YTM_CAPTION_FIX=frame` drops the resize frame too. Only when asked for:
+/// it most likely costs Windows' snapping, and most chips on that list have no such report.
 ///
 /// Only the older chips have that offset: an Xe or Arc driver draws in place, and
 /// dropping the caption there costs the animations for nothing (#701, where an Iris Xe
@@ -738,6 +746,7 @@ fn strip(gl_vendor: Option<&str>, forced: Option<&str>, windhawk: bool, fix: Opt
     match (fix, forced) {
         (Some("menu"), _) => Strip::SystemMenu,
         (_, Some("0")) => Strip::Nothing,
+        (Some("frame"), _) => Strip::Frame,
         (Some("caption"), _) | (_, Some("1")) => Strip::Caption,
         _ if windhawk && fix != Some("off") => Strip::Caption,
         _ if gl_vendor.is_some_and(older_intel) => Strip::Caption,
@@ -996,8 +1005,9 @@ mod frame {
     use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_STYLE, GetWindowLongW, IsZoomed, MINMAXINFO, NCCALCSIZE_PARAMS, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos, WINDOWPOS,
-        WM_CHAR, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCPAINT, WM_SETICON, WM_SETTEXT, WM_STYLECHANGING, WM_SYSCHAR, WM_WINDOWPOSCHANGING, WS_CAPTION, WS_SYSMENU, WS_VISIBLE,
+        GWL_STYLE, GetWindowLongW, HTBOTTOMRIGHT, HTLEFT, IsZoomed, MINMAXINFO, NCCALCSIZE_PARAMS, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos, WINDOWPOS,
+        WM_CHAR, WM_ENTERSIZEMOVE, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCLBUTTONDOWN, WM_NCPAINT, WM_SETICON, WM_SETTEXT, WM_STYLECHANGING, WM_SYSCHAR, WM_WINDOWPOSCHANGING,
+        WS_CAPTION, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::core::w;
@@ -1006,6 +1016,9 @@ mod frame {
 
     /// The style the window goes without (`super::strip`), or 0.
     static STRIPPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// The stripped resize frame is back for a moment: see [`resize`].
+    static FRAME_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// Whether a Windhawk mod is in the process. Windhawk loads its engine into every
     /// program, mods or not, but only a mod brings its C++ library, `libc++.whl`.
@@ -1023,6 +1036,7 @@ mod frame {
         let style = match strip {
             Strip::Nothing => 0,
             Strip::Caption => WS_CAPTION.0,
+            Strip::Frame => WS_CAPTION.0 | WS_THICKFRAME.0,
             Strip::SystemMenu => WS_SYSMENU.0,
         };
         STRIPPED.store(style, std::sync::atomic::Ordering::Relaxed);
@@ -1046,9 +1060,31 @@ mod frame {
 
     /// Whether Windows should skip painting the classic frame for `msg` (either while clipped
     /// to the mini player's pill shape, or while borderless full screen has dropped `WS_CAPTION`
-    /// without `Strip::Caption` being set).
+    /// without `Strip::Caption` or `Strip::Frame` being set).
     fn suppress_frame_draw(msg: u32, fullscreen: bool, shaped: impl FnOnce() -> bool) -> bool {
         matches!(msg, WM_NCACTIVATE | WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME | WM_SETTEXT | WM_SETICON) && (fullscreen || shaped())
+    }
+
+    /// A press on an edge or corner, for a window without the resize frame. Windows starts no
+    /// resize for a window that has a system menu and not that style, so the style is back
+    /// until the resize has begun, before anything is drawn. Runs until the resize ends.
+    fn resize(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        FRAME_BACK.store(true, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the app's own window, on its thread, with its own message.
+        let result = unsafe {
+            SetWindowLongW(hwnd, GWL_STYLE, GetWindowLongW(hwnd, GWL_STYLE) | WS_THICKFRAME.0 as i32);
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        };
+        resize_began(hwnd);
+        result
+    }
+
+    /// Takes the resize frame off again after [`resize`] put it back, if it's still there.
+    fn resize_began(hwnd: HWND) {
+        if FRAME_BACK.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            // SAFETY: the app's own window, on its thread.
+            unsafe { SetWindowLongW(hwnd, GWL_STYLE, GetWindowLongW(hwnd, GWL_STYLE) & !(WS_THICKFRAME.0 as i32)) };
+        }
     }
 
     unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
@@ -1065,11 +1101,20 @@ mod frame {
             }
             let stripped = STRIPPED.load(std::sync::atomic::Ordering::Relaxed);
             if msg == WM_STYLECHANGING && wparam.0 as i32 == GWL_STYLE.0 {
-                (*(lparam.0 as *mut STYLESTRUCT)).styleNew &= !stripped;
+                let back = if FRAME_BACK.load(std::sync::atomic::Ordering::Relaxed) { WS_THICKFRAME.0 } else { 0 };
+                (*(lparam.0 as *mut STYLESTRUCT)).styleNew &= !(stripped & !back);
+            }
+            if stripped & WS_THICKFRAME.0 != 0 {
+                if msg == WM_NCLBUTTONDOWN && (HTLEFT..=HTBOTTOMRIGHT).contains(&(wparam.0 as u32)) {
+                    return resize(hwnd, msg, wparam, lparam);
+                }
+                if msg == WM_ENTERSIZEMOVE {
+                    resize_began(hwnd);
+                }
             }
             // Without the caption style, as GLFW's frameless windows (#196): maximized to
             // the work area, and no old-style title bar drawn on activation or a new title.
-            if stripped == WS_CAPTION.0 {
+            if stripped & WS_CAPTION.0 != 0 {
                 if msg == WM_GETMINMAXINFO {
                     let result = DefSubclassProc(hwnd, msg, wparam, lparam);
                     to_work_area(hwnd, &mut *(lparam.0 as *mut MINMAXINFO));
@@ -1331,6 +1376,20 @@ mod tests {
         // A name that says neither is left on the old side, and only the vendor matters there.
         assert!(drops("Intel(R) Graphics (4.6.0, Intel)"));
         assert!(!drops("AMD Radeon RX 6800 XT (4.6.0, ATI Technologies Inc.)"));
+    }
+
+    /// Only the variable drops the resize frame, on the chips with the black lines (#787,
+    /// #1306) as anywhere: without it they lose the caption alone.
+    #[test]
+    fn the_resize_frame_goes_only_when_asked_for() {
+        use super::{Strip, strip};
+        for gl in ["Intel(R) HD Graphics 4000 (Intel)", "Intel(R) HD Graphics 4600 (Intel)", "Intel(R) UHD Graphics 630 (Intel)"] {
+            assert_eq!(strip(Some(gl), None, false, None), Strip::Caption, "{gl}");
+            assert_eq!(strip(Some(gl), None, false, Some("frame")), Strip::Frame, "{gl}");
+        }
+        assert_eq!(strip(None, None, false, Some("frame")), Strip::Frame);
+        assert_eq!(strip(None, None, true, Some("frame")), Strip::Frame);
+        assert_eq!(strip(None, Some("0"), false, Some("frame")), Strip::Nothing);
     }
 
     #[test]
