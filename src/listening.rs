@@ -15,6 +15,8 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::model::Track;
 use rusqlite::params;
@@ -88,6 +90,12 @@ pub struct Listening {
     /// signals, a failed removal — the plays are the batch, and they don't
     /// change while they wait.
     batch: Option<u64>,
+    /// The recent plays as `recently_played` last answered them, and when: the hero
+    /// asks every frame it shows (the greeting card's rows, the deck's last track),
+    /// and the query behind it walks the account's whole history — that walk, on the
+    /// UI thread, was the first slide's frame drops. A play or skip ending
+    /// (`note_left`) or the account switching (`set_account`) drops it.
+    recent: Mutex<Option<(Vec<Track>, Instant)>>,
 }
 
 /// A store as the JSON version kept it whole: what `load` reads one last time, the
@@ -106,6 +114,13 @@ pub(crate) struct OldStore {
 
 /// A skip older than this is forgotten.
 const SKIP_DAYS: u64 = 14;
+/// How long the recent-plays cache stands when nothing has dropped it: the history's
+/// own writer thread is a moment behind the note that queued its write, and the
+/// expiry is what catches a write landing after its moment.
+const RECENT_STALE: Duration = Duration::from_secs(4);
+/// How many distinct recent plays the cache holds — past every asker's limit (the
+/// hero's 8, the recommendations' 20), short of the whole history.
+const RECENT_CACHED: usize = 32;
 
 /// The skip test, as Mochy's `onTrackLeft` runs it: a song dropped in its first
 /// half and half a minute. Queued but never heard (<0.3 s), and anything too short
@@ -151,6 +166,9 @@ impl Listening {
             Some(false) => self.plays_since_refresh += 1,
             None => {}
         }
+        // The play on its way into the history moves the recent plays the hero asks
+        // for; the next ask rebuilds them rather than serving the last lot.
+        *self.recent.lock().unwrap() = None;
     }
 
     /// Whose plays the queries read (the same account `history.rs` writes under);
@@ -159,6 +177,9 @@ impl Listening {
     pub fn set_account(&mut self, account: Option<String>, pending: bool) {
         self.account = account;
         self.account_pending = pending;
+        // A different account's history is a different everything: the recent-plays
+        // cache of the one before never answers for it.
+        *self.recent.lock().unwrap() = None;
     }
 
     /// The plays of the listening's account, from `since_ms` on (0 for all of them),
@@ -252,6 +273,8 @@ impl Listening {
         }
         self.skips.retain(|s| s.song != id);
         self.events.retain(|e| e.track.id != id);
+        // A banned song sits out of the recent plays the cache answered with.
+        *self.recent.lock().unwrap() = None;
     }
 
     /// An artist was blocked from a song's menu: whatever they're on sits out of
@@ -390,17 +413,31 @@ impl Listening {
 
     /// The last songs played, each once, newest first.
     pub fn recently_played(&self, limit: usize) -> Vec<Track> {
+        // The cache answers while it stands: the hero asks for this every frame it
+        // shows, and the query behind it walks the account's whole history — on the
+        // UI thread, that walk was the first slide's frame drops.
+        if limit <= RECENT_CACHED {
+            let recent = self.recent.lock().unwrap();
+            if let Some((tracks, at)) = recent.as_ref()
+                && at.elapsed() < RECENT_STALE
+            {
+                return tracks.iter().take(limit).cloned().collect();
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         for e in self.recent_plays(0).into_iter().rev() {
             if seen.insert(e.track.id.clone()) {
                 out.push(e.track.clone());
-                if out.len() == limit {
+                if out.len() == limit.max(RECENT_CACHED) {
                     break;
                 }
             }
         }
-        out
+        if limit <= RECENT_CACHED {
+            *self.recent.lock().unwrap() = Some((out.clone(), Instant::now()));
+        }
+        out.into_iter().take(limit).collect()
     }
 
     /// Whether Home's rows grew stale behind the listener: two skips or four plays
@@ -1107,13 +1144,42 @@ mod tests {
         // read straight from the store stays out of Home's rows once it's banned
         let dir = tempfile::tempdir().unwrap();
         let rows = vec![(song("a", "X", Some(200)), at(1.0), 90, "done"), (song("b", "X", Some(200)), at(1.0), 90, "done")];
-        let read = Listening::with_plays(dir.path(), &rows);
+        let mut read = Listening::with_plays(dir.path(), &rows);
         assert_eq!(read.recently_played(5).len(), 2);
-        let mut read = read;
-        read.banned = vec!["a".into()];
+        read.ban("a");
         let ids: Vec<String> = read.recently_played(5).into_iter().map(|t| t.id).collect();
         assert_eq!(ids, vec!["b".to_owned()]);
         assert_eq!(read.avoid_songs().len(), 1, "the ban itself still rules");
+    }
+
+    /// The hero asks for the recent plays every frame it shows (the first slide's
+    /// rows among them); the query behind them walks the whole history, so the answer
+    /// is cached between the changes that can move it — and a ban, a play noted or
+    /// an account switching must each drop it.
+    #[test]
+    fn the_recent_plays_answer_from_the_cache_between_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = vec![(song("a", "X", Some(200)), at(2.0), 90, "done"), (song("b", "X", Some(200)), at(1.0), 90, "done")];
+        let mut read = Listening::with_plays(dir.path(), &rows);
+        // the answer the query gives, served again from the cache on the next ask
+        let ids: Vec<String> = read.recently_played(5).into_iter().map(|t| t.id).collect();
+        let again: Vec<String> = read.recently_played(5).into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, again, "the second ask answered from the cache");
+        assert_eq!(ids, vec!["b".to_owned(), "a".to_owned()], "newest first");
+
+        // the account switching drops the cache: the signed-out history is a
+        // different one, and its answer (nothing under no account) must not be
+        // the signed-in cache's
+        read.set_account(None, false);
+        assert!(read.recently_played(5).is_empty(), "one account's cache never answers for another");
+        read.set_account(Some("acct".into()), false);
+        let back: Vec<String> = read.recently_played(5).into_iter().map(|t| t.id).collect();
+        assert_eq!(back, ids, "the ask under the account again rebuilt it");
+
+        // a ban drops it: the banned song sits out of the rebuilt answer
+        read.ban("a");
+        let ids: Vec<String> = read.recently_played(5).into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec!["b".to_owned()], "the banned song sits out");
     }
 
     #[test]

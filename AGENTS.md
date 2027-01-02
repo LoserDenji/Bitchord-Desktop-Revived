@@ -437,6 +437,14 @@ signals are keyed by the store's own scope (the SAPISID `scope_key`, `""`
 signed out), which is what the files were named for — switching accounts
 switches both.
 
+`recently_played` answers from a cache (`listening.rs`), dropped by
+`note_left`, `ban` and `set_account` and expiring after a few seconds:
+the hero asks for it every frame it shows (the greeting card's rows, the
+deck's last track), and the query behind it walks the account's whole
+history on the UI thread — that walk per frame was the first slide's
+frame drops. A new asker on the frame path takes the cache, never the
+query.
+
 ---
 
 ## Fixing PR review comments
