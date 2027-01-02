@@ -1583,7 +1583,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     // The island keeps its own glass (island_glass.rs), not the material system's: the
     // pill's backdrop is the page itself, and only a read of the framebuffer frosts it.
     // Read the bare page before the shadow; the glass covers the shadow's interior.
-    let glass = if frosted {
+    let frost = if frosted {
         // A moving page (a shelf let go, an arrow's page-on, a thumbnail fading in)
         // asks for its own frames while it runs, but not for the one after it lands
         // — the frame that frosts the landing read in (island_glass.rs).
@@ -1595,11 +1595,16 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         None
     };
     widgets::soft_shadow(ui, cap, BAR_H / 2.0, 14.0, 0.3);
-    if glass.is_none() {
+    if frost.is_none() {
         // Without a frame of glass (or with blur off), the pill stands opaque; the
         // frost itself is drawn by its own callback over the shadow, in the layer
         // the painted image used to hold (island_glass.rs).
         ui.painter().rect_filled(cap, BAR_H / 2.0, fill);
+    }
+    // The frost paints over the page's shadow — its filled interior would darken
+    // the glass it was meant to sit behind — and under the pill's own rim.
+    if let Some(frost) = frost {
+        frost.paint(ui);
     }
     // Sonora's island edge: one hairline border and the shadow, no lit top half — the
     // sheen rect stood half the pill tall, so egui clamped its corner arc to the rect's

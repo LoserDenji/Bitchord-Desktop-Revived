@@ -41,6 +41,10 @@ use egui::{Color32, Rect};
 /// far around it, so its rim never has to smear whatever lies beside the pill — and
 /// a patch past the frost's radius, so the full blur has room to run at any zoom.
 const REACH: f32 = 24.0;
+/// The pace the read callback asks its follow-up frames at while a read is still
+/// behind its fence: a frame's worth, enough for the DMA to land without spinning
+/// while nothing else wants frames.
+const FENCE_PACE: Duration = Duration::from_millis(16);
 /// The blur's radius in points — sonora's bar frost (`BAR_BLUR`).
 const RADIUS: f32 = 18.0;
 /// How hard the frost pulls the blur's colours apart around their luma — sonora's
@@ -203,13 +207,16 @@ struct Grab {
     at: (usize, usize),
 }
 
-/// The worker's unit: a grab to frost, the tint to frost it with, the epoch it was
-/// read under, and the last read it is to be judged against.
+/// The worker's unit: a grab to frost, the tint to frost it with, and the epoch it
+/// was read under. The record it is judged against is the worker's own — the reads
+/// it has answered before this one — not a snapshot taken when the job was queued:
+/// two reads in flight together would both snapshot the same frame-thread record
+/// (it cannot advance while they are away), and the older one's answer would then
+/// describe a texture the newer never frosted into.
 struct Job {
     grab: Grab,
     tint: Color32,
     epoch: u64,
-    last: Option<Read>,
 }
 
 /// The worker's answer: the read to record — the judgement every later read is
@@ -260,13 +267,14 @@ impl Glass {
             || s.last.as_ref().is_none_or(|l| l.at.elapsed() >= REFRESH)
     }
 
-    /// Queue this frame's read, if the page under the pill can have moved, and let
-    /// this frame's draw callback paint the frost from the last read that landed.
-    /// Without GL or with heavy blur off, the caller paints the opaque popover
-    /// surface. `Some(())` says the callbacks draw the frost themselves; `None`
-    /// says the frost has nothing to show yet, and the caller stands the pill on its
-    /// fill that frame.
-    pub fn prepare(&mut self, ui: &egui::Ui, pill: Rect, on: bool, tint: Color32, full_rate: bool) -> Option<()> {
+    /// Queue this frame's read, if the page under the pill can have moved. Without
+    /// GL or with heavy blur off, the caller paints the opaque popover surface.
+    /// `Some` says the callbacks draw the frost themselves — but only once the
+    /// caller has painted the returned [`FrostDraw`] where the pill's layering
+    /// wants it (after the page's shadow, before the pill's own rim); `None` says
+    /// the frost has nothing to show this frame, and the caller stands the pill on
+    /// its fill.
+    pub fn prepare(&mut self, ui: &egui::Ui, pill: Rect, on: bool, tint: Color32, full_rate: bool) -> Option<FrostDraw> {
         if !on {
             // Forget the frost wholesale: turning blur back on must not paint pixels
             // from before it went off. The GL objects are freed by the callback
@@ -280,31 +288,45 @@ impl Glass {
                 s.drawn = None;
                 s.dead = false;
             }
-            let state = self.state.clone();
-            let cb = eframe::egui_glow::CallbackFn::new(move |_info, painter| {
-                let gl = painter.gl();
-                let mut s = state.lock().unwrap();
-                unsafe {
-                    for e in &s.in_flight {
-                        if let Some(f) = e.fence {
-                            gl.delete_sync(f.0);
+            // The freeing callback runs only where it can: egui-wgpu logs an
+            // "Unknown paint callback" for a glow callback every frame it skips,
+            // and a blur-off frame with nothing left to free — the common one after
+            // the first — has no GL work to do at all.
+            let free = self.gl && {
+                let s = self.state.lock().unwrap();
+                !s.in_flight.is_empty() || s.frost.is_some()
+            };
+            if free {
+                let state = self.state.clone();
+                let cb = eframe::egui_glow::CallbackFn::new(move |_info, painter| {
+                    let gl = painter.gl();
+                    let mut s = state.lock().unwrap();
+                    unsafe {
+                        for e in &s.in_flight {
+                            if let Some(f) = e.fence {
+                                gl.delete_sync(f.0);
+                            }
+                        }
+                        s.in_flight.clear();
+                        if let Some(t) = s.frost.take() {
+                            gl.delete_texture(t);
                         }
                     }
-                    s.in_flight.clear();
-                    if let Some(t) = s.frost.take() {
-                        gl.delete_texture(t);
-                    }
-                }
-                s.frost_at = (0, 0);
-            });
-            ui.painter().add(egui::PaintCallback { rect: pill, callback: Arc::new(cb) });
+                    s.frost_at = (0, 0);
+                });
+                ui.painter().add(egui::PaintCallback { rect: pill, callback: Arc::new(cb) });
+            }
             return None;
         }
         if !self.gl || pill.any_nan() || pill.width() < 40.0 || pill.height() < 20.0 {
             return None;
         }
         let ppp = ui.ctx().pixels_per_point();
-        let read = self.reads_again(ui, pill, ppp, tint, full_rate);
+        // A dead draw can never paint a read again: no read is issued for it (the
+        // pill stands on its fill, the fallback the dead draw always meant), and
+        // what is already in flight only drains.
+        let dead = self.state.lock().unwrap().dead;
+        let read = !dead && self.reads_again(ui, pill, ppp, tint, full_rate);
         // A read still behind its fence must land even on a frame that issues none:
         // the ring would stall on it otherwise.
         let landing = !self.state.lock().unwrap().in_flight.is_empty();
@@ -315,7 +337,7 @@ impl Glass {
             {
                 let mut w = self.worker.lock().unwrap();
                 if w.is_none() {
-                    *w = Some(spawn_worker());
+                    *w = Some(spawn_worker(ui.ctx().clone()));
                 }
             }
             // The read callback: drains the reads whose fences have signaled (the
@@ -324,6 +346,7 @@ impl Glass {
             // read path now, and it never waits.
             let state = self.state.clone();
             let worker = self.worker.clone();
+            let ctx = ui.ctx().clone();
             let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
                 let gl = painter.gl();
                 let saved = SavedGlState::capture(gl);
@@ -334,61 +357,43 @@ impl Glass {
                     if read {
                         issue(gl, &mut s, info.viewport_in_pixels(), pill, ppp);
                     }
+                    // A read still behind its fence needs a later frame to land it:
+                    // a page that stops asking for frames (paused, the motion over)
+                    // would otherwise stall with the ring half full and its freshest
+                    // read never frosted.
+                    if !s.in_flight.is_empty() {
+                        ctx.request_repaint_after(FENCE_PACE);
+                    }
                 }
                 saved.restore(gl);
             });
             let rect = pill.expand(REACH);
             ui.painter().add(egui::PaintCallback { rect, callback: Arc::new(cb) });
         }
-        let has = {
+        let (draws, owed) = {
             let s = self.state.lock().unwrap();
-            !s.dead && (s.frost.is_some() || s.awaiting)
+            (!s.dead && (s.frost.is_some() || s.awaiting), s.awaiting)
         };
-        if !has {
+        if !draws {
             // Nothing the callbacks can draw — no frost ever landed, or the draw's
             // program could not be built: the pill takes its opaque fill rather than
             // nothing at all.
+            if owed {
+                // A dead draw is owed worker results all the same, and the draw
+                // callback was their only consumer: a bare drain consumes them so
+                // the unbounded channel runs dry instead of growing — nothing GL
+                // runs in it, and the pill keeps its fill while it does.
+                let state = self.state.clone();
+                let worker = self.worker.clone();
+                let cb = eframe::egui_glow::CallbackFn::new(move |_info, _painter| {
+                    let _ = worker.lock().unwrap().as_mut().map(|w| w.drain().count());
+                    state.lock().unwrap().awaiting = false;
+                });
+                ui.painter().add(egui::PaintCallback { rect: pill, callback: Arc::new(cb) });
+            }
             return None;
         }
-        // The draw callback: applies the frosts the worker finished — the read
-        // recorded, the frost uploaded — and paints the texture over the pill's own
-        // rect, in the layer the painted image held, after the page's shadow so the
-        // glass still covers the shadow's interior, and ahead of the pill's own rim
-        // and content. The GL state both the upload and the draw perturb is saved
-        // once, around the pair: the upload leaves the texture bound, and the save
-        // must not capture that as the state to restore.
-        {
-            let state = self.state.clone();
-            let worker = self.worker.clone();
-            let opacity = ui.opacity();
-            let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
-                let gl = painter.gl();
-                let screen = info.screen_size_px;
-                let saved = SavedGlState::capture(gl);
-                let results = worker.lock().unwrap().as_mut().map(|w| w.drain().collect::<Vec<_>>());
-                {
-                    let mut s = state.lock().unwrap();
-                    for f in results.into_iter().flatten() {
-                        // A frost from before the blur turned off — or back on —
-                        // belongs to a run that is gone; it drops here whole.
-                        if f.epoch != s.epoch {
-                            continue;
-                        }
-                        if let Some(read) = f.read {
-                            s.last = Some(read);
-                        }
-                        if let Some(img) = f.img {
-                            upload(gl, &mut s, &img);
-                        }
-                    }
-                    s.awaiting = false;
-                    draw_frost(gl, &mut s, pill, ppp, screen, opacity);
-                }
-                saved.restore(gl);
-            });
-            ui.painter().add(egui::PaintCallback { rect: pill, callback: Arc::new(cb) });
-        }
-        Some(())
+        Some(FrostDraw { state: self.state.clone(), worker: self.worker.clone(), pill, ppp, opacity: ui.opacity() })
     }
 
     /// Free the pack buffers, the fences, the frost texture, the draw program, and
@@ -425,18 +430,86 @@ impl Glass {
     }
 }
 
+/// The frost draw a frame owes the pill, handed back by [`Glass::prepare`] once its
+/// read is queued. The shell paints it where the pill's layering wants it — after
+/// the page's soft shadow (whose filled interior would otherwise sit over the frost
+/// and darken it), before the pill's own rim and content — by calling
+/// [`FrostDraw::paint`] from exactly that place.
+pub struct FrostDraw {
+    state: Arc<Mutex<State>>,
+    worker: Arc<Mutex<Option<Worker>>>,
+    pill: Rect,
+    ppp: f32,
+    opacity: f32,
+}
+
+impl FrostDraw {
+    /// Queue the draw callback: applies the frosts the worker finished — the read
+    /// recorded, the frost uploaded — and paints the texture over the pill's own
+    /// rect. The GL state both the upload and the draw perturb is saved once,
+    /// around the pair: the upload leaves the texture bound, and the save must not
+    /// capture that as the state to restore.
+    pub fn paint(self, ui: &egui::Ui) {
+        let Self { state, worker, pill, ppp, opacity } = self;
+        let cb = eframe::egui_glow::CallbackFn::new(move |info, painter| {
+            let gl = painter.gl();
+            let screen = info.screen_size_px;
+            let saved = SavedGlState::capture(gl);
+            let results = worker.lock().unwrap().as_mut().map(|w| w.drain().collect::<Vec<_>>());
+            {
+                let mut s = state.lock().unwrap();
+                for f in results.into_iter().flatten() {
+                    // A frost from before the blur turned off — or back on —
+                    // belongs to a run that is gone; it drops here whole.
+                    if f.epoch != s.epoch {
+                        continue;
+                    }
+                    if let Some(read) = f.read {
+                        s.last = Some(read);
+                    }
+                    if let Some(img) = f.img {
+                        upload(gl, &mut s, &img);
+                    }
+                }
+                s.awaiting = false;
+                draw_frost(gl, &mut s, pill, ppp, screen, opacity);
+            }
+            saved.restore(gl);
+        });
+        ui.painter().add(egui::PaintCallback { rect: pill, callback: Arc::new(cb) });
+    }
+}
+
 /// Spawn the frost's worker thread: it parks on the channel and frosts whatever
 /// arrives, with a scratch of its own — plain data in, plain data out, nothing of
 /// the GL state's.
-fn spawn_worker() -> Worker {
+fn spawn_worker(ctx: egui::Context) -> Worker {
     let (sender, receiver) = mpsc::sync_channel::<Job>(4);
     let (results_tx, results) = mpsc::channel::<Frost>();
     let thread = std::thread::Builder::new()
         .name("island-frost".into())
         .spawn(move || {
             let mut scratch = Scratch::default();
+            // The judgement record lives on the worker (see [`Job`]): it advances
+            // with the reads answered here, in the order they are answered, and
+            // resets when the epoch moves — the blur toggled off or back on, and
+            // what the old run read no longer describes the new one's pixels.
+            let mut epoch = 0u64;
+            let mut last: Option<Read> = None;
             while let Ok(job) = receiver.recv() {
-                let _ = results_tx.send(frost_job(job, &mut scratch));
+                if job.epoch != epoch {
+                    epoch = job.epoch;
+                    last = None;
+                }
+                let answer = frost_job(job, last, &mut scratch);
+                if let Some(read) = answer.read {
+                    last = Some(read);
+                }
+                let _ = results_tx.send(answer);
+                // The result is consumed by a draw callback: ask for the frame
+                // that will apply it, or a UI that has gone quiet (paused, the
+                // page's motion over) never sees the frost the worker finished.
+                ctx.request_repaint();
             }
         })
         .expect("the frost's worker thread");
@@ -488,9 +561,12 @@ fn drain(gl: &eframe::glow::Context, s: &mut State, sender: Option<&SyncSender<J
         };
         s.in_flight.pop_front();
         if let Some(rgba) = bytes
+            // A dead draw frosts nothing: the bytes have no texture to land in,
+            // so they drop here — the ring still needed its buffer back.
+            && !s.dead
             && let Some(sender) = sender
         {
-            let job = Job { grab: Grab { rgba, w, h, ppp, pill, at }, tint, epoch: s.epoch, last: s.last.clone() };
+            let job = Job { grab: Grab { rgba, w, h, ppp, pill, at }, tint, epoch: s.epoch };
             if sender.try_send(job).is_ok() {
                 s.awaiting = true;
             }
@@ -548,11 +624,12 @@ fn issue(gl: &eframe::glow::Context, s: &mut State, vp: egui::epaint::ViewportIn
 }
 
 /// One read's bytes frosted, off the frame thread: the checksum decides whether the
-/// blur runs at all, and the answer carries the read to record and the frost to
+/// blur runs at all — judged against `last`, the worker's own record of the read
+/// before this one — and the answer carries the read to record and the frost to
 /// upload wherever the page had moved. `None` on both — the driver handed back all
 /// zero bytes — keeps the frost standing rather than paint a black pill out of it.
-fn frost_job(job: Job, s: &mut Scratch) -> Frost {
-    let Job { grab, tint, epoch, last } = job;
+fn frost_job(job: Job, last: Option<Read>, s: &mut Scratch) -> Frost {
+    let Job { grab, tint, epoch } = job;
     if grab.rgba.iter().all(|&v| v == 0) {
         return Frost { epoch, read: None, img: None };
     }
@@ -1184,18 +1261,18 @@ mod tests {
     #[test]
     fn the_worker_frosts_only_changed_reads() {
         let mut scratch = Scratch::default();
-        let job = |grab: Grab, last: Option<Read>, epoch: u64| Job { grab, tint: Color32::WHITE, epoch, last };
+        let job = |grab: Grab, epoch: u64| Job { grab, tint: Color32::WHITE, epoch };
         // zero bytes: a driver that handed nothing back keeps the frost standing
         let zero = Grab { rgba: vec![0u8; 716 * 112 * 4], w: 716, h: 112, ppp: 1.0, pill: pill(), at: (24, 24) };
-        let f = frost_job(job(zero, None, 0), &mut scratch);
+        let f = frost_job(job(zero, 0), None, &mut scratch);
         assert!(f.read.is_none() && f.img.is_none(), "zero bytes answered nothing");
         // changed — no last read to spare it: frosts, and is recorded where taken
-        let f = frost_job(job(grab(), None, 0), &mut scratch);
+        let f = frost_job(job(grab(), 0), None, &mut scratch);
         assert!(f.img.is_some(), "a first read frosted");
         let read = f.read.expect("the read is recorded");
         assert_eq!(read.pill, pill(), "recorded where it was taken");
         // the same read again: the blur is spared, the record refreshed
-        let f2 = frost_job(job(grab(), Some(read), 0), &mut scratch);
+        let f2 = frost_job(job(grab(), 0), Some(read), &mut scratch);
         assert!(f2.img.is_none(), "an unchanged read spared its blur");
         assert!(f2.read.is_some(), "and the record still stands");
         // a read taken where the pill has glided frosts even unchanged bytes again:
@@ -1203,8 +1280,36 @@ mod tests {
         let moved = Rect::from_min_size(egui::pos2(110.0, 700.0), pill().size());
         let mut g2 = grab();
         g2.pill = moved;
-        let f3 = frost_job(job(g2, Some(read), 0), &mut scratch);
+        let f3 = frost_job(job(g2, 0), Some(read), &mut scratch);
         assert!(f3.img.is_some(), "a read taken where the pill has glided frosts again");
+    }
+
+    /// Two reads queued back-to-back are judged against the worker's own preceding
+    /// answer, never against a snapshot of the frame thread's record: the older of
+    /// the two would otherwise be spared against a record the newer's frost never
+    /// touched, and the texture and the record would disagree from then on — the
+    /// page could stand still forever with a frost of the wrong page showing.
+    #[test]
+    fn back_to_back_reads_keep_the_record_and_the_frost_together() {
+        let mut scratch = Scratch::default();
+        let job = |grab: Grab, epoch: u64| Job { grab, tint: Color32::WHITE, epoch };
+        // The texture and the record describe A; the ring hands back B, then A —
+        // both queued while the frame thread's record still said A.
+        let sum = fnv1a(&grab().rgba);
+        let mut last = Some(Read { pill: pill(), ppp: 1.0, tint: Color32::WHITE, sum, at: Instant::now() });
+        let mut b = grab();
+        b.rgba[640..704].fill(200);
+        // B lands first: it differs from A, frosts, and the worker's record moves to B
+        let fb = frost_job(job(b, 0), last, &mut scratch);
+        assert!(fb.img.is_some(), "a changed read frosted");
+        last = fb.read;
+        // A lands behind it, judged against the worker's own B — not the A the
+        // frame thread still holds — so it frosts too, and the frost it leaves
+        // matches the record that survives it
+        let fa = frost_job(job(grab(), 0), last, &mut scratch);
+        assert!(fa.img.is_some(), "the older read frosted against the newer's record");
+        let read = fa.read.expect("the read is recorded");
+        assert_eq!(read.sum, sum, "and the record describes the page it frosted");
     }
 
     /// Turning the frost off drops what it frosted, so turning it back on stands on
