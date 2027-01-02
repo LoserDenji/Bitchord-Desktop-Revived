@@ -58,11 +58,9 @@ pub(super) fn open_progress(ctx: &egui::Context, on: bool) -> f32 {
     // so a reset left to the bar would never run and the reopen would go ungreeted.
     if on && !ctx.data(|d| d.get_temp::<NpOpen>(id).is_some_and(|a| a.on)) {
         ctx.data_mut(|d| {
-            d.insert_temp(greeted_id(), false);
             // The capsule grows out of the dot again on every open, whatever the
             // close skipped: a reduce-motion close leaves the bar unread, and a
             // ramp left to the bar would start grown on the reopen.
-            d.insert_temp(Spawn::id(), Spawn::default());
         });
     }
     // Reduce motion lands the flight at once.
@@ -586,759 +584,456 @@ fn body(app: &mut App, ui: &mut Ui, now: f64, flight: Option<Flight>) {
         }
     }
 
-    // Corner toggles in one pill, bottom-right: lyrics and up next as its two segments,
-    // the liquid-glass circle riding whichever panel is showing. Clicking the lit one
-    // returns to the artwork alone — the same trip the ⋯ menu's rows and the L/Q keys make.
-    corner_pill(app, ui, now, area, no_lyrics);
+    // Bottom-right unified Liquid Glass capsule holding Lyrics and Up next side by side
+    // with a uniform 1 px rim and accent-tinted active indicator.
+    let accent = app.accent_color();
+    let ink = |h: f32| theme::lerp_color(theme::text_dim(), theme::text(), h);
+    let cap_rect = Rect::from_min_size(pos2(area.right() - 88.0, area.bottom() - 41.0), vec2(86.0, 42.0));
+    super::glass::paint(ui, cap_rect, &super::glass::Material::clear(accent, 21.0));
+    ui.painter().rect_stroke(cap_rect, 21.0, egui::Stroke::new(1.0, Color32::from_white_alpha(46)), egui::StrokeKind::Inside);
+    ui.painter().line_segment(
+        [pos2(cap_rect.center().x, cap_rect.top() + 11.0), pos2(cap_rect.center().x, cap_rect.bottom() - 11.0)],
+        egui::Stroke::new(1.0, Color32::from_white_alpha(26)),
+    );
+    let corner = |ui: &mut Ui, center: Pos2, key: &str, name: &str| -> egui::Response {
+        let r = Rect::from_center_size(center, Vec2::splat(36.0));
+        let resp = ui.interact(r, egui::Id::unique(("np-corner", key)), Sense::click());
+        named(resp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand)
+    };
+    let r = corner(ui, pos2(cap_rect.left() + 22.0, cap_rect.center().y), "lyrics", tr!("settings-lyrics"));
+    let h = theme::anim_bool(ui.ctx(), r.id.with("h"), r.hovered(), 0.15);
+    let on = app.np_tab == NpTab::Lyrics && !no_lyrics;
+    if on || h > 0.01 {
+        let fill = if on { theme::with_alpha(accent, 0.22 + 0.08 * h) } else { theme::glass(0.10 * h) };
+        ui.painter().circle_filled(r.rect.center(), 16.0, fill);
+    }
+    if on {
+        ui.painter().circle_stroke(r.rect.center(), 16.0, egui::Stroke::new(1.0, theme::with_alpha(accent, 0.42)));
+    }
+    glyphs::draw(ui, r.rect.center(), 18.0, if on { glyphs::LYRICS } else { glyphs::LYRICS_OFF }, if on { accent } else { ink(h) });
+    if r.clicked() {
+        app.np_tab = if on { NpTab::Art } else { NpTab::Lyrics };
+        app.queue_open = false;
+    }
+    let r = corner(ui, pos2(cap_rect.right() - 22.0, cap_rect.center().y), "queue", tr!("ui-up-next"));
+    let h = theme::anim_bool(ui.ctx(), r.id.with("h"), r.hovered(), 0.15);
+    let on = app.np_tab == NpTab::UpNext;
+    if on || h > 0.01 {
+        let fill = if on { theme::with_alpha(accent, 0.22 + 0.08 * h) } else { theme::glass(0.10 * h) };
+        ui.painter().circle_filled(r.rect.center(), 16.0, fill);
+    }
+    if on {
+        ui.painter().circle_stroke(r.rect.center(), 16.0, egui::Stroke::new(1.0, theme::with_alpha(accent, 0.42)));
+    }
+    glyphs::draw(ui, r.rect.center(), 18.0, glyphs::QUEUE, if on { accent } else { ink(h) });
+    if r.clicked() {
+        app.toggle_queue();
+    }
 
     volume_bar(app, ui, full, content);
 }
 
-/// The volume along the view's left edge: the margin stays empty until the pointer
-/// comes into it — or the view opens, where the capsule stands for a spell so the
-/// edge is met before it is needed — then a capsule grows in out of the edge as a
-/// tiny circle, the level filling it from the foot in the accent the view wears, the
-/// mute at its foot, dragged or clicked like any slider, the wheel a nudge. Left
-/// alone it lingers two seconds, then shrinks back into the edge. Topping out stands
-/// the top up past the capsule and bounces it home; muting lands the same bounce at
-/// the foot, where the level fell. The view keeps its breathing room; the edge only
-/// has to be asked.
+/// The volume along the view's left edge: a frosted Liquid Glass capsule in the
+/// spirit of Samsung One UI that glides smoothly out of the bezel when the pointer
+/// approaches. A thick rounded pill fills fluidly from bottom to top, with a
+/// subtle grip notch, floating percentage chip while adjusting, and an integrated
+/// round mute button at the foot.
 fn volume_bar(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
     let open_id = egui::Id::unique("np-vol-open");
     let was = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
-    // The window's resize border owns the outermost sliver in a layer above this
-    // one, so the hover is read from the pointer's position rather than egui's
-    // `rect_contains_pointer`, which would report the border's verdict instead.
     let hover = |r: Rect| ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
-    // The strip that wakes the bar starts past the resize border; once awake, the
-    // capsule's own ground holds it — and any press, so a drag past it doesn't
-    // leave the level behind a closing bar.
-    let strip = Rect::from_min_max(pos2(full.left() + 5.0, content.top()), pos2(full.left() + 38.0, content.bottom()));
-    let h = (content.height() * 0.55).clamp(150.0, 320.0);
-    // A little off the window's edge, so the resting capsule never kisses the frame.
-    let rest = Rect::from_center_size(pos2(full.left() + 22.0, content.center().y), vec2(30.0, h));
-    let ground = rest.expand(6.0);
-    let now = ui.input(|i| i.time);
-
-    // The bar lingers two seconds past its last reason to stand — the pointer on the
-    // strip or its ground, a held press — instead of vanishing with it, and the view
-    // opens to the capsule standing for the same spell, so the listener meets it once
-    // before they need it.
-    const DWELL: f64 = 2.0;
-    let until_id = egui::Id::unique("np-vol-until");
-    let mut until = ui.ctx().data(|d| d.get_temp::<f64>(until_id)).unwrap_or(0.0);
-    let greet_id = greeted_id();
-    let mut greeted = ui.ctx().data(|d| d.get_temp::<bool>(greet_id)).unwrap_or(false);
-    if !app.np_open {
-        greeted = false;
-    } else if !greeted {
-        until = now + DWELL;
-        greeted = true;
-    }
-    let held = was && (hover(ground) || ui.input(|i| i.pointer.any_down()));
-    if hover(strip) || held {
-        until = now + DWELL;
-    }
-    // The view closing takes the bar with it: the closing frames stay asleep however
-    // the dwell or the pointer runs, so the capsule shrinks back into the edge while
-    // the sheet goes, and no closing frame records a baseline the reopen could fire
-    // a bounce from.
-    let open = app.np_open && (hover(strip) || held || now < until);
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(open_id, open);
-        d.insert_temp(until_id, until);
-        d.insert_temp(greet_id, greeted);
-    });
-    if open {
-        // The dwell's deadline needs a frame to land on even when nothing else
-        // repaints, or a still pointer would hold the capsule up long past it — and
-        // a paused window paints nothing on its own, so the awake bar also keeps a
-        // slow frame coming: the impact reads its crossings between consecutive
-        // frames, and a mute landing on a still bar would otherwise fall outside
-        // that window and lose its bounce.
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_secs_f64(((until - now).min(0.05)).max(0.016)));
-    }
-    let locked = app.volume_locked();
-    let vol = super::shell::volume_now(app);
-    let reduce = theme::speed() <= 0.0;
-
-    // The impact: the level topping out or the mute landing fires it — one crossing
-    // between consecutive frames that saw the bar, not a state. The baseline is taken
-    // every frame the bar is called, awake or not, and a gap longer than one resets
-    // it, so a change made out of sight — the view closed, the bar asleep, reduce
-    // motion's instant reveal — never fires it on the way back in.
-    let imp_id = egui::Id::unique("np-vol-impact");
-    let mut imp = ui.ctx().data(|d| d.get_temp::<Impact>(imp_id)).unwrap_or_default();
-    // The view on its way out: the bar stops being called once the flight is done,
-    // so the baseline retires now rather than firing on the way back in.
-    if !app.np_open {
-        imp.prev = None;
-        imp.seen = None;
-    }
-    // The crest stands the top up; the mute lands the bounce at the foot, where the
-    // level fell.
-    let crossing = imp.prev.and_then(|prev| {
-        if prev < 0.995 && vol >= 0.995 {
-            Some(true)
-        } else if prev > 0.0 && vol <= 0.0 {
-            Some(false)
-        } else {
-            None
-        }
-    });
-    if open && imp.seen.is_some_and(|seen| now - seen <= 0.1)
-        && let Some(up) = crossing
-    {
-        if reduce {
-            // Every transition lands at once: the crossing is the level's, the
-            // capsule keeps its shape.
-            imp.value = 0.0;
-            imp.vel = 0.0;
-            imp.target = 0.0;
-        } else {
-            imp.fire(up);
-        }
-    }
-    imp.seen = Some(now);
-    imp.prev = if open { Some(vol) } else { None };
-    let impact = if reduce {
-        imp.value = 0.0;
-        imp.vel = 0.0;
-        imp.target = 0.0;
-        0.0
-    } else {
-        imp.tick(now)
-    };
-    let live = imp.live();
-    // Which end the standing bounce moves, read before the state goes back: the draw
-    // hangs the stretch off the fired end.
-    let at_foot = !imp.up;
-    ui.ctx().data_mut(|d| d.insert_temp(imp_id, imp));
-    if live {
-        ui.ctx().request_repaint();
-    }
-    // The capsule grows in out of the edge as a tiny circle — no fade — and shrinks
-    // back into it on the way out: the edge it lives on is where it spawns.
-    let spawn_id = Spawn::id();
-    let mut grow = ui.ctx().data(|d| d.get_temp::<Spawn>(spawn_id)).unwrap_or_default();
-    let spawn = grow.tick(open, now, reduce);
-    let growing = grow.live(open);
-    ui.ctx().data_mut(|d| d.insert_temp(spawn_id, grow));
-    if growing {
-        ui.ctx().request_repaint();
-    }
-    if spawn <= 0.001 {
+    let pill_w = 46.0;
+    let h = (content.height() * 0.44).clamp(196.0, 292.0);
+    let center_y = content.center().y;
+    let margin_left = 14.0;
+    let resting = Rect::from_center_size(pos2(full.left() + margin_left + pill_w * 0.5, center_y), vec2(pill_w, h));
+    // Generous wake strip past the resize border; once awake, the capsule's own
+    // ground (or an active drag anywhere) keeps it open smoothly.
+    let strip = Rect::from_min_max(pos2(full.left() + 5.0, content.top()), pos2(full.left() + 48.0, content.bottom()));
+    let ground = resting.expand2(vec2(18.0, 14.0));
+    let open = hover(strip) || (was && (hover(ground) || ui.input(|i| i.pointer.any_down())));
+    ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
+    let reveal = theme::anim_bool_soft(ui.ctx(), "np-vol-reveal", open, 0.22);
+    if reveal <= 0.002 {
         return;
     }
-    // The contents arrive as the capsule forms, not before there is a capsule to
-    // wear them.
-    let formed = ((spawn - 0.55) / 0.4).clamp(0.0, 1.0);
-    // The morphed capsule: a dot on the edge growing into the resting one, its
-    // centre sliding off the edge as it does. The impact stands the fired end up
-    // past it — the top on a top-out, the foot on a mute.
-    const DOT: f32 = 5.0;
-    let morph = Rect::from_center_size(
-        pos2(egui::lerp(full.left() + 3.0..=rest.center().x, spawn), content.center().y),
-        vec2(egui::lerp(DOT..=rest.width(), spawn), egui::lerp(DOT..=rest.height(), spawn)),
-    );
-    let rise = if at_foot { 0.0 } else { Impact::STRETCH * impact };
-    let sink = if at_foot { Impact::STRETCH * impact } else { 0.0 };
-    let capsule = Rect::from_min_max(pos2(morph.left(), morph.top() - rise), pos2(morph.right(), morph.bottom() + sink));
-    let mut resp = ui.interact(
-        capsule.expand2(vec2(5.0, 0.0)),
-        egui::Id::unique("np-vol"),
-        if locked { Sense::hover() } else { Sense::click_and_drag() },
-    );
-    if !locked {
-        resp = resp.on_hover_cursor(egui::CursorIcon::ResizeVertical);
-    }
-    let vh = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || (!locked && resp.dragged()), 0.15);
-    resp.widget_info(|| egui::WidgetInfo::slider(!locked, vol as f64, tr!("ui-volume")));
-    if !locked {
-        if let Some(p) = resp.interact_pointer_pos() && (resp.dragged() || resp.clicked()) {
-            // The drag maps onto the resting capsule: while the impact stands the
-            // fired end past the capsule, mapping onto the stretched one would read
-            // the held pointer against the wrong height — and a top-out would dip
-            // below the crossing, re-firing the bounce it rides, over and over.
-            super::shell::set_volume(app, ((rest.bottom() - p.y) / rest.height()).clamp(0.0, 1.0));
-        }
-        if resp.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                super::shell::set_volume(app, (vol + scroll * app.volume_per_px()).clamp(0.0, 1.0));
-            }
-        }
-    }
 
-    // The capsule itself, over whatever cover the background carries; the level fills
-    // it from the foot in the accent — the sleeve's colour the view wears — where the
-    // old bar stood in white. A volume locked at 100 keeps its faint ink.
-    ui.painter().rect_filled(capsule, capsule.width() / 2.0, theme::shade(0.30));
-    let now = super::shell::volume_now(app);
-    let fill_col = if locked { theme::text_faint() } else { app.accent_color() };
-    let fill = Rect::from_min_max(pos2(capsule.left(), capsule.bottom() - capsule.height() * now), capsule.max);
-    // The whole capsule under a clip at the level, so the fill keeps the foot's
-    // curve at low volume instead of a short pill of its own.
-    ui.painter().with_clip_rect(fill).rect_filled(capsule, capsule.width() / 2.0, fill_col);
-    if vh > 0.0 && formed > 0.001 {
-        // How loud it stands, said while the bar is being held: above the capsule
-        // past half, sliding under its foot below — up from beneath the bar as the
-        // level climbs past half, back under as it falls. The foot is the clip: what
-        // stands below the bar is not for the listener to see.
-        let below = theme::anim_bool(ui.ctx(), "np-vol-label-below", now < 0.5, 0.2);
-        let y = egui::lerp(capsule.top() - 11.0..=capsule.bottom() + 13.0, below);
-        let pct = if locked { "100% (Locked)".to_owned() } else { format!("{}%", (now * 100.0).round()) };
-        let clip = Rect::from_min_max(pos2(capsule.left(), content.top()), pos2(capsule.right() + 80.0, capsule.bottom()));
-        ui.painter()
-            .with_clip_rect(clip)
-            .text(pos2(capsule.right() + 6.0, y), egui::Align2::LEFT_CENTER, pct, theme::semibold(11.5), theme::with_alpha(theme::text(), vh * formed));
-    }
-    // The mute at the capsule's foot, the player bar's own trip. Its ink flips where
-    // the fill has climbed past it — dark over a pale accent, the text ink otherwise —
-    // and reads over the empty capsule as the text ink does. It takes the drag as
-    // well as the click: its hit sits inside the slider's, and a press that moves
-    // would otherwise hand the drag to the level under it. And it answers only once
-    // the capsule has formed: while it grows or shrinks the glyph is not there to
-    // press, and a press at its foot belongs to the level under it.
-    let m = Rect::from_center_size(pos2(capsule.center().x, capsule.bottom() - 15.0), Vec2::splat(26.0));
-    let mute_senses = !locked && formed >= 1.0;
-    let mut mresp = ui.interact(m, egui::Id::unique("np-vol-mute"), if mute_senses { Sense::click_and_drag() } else { Sense::hover() });
-    if mute_senses {
+    let slide_x = -(pill_w + margin_left + 10.0) * (1.0 - reveal);
+    let pill = resting.translate(vec2(slide_x, 0.0));
+    let locked = app.volume_locked();
+    let vol = super::shell::volume_now(app);
+
+    // Mute button lives at the bottom of the capsule; register its interaction
+    // first so clicks on the speaker puck never nudge the slider behind it.
+    let mute_size = 34.0;
+    let m = Rect::from_center_size(pos2(pill.center().x, pill.bottom() - 24.0), Vec2::splat(mute_size));
+    let track_top = pill.top() + 18.0;
+    let track_bot = m.top() - 14.0;
+    let track_hit = Rect::from_min_max(pos2(pill.left() + 4.0, track_top - 4.0), pos2(pill.right() - 4.0, track_bot + 4.0));
+
+    let mut mresp = ui.interact(m, egui::Id::unique("np-vol-mute"), if locked { Sense::hover() } else { Sense::click() });
+    if !locked {
         mresp = mresp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    } else if locked {
+    } else {
         mresp = mresp.on_hover_text("Volume locked at 100%");
     }
-    let mh = theme::anim_bool(ui.ctx(), mresp.id.with("h"), mresp.hovered(), 0.15);
-    if mh > 0.0 && !locked {
-        ui.painter().circle_filled(m.center(), 15.0, theme::glass(0.09 * mh * formed));
+    let mut resp = ui.interact(track_hit, egui::Id::unique("np-vol"), if locked { Sense::hover() } else { Sense::click_and_drag() });
+    if !locked {
+        let cursor = if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::PointingHand };
+        resp = resp.on_hover_cursor(cursor);
     }
-    let on_fill = theme::on_fill(fill_col);
-    let empty_ink = theme::lerp_color(theme::text_dim(), theme::text(), mh.max(formed));
-    // How much of the mute the fill stands behind: the glyph is 15 pt, so from its
-    // centre ±9 the fill's top edge walks it from bare to covered. Locked at 100 the
-    // fill covers it whole, and its ink is whatever reads on the faint fill.
-    let covered = ((m.center().y + 9.0 - fill.top()) / 18.0).clamp(0.0, 1.0);
-    let mute_ink = theme::lerp_color(empty_ink, on_fill, covered);
-    glyphs::draw(ui, m.center(), 15.0, glyphs::VOLUME[glyphs::volume_step(now)], theme::with_alpha(mute_ink, formed));
-    if mute_senses && mresp.clicked() {
-        super::shell::toggle_mute(app, ui.ctx());
-    }
-}
+    let active_drag = !locked && resp.dragged();
+    let vh = theme::anim_bool_soft(ui.ctx(), resp.id.with("h"), resp.hovered() || active_drag, 0.16);
+    resp.widget_info(|| egui::WidgetInfo::slider(!locked, vol as f64, tr!("ui-volume")));
 
-/// The capsule's end impact: an under-damped spring fired on one crossing — the level
-/// topping out stands the top up past the capsule, the mute landing drops the foot
-/// below it — that takes the fired end home, the way back its second bounce. Only the
-/// crossing fires it: a level parked at either end says nothing, and a bounce already
-/// on its way is not re-fired by the frame that sees it.
-#[derive(Clone, Default)]
-struct Impact {
-    value: f64,
-    vel: f64,
-    target: f64,
-    /// Which end the standing bounce moves: the top on a top-out, the foot on a
-    /// mute. A crossing carries its own direction in, and a re-fire keeps the
-    /// bounce's end with it.
-    up: bool,
-    /// The level the last awake frame saw, so a top-out or a mute is read as one
-    /// crossing; `None` while the bar sleeps, so a change out of sight never fires
-    /// it on the way back in.
-    prev: Option<f32>,
-    /// The last frame the bar was called, awake or not: a crossing only counts
-    /// between consecutive frames, so a gap — the view closed, the bar asleep —
-    /// starts the baseline over rather than firing on the return.
-    seen: Option<f64>,
-    last: Option<f64>,
-}
-
-impl Impact {
-    /// Under-damped on purpose — ζ ≈ 0.36 at k = 170 — so the stretch overshoots its
-    /// crest and the way home undershoots: the bounce.
-    const STIFFNESS: f64 = 170.0;
-    const DAMPING: f64 = 9.5;
-    /// How far the fired end stands past the capsule at full stretch, points — a
-    /// little, as the impact reads: the spring's overshoot lifts the peak a third
-    /// past it.
-    const STRETCH: f32 = 7.0;
-
-    /// The upward kick a re-fire gives: the old way down is not the crest, and a
-    /// crossing above the target — just past it — needs the energy to stretch
-    /// again before the way home.
-    const REKICK: f64 = 7.0;
-
-    /// A crossing fired the bounce: `up` stands the top past the capsule, a mute
-    /// drops the foot below it.
-    fn fire(&mut self, up: bool) {
-        // A crossing to the other end while this bounce still moves drops the old
-        // end's spring instead of flipping its stretch across in one frame: the
-        // new end starts from rest and gets its own visible bounce.
-        if self.up != up && self.live() {
-            self.value = 0.0;
-            self.vel = 0.0;
-            self.target = 0.0;
+    if !locked {
+        if let Some(p) = resp.interact_pointer_pos() && (resp.dragged() || resp.clicked()) {
+            super::shell::set_volume(app, ((track_bot - p.y) / (track_bot - track_top)).clamp(0.0, 1.0));
         }
-        self.up = up;
-        self.target = 1.0;
-        if self.vel < 0.0 {
-            self.vel = Self::REKICK;
+        if resp.hovered() || mresp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                super::shell::set_volume(app, (super::shell::volume_now(app) + scroll * app.volume_per_px()).clamp(0.0, 1.0));
+            }
+        }
+        if mresp.clicked() {
+            super::shell::toggle_mute(app, ui.ctx());
         }
     }
 
-    /// One frame of the spring. The way home is flipped to once the stretch has
-    /// crested — the spring's own overshoot past the target is the bounce's rise —
-    /// so the fire is always one impulse and never a hold.
-    fn tick(&mut self, now: f64) -> f32 {
-        let dt = (now - self.last.unwrap_or(now)).clamp(0.0, 0.1);
-        self.last = Some(now);
-        let (x, v) = spring_step(self.value, self.vel, self.target, dt, Self::STIFFNESS, Self::DAMPING);
-        self.value = x;
-        self.vel = v;
-        if self.target > 0.0 && self.vel < 0.0 {
-            self.target = 0.0;
+    let now = super::shell::volume_now(app);
+    // Smooth glide for clicks/wheel nudges; snap instantaneously while dragging.
+    let vis_id = egui::Id::unique("np-vol-vis");
+    let vis = if active_drag {
+        ui.ctx().data_mut(|d| d.insert_temp(vis_id, now));
+        now
+    } else {
+        let prev = ui.ctx().data(|d| d.get_temp::<f32>(vis_id)).unwrap_or(now);
+        let next = prev + (now - prev) * 0.28;
+        let next = if (next - now).abs() < 0.002 { now } else { ui.ctx().request_repaint(); next };
+        ui.ctx().data_mut(|d| d.insert_temp(vis_id, next));
+        next
+    };
+
+    let outer = ui.clip_rect();
+    ui.set_clip_rect(Rect::from_min_max(pos2(outer.left().max(full.left()), outer.top().max(full.top())), pos2(outer.right(), outer.bottom())));
+
+    let ambient = super::glass::ambient(ui.ctx());
+    let light = theme::light();
+    let pill_r = pill.width() * 0.5;
+    // Soft ambient elevation shadow beneath the frosted capsule.
+    ui.painter().add(egui::Shadow {
+        offset: [0, 8],
+        blur: 22,
+        spread: 0,
+        color: Color32::from_black_alpha(if light { 28 } else { 78 }),
+    }.as_shape(pill, pill_r));
+    // Real frosted Liquid Glass backdrop with specular bevel.
+    super::glass::paint(ui, pill, &super::glass::Material::island(ambient, pill_r));
+    // Delicate specular inner rim for that crisp One UI / glass edge.
+    ui.painter().rect_stroke(
+        pill.shrink(0.5),
+        pill_r,
+        egui::Stroke::new(1.0, Color32::from_white_alpha(if light { 120 } else { 42 })),
+        egui::StrokeKind::Inside,
+    );
+
+    // Thick Samsung One UI–style rounded volume track & fluid fill.
+    let tw = 14.0 + 4.0 * vh;
+    let tr = Rect::from_min_max(pos2(pill.center().x - tw * 0.5, track_top), pos2(pill.center().x + tw * 0.5, track_bot));
+    let tr_r = tw * 0.5;
+    let track_bg = if light { Color32::from_black_alpha(28) } else { Color32::from_white_alpha(30) };
+    ui.painter().rect_filled(tr, tr_r, track_bg);
+    ui.painter().rect_stroke(
+        tr,
+        tr_r,
+        egui::Stroke::new(0.75, Color32::from_white_alpha(if light { 70 } else { 22 })),
+        egui::StrokeKind::Inside,
+    );
+
+    let (fill_col, glow_col) = if locked {
+        (Color32::from_white_alpha(150), Color32::from_white_alpha(40))
+    } else if app.accent_controls {
+        let a = app.accent_color();
+        (a, theme::with_alpha(a, 0.28))
+    } else if light {
+        (Color32::from_gray(28), Color32::from_black_alpha(30))
+    } else {
+        (Color32::from_white_alpha(238), Color32::from_white_alpha(45))
+    };
+
+    if vis > 0.004 {
+        let fill_h = (tr.height() * vis).max(tw.min(tr.height()));
+        let fill_r = Rect::from_min_size(pos2(tr.left(), tr.bottom() - fill_h), vec2(tw, fill_h));
+        if vh > 0.05 && !locked {
+            ui.painter().rect_filled(fill_r.expand(2.5 * vh), tr_r + 2.5 * vh, theme::with_alpha(glow_col, vh));
         }
-        self.value as f32
-    }
-
-    /// Whether the bounce still has anything left to draw.
-    fn live(&self) -> bool {
-        self.target > 0.0 || self.value.abs() > 0.001 || self.vel.abs() > 0.01
-    }
-}
-
-/// The capsule's growth in and out of the edge: stepped by hand, the way the impact
-/// is, because egui's animation manager plants a missing animation at its target —
-/// the very first frame the view calls the bar would snap the capsule in grown
-/// instead of growing it out of the dot.
-#[derive(Clone, Default)]
-struct Spawn {
-    value: f32,
-    last: Option<f64>,
-}
-
-impl Spawn {
-    /// The dot-to-capsule trip, there and back, in seconds.
-    const SECS: f32 = 0.22;
-
-    fn id() -> egui::Id {
-        egui::Id::unique("np-vol-spawn")
-    }
-
-    /// One frame of the ramp: a fixed rate, so neither end lingers. Reduce motion
-    /// lands at once, from either end, and never stalls.
-    fn tick(&mut self, on: bool, now: f64, reduce: bool) -> f32 {
-        let dt = (now - self.last.unwrap_or(now)).clamp(0.0, 0.1);
-        self.last = Some(now);
-        let target = if on { 1.0 } else { 0.0 };
-        let step = (dt / f64::from(Self::SECS)) as f32;
-        self.value = if reduce || (target - self.value).abs() <= step {
-            target
+        ui.painter().rect_filled(fill_r, tr_r, fill_col);
+        // Subtle top catchlight & grip tick inside the filled pill.
+        let tick_y = fill_r.top() + (tw * 0.5).min(fill_h * 0.5);
+        let tick_w = (tw * 0.42) * (0.65 + 0.35 * vh);
+        let tick_ink = if !app.accent_controls && !light {
+            Color32::from_black_alpha((80.0 + 70.0 * vh) as u8)
         } else {
-            self.value + step * (target - self.value).signum()
+            Color32::from_white_alpha((130.0 + 90.0 * vh) as u8)
         };
-        self.value
+        ui.painter().line_segment(
+            [pos2(tr.center().x - tick_w * 0.5, tick_y), pos2(tr.center().x + tick_w * 0.5, tick_y)],
+            egui::Stroke::new(2.0, tick_ink),
+        );
     }
 
-    /// Whether the ramp still has anywhere left to go.
-    fn live(&self, on: bool) -> bool {
-        self.value != if on { 1.0 } else { 0.0 }
-    }
-}
+    // Subtle divider between the slider well and mute puck.
+    ui.painter().line_segment(
+        [pos2(pill.center().x - 10.0, m.top() - 7.0), pos2(pill.center().x + 10.0, m.top() - 7.0)],
+        egui::Stroke::new(1.0, Color32::from_white_alpha(if light { 50 } else { 26 })),
+    );
 
-/// Now playing's corner toggles in one pill, bottom right: a transparent shell around
-/// the lyrics and up-next segments, with the liquid-glass circle riding whichever
-/// panel is showing — BitChord's GlassSelectionPill on the two-segment trip, the dock's
-/// pill motion carried over minus the drag, for a tap is the only way this one moves.
-/// Artwork alone leaves the two glyphs bare: the circle only shows while a panel does.
-fn corner_pill(app: &mut App, ui: &mut Ui, now: f64, area: Rect, no_lyrics: bool) {
-    let accent = app.accent_color();
-    let ink = |h: f32| theme::lerp_color(theme::text_dim(), theme::text(), h);
-    // The two segments ride as close as the resting circle allows — a breath of shell
-    // between them, no more: the pill is one capsule, not two circles held apart.
-    let lyrics_c = pos2(area.right() - 56.0, area.bottom() - 20.0);
-    let queue_c = pos2(area.right() - 20.0, area.bottom() - 20.0);
-    // The pill's whole ground answers for itself: a click in the gap between the two
-    // segments lands on the pill, not the queue row or the lyric line behind it.
-    // Registered ahead of the segments, so they stay the top hit where they stand and
-    // the shell only speaks for the space between them.
-    let shell = Rect::from_min_max(pos2(lyrics_c.x - 17.0, lyrics_c.y - 17.0), pos2(queue_c.x + 17.0, queue_c.y + 17.0));
-    ui.interact(shell, egui::Id::unique("np-corner-shell"), Sense::click());
-    let seg = |ui: &mut Ui, center: Pos2, key: &str, name: &str| -> egui::Response {
-        let r = Rect::from_center_size(center, Vec2::splat(34.0));
-        let resp = ui.interact(r, egui::Id::unique(("np-corner", key)), Sense::click());
-        named(resp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand)
+    // Integrated circular Liquid Glass mute button.
+    let mh = theme::anim_bool_soft(ui.ctx(), mresp.id.with("h"), mresp.hovered(), 0.16);
+    let puck_bg = if light {
+        Color32::from_black_alpha((16.0 + 22.0 * mh) as u8)
+    } else {
+        Color32::from_white_alpha((18.0 + 30.0 * mh) as u8)
     };
-    let lr = seg(ui, lyrics_c, "lyrics", tr!("settings-lyrics"));
-    if lr.clicked() && app.np_open {
-        let on = app.np_tab == NpTab::Lyrics && !no_lyrics;
-        app.np_tab = if on { NpTab::Art } else { NpTab::Lyrics };
-        // The port's trip: lyrics over the queue puts the panel away, wherever the
-        // drawer stood. The guard keeps the closing sheet's clicks out, as the
-        // queue's own trip does — a click on the closing sheet must not choose the
-        // next open's tab or turn the drawer behind it.
-        app.queue_open = false;
+    ui.painter().circle_filled(m.center(), mute_size * 0.5, puck_bg);
+    if mh > 0.01 && !locked {
+        let ring = if app.accent_controls { app.accent_color() } else { theme::text() };
+        ui.painter().circle_stroke(m.center(), mute_size * 0.5, egui::Stroke::new(1.25, theme::with_alpha(ring, 0.55 * mh)));
     }
-    let qr = seg(ui, queue_c, "queue", tr!("ui-up-next"));
-    if qr.clicked() && app.np_open {
-        // The player bar's own trip: in now playing the queue is Up next, and the
-        // ⋯ menu's row and the Q key turn it the same way. The guard keeps the
-        // closing sheet's clicks out of the drawer branch, where np is no longer
-        // open and the trip would turn the background drawer instead.
-        app.toggle_queue();
-    }
-
-    // The two segments' shell: the transparent pill both hit areas stand in, carrying
-    // the weight the two circles it replaces held apart.
-    ui.painter().rect_filled(shell, shell.height() / 2.0, theme::glass(0.09));
-    let lh = theme::anim_bool(ui.ctx(), lr.id.with("h"), lr.hovered(), 0.15);
-    let qh = theme::anim_bool(ui.ctx(), qr.id.with("h"), qr.hovered(), 0.15);
-    if lh > 0.0 {
-        ui.painter().circle_filled(lyrics_c, 17.0, theme::glass(0.07 * lh));
-    }
-    if qh > 0.0 {
-        ui.painter().circle_filled(queue_c, 17.0, theme::glass(0.07 * qh));
-    }
-
-    // The circle only shows while a panel does; the shell and the glyphs stay.
-    let active = match app.np_tab {
-        NpTab::Lyrics if !no_lyrics => Some(0),
-        NpTab::UpNext => Some(1),
-        _ => None,
+    let mute_ink = if locked {
+        theme::text_faint()
+    } else if now <= 0.001 {
+        if app.accent_controls { app.accent_color() } else { Color32::from_rgb(255, 110, 110) }
+    } else {
+        theme::lerp_color(theme::text_dim(), theme::text(), 0.55 + 0.45 * mh)
     };
-    let pill_id = egui::Id::unique("np-corner-pill");
-    let mut pill = ui.ctx().data(|d| d.get_temp::<CornerPill>(pill_id)).unwrap_or_default();
-    pill.retarget(active, theme::speed() <= 0.0);
-    let live = pill.tick(now, 36.0);
-    let presence = theme::anim_bool(ui.ctx(), pill_id.with("p"), active.is_some(), 0.15);
-    // The draw reads the circle where this frame left it; the state goes back first.
-    let (position, travel, across, deviation, material) = (pill.position, pill.lift_travel, pill.lift_across, pill.deviation, pill.material);
-    ui.ctx().data_mut(|d| d.insert_temp(pill_id, pill));
-    if live {
-        ui.ctx().request_repaint();
-    }
-    if presence > 0.001 {
-        // The glass circle under the glyphs, inside a child faded by the presence: the
-        // glass paint carries a fading surface's opacity to the blur grab, so the
-        // circle thins out where the artwork alone takes over. The rim and its contact
-        // shadow ride the lift, gone by the time the circle is back at rest, where the
-        // glass alone is what it lands as.
-        let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(shell));
-        cui.multiply_opacity(presence);
-        let size = live_size(Vec2::splat(34.0), Vec2::splat(48.0), travel, across, deviation);
-        let at_c = pos2(lyrics_c.x + (queue_c.x - lyrics_c.x) * position, lyrics_c.y);
-        let at = Rect::from_center_size(at_c, size);
-        glass::paint(&cui, at, &glass::Material::pill(accent, at.height() / 2.0));
-        if material > 0.001 {
-            cui.painter().rect_stroke(at, at.height() / 2.0, egui::Stroke::new(1.5, theme::with_alpha(Color32::WHITE, 0.35 * material)), egui::StrokeKind::Inside);
-            cui.painter().rect_filled(at.translate(vec2(0.0, 2.0)), at.height() / 2.0, theme::with_alpha(Color32::BLACK, 0.12 * material));
-        }
-    }
-    let on_l = app.np_tab == NpTab::Lyrics && !no_lyrics;
-    let on_q = app.np_tab == NpTab::UpNext;
-    glyphs::draw(ui, lyrics_c, 18.0, if on_l { glyphs::LYRICS } else { glyphs::LYRICS_OFF }, if on_l { accent } else { ink(lh) });
-    glyphs::draw(ui, queue_c, 18.0, glyphs::QUEUE, if on_q { accent } else { ink(qh) });
-}
+    glyphs::draw(ui, m.center(), 15.5, glyphs::VOLUME[glyphs::volume_step(now)], mute_ink);
 
-/// The corner pill's selection-circle physics — BitChord's `GlassPillMotion` on the
-/// short two-segment trip, the dock's port stood back upright: a tap lifts the circle
-/// at once — it inflates past the shell on two under-damped springs, one per axis, so
-/// it overshoots its raised size and rebounds — and stays up for the whole trip. The
-/// travel is its own spring; only once the circle has landed (92% of the way there) is
-/// the lift released, so it deflates where it stands, dipping a little under its
-/// resting size and coming back. Along the way the drawn position is sampled every
-/// frame and differentiated twice: it stretches along the trip as it launches and
-/// squashes across it as it brakes. There is no drag and no hand-off: the circle wears
-/// its glass at rest too.
-///
-/// Positions are in segment ordinals: `0` is lyrics, `1` up next.
-#[derive(Clone, Default)]
-struct CornerPill {
-    /// Where the circle is drawn, in segment ordinals.
-    position: f32,
-    /// The width lift (along the trip here), `0` at rest, `1` raised; overshoots both.
-    lift_travel: f32,
-    /// The height lift (across the trip).
-    lift_across: f32,
-    /// How much of the lifted material — rim and shadow — is on, `0`..`1`.
-    material: f32,
-    /// Acceleration squash: the width scales by `1 + this`, the height by `1 - this` —
-    /// stretched along the trip, as theirs is along theirs.
-    deviation: f32,
-    /// The segment the circle rests on; `None` while artwork shows, where theirs hides
-    /// the pill rather than park it.
-    index: Option<usize>,
-    /// Their `reduceMotion`: every move lands at once, with no lift.
-    reduce: bool,
+    ui.set_clip_rect(outer);
 
-    pos: f64,
-    vel: f64,
-    target: f64,
-    from: f64,
-    active: bool,
-    lifted: bool,
-    lift_a: (f64, f64),
-    lift_t: (f64, f64),
-    mat: (f64, f64),
-    sign: f64,
-    sign_eased: f64,
-    squash: CornerSquash,
-    last: Option<f64>,
-}
-
-impl CornerPill {
-    /// A segment was chosen: travel there, lifted. Arriving from artwork — there was
-    /// no circle to travel from, as theirs coming back from the hidden pill — it
-    /// appears where it belongs.
-    fn retarget(&mut self, next: Option<usize>, reduce: bool) {
-        self.reduce = reduce;
-        if self.index == next {
-            // Reduce motion turned on mid-trip: every transition lands at once, so
-            // an in-flight one comes down where it stands rather than riding on.
-            if reduce && (self.active || self.lifted) {
-                self.snap_to(next);
-            }
-            return;
-        }
-        let fresh = self.index.is_none();
-        self.index = next;
-        if reduce || fresh {
-            self.snap_to(next);
-        } else if let Some(n) = next {
-            self.animate_to(n);
-        } else {
-            self.snap_to(next);
-        }
-    }
-
-    /// Place the circle on `target` at rest, with no travel and no lift.
-    fn snap_to(&mut self, target: Option<usize>) {
-        self.active = false;
-        self.lifted = false;
-        self.lift_a = (0.0, 0.0);
-        self.lift_t = (0.0, 0.0);
-        self.mat = (0.0, 0.0);
-        self.sign = 0.0;
-        self.sign_eased = 0.0;
-        self.deviation = 0.0;
-        self.lift_travel = 0.0;
-        self.lift_across = 0.0;
-        self.material = 0.0;
-        self.squash.stop();
-        if let Some(t) = target {
-            self.pos = t as f64;
-            self.target = self.pos;
-            self.from = self.pos;
-            self.vel = 0.0;
-            self.position = t as f32;
-        }
-    }
-
-    /// A tap: travel there, lifted, retargeting from wherever the circle is — the
-    /// spring keeps its velocity.
-    fn animate_to(&mut self, next: usize) {
-        self.squash.start();
-        self.active = true;
-        self.lifted = !self.reduce;
-        self.from = self.pos;
-        self.target = next as f64;
-        self.sign = if (self.target - self.from).abs() < 1e-6 { 0.0 } else { (self.target - self.from).signum() };
-    }
-
-    /// One frame of everything. `step` is one segment's pitch in points, which the
-    /// squash model samples the trip in. Returns whether the motion still has
-    /// anything left in it.
-    fn tick(&mut self, now: f64, step: f32) -> bool {
-        let dt = (now - self.last.unwrap_or(now)).clamp(0.0, 0.1);
-        self.last = Some(now);
-
-        // 1) The travel.
-        let mut travel_settled = true;
-        if self.active {
-            let (x, v) = spring_step(self.pos, self.vel, self.target, dt, TRAVEL_STIFFNESS, TRAVEL_DAMPING);
-            self.pos = x;
-            self.vel = v;
-            travel_settled = (self.pos - self.target).abs() < 0.003 && self.vel.abs() < 0.05;
-            if travel_settled {
-                self.pos = self.target;
-                self.vel = 0.0;
-            }
-        }
-
-        // 2) The lift, held for the trip and released on landing.
-        if travel_settled || self.progress() >= HANDOVER_START {
-            self.lifted = false;
-        }
-        let lift = if self.lifted { 1.0 } else { 0.0 };
-        self.lift_t = lift_step(self.lift_t, lift, dt, LIFT_STIFFNESS, LIFT_ALONG);
-        self.lift_a = lift_step(self.lift_a, lift, dt, LIFT_STIFFNESS, LIFT_ACROSS);
-        self.mat = lift_step(self.mat, lift, dt, MATERIAL_STIFFNESS, MATERIAL_DAMPING);
-        let lift_settled = !self.lifted && self.lift_t.0 == 0.0 && self.lift_a.0 == 0.0 && self.mat.0 == 0.0;
-
-        // 3) The deflation outlives the spring that carried the circle there.
-        if self.active && travel_settled && lift_settled {
-            self.active = false;
-        }
-
-        // 4) Sample the circle where it is drawn this frame — only while it is in
-        //    motion: standing still there is nothing left to deform from, and the
-        //    sample is cleared so a settled circle settles flat.
-        if self.squash.tracking && !self.active {
-            self.squash.stop();
-            self.deviation = 0.0;
-        } else if step > 0.0 {
-            let mut d = self.squash.track(self.pos * f64::from(step), now, dt);
-            if self.sign_eased == 0.0 {
-                self.sign_eased = self.sign;
-            } else if self.sign_eased != self.sign {
-                self.sign_eased += (self.sign - self.sign_eased) * (1.0 - (-dt / SIGN_TAU).exp());
-                if (self.sign - self.sign_eased).abs() < 0.01 {
-                    self.sign_eased = self.sign;
-                }
-            }
-            // Keep the force's magnitude and take its sign from the direction of
-            // travel, so a trip deforms one way the whole way.
-            let key = self.sign_eased as f32;
-            if key != 0.0 {
-                d = d * (1.0 - key.abs()) - key * d.abs();
-            }
-            self.deviation = d;
-        }
-
-        let settled = !self.active && lift_settled && self.deviation.abs() < 0.0005;
-        if settled {
-            self.squash.stop();
-            self.deviation = 0.0;
-            self.sign = 0.0;
-            self.sign_eased = 0.0;
-        }
-        self.position = self.pos as f32;
-        self.lift_travel = self.lift_t.0 as f32;
-        self.lift_across = self.lift_a.0 as f32;
-        self.material = self.mat.0.clamp(0.0, 1.0) as f32;
-        !settled
-    }
-
-    fn progress(&self) -> f64 {
-        let span = (self.target - self.from).abs();
-        if span < 1e-6 {
-            return 1.0;
-        }
-        (1.0 - (self.target - self.pos).abs() / span).clamp(0.0, 1.0)
+    // Floating Liquid Glass percentage chip beside the knob while hovering/dragging.
+    if vh > 0.01 {
+        let pct_text = if locked { "LOCK".to_owned() } else { format!("{}%", (now * 100.0).round()) };
+        let badge_w = if locked { 48.0 } else { 44.0 };
+        let track_y = (tr.bottom() - tr.height() * vis).clamp(tr.top() + 12.0, tr.bottom() - 12.0);
+        let badge = Rect::from_center_size(pos2(pill.right() + 10.0 + badge_w * 0.5, track_y), vec2(badge_w, 24.0));
+        super::glass::paint(ui, badge, &super::glass::Material::card(ambient).at_radius(12.0));
+        ui.painter().rect_stroke(badge.shrink(0.5), 12.0, egui::Stroke::new(0.75, Color32::from_white_alpha(if light { 100 } else { 38 })), egui::StrokeKind::Inside);
+        ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, pct_text, theme::semibold(11.5), theme::with_alpha(theme::text(), vh));
     }
 }
 
-/// Acceleration to deformation: the circle's drawn position over a short window,
-/// differentiated twice and averaged, scaled and clamped, then eased so a single
-/// noisy frame cannot flick it — the dock's squash, the constants BitChord's own.
-#[derive(Clone, Default)]
-struct CornerSquash {
-    history: Vec<(f64, f64)>,
-    tracking: bool,
-    value: f32,
-}
-
-impl CornerSquash {
-    const WINDOW: f64 = 0.3;
-    const SENSITIVITY: f32 = 0.00007;
-    /// ±12%: the circle travels inside its shell, and more would climb out of it.
-    const MAX: f32 = 0.12;
-    const RESPONSE: f32 = 0.18;
-
-    fn start(&mut self) {
-        self.tracking = true;
-        self.history.clear();
-        self.value = 0.0;
+/// The volume at the screen's left edge: a frosted Liquid Glass half-disc gliding
+/// smoothly out of the bezel. An inset glowing arc runs safely along the rim (never
+/// clipped flat at 0% or 100%), with a subtle frosted track behind it, matched round
+/// end caps, smooth volume interpolation, crisp percentage readout, and a priority
+/// glass mute puck.
+fn volume_dial(app: &mut App, ui: &mut Ui, full: Rect, content: Rect) {
+    let open_id = egui::Id::unique("np-vol-open");
+    let was = ui.ctx().data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    let r = 92.0;
+    let at_rest = pos2(full.left(), content.center().y);
+    let resting_dial = Rect::from_min_size(pos2(full.left(), at_rest.y - r), vec2(r, r * 2.0));
+    let over = |p: Pos2, pad: f32| resting_dial.expand(pad).contains(p) && p.distance(at_rest) <= r + pad;
+    let open = hover_pos.is_some_and(|p| over(p, 14.0)) || (was && (hover_pos.is_some_and(|p| over(p, 12.0)) || ui.input(|i| i.pointer.any_down())));
+    ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
+    let reveal = theme::anim_bool_soft(ui.ctx(), "np-vol-reveal", open, 0.22);
+    if reveal <= 0.002 {
+        return;
     }
 
-    fn stop(&mut self) {
-        self.tracking = false;
-        self.history.clear();
-        self.value = 0.0;
+    let slide_x = -(r + 12.0) * (1.0 - reveal);
+    let at = pos2(at_rest.x + slide_x, at_rest.y);
+    let dial = Rect::from_min_size(pos2(at.x, at.y - r), vec2(r, r * 2.0));
+    let locked = app.volume_locked();
+    let vol = super::shell::volume_now(app);
+
+    // Safe angular inset so even the outermost glow and round end caps stay fully
+    // inside the window edge (never sliced flat at 0% or 100%).
+    const ARC_PAD: f32 = 0.20;
+    let start_ang = std::f32::consts::FRAC_PI_2 - ARC_PAD;
+    let end_ang = -std::f32::consts::FRAC_PI_2 + ARC_PAD;
+    let sweep = start_ang - end_ang;
+
+    // Register the mute puck FIRST so clicking it never adjusts the dial volume.
+    let inner_x = at.x + 36.0;
+    let chip = Rect::from_center_size(pos2(inner_x, at.y + 24.0), Vec2::splat(34.0));
+    let mut mresp = ui.interact(chip, egui::Id::unique("np-vol-mute"), if locked { Sense::hover() } else { Sense::click() });
+    if !locked {
+        mresp = mresp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    } else {
+        mresp = mresp.on_hover_text("Volume locked at 100%");
     }
 
-    fn track(&mut self, x: f64, now: f64, dt: f64) -> f32 {
-        self.history.push((x, now));
-        let cutoff = now - Self::WINDOW;
-        self.history.retain(|&(_, at)| at >= cutoff);
-        let raw = (self.acceleration() * f64::from(Self::SENSITIVITY)).clamp(f64::from(-Self::MAX), f64::from(Self::MAX)) as f32;
-        let ease = (dt as f32 / Self::RESPONSE).clamp(0.0, 1.0);
-        self.value += (raw - self.value) * ease;
-        self.value
+    let mut resp = ui.interact(dial, egui::Id::unique("np-vol"), if locked { Sense::hover() } else { Sense::click_and_drag() });
+    let inside_disc = |p: Pos2| p.x >= at.x - 4.0 && p.distance(at) <= r + 14.0;
+    if !locked && hover_pos.is_some_and(inside_disc) {
+        let cursor = if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::PointingHand };
+        resp = resp.on_hover_cursor(cursor);
     }
+    let active_drag = !locked && resp.dragged() && resp.interact_pointer_pos().is_some_and(|p| p.distance(at) <= r + 56.0 || was);
+    let vh = theme::anim_bool_soft(ui.ctx(), resp.id.with("h"), (resp.hovered() && hover_pos.is_some_and(inside_disc)) || active_drag, 0.16);
+    resp.widget_info(|| egui::WidgetInfo::slider(!locked, vol as f64, tr!("ui-volume")));
 
-    /// The average second derivative over the window.
-    fn acceleration(&self) -> f64 {
-        if self.history.len() < 3 {
-            return 0.0;
+    if !locked {
+        if let Some(p) = resp.interact_pointer_pos()
+            && (active_drag || (resp.clicked() && inside_disc(p)))
+        {
+            // Clamp dx >= 0 so dragging near/left of the bezel never wraps atan2 across ±PI.
+            let dx = (p.x - at.x).max(0.0);
+            let a = (p.y - at.y).atan2(dx).clamp(end_ang, start_ang);
+            super::shell::set_volume(app, ((start_ang - a) / sweep).clamp(0.0, 1.0));
         }
-        let v: Vec<(f64, f64)> = self
-            .history
-            .windows(2)
-            .filter_map(|w| {
-                let dt = w[1].1 - w[0].1;
-                (dt > 0.0).then(|| ((w[1].0 - w[0].0) / dt, (w[1].1 + w[0].1) / 2.0))
+        if (resp.hovered() && hover_pos.is_some_and(inside_disc)) || mresp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                super::shell::set_volume(app, (super::shell::volume_now(app) + scroll * app.volume_per_px()).clamp(0.0, 1.0));
+            }
+        }
+        if mresp.clicked() {
+            super::shell::toggle_mute(app, ui.ctx());
+        }
+    }
+
+    let now = super::shell::volume_now(app);
+    let vis_id = egui::Id::unique("np-vol-vis");
+    let vis = if active_drag {
+        ui.ctx().data_mut(|d| d.insert_temp(vis_id, now));
+        now
+    } else {
+        let prev = ui.ctx().data(|d| d.get_temp::<f32>(vis_id)).unwrap_or(now);
+        let next = prev + (now - prev) * 0.28;
+        let next = if (next - now).abs() < 0.002 { now } else { ui.ctx().request_repaint(); next };
+        ui.ctx().data_mut(|d| d.insert_temp(vis_id, next));
+        next
+    };
+
+    let outer = ui.clip_rect();
+    ui.set_clip_rect(Rect::from_min_max(pos2(outer.left().max(full.left()), outer.top().max(full.top())), pos2(outer.right(), outer.bottom())));
+
+    let ambient = super::glass::ambient(ui.ctx());
+    let light = theme::light();
+    // Exact circular layers (avoids the rounded-rect shader clamping radius when clipped
+    // at the left edge, which previously turned the dial into a squished stadium).
+    for (extra, a) in [(14.0, 0.06), (8.0, 0.11), (3.5, 0.16)] {
+        ui.painter().circle_filled(at + vec2(2.0, 2.0), r + extra, Color32::from_black_alpha((255.0 * a * if light { 0.55 } else { 1.0 }) as u8));
+    }
+    let base = if light { Color32::from_rgb(245, 246, 250) } else { Color32::from_rgb(18, 20, 26) };
+    let tinted = theme::lerp_color(base, ambient, if light { 0.08 } else { 0.16 });
+    ui.painter().circle_filled(at, r, theme::with_alpha(tinted, if light { 0.86 } else { 0.78 }));
+    // Subtle inner specular sheen crescent + crisp outer hairline rim.
+    let sheen_steps = 36;
+    let sheen_pts: Vec<Pos2> = (0..=sheen_steps)
+        .map(|i| {
+            let a = -0.35 - 1.10 * i as f32 / sheen_steps as f32;
+            at + vec2(a.cos(), a.sin()) * (r - 1.5)
+        })
+        .collect();
+    ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(
+        sheen_pts,
+        egui::epaint::PathStroke::new(1.5, Color32::from_white_alpha(if light { 170 } else { 70 })),
+    )));
+    ui.painter().circle_stroke(at, r - 0.5, egui::Stroke::new(1.0, Color32::from_white_alpha(if light { 120 } else { 44 })));
+
+    // Frosted background track arc spanning the full inset range with matched round caps.
+    let arc_r = r - 12.0;
+    let steps = 56;
+    let track_pts: Vec<Pos2> = (0..=steps)
+        .map(|i| {
+            let a = start_ang - sweep * i as f32 / steps as f32;
+            at + vec2(a.cos(), a.sin()) * arc_r
+        })
+        .collect();
+    let track_w = 5.5;
+    let track_col = if light { Color32::from_black_alpha(30) } else { Color32::from_white_alpha(34) };
+    ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(track_pts.clone(), egui::epaint::PathStroke::new(track_w, track_col))));
+    for p in [track_pts[0], *track_pts.last().unwrap()] {
+        ui.painter().circle_filled(p, track_w * 0.5, track_col);
+    }
+
+    // Active glowing volume arc — round caps match EVERY glow layer's stroke width so
+    // ends look like a smooth neon tube instead of flat protruding bars.
+    let accent = if locked {
+        Color32::from_white_alpha(150)
+    } else if app.accent_controls {
+        app.accent_color()
+    } else if light {
+        Color32::from_gray(24)
+    } else {
+        Color32::WHITE
+    };
+    let clamped = vis.clamp(0.0, 1.0);
+    let len = sweep * clamped;
+    if clamped > 0.004 {
+        let active_steps = ((steps as f32 * clamped).ceil() as usize).max(2);
+        let pts: Vec<Pos2> = (0..=active_steps)
+            .map(|i| {
+                let a = start_ang - len * i as f32 / active_steps as f32;
+                at + vec2(a.cos(), a.sin()) * arc_r
             })
             .collect();
-        if v.len() < 2 {
-            return 0.0;
-        }
-        let (mut total, mut count) = (0.0, 0.0);
-        for pair in v.windows(2) {
-            let dt = pair[1].1 - pair[0].1;
-            if dt > 0.0 {
-                total += (pair[1].0 - pair[0].0) / dt;
-                count += 1.0;
+        let core_w = 5.0 + 0.8 * vh;
+        let ends = [pts[0], *pts.last().unwrap()];
+        for (w, a) in [(core_w + 7.5, 0.09 + 0.05 * vh), (core_w + 3.5, 0.20 + 0.07 * vh), (core_w, 1.0)] {
+            let col = theme::with_alpha(accent, a);
+            ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(pts.clone(), egui::epaint::PathStroke::new(w, col))));
+            // Only cap the opaque core layer so translucent glow layers never double-blend into bright tip dots.
+            if a >= 0.999 {
+                for p in ends {
+                    ui.painter().circle_filled(p, w * 0.5, col);
+                }
             }
         }
-        if count == 0.0 { 0.0 } else { total / count }
     }
-}
 
-/// Their constants, read as points — the dock's own (`GlassPillMotion`'s): the travel
-/// spring (280, 31.4); the lift's two (250, the along-axis at ratio 0.6 and the
-/// across-axis at 0.7, so the trip overshoots a shade further); the material's
-/// critically damped and four times as stiff, so the rim is on long before the size
-/// settles; the release starts 92% of the way there; the squash sign's easing.
-const TRAVEL_STIFFNESS: f64 = 280.0;
-const TRAVEL_DAMPING: f64 = 31.4;
-const LIFT_STIFFNESS: f64 = 250.0;
-const LIFT_ALONG: f64 = 19.0;
-const LIFT_ACROSS: f64 = 22.1;
-const MATERIAL_STIFFNESS: f64 = 1000.0;
-const MATERIAL_DAMPING: f64 = 63.3;
-const HANDOVER_START: f64 = 0.92;
-const SIGN_TAU: f64 = 0.25;
-
-/// Semi-implicit Euler in 1/240 s substeps, so a long frame cannot blow it up.
-fn spring_step(x: f64, vel: f64, target: f64, dt: f64, stiffness: f64, damping: f64) -> (f64, f64) {
-    let mut t = dt;
-    let (mut px, mut pv) = (x, vel);
-    while t > 0.0 {
-        let step = if t > 1.0 / 240.0 { 1.0 / 240.0 } else { t };
-        let accel = -stiffness * (px - target) - damping * pv;
-        pv += accel * step;
-        px += pv * step;
-        t -= step;
-    }
-    (px, pv)
-}
-
-/// A spring step snapped to its target once it has nothing left to say.
-fn lift_step((x, v): (f64, f64), target: f64, dt: f64, stiffness: f64, damping: f64) -> (f64, f64) {
-    let (x, v) = spring_step(x, v, target, dt, stiffness, damping);
-    if (x - target).abs() < 0.0008 && v.abs() < 0.01 {
-        (target, 0.0)
+    // Crisp centered readout tucked well clear of the inner edge of the arc (r=80, w/2=3).
+    let label = if locked {
+        "LOCK".to_owned()
+    } else if now >= 0.995 {
+        "MAX".to_owned()
     } else {
-        (x, v)
+        format!("{}", (now * 100.0).round())
+    };
+    ui.painter().text(
+        pos2(inner_x, at.y - 20.0),
+        egui::Align2::CENTER_CENTER,
+        &label,
+        theme::bold(if locked { 16.0 } else if now >= 0.995 { 19.0 } else { 22.0 }),
+        theme::text(),
+    );
+    if !locked && now < 0.995 {
+        ui.painter().text(
+            pos2(inner_x, at.y - 3.0),
+            egui::Align2::CENTER_CENTER,
+            "VOL",
+            theme::semibold(8.5),
+            theme::text_faint(),
+        );
     }
-}
 
-/// The size the circle is drawn at this frame, between `rest` and `lifted`: the width
-/// rides the lift along the trip, the height across it, and the squash stretches the
-/// width while it squashes the height.
-fn live_size(rest: Vec2, lifted: Vec2, travel: f32, across: f32, deviation: f32) -> Vec2 {
-    let w = rest.x + (lifted.x - rest.x) * travel;
-    let h = rest.y + (lifted.y - rest.y) * across;
-    vec2(w * (1.0 + deviation), h * (1.0 - deviation))
+    let mh = theme::anim_bool_soft(ui.ctx(), mresp.id.with("h"), mresp.hovered(), 0.16);
+    let puck_bg = if light {
+        Color32::from_black_alpha((20.0 + 22.0 * mh) as u8)
+    } else {
+        Color32::from_white_alpha((24.0 + 30.0 * mh) as u8)
+    };
+    ui.painter().circle_filled(chip.center(), 17.0, puck_bg);
+    ui.painter().circle_stroke(chip.center(), 17.0, egui::Stroke::new(0.75, Color32::from_white_alpha(if light { 85 } else { 36 })));
+    if mh > 0.01 && !locked {
+        ui.painter().circle_stroke(chip.center(), 18.5, egui::Stroke::new(1.75, theme::with_alpha(accent, 0.78 * mh)));
+    }
+    let chip_ink = if locked {
+        theme::text_faint()
+    } else if now <= 0.001 {
+        if app.accent_controls { app.accent_color() } else { Color32::from_rgb(255, 110, 110) }
+    } else {
+        theme::text()
+    };
+    glyphs::draw(ui, chip.center(), 16.0, glyphs::VOLUME[glyphs::volume_step(now)], chip_ink);
+
+    ui.set_clip_rect(outer);
 }
 
 /// What's heard while the sleeve shows `track`: a handoff's outgoing song stands in for
@@ -1847,10 +1542,25 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let look = app.look();
     let cs = &look.cover;
     let side = art_side(cs, col);
-    let art = Rect::from_center_size(pos2(col.center().x, col.top() + side / 2.0 + (col.height() - side - 190.0).max(0.0) * 0.42), Vec2::splat(side));
-    let round = cs.shape != Shape::Rounded;
-    let radius = if round { side / 2.0 } else { cs.radius.clamp(0.0, side / 2.0) };
+    let shape = app.cover_shape.unwrap_or(cs.shape);
+    let round = shape != Shape::Rounded;
+    let panel_h = 166.0;
+    let inset = if round { 0.0 } else if side < 290.0 { 8.0 } else { 10.0 };
+    let overlap = if round { -18.0 } else { 54.0 };
+    let extra = if round { 0.0 } else { panel_h + inset - overlap };
+    let card_h = side + extra;
+    let total_h = if round { side + 18.0 + panel_h } else { card_h };
+    let top_y = col.top() + (col.height() - total_h).max(0.0) * 0.18;
+    let art = Rect::from_min_size(pos2(col.center().x - side / 2.0, top_y), vec2(side, card_h));
+    let radius = if round { side / 2.0 } else { cs.radius.clamp(16.0, side / 2.0) };
     let cr = egui::CornerRadius::same(radius.min(255.0) as u8);
+    let panel = if round {
+        Rect::from_min_size(pos2(art.left(), art.bottom() + 18.0), vec2(side, panel_h))
+    } else {
+        Rect::from_min_max(pos2(art.left() + inset, art.bottom() - inset - panel_h), pos2(art.right() - inset, art.bottom() - inset))
+    };
+    let panel_r = if round { 20.0 } else { (radius - inset).max(12.0) };
+    let pad_x = if round { 16.0 } else if side < 290.0 { 12.0 } else { 16.0 };
     // BitChord-PC's artwork flight: while the sheet flies, the sleeve stands where
     // the pill's art is and grows into the column's place, its corner coming with it
     // from the pill's own 6 px to the sleeve's. It rides above the chrome fade — it
@@ -1886,13 +1596,13 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
         let tint = Color32::from_gray((cs.brightness.clamp(0.1, 1.0) * 255.0) as u8);
         if round {
             // Reduce motion (Settings › Appearance) stops the spin, not the shape.
-            if cs.shape == Shape::Record && playing(app) && !app.reduce_motion {
+            if shape == Shape::Record && playing(app) && !app.reduce_motion {
                 let dt = ui.input(|i| i.stable_dt).min(0.1) as f64;
                 app.record_angle = (app.record_angle + dt * std::f64::consts::TAU / cs.spin_secs.max(4.0) as f64) % std::f64::consts::TAU;
             }
-            let angle = if cs.shape == Shape::Record { app.record_angle as f32 } else { 0.0 };
+            let angle = if shape == Shape::Record { app.record_angle as f32 } else { 0.0 };
             widgets::paint_disc(ui, egui::Id::unique("np-art"), drawn.center(), drawn.width() / 2.0, track, angle, tint, px);
-            if cs.shape == Shape::Record {
+            if shape == Shape::Record {
                 // Vinyl: faint grooves and a spindle hole.
                 let p = ui.painter();
                 for i in 1..6 {
@@ -1902,7 +1612,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
                 p.circle_filled(drawn.center(), drawn.width() * 0.022, Color32::from_rgb(10, 10, 12));
             }
         } else {
-            widgets::paint_song_cover_xfade_px(ui, egui::Id::unique("np-art"), drawn, track, drawn_radius, 1.0, px);
+            widgets::paint_song_cover_xfade_fill_px(ui, egui::Id::unique("np-art"), drawn, track, drawn_radius, 1.0, px);
             // The song's animated cover over the still until its first frame arrives:
             // Apple's clip for its release, or Spotify's canvas where Apple has none.
             if let Some(s) = app.animated_cover(ui.ctx(), track, px) {
@@ -1911,25 +1621,37 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
             if cs.brightness < 0.99 {
                 ui.painter().rect_filled(drawn, drawn_cr, theme::shade(1.0 - cs.brightness));
             }
+            if !flying {
+                ui.painter().rect_stroke(drawn, drawn_cr, egui::Stroke::new(1.0, Color32::from_white_alpha(34)), egui::StrokeKind::Inside);
+            }
         }
     }
     ui.set_opacity(saved);
-    // Stats for nerds, on the foot of the sleeve: what the decoder is being fed.
-    nerd_stats(app, ui, art, round);
+    // Stats for nerds, sitting cleanly above the glass control box (or on the disc foot).
+    let stats_rect = if round { art } else { Rect::from_min_max(art.min, pos2(art.right(), (panel.top() - 4.0).max(art.top() + 24.0))) };
+    nerd_stats(app, ui, stats_rect, round);
     // The wheel over the cover sets the volume.
     app.volume_wheel.cover(ui, art, round);
-    // Title and artists: 17 semibold over 15 secondary, left-aligned to the art.
-    let w = side;
-    let x0 = art.left();
-    let info_y = art.bottom() + 22.0;
+
+    // Unified frosted Liquid Glass box holding Title, Artist, Seek, and Transport —
+    // nestled inside the lower portion of the extended sleeve (or below a round disc).
+    // Uses real GPU dual-Kawase backdrop blur over the live cover pixels with a uniform
+    // 1 px rim on all four sides (no directional top highlight).
+    let p_accent = app.accent_color();
+    super::glass::paint(ui, panel, &super::glass::Material::clear(p_accent, panel_r));
+    let veil_a = if theme::light() { 26 } else { 78 };
+    ui.painter().rect_filled(panel, panel_r, Color32::from_black_alpha(veil_a));
+    ui.painter().rect_stroke(panel, panel_r, egui::Stroke::new(1.0, Color32::from_white_alpha(52)), egui::StrokeKind::Inside);
+
+    // Title and artists: 17 semibold over 15 secondary, left-aligned inside the glass box.
+    let w = panel.width() - pad_x * 2.0;
+    let x0 = panel.left() + pad_x;
+    let info_y = panel.top() + 14.0;
     // The star and the ⋯ menu share the information line's right end.
-    let text_w = w - 76.0;
-    // The quality mark beside the name comes out of the block's width first (Settings ›
-    // Appearance), so a long title leaves room for it — but only where the title keeps
-    // some of its own.
+    let text_w = (w - 76.0).max(40.0);
     let pw = if app.quality_badge { audio_badge_room(ui, app, true) } else { 0.0 };
     let pw = if text_w > pw + 80.0 { pw } else { 0.0 };
-    let title = widgets::title_at(ui, pos2(x0, info_y), &track.title, track.explicit, theme::semibold(17.0), Color32::WHITE, text_w - pw);
+    let title = widgets::title_at(ui, pos2(x0, info_y), &track.title, track.explicit, theme::semibold(17.0), Color32::WHITE, (text_w - pw).max(20.0));
     if pw > 0.0 {
         audio_badge(app, ui, pos2(title.right() + 6.0, title.center().y - 8.0), true);
     }
@@ -1975,7 +1697,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
         .as_ref()
         .filter(|r| r.song.as_ref().is_some_and(|s| s.id == heard.id))
         .map_or_else(|| app.song_is_liked(&heard.id), |r| r.liked);
-    let star = Rect::from_center_size(pos2(art.right() - 55.0, info_y + 14.0), Vec2::splat(30.0));
+    let star = Rect::from_center_size(pos2(panel.right() - pad_x - 54.0, info_y + 16.0), Vec2::splat(30.0));
     let sr = ui.interact(star, ui.scope_id().with(("np-like", &heard.id)), Sense::click());
     let sr = named(sr, if liked { "Remove from favourites" } else { "Add to favourites" }).on_hover_cursor(egui::CursorIcon::PointingHand);
     // Held, the star drains and the like goes only once the hold is done (see `ratings`).
@@ -1986,6 +1708,8 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let disc = (0.09 + 0.07 * sh + 0.05 * pop).min(0.30);
     if disc > 0.0 {
         ui.painter().circle_filled(star.center(), 15.0, theme::glass(disc));
+        let srim = theme::lerp_color(Color32::from_white_alpha((30.0 + 28.0 * sh) as u8), theme::with_alpha(app.accent_color(), 0.45), pop);
+        ui.painter().circle_stroke(star.center(), 15.0, egui::Stroke::new(1.0, srim));
     }
     let dim = 0.85 + 0.15 * sh;
     let tint = theme::lerp_color(theme::with_alpha(Color32::WHITE, dim), app.accent_color(), pop);
@@ -2002,7 +1726,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     // The song's options, beside the star. The lyrics settings keep their place in it
     // even when the answer came back empty — the Search lyrics row inside them is the
     // recovery for a song nobody has lyrics for (the panel itself is closed then).
-    let options = Rect::from_center_size(pos2(art.right() - 15.0, info_y + 14.0), Vec2::splat(34.0));
+    let options = Rect::from_center_size(pos2(panel.right() - pad_x - 16.0, info_y + 16.0), Vec2::splat(34.0));
     options_menu(app, ui, options, heard, app.np_tab == NpTab::Lyrics && (!no_lyrics || app.lyrics.is_some()), false);
 
     // Seek: a 4 px line that grows under the pointer, its times below.
@@ -2041,7 +1765,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let open_id = egui::Id::unique("np-heat-open");
     let heat = (total > 0.0).then(|| app.heatmap(total).cloned()).flatten();
     let heat_was = if heat.is_some() { ui.ctx().data(|d| d.get_temp::<f32>(heat_id)).unwrap_or(0.0) } else { 0.0 };
-    let hit = Rect::from_min_size(pos2(x0, info_y + 55.0), vec2(w, 16.0));
+    let hit = Rect::from_min_size(pos2(x0, info_y + 47.0), vec2(w, 16.0));
     // Shown, the graph's strip over the line joins the seek's target: pointed at, it
     // stays up, and a click on it seeks there. The line itself is laid out from the
     // ungrown `hit` below, so it stays where it was as the target grows.
@@ -2079,6 +1803,11 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let fill = theme::lerp_color(Color32::from_white_alpha(163), Color32::from_white_alpha(240), focus);
     if frac > 0.0 {
         ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * frac, thick)), thick / 2.0, fill);
+        if focus > 0.02 {
+            let thumb = pos2(bar.left() + bar.width() * frac, bar.center().y);
+            ui.painter().circle_filled(thumb, 6.5 * focus, Color32::from_white_alpha((245.0 * focus) as u8));
+            ui.painter().circle_stroke(thumb, 6.5 * focus, egui::Stroke::new(1.0, Color32::from_black_alpha((50.0 * focus) as u8)));
+        }
     }
     let at = |p: egui::Pos2| (((p.x - x0) / w.max(1.0)).clamp(0.0, 1.0) * total).max(0.0);
     let tc = theme::with_alpha(Color32::WHITE, 0.62);
@@ -2120,7 +1849,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
 
     // Transport: the reference's row — shuffle, previous, play, next, repeat — 52 tall,
     // no wider than 315, its buttons 36/48/56/48/36 with icons of 30/40/48/40/30.
-    let ty = info_y + 99.0 + 26.0;
+    let ty = panel.top() + 129.0;
     let row_w = w.min(315.0);
     let sizes = [36.0f32, 48.0, 56.0, 48.0, 36.0];
     let icons = [30.0f32, 40.0, 48.0, 40.0, 30.0];
@@ -2209,7 +1938,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
         let a = (1.0 - ((now - since - 3.0) / 1.0) as f32).clamp(0.0, 1.0);
         if a > 0.0 {
             let c = theme::with_alpha(theme::text_dim(), a * 0.8);
-            text_at(ui, pos2(x0, ty + 40.0), tr!("player-no-lyrics"), theme::regular(14.0), c, w);
+            text_at(ui, pos2(x0, panel.bottom() + 10.0), tr!("player-no-lyrics"), theme::regular(14.0), c, w);
             // Frames only for the fade-out.
             let wait = (since + 3.0 - now).max(0.0);
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(if wait > 0.0 { wait } else { 0.033 }));
@@ -2300,7 +2029,15 @@ fn canvas_art(app: &mut App, ui: &mut Ui, area: Rect, px: u32, vis: f32) -> f32 
     a
 }
 
+pub(super) fn lyrics_drawer_body(app: &mut App, ui: &mut Ui, rect: Rect, now: f64) {
+    lyrics_panel_scaled(app, ui, rect, now, false, 0.78);
+}
+
 fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool) {
+    lyrics_panel_scaled(app, ui, rect, now, centered, 1.0);
+}
+
+fn lyrics_panel_scaled(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool, scale_mul: f32) {
     // Lent out for the frame rather than cloned (the drawing needs `app` mutably).
     let Some((id, set)) = app.lyrics.take() else {
         ui.add_space(rect.height() * 0.35);
@@ -2321,7 +2058,7 @@ fn lyrics_panel(app: &mut App, ui: &mut Ui, rect: Rect, now: f64, centered: bool
         if lyrics.sync == Sync::None {
             plain_lyrics(app, ui, panel, &id, lyrics);
         } else {
-            synced(app, ui, panel, &id, lyrics, now, centered);
+            synced(app, ui, panel, &id, lyrics, now, centered, scale_mul);
         }
     } else {
         ui.add_space(rect.height() * 0.4);
@@ -2410,7 +2147,7 @@ pub(super) fn hash_roman(roman: &[Option<karaoke::Roman<'_>>], h: &mut impl std:
     }
 }
 
-fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now: f64, narrow: bool) {
+fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now: f64, narrow: bool, scale_mul: f32) {
     // Settings › Appearance › Lyrics renderer: the picked look's lyrics with the blur
     // and glow off, built once per look and kept on the App — the karaoke view caches
     // its layout by the style's address, so a fresh copy each frame would relayout
@@ -2506,7 +2243,13 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
         }
     };
     let glow_boost = if app.lyric_prefs.glow_boost { app.lyric_prefs.glow_strength } else { 0.0 };
-    let own = karaoke::Own { scale: app.lyric_prefs.text_scale, ..Default::default() };
+    let drawer = scale_mul < 0.99;
+    let own = karaoke::Own {
+        scale: app.lyric_prefs.text_scale * scale_mul,
+        anchor: drawer.then_some(0.5),
+        top_start: drawer,
+        ..Default::default()
+    };
     let frame = karaoke::Frame { lyrics, key, roman, trans, roman_only: app.roman_only, t, playing, now, rect, style, accent, centered, own, glow_boost, light: app.lyric_light, soft: false, copy_menu: true };
     // The view lives in `app`; the frame borrows `app` for decorations, so swap it out.
     let mut view = std::mem::take(&mut app.lyric_view);
@@ -2541,8 +2284,11 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
         let resp = named(resp, "Resume Autoscroll").on_hover_cursor(egui::CursorIcon::PointingHand);
         let hover = theme::anim_bool(ui.ctx(), "lyr-resume-h", resp.hovered() && out.user_scrolling, 0.25);
         let p = ui.painter().with_clip_rect(rect.expand2(vec2(0.0, 4.0)));
-        p.rect_filled(r, 10.0, theme::with_alpha(Color32::WHITE, 0.10 * shown));
-        p.rect_stroke(r, 10.0, egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, 0.2 * shown)), egui::StrokeKind::Inside);
+        let rad = r.height() / 2.0;
+        let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(r));
+        rui.multiply_opacity(shown);
+        super::glass::paint(&rui, r, &super::glass::Material::clear(accent, rad));
+        p.rect_stroke(r, rad, egui::Stroke::new(1.0, theme::with_alpha(Color32::WHITE, (0.24 + 0.16 * hover) * shown)), egui::StrokeKind::Inside);
         let at = r.center() - g.size() / 2.0;
         if hover > 0.0
             && let Some((tex, glow_rect, uv)) = app.lyric_view.text_glow(ui.ctx(), g.clone(), at, 15.0)
@@ -2658,6 +2404,7 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
         }
     } else {
         ui.painter().circle_filled(rect.center(), 17.0, theme::glass(0.09 + 0.07 * h));
+        ui.painter().circle_stroke(rect.center(), 17.0, egui::Stroke::new(1.0, Color32::from_white_alpha((30.0 + 28.0 * h) as u8)));
     }
     let (gap, dot) = if compact { (5.0, 1.5) } else { (6.0, 1.9) };
     for dx in [-gap, 0.0, gap] {
@@ -2737,6 +2484,10 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
         submenu_row(ui, tr!("player-audio-details"), "", None, true, |ui| {
             playing_details_menu(ui, app);
         });
+        if widgets::menu_action(ui, Some(icon::COPY), "Copy logs") {
+            let copied = copy_song_logs(ui.ctx(), app);
+            app.toast(copied);
+        }
         // Quality toggle at the bottom: revert when hi-res is playing, upgrade when not.
         let hires_playing = app.audio_info.as_ref().is_some_and(|(_, i)| i.lossless() || i.atmos);
         // The upgrade button shows whenever an upgrade could come from somewhere —
@@ -3067,9 +2818,19 @@ fn path_mask(name: &'static str, shapes: &[Vec<[f32; 2]>], view: [f32; 4], w: us
     };
     let mask: Vec<u8> = (0..w * h)
         .map(|i| {
-            let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
-            // the mask samples the path's own box, not the stretched canvas
-            inside(view[0] + x / sx, view[1] + y / sy) as u8 * 255
+            let (px, py) = ((i % w) as f32, (i / w) as f32);
+            // 4×4 stratified supersampling: silky anti-aliased edges instead of hard 0/255 steps.
+            let mut hits = 0u32;
+            for sy_i in 0..4 {
+                for sx_i in 0..4 {
+                    let x = px + (sx_i as f32 + 0.5) / 4.0;
+                    let y = py + (sy_i as f32 + 0.5) / 4.0;
+                    if inside(view[0] + x / sx, view[1] + y / sy) {
+                        hits += 1;
+                    }
+                }
+            }
+            ((hits * 255 + 8) / 16) as u8
         })
         .collect();
     let mask = std::sync::Arc::new(mask);
@@ -3117,7 +2878,9 @@ fn paint_segment(alpha: &mut [f32], w: usize, h: usize, a: [f32; 2], b: [f32; 2]
             let p = [x as f32 + 0.5 - a[0], y as f32 + 0.5 - a[1]];
             let t = if len2 > 0.0 { (p[0] * ab[0] + p[1] * ab[1]) / len2 } else { 0.0 }.clamp(0.0, 1.0);
             let d = ((p[0] - ab[0] * t).powi(2) + (p[1] - ab[1] * t).powi(2)).sqrt();
-            let c = 1.0 - d / hw;
+            // Crisp stroke body with a smooth ~1 px anti-aliased edge (instead of a soft linear fade).
+            let aa = (hw * 0.25).max(1.0);
+            let c = ((hw - d) / aa).clamp(0.0, 1.0);
             if c > 0.0 {
                 let i = y as usize * w + x as usize;
                 if alpha[i] < c {
@@ -3223,7 +2986,9 @@ fn wave_anim(app: &App, ui: &Ui) -> Option<WaveAnim> {
 fn draw_lossless_wave(ui: &Ui, center: Pos2, height: f32, anim: WaveAnim, now: f64, tint: Color32) {
     let ctx = ui.ctx();
     let ppp = ctx.pixels_per_point();
-    let h_px = (height * ppp * 2.0).round().max(8.0) as usize;
+    // High-resolution supersampled rasterization (min 48 px tall) so the wave stays sharp
+    // both during the marching/settle animation and at rest on 1× displays.
+    let h_px = (height * ppp * 4.0).round().max(48.0).min(128.0) as usize;
     let w_px = (h_px as f32 * WAVE_ASPECT).round() as usize;
     let (sx, sy) = (w_px as f32 / 100.0, h_px as f32 / 53.36);
     let stroke = (8.5 * sx / 2.0).max(0.75);
@@ -3293,7 +3058,12 @@ fn draw_lossless_wave(ui: &Ui, center: Pos2, height: f32, anim: WaveAnim, now: f
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
     let side = height * bloom;
-    let rect = Rect::from_center_size(center, vec2(side * WAVE_ASPECT, side));
+    let c = if solid {
+        pos2((center.x * ppp).round() / ppp, (center.y * ppp).round() / ppp)
+    } else {
+        center
+    };
+    let rect = Rect::from_center_size(c, vec2(side * WAVE_ASPECT, side));
     let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
     ui.painter().image(tex.id(), rect, uv, tint);
 }
@@ -3302,26 +3072,26 @@ fn draw_lossless_wave(ui: &Ui, center: Pos2, height: f32, anim: WaveAnim, now: f
 fn draw_dolby(ui: &Ui, center: Pos2, height: f32, tint: Color32) {
     let ctx = ui.ctx();
     let ppp = ctx.pixels_per_point();
-    let h_px = (height * ppp * 2.0).round().max(8.0) as usize;
+    let h_px = (height * ppp * 4.0).round().max(48.0).min(128.0) as usize;
     let w_px = (h_px as f32 * DOLBY_ASPECT).round() as usize;
-    let mask = dolby_mask(w_px, h_px);
-    let img = egui::ColorImage {
-        size: [w_px, h_px],
-        source_size: vec2(w_px as f32, h_px as f32),
-        pixels: mask.iter().map(|&m| Color32::from_white_alpha(m)).collect(),
-    };
     let id = egui::Id::unique("quality-dolby");
     let stored = ctx.data(|d| d.get_temp::<(egui::TextureHandle, usize, usize)>(id));
-    let mut tex = match stored {
+    let tex = match stored {
         Some((t, w, h)) if w == w_px && h == h_px => t,
         _ => {
-            let t = ctx.load_texture("quality-dolby", img.clone(), egui::TextureOptions::LINEAR);
+            let mask = dolby_mask(w_px, h_px);
+            let img = egui::ColorImage {
+                size: [w_px, h_px],
+                source_size: vec2(w_px as f32, h_px as f32),
+                pixels: mask.iter().map(|&m| Color32::from_white_alpha(m)).collect(),
+            };
+            let t = ctx.load_texture("quality-dolby", img, egui::TextureOptions::LINEAR);
             ctx.data_mut(|d| d.insert_temp(id, (t.clone(), w_px, h_px)));
             t
         }
     };
-    tex.set(img, egui::TextureOptions::LINEAR);
-    let rect = Rect::from_center_size(center, vec2(height * DOLBY_ASPECT, height));
+    let c = pos2((center.x * ppp).round() / ppp, (center.y * ppp).round() / ppp);
+    let rect = Rect::from_center_size(c, vec2(height * DOLBY_ASPECT, height));
     let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
     ui.painter().image(tex.id(), rect, uv, tint);
 }
@@ -3340,7 +3110,7 @@ fn draw_bitperfect(ui: &Ui, center: Pos2, height: f32, anim: BitPerfectAnim, now
     let ctx = ui.ctx();
     let ppp = ctx.pixels_per_point();
     // the svg fits its 20 × 12 box into 17 × 11: a uniform 0.85, centred
-    let h_px = (height * ppp * 2.0).round().max(8.0) as usize;
+    let h_px = (height * ppp * 4.0).round().max(48.0).min(128.0) as usize;
     let w_px = (h_px as f32 * BITPERFECT_ASPECT).round() as usize;
     let (sx, sy) = (w_px as f32 / 20.0, h_px as f32 / 12.0);
     let stroke = (BITPERFECT_STROKE * sx / 2.0).max(0.75);
@@ -4062,14 +3832,21 @@ pub(super) fn audio_badge_icon_width(ui: &Ui, app: &App, small: bool) -> f32 {
 }
 
 pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, small: bool) {
+    audio_badge_icon_at(app, ui, center, small, "mini");
+}
+
+/// Draw the compact quality symbol alone (Lossless/Hi-Res wave, Dolby Atmos double-D,
+/// Bit-Perfect waveform, or animated upgrading wave) with a unique site key so multiple
+/// bars/views can never collide on animation or popup state.
+pub(super) fn audio_badge_icon_at(app: &mut App, ui: &mut Ui, center: egui::Pos2, small: bool, site: &'static str) {
     let now = ui.input(|i| i.time);
     let frame = mix_frame(ui.ctx(), app.mixing(), now);
     let bitperfect = bit_perfect(&app.audio.active_output());
     let what = quality_badge(app.audio_info.as_ref().map(|(_, i)| i), app.upgrading_quality, bitperfect, output_only_label(&app.audio.active_output()));
     let (enter, _) = match &what {
-        QualityBadge::Upgrading => badge_fx(ui, "mini", true, None, now),
-        QualityBadge::BitPerfect | QualityBadge::Info(_) => badge_fx(ui, "mini", !frame.active, None, now),
-        QualityBadge::Lossy(_) | QualityBadge::Output(_) | QualityBadge::None => badge_fx(ui, "mini", false, None, now),
+        QualityBadge::Upgrading => badge_fx(ui, site, true, None, now),
+        QualityBadge::BitPerfect | QualityBadge::Info(_) => badge_fx(ui, site, !frame.active, None, now),
+        QualityBadge::Lossy(_) | QualityBadge::Output(_) | QualityBadge::None => badge_fx(ui, site, false, None, now),
     };
     match what {
         QualityBadge::Upgrading => {
@@ -4078,7 +3855,7 @@ pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, s
             let rect = Rect::from_center_size(center, vec2(WAVE_SIDE * WAVE_ASPECT, WAVE_SIDE));
             // The glyph keeps its details target while the copy is prepared, the
             // same one the full badge's carries.
-            let resp = ui.interact(rect, ui.scope_id().with("audio-badge-upgrading"), Sense::click());
+            let resp = ui.interact(rect, ui.scope_id().with(("audio-badge-upgrading", site)), Sense::click());
             let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr!("player-quality-preparing"));
             let anim = wave_anim(app, ui).unwrap_or(WaveAnim::Upgrading);
             draw_lossless_wave(ui, center, WAVE_SIDE, anim, now, mark);
@@ -4089,7 +3866,7 @@ pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, s
             // The compact mark: the primary colour at 75% (`text-primary/75`), its
             // entry resolve once per song.
             let rect = Rect::from_center_size(center, vec2(audio_badge_icon_width(ui, app, small), BITPERFECT_SIDE));
-            let resp = ui.interact(rect, ui.scope_id().with("audio-badge"), Sense::click());
+            let resp = ui.interact(rect, ui.scope_id().with(("audio-badge", site)), Sense::click());
             let resp = named(resp, tr!("player-audio-output")).on_hover_cursor(egui::CursorIcon::PointingHand);
             let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
             let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.15);
@@ -4112,8 +3889,8 @@ pub(super) fn audio_badge_icon(app: &mut App, ui: &mut Ui, center: egui::Pos2, s
         QualityBadge::Info(info) => {
             let info = info.clone();
             let rect = Rect::from_center_size(center, vec2(audio_badge_icon_width(ui, app, small), WAVE_SIDE));
-            let resp = ui.interact(rect, ui.scope_id().with("audio-badge"), Sense::click());
-            let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let resp = ui.interact(rect, ui.scope_id().with(("audio-badge", site)), Sense::click());
+            let resp = named(resp, tr!("player-audio-quality")).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(info.badge());
             let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
             let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered() || open, 0.15);
             let prev = ui.opacity();
@@ -4524,7 +4301,94 @@ fn audio_info_contents(ui: &mut Ui, info: &crate::hires::Info, app: &App) {
             info_row(ui, tr!("player-output-playback"), tr!("player-output-downmix"));
         }
     }
+    menu_divider(ui);
+    let copied_id = egui::Id::unique("audio-details-logs-copied");
+    let now = ui.input(|i| i.time);
+    let copied_at = ui.ctx().data(|d| d.get_temp::<f64>(copied_id));
+    let recently_copied = copied_at.is_some_and(|t| now - t < 2.0);
+    let label = if recently_copied { "Copied logs!" } else { "Copy logs" };
+    if widgets::menu_action(ui, Some(icon::COPY), label) {
+        let _ = copy_song_logs(ui.ctx(), app);
+        ui.ctx().data_mut(|d| d.insert_temp(copied_id, now));
+    }
     ui.add_space(6.0);
+}
+
+/// Build a concise diagnostic log snippet for the current song and copy it to the clipboard,
+/// ready to paste to an addon developer.
+fn copy_song_logs(ctx: &egui::Context, app: &App) -> String {
+    let path = std::env::var_os("YTM_LOG")
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| app.backend.data_dir().join("bitchord.log"));
+    let mut out = String::new();
+    out.push_str(&format!(
+        "BitChord {} ({} {})\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    let track = app.current();
+    let track_id = track.map(|t| t.id.as_str()).unwrap_or("");
+    let track_title = track.map(|t| t.title.as_str()).unwrap_or("");
+    if let Some(t) = track {
+        let artists = t.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+        out.push_str(&format!("Track: {} — {} (id: {})\n", t.title, artists, t.id));
+    }
+    if let Some((_, info)) = &app.audio_info {
+        let src = if info.source.is_empty() { &info.host } else { &info.source };
+        out.push_str(&format!(
+            "Audio: {} | source: {} | codec: {} | rate: {:?} | depth: {:?} | bitrate: {:?}\n",
+            info.badge(),
+            src,
+            info.codec,
+            info.sample_rate,
+            info.bit_depth,
+            info.bitrate_kbps
+        ));
+    }
+    out.push_str(&format!("Log file: {}\n---\n", path.display()));
+    let content = match std::fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(e) => {
+            out.push_str(&format!("(could not read log file: {e})\n"));
+            ctx.copy_text(out);
+            return "No log file found (copied track info)".into();
+        }
+    };
+    let all_lines: Vec<&str> = content
+        .lines()
+        .filter(|l| !l.contains("no application of this project's own"))
+        .collect();
+    let mut matched: Vec<&str> = all_lines
+        .iter()
+        .copied()
+        .filter(|l| {
+            (!track_id.is_empty() && l.contains(track_id))
+                || (!track_title.is_empty() && l.to_ascii_lowercase().contains(&track_title.to_ascii_lowercase()))
+                || l.contains("bitchord::hires")
+                || l.contains("bitchord::stream")
+                || l.contains("bitchord::audio")
+                || l.contains("bitchord::backend")
+                || l.contains(" ERROR ")
+                || l.contains(" WARN ")
+        })
+        .collect();
+    let song_specific = !track_id.is_empty() && matched.iter().any(|l| l.contains(track_id));
+    if matched.is_empty() {
+        matched = all_lines;
+    }
+    let start = matched.len().saturating_sub(120);
+    for line in &matched[start..] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    ctx.copy_text(out);
+    if song_specific {
+        "Copied logs for this song".into()
+    } else {
+        "Copied recent logs".into()
+    }
 }
 
 fn info_row(ui: &mut Ui, label: &str, value: &str) {
@@ -4750,119 +4614,7 @@ fn lang_name(code: &str) -> std::borrow::Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CornerPill, Impact, QualityBadge, Spawn, bit_perfect, contain_rect, header_quiet, lyrics_panel_wanted, overwrite, quality_badge, stats_line};
-
-    /// The corner pill lands where it is sent, deflated: a tap travels, the lift and
-    /// its rim shed on landing, and the motion settles — while Reduce motion puts the
-    /// same trip down at once, with nothing left to ride.
-    #[test]
-    fn the_corner_pill_lands_where_it_is_sent() {
-        let mut pill = CornerPill::default();
-        pill.retarget(Some(0), false);
-        assert_eq!((pill.index, pill.position), (Some(0), 0.0));
-        pill.retarget(Some(1), false);
-        let live = (0..600).fold(false, |_, i| pill.tick(f64::from(i) / 120.0, 36.0));
-        assert!(!live, "the trip settles inside five seconds");
-        assert_eq!(pill.index, Some(1));
-        assert!((pill.position - 1.0).abs() < 0.003, "lands on the segment: {}", pill.position);
-        assert_eq!((pill.lift_travel, pill.lift_across, pill.material, pill.deviation), (0.0, 0.0, 0.0, 0.0));
-
-        // Artwork alone: the circle is out, and a fresh segment appears where it
-        // belongs rather than travelling from nowhere.
-        pill.retarget(None, false);
-        assert_eq!(pill.index, None);
-        pill.retarget(Some(0), false);
-        assert_eq!(pill.position, 0.0);
-
-        let mut pill = CornerPill::default();
-        pill.retarget(Some(1), true);
-        assert_eq!(pill.position, 1.0);
-        assert!(!pill.tick(0.0, 36.0), "reduce motion has nothing left to ride");
-        assert_eq!(pill.material, 0.0);
-
-        // Reduce motion landing on an in-flight trip brings it down where it stands.
-        let mut pill = CornerPill::default();
-        pill.retarget(Some(0), false);
-        pill.retarget(Some(1), false);
-        pill.tick(0.0, 36.0);
-        pill.tick(0.1, 36.0);
-        pill.retarget(Some(1), true);
-        assert!(!pill.tick(0.2, 36.0), "the trip lands at once under reduce motion");
-        assert_eq!((pill.position, pill.material, pill.deviation), (1.0, 0.0, 0.0));
-    }
-
-    /// The volume impact stands its fired end up past its rest and comes home: the
-    /// fire is one impulse, the spring overshoots it, and the bounce settles flat. A
-    /// second crossing while the first bounce is on its way — mid-fall, or just past
-    /// the crest where the spring still stands above the target — keeps its own rise.
-    #[test]
-    fn the_volume_impact_bounces_and_settles() {
-        let mut imp = Impact::default();
-        imp.fire(true);
-        assert!(imp.up, "the crest stands the top up");
-        let peak = (0..600).fold(0.0_f32, |peak, i| peak.max(imp.tick(f64::from(i) / 120.0)));
-        assert!(peak > 1.0, "the stretch overshoots its crest: {peak}");
-        assert!(!imp.live(), "the bounce comes home");
-        assert!(imp.value.abs() < 0.001, "settled flat: {}", imp.value);
-        assert_eq!(imp.target, 0.0, "one impulse, never a hold");
-
-        for at in [33, 40] {
-            let mut imp = Impact::default();
-            imp.fire(true);
-            for i in 0..at {
-                imp.tick(f64::from(i) / 120.0);
-            }
-            assert!(imp.vel < 0.0 && imp.target == 0.0, "on the way home when the crossing lands");
-            imp.fire(true);
-            let second_peak = (0..600).fold(0.0_f32, |peak, i| {
-                peak.max(imp.tick((f64::from(i) + f64::from(at)) / 120.0))
-            });
-            assert!(second_peak > 1.0, "the second bounce overshoots its crest: {second_peak}");
-            assert!(!imp.live(), "and comes home");
-        }
-
-        // A crossing to the other end while the bounce still moves drops the old
-        // stretch and starts the new end from rest.
-        let mut imp = Impact::default();
-        imp.fire(true);
-        imp.tick(0.0);
-        imp.tick(0.05);
-        assert!(imp.value > 0.0, "the top's bounce is live");
-        imp.fire(false);
-        assert!(!imp.up, "the crossing flips to the foot");
-        assert!(imp.value.abs() < 0.001 && imp.vel.abs() < 0.001, "the new end starts from rest");
-        let peak = (0..600).fold(0.0_f32, |peak, i| peak.max(imp.tick(0.05 + f64::from(i) / 120.0)));
-        assert!(peak > 1.0, "the foot gets its own bounce: {peak}");
-        assert!(!imp.live(), "and comes home");
-
-        // The mute lands the bounce at the foot: the same spring, the other end, and
-        // a crossing carries its own direction in.
-        let mut imp = Impact::default();
-        imp.fire(false);
-        assert!(!imp.up, "the mute drops the foot");
-        let peak = (0..600).fold(0.0_f32, |peak, i| peak.max(imp.tick(f64::from(i) / 120.0)));
-        assert!(peak > 1.0, "the foot's bounce overshoots its crest: {peak}");
-        assert!(!imp.live(), "and comes home");
-    }
-
-    /// The capsule's growth walks the ramp at its own rate and lands grown; the
-    /// shrink walks it back into the edge. Reduce motion lands either end at once,
-    /// and the first frame ever moves nothing — there is nothing to grow from yet.
-    #[test]
-    fn the_spawn_ramps_and_lands() {
-        let mut grow = Spawn::default();
-        assert_eq!(grow.tick(true, 0.0, false), 0.0, "the first frame holds the dot");
-        let grown = (1..120).fold(0.0_f32, |_, i| grow.tick(true, f64::from(i) / 120.0, false));
-        assert_eq!(grown, 1.0, "the growth lands inside its time");
-        assert!(!grow.live(true), "grown stands still");
-        let back = (0..120).fold(1.0_f32, |_, i| grow.tick(false, f64::from(i) / 120.0, false));
-        assert_eq!(back, 0.0, "the shrink lands inside its time");
-        assert!(!grow.live(false), "and stands still");
-
-        let mut grow = Spawn::default();
-        assert_eq!(grow.tick(true, 0.0, true), 1.0, "reduce motion grows at once");
-        assert_eq!(grow.tick(false, 0.0, true), 0.0, "and shrinks at once");
-    }
+    use super::{QualityBadge, bit_perfect, contain_rect, header_quiet, lyrics_panel_wanted, overwrite, quality_badge, stats_line};
 
     #[test]
     fn full_screens_header_leaves_once_nothing_moves_or_holds_it() {

@@ -147,6 +147,8 @@ struct Cfg {
     active_scale: f32,
     padding: f32,
     target_ratio: f32,
+    /// Start early lines at the top of the panel instead of padding down to the anchor.
+    top_start: bool,
     centered: bool,
     fill: Fill,
     /// Only the row being sung can light, filling word by word (the mini player).
@@ -279,6 +281,7 @@ impl Cfg {
             active_scale: s.active_scale.max(1.0),
             padding: own.padding.unwrap_or(rem * 2.0 * (s.line_gap / 0.6).clamp(0.2, 3.0)),
             target_ratio: own.anchor.unwrap_or(s.anchor).clamp(0.1, 0.7),
+            top_start: own.top_start,
             centered,
             fill: s.fill,
             active_row: own.active_row,
@@ -976,6 +979,7 @@ struct CfgKey {
     ink: Option<Color32>,
     active_row: bool,
     shadow: bool,
+    top_start: bool,
     centered: bool,
     soft: bool,
 }
@@ -1033,11 +1037,14 @@ pub struct Own {
     pub next_line: bool,
     /// Paint a soft dark shadow behind the glyphs for legibility on a transparent window.
     pub shadow: bool,
+    /// Start the first lines at the top edge instead of padding down to the anchor, then
+    /// smoothly scroll once the active line reaches the anchor (e.g. middle).
+    pub top_start: bool,
 }
 
 impl Default for Own {
     fn default() -> Self {
-        Self { scale: 1.0, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false, next_line: false, shadow: false }
+        Self { scale: 1.0, weight: None, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false, next_line: false, shadow: false, top_start: false }
     }
 }
 
@@ -1125,6 +1132,7 @@ impl View {
             ink: f.own.ink,
             active_row: f.own.active_row,
             shadow: f.own.shadow,
+            top_start: f.own.top_start,
             centered: f.centered,
             soft: f.soft,
         };
@@ -1403,7 +1411,7 @@ impl View {
                 pos(c) + h(c) / 2.0 - offset
             } else if let Some(i) = card_line.filter(|&i| h(i) > view_h) {
                 row_top(i, row_y(i, 0.0).unwrap_or(0.0), offset)
-            } else if f.soft || f.own.anchor.is_some() {
+            } else if f.soft || (f.own.anchor.is_some() && !f.own.top_start) {
                 // The mini player: centre the line being sung even when it is the first or
                 // last one, where the normal view stops at the lyrics' edge.
                 centre - offset
@@ -1890,7 +1898,7 @@ impl View {
         let view_h = rect.height();
         // `computeScrollPadding`
         let first_h = blocks.first().map_or(0.0, |b| b.height);
-        let pad_top = (view_h * cfg.target_ratio - first_h / 2.0).max(0.0);
+        let pad_top = if cfg.top_start { 12.0 } else { (view_h * cfg.target_ratio - first_h / 2.0).max(0.0) };
         let last_centre = blocks.iter().rev().find(|b| b.line.is_some()).map(|b| b.top + b.height / 2.0);
         let last_h = blocks.iter().rev().find(|b| b.line.is_some()).map_or(0.0, |b| b.height);
         let content = y;
@@ -2351,7 +2359,7 @@ impl Xf {
 /// dimmed by its own height, so the fade is smooth and reaches zero exactly at the edge
 /// (per-vertex alpha alone interpolates across a glyph and leaves a visible cut).
 fn fade_edges(ctx: &egui::Context, layer: egui::LayerId, from: ShapeIdx, rect: Rect, size: f32) {
-    let zone = (size * 1.6).min(rect.height() * 0.15).max(1.0);
+    let zone = (size * 2.2).min(rect.height() * 0.22).max(1.0);
     let edge = EdgeFade { rect, zone };
     ctx.graphics_mut(|g| {
         let list = g.entry(layer);

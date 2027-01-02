@@ -1970,7 +1970,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         {
             app.actions.push(Action::Like(t, !liked));
         }
-        let lyrics_on = app.np_open && app.np_tab == NpTab::Lyrics && !app.no_lyrics();
+        let lyrics_on = if app.np_open { app.np_tab == NpTab::Lyrics && !app.no_lyrics() } else { app.lyrics_drawer_open };
         let r = rbtn(ui, 1, "lyrics", tr!("settings-lyrics"));
         let h = theme::anim_bool(&ctx, r.id.with("h"), r.hovered(), 0.15);
         glyphs::draw(ui, r.rect.center(), 18.0, if lyrics_on { glyphs::LYRICS } else { glyphs::LYRICS_OFF }, if lyrics_on { accent } else { ink(h) });
@@ -2473,6 +2473,33 @@ pub fn queue_resize_handle(app: &mut App, ctx: &egui::Context, panel: Rect, room
             ui.painter().line_segment([pos2(x, edge.top()), pos2(x, edge.bottom())], egui::Stroke::new(2.0, theme::with_alpha(theme::text(), 0.3 * shown)));
         }
     });
+}
+
+pub fn lyrics_drawer(app: &mut App, ui: &mut Ui, now: f64) {
+    // Below the window buttons when they're over the drawer's top, matching queue_drawer.
+    let top = ui.cursor().min.y;
+    if let Some(b) = super::titlebar::buttons_rect(ui.ctx()).filter(|b| b.left() < ui.max_rect().right() && b.bottom() > top) {
+        ui.add_space(b.bottom() + 8.0 - top);
+    }
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(tr!("settings-lyrics")).font(theme::bold(20.0)));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icon_button(ui, icon::X, 16.0, tr!("ui-close-queue"), false).clicked() {
+                app.lyrics_drawer_open = false;
+            }
+            if app.current().is_some() && icon_button(ui, icon::MAXIMIZE_2, 15.0, "Open full-screen Now playing", false).clicked() {
+                app.lyrics_drawer_open = false;
+                app.np_open = true;
+                app.np_tab = NpTab::Lyrics;
+                app.queue_open = false;
+            }
+        });
+    });
+    ui.add_space(8.0);
+    let rect = ui.available_rect_before_wrap();
+    let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    lui.set_clip_rect(rect.intersect(ui.clip_rect()));
+    super::nowplaying::lyrics_drawer_body(app, &mut lui, rect, now);
 }
 
 pub fn queue_drawer(app: &mut App, ui: &mut Ui) {

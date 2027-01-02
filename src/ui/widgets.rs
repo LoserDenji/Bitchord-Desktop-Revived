@@ -1159,8 +1159,7 @@ pub fn paint_disc(ui: &Ui, site: egui::Id, center: Pos2, r: f32, t: &Track, angl
 fn disc_at(ui: &Ui, center: Pos2, r: f32, texture: &egui::load::SizedTexture, uv: Rect, angle: f32, tint: Color32) {
     let (uc, uh) = (uv.center(), uv.width() / 2.0);
     let mut mesh = egui::Mesh::with_texture(texture.id);
-    mesh.colored_vertex(center, tint);
-    mesh.vertices[0].uv = uc;
+    mesh.vertices.push(egui::epaint::Vertex { pos: center, uv: uc, color: tint });
     let n = 96;
     for i in 0..=n {
         let a = i as f32 / n as f32 * std::f32::consts::TAU;
@@ -1303,6 +1302,35 @@ pub fn paint_song_cover_xfade_px(ui: &Ui, site: egui::Id, rect: Rect, t: &Track,
         return;
     }
     paint_cover_xfade_px(ui, site, rect, &t.thumbs, radius, zoom, px);
+}
+
+/// [`paint_song_cover_xfade_px`] aspect-filling a non-square `rect` (cropping evenly from
+/// the center instead of stretching) while keeping cross-fade dissolves between tracks.
+pub fn paint_song_cover_xfade_fill_px(ui: &Ui, site: egui::Id, rect: Rect, t: &Track, radius: f32, zoom: f32, px: u32) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    if let Some((texture, uv)) = file_cover(ui, t, px) {
+        let mut uv = fill_uv(uv, rect.size());
+        if zoom > 1.0 {
+            uv = Rect::from_center_size(uv.center(), uv.size() / zoom);
+        }
+        egui::Image::from_texture(texture.clone()).uv(uv).corner_radius(CornerRadius::same(radius as u8)).paint_at(ui, rect);
+        shown_file_cover(ui, site, t, uv, texture);
+        return;
+    }
+    let px = fetch_px(px);
+    ui.painter().rect_filled(rect, radius, theme::glass(0.07));
+    let Some(thumb) = pick_thumb(&t.thumbs, px.min(544)) else {
+        icon_at(ui, rect.center(), icon::MUSIC, rect.width() * 0.3, theme::text_faint());
+        return;
+    };
+    let mut uv = fill_uv(thumb.square_uv(), rect.size());
+    if zoom > 1.0 {
+        uv = Rect::from_center_size(uv.center(), uv.size() / zoom);
+    }
+    let url = steady_url(ui.ctx(), &thumb.url, px);
+    cover_xfade(ui, site, rect, radius, &url, uv, Color32::WHITE);
 }
 
 /// Album/playlist/artist/song card with hover zoom, scrim and a play button. `pin`: see
