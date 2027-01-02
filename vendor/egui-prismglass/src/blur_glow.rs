@@ -180,15 +180,10 @@ impl FrostCache {
             // The evicted entries' owned textures cannot be dropped here — this
             // runs at layout, where no context is current — so they wait in the
             // grave for the next capture or blit callback to delete them.
-            let grave = &mut self.grave;
-            self.entries.retain(|e| {
-                if e.frame == frame {
-                    true
-                } else {
-                    grave.extend(e.tex.take());
-                    false
-                }
-            });
+            let (keep, evict): (Vec<Entry>, Vec<Entry>) =
+                self.entries.drain(..).partition(|e| e.frame == frame);
+            self.grave.extend(evict.into_iter().filter_map(|e| e.tex));
+            self.entries = keep;
         }
         self.entries.push(Entry {
             key: (rect, ppp),
@@ -213,7 +208,7 @@ impl FrostCache {
     /// page no longer is.
     fn matches(&self, key: (Rect, f32), region: GlRegion, fb_size: FramebufferSize) -> bool {
         let Some(e) = self.entries.iter().find(|e| e.key == key) else { return false };
-        e.tex.is_some() && e.origin == region.origin_bl() && e.size == region.size() && e.fb == fb_size.0
+        e.tex.is_some() && e.origin == region.origin_bl() && e.size == region.size().into() && e.fb == fb_size.0
     }
 
     /// A failed live pass leaves the entry nothing worth serving back: its last
@@ -624,7 +619,7 @@ impl BackdropBlurProvider for GlowBlurProvider {
             // the page no longer is. A stale capture renders live and re-captures
             // at the geometry that now stands.
             let cached = cached && {
-                let mut guard = match cache.lock() {
+                let guard = match cache.lock() {
                     Ok(guard) => guard,
                     Err(poisoned) => {
                         cache.clear_poison();
