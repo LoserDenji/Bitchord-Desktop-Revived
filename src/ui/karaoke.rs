@@ -1737,7 +1737,11 @@ impl View {
             let row_limit = if clip_preview && first_y.is_finite() { Some(first_y + 0.5) } else { None };
             let mut origin = transform_origin(block_rect, b.align, content.x);
             if first_y.is_finite() {
-                origin.y = content.y + first_y + line_h;
+                // The anchor eases back to the block's centre with the scale-in it rides — a
+                // preset can end above 1, where the origin still moves things, so letting go
+                // at the window's end would jump every word by what's between the two.
+                let k = if st.selected && t >= b.start { EASE.at(((t - b.start) / SCALE_DURATION) as f32) } else { 0.0 };
+                origin.y = lerp(content.y + first_y + line_h, origin.y, k);
             }
             let xf = Xf { origin, scale, content };
 
