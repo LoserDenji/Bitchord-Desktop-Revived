@@ -2140,7 +2140,7 @@ fn options_menu(app: &mut App, ui: &mut Ui, rect: Rect, track: &crate::model::Tr
         submenu_row(ui, tr!("player-audio-details"), "", None, true, |ui| {
             playing_details_menu(ui, app);
         });
-        if widgets::menu_action(ui, Some(icon::COPY), "Copy logs") {
+        if widgets::menu_action(ui, Some(icon::COPY), tr!("player-copy-logs")) {
             let copied = copy_song_logs(ui.ctx(), app);
             app.toast(copied);
         }
@@ -3898,53 +3898,89 @@ fn audio_info_contents(ui: &mut Ui, info: &crate::hires::Info, app: &App) {
     if info.duration_ms > 0 {
         info_row(ui, "Duration", &super::fmt_time((info.duration_ms / 1000) as u32));
     }
+    // A paused Windows stream reports only its source layout: the output details
+    // below stand down for it, but the copy row after them stays — the popover's
+    // one action is reachable whatever the stream is doing.
     #[cfg(windows)]
-    if matches!(report, Some(NativeStats::Layout(_))) {
-        ui.add_space(6.0);
-        return;
-    }
-    if native {
-        menu_divider(ui);
-        menu_caption(ui, tr!("player-output-path"));
-        #[cfg(windows)]
-        if let Some(NativeStats::Windows(route)) = report {
-            windows_route_rows(ui, route);
-            windows_endpoint_rows(ui, &audio.status, receiver_enabled);
-        }
-        #[cfg(not(windows))]
-        {
-            info_row(ui, tr!("player-output-playback"), tr!("player-output-native"));
-            info_row(ui, tr!("player-output-spatial"), tr!("player-output-managed"));
-        }
-        info_row(ui, tr!("player-output-device"), &active.device_name);
-    } else if active.remote || active.sample_rate > 0 || active.mode.is_exclusive() || active.fallback_reason.is_some() {
-        output_path_section(ui, active, dsp_bypassed, true);
-        #[cfg(windows)]
-        {
-            if info.dolby() {
-                info_row(ui, tr!("player-output-route"), tr!("player-output-downmix"));
-                if let Some(reason) = windows_dolby_fallback(&audio.status) {
-                    info_row(ui, tr!("player-output-dolby-fallback"), reason);
-                }
+    let layout_only = matches!(report, Some(NativeStats::Layout(_)));
+    #[cfg(not(windows))]
+    let layout_only = false;
+    if !layout_only {
+        if native {
+            menu_divider(ui);
+            menu_caption(ui, tr!("player-output-path"));
+            #[cfg(windows)]
+            if let Some(NativeStats::Windows(route)) = report {
+                windows_route_rows(ui, route);
+                windows_endpoint_rows(ui, &audio.status, receiver_enabled);
             }
-            windows_endpoint_rows(ui, &audio.status, receiver_enabled);
+            #[cfg(not(windows))]
+            {
+                info_row(ui, tr!("player-output-playback"), tr!("player-output-native"));
+                info_row(ui, tr!("player-output-spatial"), tr!("player-output-managed"));
+            }
+            info_row(ui, tr!("player-output-device"), &active.device_name);
+        } else if active.remote || active.sample_rate > 0 || active.mode.is_exclusive() || active.fallback_reason.is_some() {
+            output_path_section(ui, active, dsp_bypassed, true);
+            #[cfg(windows)]
+            {
+                if info.dolby() {
+                    info_row(ui, tr!("player-output-route"), tr!("player-output-downmix"));
+                    if let Some(reason) = windows_dolby_fallback(&audio.status) {
+                        info_row(ui, tr!("player-output-dolby-fallback"), reason);
+                    }
+                }
+                windows_endpoint_rows(ui, &audio.status, receiver_enabled);
+            }
+            #[cfg(not(windows))]
+            if info.dolby() {
+                info_row(ui, tr!("player-output-playback"), tr!("player-output-downmix"));
+            }
         }
-        #[cfg(not(windows))]
-        if info.dolby() {
-            info_row(ui, tr!("player-output-playback"), tr!("player-output-downmix"));
-        }
+        menu_divider(ui);
+    } else {
+        ui.add_space(6.0);
     }
-    menu_divider(ui);
     let copied_id = egui::Id::unique("audio-details-logs-copied");
     let now = ui.input(|i| i.time);
     let copied_at = ui.ctx().data(|d| d.get_temp::<f64>(copied_id));
     let recently_copied = copied_at.is_some_and(|t| now - t < 2.0);
-    let label = if recently_copied { "Copied logs!" } else { "Copy logs" };
-    if widgets::menu_action(ui, Some(icon::COPY), label) {
+    // The row keeps the popover open: its confirmation is this same row's new
+    // label on the next frame, and a closing row would take that away with the
+    // popover.
+    let label = if recently_copied { tr!("player-logs-copied") } else { tr!("player-copy-logs") };
+    if widgets::menu_action_open(ui, Some(icon::COPY), label) {
         let _ = copy_song_logs(ui.ctx(), app);
         ui.ctx().data_mut(|d| d.insert_temp(copied_id, now));
     }
     ui.add_space(6.0);
+}
+
+/// How much of the log the copy reads: the session log has no in-session size limit
+/// (it rotates only at startup), and a long session's whole file on the UI thread —
+/// the read itself, the line vectors, the filter over them — is work that grows with
+/// the session, not with the snippet the copy keeps. The last 512 KiB is thousands
+/// of lines: far past the 120 the copy ever keeps, and the matches a diagnosis
+/// wants are the recent ones anyway.
+const LOG_TAIL: u64 = 512 * 1024;
+
+/// The last [`LOG_TAIL`] bytes of the log, cut to a whole first line — the seek into
+/// the middle of the file lands mid-line, and that half line is the oldest there is.
+fn read_log_tail(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let len = file.seek(SeekFrom::End(0))?;
+    let start = len.saturating_sub(LOG_TAIL);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut bytes)?;
+    let mut out = String::from_utf8_lossy(&bytes).into_owned();
+    if start > 0
+        && let Some(cut) = out.find('\n')
+    {
+        out.drain(..cut + 1);
+    }
+    Ok(out)
 }
 
 /// Build a concise diagnostic log snippet for the current song and copy it to the clipboard,
@@ -3961,7 +3997,10 @@ fn copy_song_logs(ctx: &egui::Context, app: &App) -> String {
         std::env::consts::OS,
         std::env::consts::ARCH
     ));
-    let track = app.current();
+    // What actually plays, not the listed video: a song version standing in for a
+    // music video is the one whose audio the log lines and the stream details
+    // beside them are about (the same track the menu's own actions go by).
+    let track = app.playing_track();
     let track_id = track.map(|t| t.id.as_str()).unwrap_or("");
     let track_title = track.map(|t| t.title.as_str()).unwrap_or("");
     if let Some(t) = track {
@@ -3981,12 +4020,12 @@ fn copy_song_logs(ctx: &egui::Context, app: &App) -> String {
         ));
     }
     out.push_str(&format!("Log file: {}\n---\n", path.display()));
-    let content = match std::fs::read_to_string(&path) {
+    let content = match read_log_tail(&path) {
         Ok(c) => c,
         Err(e) => {
             out.push_str(&format!("(could not read log file: {e})\n"));
             ctx.copy_text(out);
-            return "No log file found (copied track info)".into();
+            return tr!("player-logs-missing").into();
         }
     };
     let all_lines: Vec<&str> = content
@@ -4007,20 +4046,22 @@ fn copy_song_logs(ctx: &egui::Context, app: &App) -> String {
                 || l.contains(" WARN ")
         })
         .collect();
-    let song_specific = !track_id.is_empty() && matched.iter().any(|l| l.contains(track_id));
     if matched.is_empty() {
         matched = all_lines;
     }
     let start = matched.len().saturating_sub(120);
+    // The status says what the copy carries: the limit above can drop the only line
+    // that names the song, and "for this song" would then describe lines that don't.
+    let song_specific = !track_id.is_empty() && matched[start..].iter().any(|l| l.contains(track_id));
     for line in &matched[start..] {
         out.push_str(line);
         out.push('\n');
     }
     ctx.copy_text(out);
     if song_specific {
-        "Copied logs for this song".into()
+        tr!("player-logs-copied-song").into()
     } else {
-        "Copied recent logs".into()
+        tr!("player-logs-copied-recent").into()
     }
 }
 
