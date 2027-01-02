@@ -77,10 +77,15 @@ pub fn canonical(name: &str) -> String {
 }
 
 /// Looks one artist up and returns their signature, if the service has a drawable one.
+/// When `endpoint` is empty, automatically falls back to public Wikimedia signatures
+/// (Wikidata `P109` first, then a strict Wikimedia Commons filename search).
 pub async fn lookup(http: &reqwest::Client, endpoint: &str, name: &str) -> Option<Signature> {
     let name = canonical(name);
-    if endpoint.is_empty() || key(&name).is_empty() {
+    if key(&name).is_empty() {
         return None;
+    }
+    if endpoint.is_empty() {
+        return lookup_wikimedia(http, &name).await;
     }
     let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
     let url = request_url(endpoint, &encoded);
@@ -157,7 +162,144 @@ pub async fn lookup(http: &reqwest::Client, endpoint: &str, name: &str) -> Optio
     } else {
         img
     };
-    Some(ink(&img))
+    Some(trim_transparent(ink(&img)))
+}
+
+/// Download and ink a Commons filename via `imageinfo` (`iiurlwidth=960` renders SVGs to PNG).
+async fn fetch_commons_file(http: &reqwest::Client, file_title: &str) -> Option<Signature> {
+    let title = if file_title.starts_with("File:") { file_title.to_owned() } else { format!("File:{file_title}") };
+    let encoded: String = url::form_urlencoded::byte_serialize(title.as_bytes()).collect();
+    let api = format!("https://commons.wikimedia.org/w/api.php?action=query&titles={encoded}&prop=imageinfo&iiprop=url|mime&iiurlwidth=960&format=json");
+    let resp = http.get(&api).header(reqwest::header::USER_AGENT, USER_AGENT).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let root: Value = serde_json::from_slice(&resp.bytes().await.ok()?).ok()?;
+    let pages = root.pointer("/query/pages")?.as_object()?;
+    let info = pages.values().next()?.get("imageinfo")?.as_array()?.first()?;
+    let url = info.get("thumburl").or_else(|| info.get("url")).and_then(Value::as_str)?;
+    if !url.starts_with("https://") {
+        return None;
+    }
+    let asset = http.get(url).header(reqwest::header::USER_AGENT, USER_AGENT).send().await.ok()?;
+    if !asset.status().is_success() {
+        return None;
+    }
+    let bytes = asset.bytes().await.ok()?;
+    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let img = if img.width() > 720 {
+        let h = (u32::from(img.height()) * 720 / img.width()).max(1);
+        image::imageops::resize(&img, 720, h, image::imageops::FilterType::Lanczos3)
+    } else {
+        img
+    };
+    Some(trim_transparent(ink(&img)))
+}
+
+/// Strictly accept only Wikimedia Commons image files whose normalized stem begins with
+/// the artist's key and explicitly denotes a signature (avoiding unrelated PDFs or portraits).
+fn matches_commons_signature(artist_key: &str, file_title: &str) -> bool {
+    let name = file_title.strip_prefix("File:").unwrap_or(file_title);
+    let lower = name.to_ascii_lowercase();
+    if !(lower.ends_with(".svg") || lower.ends_with(".png")) {
+        return false;
+    }
+    let stem = lower.rsplit_once('.').map_or(lower.as_str(), |(s, _)| s);
+    let k = key(stem);
+    !artist_key.is_empty() && k.starts_with(artist_key) && k.contains("sig")
+}
+
+/// Automatic public handwritten signature lookup: Wikidata `P109` first (highest precision),
+/// falling back to a strict Wikimedia Commons `File:` title search.
+async fn lookup_wikimedia(http: &reqwest::Client, name: &str) -> Option<Signature> {
+    let target_key = key(name);
+    let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+    // 1. Wikidata P109 (official signature claim)
+    let wd_search = format!("https://www.wikidata.org/w/api.php?action=wbsearchentities&search={encoded}&language=en&limit=5&format=json");
+    if let Ok(resp) = http.get(&wd_search).header(reqwest::header::USER_AGENT, USER_AGENT).send().await
+        && resp.status().is_success()
+        && let Ok(bytes) = resp.bytes().await
+        && let Ok(root) = serde_json::from_slice::<Value>(&bytes)
+        && let Some(items) = root.get("search").and_then(Value::as_array)
+    {
+        for item in items {
+            let label = item.get("label").and_then(Value::as_str).unwrap_or("");
+            if !key(label).is_empty() && key(label) != target_key {
+                continue;
+            }
+            let Some(qid) = item.get("id").and_then(Value::as_str) else { continue };
+            let claims_url = format!("https://www.wikidata.org/w/api.php?action=wbgetclaims&entity={qid}&property=P109&format=json");
+            if let Ok(cr) = http.get(&claims_url).header(reqwest::header::USER_AGENT, USER_AGENT).send().await
+                && cr.status().is_success()
+                && let Ok(cb) = cr.bytes().await
+                && let Ok(cv) = serde_json::from_slice::<Value>(&cb)
+                && let Some(file) = cv.pointer("/claims/P109/0/mainsnak/datavalue/value").and_then(Value::as_str)
+            {
+                if let Some(sig) = fetch_commons_file(http, file).await {
+                    return Some(sig);
+                }
+            }
+        }
+    }
+    // 2. Strict Wikimedia Commons filename fallback (catches artists like Playboi Carti without P109)
+    let term: String = url::form_urlencoded::byte_serialize(format!("{name} signature").as_bytes()).collect();
+    let cm_url = format!("https://commons.wikimedia.org/w/api.php?action=query&list=search&srnamespace=6&srsearch={term}&srlimit=6&format=json");
+    let resp = http.get(&cm_url).header(reqwest::header::USER_AGENT, USER_AGENT).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let root: Value = serde_json::from_slice(&resp.bytes().await.ok()?).ok()?;
+    let hits = root.pointer("/query/search")?.as_array()?;
+    let mut candidates: Vec<&str> = hits
+        .iter()
+        .filter_map(|h| h.get("title").and_then(Value::as_str))
+        .filter(|t| matches_commons_signature(&target_key, t))
+        .collect();
+    // Prefer SVG over PNG when both exist.
+    candidates.sort_by_key(|t| u8::from(!t.to_ascii_lowercase().ends_with(".svg")));
+    for title in candidates {
+        if let Some(sig) = fetch_commons_file(http, title).await {
+            return Some(sig);
+        }
+    }
+    None
+}
+
+/// Crop excess empty transparent margin around an inked signature so it sits crisp and flush-left.
+fn trim_transparent(sig: Signature) -> Signature {
+    let (w, h) = (sig.width, sig.height);
+    if w == 0 || h == 0 {
+        return sig;
+    }
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0usize, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            if sig.rgba[(y * w + x) * 4 + 3] > 16 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if min_x > max_x || min_y > max_y {
+        return sig;
+    }
+    let pad = 2usize;
+    let x0 = min_x.saturating_sub(pad);
+    let y0 = min_y.saturating_sub(pad);
+    let x1 = (max_x + 1 + pad).min(w);
+    let y1 = (max_y + 1 + pad).min(h);
+    let (nw, nh) = (x1 - x0, y1 - y0);
+    if nw == w && nh == h {
+        return sig;
+    }
+    let mut out = Vec::with_capacity(nw * nh * 4);
+    for y in y0..y1 {
+        let start = (y * w + x0) * 4;
+        out.extend_from_slice(&sig.rgba[start..start + nw * 4]);
+    }
+    Signature { width: nw, height: nh, rgba: out }
 }
 
 /// White pixels carrying their own shape in alpha: a signature is ink, not a picture.
@@ -298,5 +440,24 @@ mod tests {
         assert_eq!(dark.rgba, vec![255, 255, 255, 255]);
         let paper = ink(&image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 255, 255, 255])));
         assert_eq!(paper.rgba, vec![255, 255, 255, 0]);
+    }
+
+    #[test]
+    fn commons_filter_accepts_only_artist_signatures() {
+        assert!(matches_commons_signature("playboicarti", "File:Playboi Carti signature.svg"));
+        assert!(matches_commons_signature("playboicarti", "File:Playboi Carti sig.png"));
+        assert!(matches_commons_signature("kanyewest", "File:Kanyewestsignature.svg"));
+        assert!(!matches_commons_signature("kanyewest", "File:Kanye West signature.pdf"));
+        assert!(!matches_commons_signature("kanyewest", "File:Guantanamo Bay Gazette.pdf"));
+        assert!(!matches_commons_signature("drake", "File:Sir Francis Drake signature.svg"));
+    }
+
+    #[test]
+    fn trimming_crops_empty_transparent_border() {
+        let mut rgba = vec![0u8; 20 * 20 * 4];
+        rgba[(10 * 20 + 8) * 4 + 3] = 255;
+        let t = trim_transparent(Signature { width: 20, height: 20, rgba });
+        assert!(t.width < 20 && t.height < 20);
+        assert!(t.width >= 5 && t.height >= 5);
     }
 }
