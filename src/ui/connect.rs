@@ -2492,16 +2492,16 @@ fn has_desktop_addon(app: &App, url: &str) -> bool {
 
 fn install_phone_addon(app: &mut App, addon: &ConnectAddon) {
     if addon.kind == "module" {
-        app.toast(tr!("toasts-connect-addon-phone-only", name = addon.name));
+        app.toast(tr!("toasts-connect-addon-phone-only", name = addon.name.clone()));
         return;
     }
     if !is_valid_addon_url(&addon.url) {
-        app.toast(tr!("toasts-connect-addon-url-rejected", name = addon.name));
+        app.toast(tr!("toasts-connect-addon-url-rejected", name = addon.name.clone()));
         return;
     }
     let url = addon.url.trim();
     if has_desktop_addon(app, url) {
-        app.toast(tr!("toasts-connect-addon-exists", name = addon.name));
+        app.toast(tr!("toasts-connect-addon-exists", name = addon.name.clone()));
         return;
     }
     app.hires_sources.push(url.to_owned());
@@ -2515,7 +2515,7 @@ fn install_phone_addon(app: &mut App, addon: &ConnectAddon) {
         .collect::<Vec<_>>()
         .join("\n");
     app.backend.set_hires_source(&live);
-    app.toast(tr!("toasts-connect-addon-added", name = addon.name));
+    app.toast(tr!("toasts-connect-addon-added", name = addon.name.clone()));
 }
 
 fn resolve_v111_jump_target(
@@ -2805,9 +2805,9 @@ pub fn phone_settings(app: &mut App, ui: &mut Ui) {
                 );
                 if do_forget {
                     match app.connect.manager.forget(&phone.id) {
-                        Ok(true) => app.toast(tr!("toasts-connect-forgot", name = phone.name)),
+                        Ok(true) => app.toast(tr!("toasts-connect-forgot", name = phone.name.clone())),
                         Ok(false) => {}
-                        Err(err) => app.toast(tr!("toasts-connect-forget-failed", name = phone.name, error = err.to_string())),
+                        Err(err) => app.toast(tr!("toasts-connect-forget-failed", name = phone.name.clone(), error = err.to_string())),
                     }
                 } else if do_handoff {
                     if is_remote {
@@ -3397,7 +3397,7 @@ fn render_detail(app: &mut App, ui: &mut Ui, dev_id: &str) {
         }
         if action_pill(ui, egui::Id::new("devd-sync"), "Sync library", false, false).clicked() {
             app.connect.link.sync_now(&dev.id);
-            app.toast(tr!("toasts-connect-syncing", name = dev.name));
+            app.toast(tr!("toasts-connect-syncing", name = dev.name.clone()));
         }
     });
 
