@@ -15,10 +15,11 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use egui::{Align2, RichText, Sense, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
-use super::pages::{divider, page_title, section_label, setting_row, settings_card, toggle};
-use super::widgets::{icon_at, pill};
+use super::glass;
+use super::pages::{divider, toggle};
+use super::widgets::{icon_at, named, paint_cover};
 use super::{Action, App, Page, QualitySwap};
 use crate::audio::AudioCmd;
 use crate::jam::{Event, Ids, Jam, MAX_UPCOMING, Party, Playhead};
@@ -132,6 +133,10 @@ struct Stash {
 impl Session {
     pub fn active(&self) -> bool {
         self.conn.is_some()
+    }
+
+    pub fn member_count(&self) -> usize {
+        self.party.members.len()
     }
 
     /// The room's code, or empty outside one: the Discord card's Listen together button.
@@ -912,16 +917,26 @@ pub fn refused(app: &App, a: &Action) -> bool {
     }
 }
 
-/// The sidebar's Listen together page.
+/// Listen together rendered inside the Liquid Glass Settings modal (no outer page title).
+pub fn settings_body(app: &mut App, ui: &mut Ui) {
+    ui.add_space(6.0);
+    if app.jam.active() {
+        room(app, ui);
+    } else {
+        lobby(app, ui);
+    }
+}
+
+/// The player bar's Listen together page: centered Liquid Glass showcase for both
+/// the lobby (start / join / profile) and an active synced party room.
 pub fn page(app: &mut App, ui: &mut Ui) {
     let avail = ui.available_width();
-    let w = avail.min(720.0);
+    let w = avail.min(680.0);
+    ui.add_space(28.0);
     ui.horizontal(|ui| {
         ui.add_space(((avail - w) / 2.0).max(0.0));
         ui.vertical(|ui| {
             ui.set_width(w);
-            page_title(ui, tr!("nav-listen-together"));
-            ui.add_space(6.0);
             if app.jam.active() {
                 room(app, ui);
             } else {
@@ -929,97 +944,408 @@ pub fn page(app: &mut App, ui: &mut Ui) {
             }
         });
     });
+    ui.add_space(36.0);
 }
 
 fn dim(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).font(theme::regular(13.5)).color(theme::text_dim()));
 }
 
-/// A one-line box on a glass fill, the width the row gives it (the Settings pages' fields).
-fn settings_field(ui: &mut Ui, text: &mut String, hint: &str, limit: usize) {
-    let (rect, _) = ui.allocate_exact_size(vec2(200.0, 36.0), Sense::hover());
-    ui.painter().rect_filled(rect, theme::corner(10.0), theme::glass(0.08));
-    let inner = rect.shrink2(vec2(12.0, 4.0));
-    ui.put(
+fn section_heading(ui: &mut Ui, title: &str, right_badge: Option<&str>) {
+    ui.add_space(18.0);
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        ui.label(RichText::new(title).font(theme::semibold(13.0)).color(theme::text_dim()));
+        if let Some(badge) = right_badge {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                status_chip(ui, badge, theme::text_dim(), theme::glass(0.08), false);
+            });
+        }
+    });
+    ui.add_space(8.0);
+}
+
+/// Liquid Glass card tuned to pop sharply off pure black and dark canvases:
+/// ambient shadow (+ accent halo when `glow`), real frosted backdrop, subtle
+/// translucent surface lift, dual-tone specular rim, and top-edge catchlight.
+fn liquid_card<R>(
+    ui: &mut Ui,
+    accent: Color32,
+    radius: f32,
+    pad: Margin,
+    glow: bool,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let aura_at = ui.painter().add(egui::Shape::Noop);
+    let shadow_at = ui.painter().add(egui::Shape::Noop);
+    let glass_at = ui.painter().add(egui::Shape::Noop);
+    let resp = egui::Frame::new().inner_margin(pad).show(ui, content);
+    let r = resp.response.rect;
+    let max_r = radius.min(r.width().min(r.height()) / 2.0);
+    let cr = CornerRadius::same(max_r.round() as u8);
+
+    // Subtle colored ambient aura behind hero cards on dark backgrounds.
+    if glow {
+        ui.painter().set(
+            aura_at,
+            egui::epaint::Shadow {
+                offset: [0, 0],
+                blur: 32,
+                spread: 0,
+                color: theme::with_alpha(accent, if theme::light() { 0.12 } else { 0.17 }),
+            }
+            .as_shape(r, max_r),
+        );
+    }
+
+    // Deep grounding shadow strictly behind the frosted backdrop.
+    let shadow_alpha = if theme::light() { 20 } else { 72 };
+    ui.painter().set(
+        shadow_at,
+        egui::epaint::Shadow {
+            offset: [0, 10],
+            blur: 26,
+            spread: 0,
+            color: Color32::from_black_alpha(shadow_alpha),
+        }
+        .as_shape(r, max_r),
+    );
+
+    // Real frosted backdrop with flat rim (no directional top bevel) + uniform translucent lift.
+    let mut bg_shapes = glass::shapes(ui, r, &glass::Material::card(accent).at_radius(max_r).flat_rim());
+    let lift_col = if theme::light() {
+        Color32::from_white_alpha(64)
+    } else {
+        Color32::from_white_alpha(15)
+    };
+    bg_shapes.push(egui::Shape::rect_filled(r, cr, lift_col));
+    if glow {
+        bg_shapes.push(egui::Shape::rect_filled(
+            r,
+            cr,
+            theme::with_alpha(accent, if theme::light() { 0.05 } else { 0.07 }),
+        ));
+    }
+    ui.painter().set(glass_at, egui::Shape::Vec(bg_shapes));
+
+    // Uniform 1px hairline border on all four sides (matching mini player).
+    let rim_col = if theme::light() { Color32::from_white_alpha(175) } else { Color32::from_white_alpha(58) };
+    ui.painter().rect_stroke(r, cr, Stroke::new(1.0, rim_col), StrokeKind::Inside);
+
+    resp.inner
+}
+
+/// Compact frosted status chip (e.g. `LIVE`, `HOST`, `Up to 8 devices`).
+fn status_chip(ui: &mut Ui, label: &str, fg: Color32, bg: Color32, pulse_dot: bool) {
+    let font = theme::semibold(11.5);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+    let dot_w = if pulse_dot { 14.0 } else { 0.0 };
+    let w = galley.size().x + 20.0 + dot_w;
+    let h = 24.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let cr = h / 2.0;
+    ui.painter().rect_filled(rect, cr, bg);
+    ui.painter().rect_stroke(rect, cr, Stroke::new(0.8, theme::with_alpha(fg, 0.22)), StrokeKind::Inside);
+    let mut text_x = rect.left() + 10.0;
+    if pulse_dot {
+        let dot_c = pos2(rect.left() + 11.0, rect.center().y);
+        let t = ui.input(|i| i.time) as f32;
+        let pulse = (0.5 + 0.5 * (t * 3.2).sin()).clamp(0.0, 1.0);
+        ui.painter().circle_filled(dot_c, 5.2 + 1.4 * pulse, theme::with_alpha(fg, 0.24 * (1.0 - 0.35 * pulse)));
+        ui.painter().circle_filled(dot_c, 3.0, fg);
+        text_x += dot_w;
+        ui.ctx().request_repaint_after(Duration::from_millis(80));
+    }
+    ui.painter().galley(pos2(text_x, rect.center().y - galley.size().y / 2.0), galley, fg);
+}
+
+#[derive(Clone, Copy)]
+enum BtnKind {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+/// Tactile Liquid Glass pill button with smooth hover transitions and crisp rim.
+fn glass_button(
+    ui: &mut Ui,
+    label: &str,
+    glyph: Option<char>,
+    kind: BtnKind,
+    accent: Color32,
+    width: Option<f32>,
+    height: f32,
+) -> egui::Response {
+    let font = theme::semibold(13.5);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::WHITE);
+    let icon_w = if glyph.is_some() { 20.0 } else { 0.0 };
+    let w = width.unwrap_or_else(|| (galley.size().x + icon_w + 34.0).max(96.0));
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
+    let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.14);
+    let down = resp.is_pointer_button_down_on();
+    let draw_r = if down { rect.shrink(0.8) } else { rect };
+    let rad = draw_r.height() / 2.0;
+
+    let (fill, rim, fg) = match kind {
+        BtnKind::Primary => (
+            theme::with_alpha(accent, if theme::light() { 0.88 + 0.10 * h } else { 0.72 + 0.18 * h }),
+            Color32::from_white_alpha((72.0 + 48.0 * h) as u8),
+            Color32::WHITE,
+        ),
+        BtnKind::Secondary => (
+            theme::glass(0.09 + 0.08 * h),
+            Color32::from_white_alpha(if theme::light() { (120.0 + 40.0 * h) as u8 } else { (34.0 + 28.0 * h) as u8 }),
+            theme::text(),
+        ),
+        BtnKind::Danger => (
+            theme::lerp_color(theme::glass(0.07), theme::with_alpha(theme::RED, 0.22), h),
+            theme::lerp_color(Color32::from_white_alpha(if theme::light() { 110 } else { 28 }), theme::with_alpha(theme::RED, 0.55), h),
+            theme::lerp_color(theme::text_dim(), theme::RED, h),
+        ),
+    };
+
+    if matches!(kind, BtnKind::Primary) {
+        ui.painter().add(
+            egui::epaint::Shadow {
+                offset: [0, 4],
+                blur: 14,
+                spread: 0,
+                color: theme::with_alpha(accent, 0.28 + 0.14 * h),
+            }
+            .as_shape(draw_r, rad),
+        );
+    }
+    ui.painter().rect_filled(draw_r, rad, fill);
+    ui.painter().rect_stroke(draw_r, rad, Stroke::new(1.0, rim), StrokeKind::Inside);
+
+    let total_w = galley.size().x + icon_w;
+    let mut x = draw_r.center().x - total_w / 2.0;
+    if let Some(g) = glyph {
+        icon_at(ui, pos2(x + 7.5, draw_r.center().y), g, 15.0, fg);
+        x += icon_w;
+    }
+    ui.painter().galley(pos2(x, draw_r.center().y - galley.size().y / 2.0), galley, fg);
+    resp
+}
+
+/// A frosted Liquid Glass single-line input with focus ring and specular rim.
+fn liquid_input(
+    ui: &mut Ui,
+    text: &mut String,
+    hint: &str,
+    limit: usize,
+    width: f32,
+    height: f32,
+    font_size: f32,
+    bold: bool,
+    accent: Color32,
+) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let bg_slot = ui.painter().add(egui::Shape::Noop);
+    let inner = rect.shrink2(vec2(14.0, 4.0));
+    let font = if bold { theme::semibold(font_size) } else { theme::regular(font_size) };
+    let edit = ui.put(
         inner,
         egui::TextEdit::singleline(text)
-            .hint_text(RichText::new(hint).color(theme::text_faint()))
-            .font(theme::regular(14.0))
+            .hint_text(RichText::new(hint).font(font.clone()).color(theme::text_faint()))
+            .font(font)
             .char_limit(limit)
             .frame(egui::Frame::NONE)
             .align(egui::Align2::LEFT_CENTER)
             .desired_width(inner.width()),
     );
+    let focused = theme::anim_bool(ui.ctx(), edit.id.with("foc"), edit.has_focus(), 0.14);
+    let rad = 12.0;
+    let bg = if theme::light() {
+        Color32::from_black_alpha((12.0 + 6.0 * focused) as u8)
+    } else {
+        Color32::from_white_alpha((18.0 + 10.0 * focused) as u8)
+    };
+    let rim = theme::lerp_color(
+        if theme::light() { Color32::from_black_alpha(30) } else { Color32::from_white_alpha(48) },
+        theme::with_alpha(accent, 0.88),
+        focused,
+    );
+    let shapes = vec![
+        egui::Shape::rect_filled(rect, rad, bg),
+        egui::Shape::rect_stroke(rect, rad, Stroke::new(1.0 + 0.5 * focused, rim), StrokeKind::Inside),
+    ];
+    ui.painter().set(bg_slot, egui::Shape::Vec(shapes));
+    edit
+}
+
+fn icon_badge(ui: &mut Ui, glyph: char, size: f32, accent: Color32, tinted: bool) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let c = rect.center();
+    let rad = size / 2.0;
+    let bg = if tinted { theme::with_alpha(accent, if theme::light() { 0.16 } else { 0.22 }) } else { theme::glass(0.10) };
+    let rim = if tinted { theme::with_alpha(accent, 0.42) } else { Color32::from_white_alpha(if theme::light() { 130 } else { 36 }) };
+    ui.painter().circle_filled(c, rad, bg);
+    ui.painter().circle_stroke(c, rad, Stroke::new(1.0, rim));
+    icon_at(ui, c, glyph, size * 0.46, if tinted { accent } else { theme::text() });
 }
 
 fn lobby(app: &mut App, ui: &mut Ui) {
-    dim(ui, &format!("Listen to the same music at the same moment, on up to {} devices. Anyone in the party can play, pause and skip, unless the host turns that off.", crate::jam::DEFAULT_MEMBERS));
-    if app.account_name.is_none() {
-        ui.add_space(8.0);
-        dim(ui, tr!("jam-party-needs-signin"));
-    }
-    section_label(ui, tr!("jam-start-party"), None);
-    settings_card(ui, |ui| {
-        setting_row(ui, "Whatever you're playing comes with you", Some("You get a code and a link to share."), |ui| {
-            if pill(ui, tr!("jam-start-button"), Some(icon::USERS), true).clicked() {
-                start(app);
+    let accent = app.accent_color();
+    let avail = ui.available_width();
+
+    // 1. Clean floating header directly on the canvas (no redundant outer box)
+    ui.vertical_centered(|ui| {
+        let (em_r, _) = ui.allocate_exact_size(vec2(58.0, 58.0), Sense::hover());
+        let c = em_r.center();
+        ui.painter().add(
+            egui::epaint::Shadow {
+                offset: [0, 6],
+                blur: 22,
+                spread: 0,
+                color: theme::with_alpha(accent, 0.30),
             }
-        });
-    });
-    section_label(ui, tr!("jam-join-code-section"), None);
-    settings_card(ui, |ui| {
-        ui.add_space(12.0);
-        ui.label(RichText::new(tr!("jam-party-code")).font(theme::semibold(14.5)).color(theme::text()));
-        ui.add_space(3.0);
-        dim(ui, tr!("jam-join-desc"));
-        ui.add_space(10.0);
-        let mut join_now = false;
-        // Button on the right edge, the field filling the rest, both one height.
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 42.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            join_now |= pill(ui, tr!("jam-join-button"), None, true).clicked();
-            ui.add_space(10.0);
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
-            ui.painter().rect_filled(rect, theme::corner(10.0), theme::glass(0.08));
-            let inner = rect.shrink2(vec2(14.0, 4.0));
-            let edit = ui.put(
-                inner,
-                egui::TextEdit::singleline(&mut app.jam.code_input)
-                    .hint_text(RichText::new("ABC234").color(theme::text_faint()))
-                    .font(theme::semibold(16.0))
-                    .frame(egui::Frame::NONE)
-                    .align(egui::Align2::LEFT_CENTER)
-                    .desired_width(inner.width()),
-            );
-            if edit.changed() {
-                app.jam.error = None;
-            }
-            join_now |= edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        });
-        if join_now {
-            let code = app.jam.code_input.clone();
-            join(app, &code);
-        }
-        if let Some(e) = &app.jam.error {
-            ui.add_space(8.0);
-            ui.label(RichText::new(e).font(theme::regular(13.0)).color(theme::RED));
-        }
+            .as_shape(em_r, 29.0),
+        );
+        ui.painter().circle_filled(c, 29.0, theme::with_alpha(accent, if theme::light() { 0.16 } else { 0.22 }));
+        ui.painter().circle_stroke(c, 29.0, Stroke::new(1.0, Color32::from_white_alpha(if theme::light() { 180 } else { 80 })));
+        icon_at(ui, c, icon::USERS, 24.0, if theme::light() { accent } else { Color32::WHITE });
         ui.add_space(14.0);
+        ui.label(RichText::new(tr!("nav-listen-together")).font(theme::bold(26.0)).color(theme::text()));
+        ui.add_space(4.0);
+        dim(ui, &format!("Listen to the same music in real-time sync on up to {} devices.", crate::jam::DEFAULT_MEMBERS));
     });
-    section_label(ui, tr!("jam-you-section"), None);
-    settings_card(ui, |ui| {
+
+    ui.add_space(24.0);
+
+    // 2. Two perfectly level, equal-height Liquid Glass action cards
+    let gap = 14.0;
+    let wide = avail >= 560.0;
+    let col_w = if wide { (avail - gap) / 2.0 } else { avail };
+    const ACTION_H: f32 = 178.0;
+
+    let start_card = |app: &mut App, ui: &mut Ui, w: f32| {
+        ui.vertical(|ui| {
+            ui.set_width(w);
+            liquid_card(ui, accent, 22.0, Margin::symmetric(20, 20), true, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height(ACTION_H);
+                let top_y = ui.cursor().top();
+                ui.horizontal(|ui| {
+                    icon_badge(ui, icon::RADIO, 36.0, accent, true);
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Start a party").font(theme::semibold(17.0)).color(theme::text()));
+                });
+                ui.add_space(12.0);
+                dim(ui, "Bring what's playing right now and share your code or invite link.");
+                // Push CTA strictly to the bottom edge so both cards align level.
+                let used = ui.cursor().top() - top_y;
+                let pad = (ACTION_H - used - 42.0).max(16.0);
+                ui.add_space(pad);
+                let btn_w = ui.available_width();
+                if glass_button(ui, tr!("jam-start-button"), Some(icon::USERS), BtnKind::Primary, accent, Some(btn_w), 42.0).clicked() {
+                    start(app);
+                }
+            });
+        });
+    };
+
+    let join_card = |app: &mut App, ui: &mut Ui, w: f32| {
+        ui.vertical(|ui| {
+            ui.set_width(w);
+            liquid_card(ui, accent, 22.0, Margin::symmetric(20, 20), false, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height(ACTION_H);
+                let top_y = ui.cursor().top();
+                ui.horizontal(|ui| {
+                    icon_badge(ui, icon::LINK, 36.0, accent, false);
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Join with a code").font(theme::semibold(17.0)).color(theme::text()));
+                });
+                ui.add_space(14.0);
+                let mut join_now = false;
+                let input_w = ui.available_width();
+                let edit = liquid_input(ui, &mut app.jam.code_input, "ABC234", 16, input_w, 42.0, 16.0, true, accent);
+                if edit.changed() {
+                    app.jam.error = None;
+                }
+                join_now |= edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if let Some(e) = &app.jam.error {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(e).font(theme::regular(12.0)).color(theme::RED));
+                }
+                let used = ui.cursor().top() - top_y;
+                let pad = (ACTION_H - used - 42.0).max(12.0);
+                ui.add_space(pad);
+                let btn_w = ui.available_width();
+                join_now |= glass_button(ui, tr!("jam-join-button"), Some(icon::HEADPHONES), BtnKind::Secondary, accent, Some(btn_w), 42.0).clicked();
+                if join_now {
+                    let code = app.jam.code_input.clone();
+                    join(app, &code);
+                }
+            });
+        });
+    };
+
+    if wide {
+        ui.horizontal_top(|ui| {
+            start_card(app, ui, col_w);
+            ui.add_space(gap);
+            join_card(app, ui, col_w);
+        });
+    } else {
+        start_card(app, ui, col_w);
+        ui.add_space(gap);
+        join_card(app, ui, col_w);
+    }
+
+    // 3. Single calm Preferences card with exact aligned rows
+    section_heading(ui, "Preferences", None);
+    liquid_card(ui, accent, 20.0, Margin::symmetric(20, 6), false, |ui| {
+        ui.set_width(ui.available_width());
         let hint = app.account_name.clone().unwrap_or_else(|| tr!("jam-guest").to_owned());
-        setting_row(ui, "Name in parties", Some("What others see. Empty uses your account name."), |ui| {
-            settings_field(ui, &mut app.jam.name, &hint, 32);
+        ui.horizontal(|ui| {
+            let label_w = (ui.available_width() - 224.0).max(120.0);
+            ui.allocate_ui_with_layout(vec2(label_w, 56.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.vertical(|ui| {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Display name").font(theme::semibold(14.0)).color(theme::text()));
+                    ui.label(RichText::new("Empty uses your account name.").font(theme::regular(12.0)).color(theme::text_dim()));
+                });
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                liquid_input(ui, &mut app.jam.name, &hint, 32, 210.0, 36.0, 13.5, false, accent);
+            });
         });
         divider(ui);
-        setting_row(ui, "Party server", Some("Empty uses BitChord's. Whoever joins your party goes to the server it's on."), |ui| {
-            settings_field(ui, &mut app.jam_server, "jam.example.com", 96);
+        ui.horizontal(|ui| {
+            let label_w = (ui.available_width() - 224.0).max(120.0);
+            ui.allocate_ui_with_layout(vec2(label_w, 56.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.vertical(|ui| {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Party server").font(theme::semibold(14.0)).color(theme::text()));
+                    ui.label(RichText::new("Empty uses BitChord's default relay.").font(theme::regular(12.0)).color(theme::text_dim()));
+                });
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                liquid_input(ui, &mut app.jam_server, "jam.example.com", 96, 210.0, 36.0, 13.5, false, accent);
+            });
         });
     });
+
+    if app.account_name.is_none() {
+        ui.add_space(12.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("Sign in under Settings › Account to bring your YouTube Music name.").font(theme::regular(12.0)).color(theme::text_faint()));
+        });
+    }
 }
 
 fn room(app: &mut App, ui: &mut Ui) {
-    let (code, host, max, people) = (app.jam.party.code.clone(), app.jam.is_host(), app.jam.party.max_members.max(2), app.jam.party.members.len());
+    let accent = app.accent_color();
+    let avail = ui.available_width();
+    let (code, host, max, people) = (
+        app.jam.party.code.clone(),
+        app.jam.is_host(),
+        app.jam.party.max_members.max(2),
+        app.jam.party.members.len(),
+    );
     let status = if !app.jam.ready {
         Some(tr!("jam-connecting"))
     } else if app.jam.reconnecting {
@@ -1027,92 +1353,320 @@ fn room(app: &mut App, ui: &mut Ui) {
     } else {
         None
     };
-    let (song, started_by, mine) = (app.jam.party.title.clone(), app.jam.party.who.clone(), app.jam.party.my_name.clone());
-    settings_card(ui, |ui| {
-        ui.add_space(16.0);
-        dim(ui, if host { tr!("jam-share-code") } else { "You're in the party" });
-        ui.add_space(6.0);
-        let spaced: String = code.chars().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
-        ui.label(RichText::new(if spaced.is_empty() { "…".to_owned() } else { spaced }).font(theme::bold(40.0)).color(theme::text()));
-        if let Some(s) = status {
-            ui.horizontal(|ui| {
+    let (song, started_by, mine, is_playing) = (
+        app.jam.party.title.clone(),
+        app.jam.party.who.clone(),
+        app.jam.party.my_name.clone(),
+        app.jam.party.playing,
+    );
+    let room_thumbs = {
+        let vid = &app.jam.party.vid;
+        app.current()
+            .filter(|t| !vid.is_empty() && t.id == *vid)
+            .map(|t| t.thumbs.clone())
+            .or_else(|| app.jam.party.queue.iter().find(|t| !vid.is_empty() && t.id == *vid).map(|t| t.thumbs.clone()))
+            .unwrap_or_default()
+    };
+    let link = crate::jam::share_link(&app.jam_server, &code);
+
+    // 1. Live Party Hero Card (Liquid Glass)
+    liquid_card(ui, accent, 24.0, Margin::symmetric(24, 22), true, |ui| {
+        ui.set_width(ui.available_width());
+
+        // Top status strip
+        ui.horizontal(|ui| {
+            if let Some(s) = status {
                 ui.spinner();
-                dim(ui, s);
-            });
-        }
-        if !song.is_empty() {
-            match started_by {
-                Some(who) if who != mine => dim(ui, &format!("{song} · from {who}")),
-                _ => dim(ui, &song),
+                ui.add_space(4.0);
+                status_chip(ui, s, theme::text_dim(), theme::glass(0.10), false);
+            } else {
+                status_chip(
+                    ui,
+                    if host { "LIVE · HOST" } else { "LIVE · LISTENING" },
+                    theme::GREEN,
+                    theme::with_alpha(theme::GREEN, if theme::light() { 0.14 } else { 0.18 }),
+                    true,
+                );
             }
-        }
-        ui.add_space(10.0);
-        let link = crate::jam::share_link(&app.jam_server, &code);
-        if pill(ui, tr!("ui-copy-link"), Some(icon::LINK), true).clicked() {
-            app.share_pending = Some(link.clone());
-            app.toast(tr!("status-link-copied"));
-        }
-        ui.add_space(8.0);
-        if pill(ui, tr!("jam-copy-code"), Some(icon::COPY), false).clicked() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                status_chip(
+                    ui,
+                    &format!("{people} / {max} listening"),
+                    theme::text_dim(),
+                    theme::glass(0.08),
+                    false,
+                );
+            });
+        });
+
+        ui.add_space(16.0);
+
+        // Recessed clickable party code plaque
+        let spaced: String = code.chars().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
+        let display_code = if spaced.is_empty() { "· · · · · ·".to_owned() } else { spaced };
+        let plaque_w = ui.available_width();
+        let (plaque, p_resp) = ui.allocate_exact_size(vec2(plaque_w, 86.0), Sense::click());
+        let p_resp = named(p_resp, tr!("jam-copy-code"))
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Click to copy party code");
+        let ph = theme::anim_bool(ui.ctx(), p_resp.id.with("h"), p_resp.hovered(), 0.14);
+        let plaque_bg = if theme::light() {
+            Color32::from_black_alpha((10.0 + 6.0 * ph) as u8)
+        } else {
+            Color32::from_white_alpha((14.0 + 10.0 * ph) as u8)
+        };
+        ui.painter().rect_filled(plaque, 18.0, plaque_bg);
+        ui.painter().rect_stroke(
+            plaque,
+            18.0,
+            Stroke::new(
+                1.0,
+                theme::lerp_color(
+                    if theme::light() { Color32::from_black_alpha(26) } else { Color32::from_white_alpha(48) },
+                    theme::with_alpha(accent, 0.78),
+                    ph,
+                ),
+            ),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            pos2(plaque.center().x, plaque.top() + 20.0),
+            Align2::CENTER_CENTER,
+            if host { tr!("jam-share-code") } else { "Party code" },
+            theme::semibold(11.5),
+            theme::text_dim(),
+        );
+        ui.painter().text(
+            pos2(plaque.center().x, plaque.center().y + 11.0),
+            Align2::CENTER_CENTER,
+            display_code,
+            theme::bold(36.0),
+            theme::text(),
+        );
+        if p_resp.clicked() && !code.is_empty() {
             app.share_pending = Some(code.clone());
             app.toast(tr!("jam-code-copied"));
         }
-        ui.add_space(8.0);
-        dim(ui, &link);
-        ui.add_space(14.0);
-    });
 
-    section_label(ui, tr!("jam-playback-section"), None);
-    settings_card(ui, |ui| {
-        if host {
-            let mut on = app.jam.party.host_only;
-            setting_row(ui, "Only I control the party", Some("Off: everyone plays, pauses, skips and adds songs."), |ui| {
-                if toggle(ui, &mut on, "Only I control the party").changed() {
-                    set_host_only(app, on);
+        // Now Playing glass strip
+        if !song.is_empty() {
+            ui.add_space(12.0);
+            let np_w = ui.available_width();
+            let (np_rect, _) = ui.allocate_exact_size(vec2(np_w, 56.0), Sense::hover());
+            let np_bg = if theme::light() { Color32::from_black_alpha(10) } else { Color32::from_white_alpha(12) };
+            ui.painter().rect_filled(np_rect, 14.0, np_bg);
+            ui.painter().rect_stroke(
+                np_rect,
+                14.0,
+                Stroke::new(1.0, if theme::light() { Color32::from_black_alpha(22) } else { Color32::from_white_alpha(38) }),
+                StrokeKind::Inside,
+            );
+            let thumb_r = Rect::from_center_size(pos2(np_rect.left() + 28.0, np_rect.center().y), vec2(38.0, 38.0));
+            if !room_thumbs.is_empty() {
+                paint_cover(ui, thumb_r, &room_thumbs, 8.0, 1.0);
+            } else {
+                ui.painter().rect_filled(thumb_r, 8.0, theme::with_alpha(accent, 0.22));
+                icon_at(ui, thumb_r.center(), icon::MUSIC, 18.0, accent);
+            }
+            let by_line = match started_by {
+                Some(who) if who != mine => format!("Started by {who}"),
+                _ => "Synced across the party".to_owned(),
+            };
+            let max_text_w = (np_rect.width() - 102.0).max(60.0);
+            let mut title_job = egui::text::LayoutJob::simple_singleline(song.clone(), theme::semibold(13.5), theme::text());
+            title_job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+            let title_g = ui.painter().layout_job(title_job);
+            ui.painter().galley(
+                pos2(thumb_r.right() + 12.0, np_rect.center().y - 16.5),
+                title_g,
+                theme::text(),
+            );
+            let mut by_job = egui::text::LayoutJob::simple_singleline(by_line, theme::regular(12.0), theme::text_dim());
+            by_job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+            let by_g = ui.painter().layout_job(by_job);
+            ui.painter().galley(
+                pos2(thumb_r.right() + 12.0, np_rect.center().y + 2.0),
+                by_g,
+                theme::text_dim(),
+            );
+            icon_at(
+                ui,
+                pos2(np_rect.right() - 22.0, np_rect.center().y),
+                if is_playing { icon::PLAY } else { icon::PAUSE },
+                15.0,
+                if is_playing { theme::GREEN } else { theme::text_dim() },
+            );
+        }
+
+        ui.add_space(16.0);
+
+        // Centered primary action pills (Leave lives in the Playback card so nothing duplicates)
+        ui.vertical_centered(|ui| {
+            ui.horizontal(|ui| {
+                let row_w = 132.0 + 10.0 + 132.0;
+                ui.add_space(((ui.available_width() - row_w) / 2.0).max(0.0));
+                if glass_button(ui, tr!("ui-copy-link"), Some(icon::LINK), BtnKind::Primary, accent, Some(132.0), 38.0).clicked() {
+                    app.share_pending = Some(link.clone());
+                    app.toast(tr!("status-link-copied"));
+                }
+                ui.add_space(10.0);
+                if glass_button(ui, tr!("jam-copy-code"), Some(icon::COPY), BtnKind::Secondary, accent, Some(132.0), 38.0).clicked() {
+                    app.share_pending = Some(code.clone());
+                    app.toast(tr!("jam-code-copied"));
                 }
             });
-        } else {
-            let desc = if app.jam.party.host_only { "The host controls the party. Pausing here only pauses here." } else { "Everyone controls the party." };
-            setting_row(ui, "Following the party", Some(desc), |_| {});
-        }
-        divider(ui);
-        setting_row(ui, "Leave the party", Some(tr!("jam-leave-desc")), |ui| {
-            if pill(ui, tr!("jam-leave-button"), Some(icon::LOG_OUT), false).clicked() {
-                leave(app);
-            }
+            ui.add_space(8.0);
+            ui.label(RichText::new(&link).font(theme::regular(11.5)).color(theme::text_faint()));
         });
     });
 
-    section_label(ui, tr!("jam-people"), Some(&format!("{people} of {max} listening")));
-    settings_card(ui, |ui| {
-        ui.add_space(6.0);
-        let (members, you, host_id) = (app.jam.party.members.clone(), app.jam.party.you.clone(), app.jam.party.host.clone());
-        for m in &members {
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
-            let is_host = !host_id.is_empty() && m.id == host_id;
-            icon_at(ui, pos2(rect.left() + 12.0, rect.center().y), if is_host { icon::CROWN } else { icon::HEADPHONES }, 17.0, if is_host { app.accent } else { theme::text_dim() });
-            let name = format!("{}{}{}", m.name, if m.id == you { " (you)" } else { "" }, if m.connected { "" } else { " · away" });
-            ui.painter().text(pos2(rect.left() + 34.0, rect.center().y), Align2::LEFT_CENTER, name, theme::semibold(14.5), if m.connected { theme::text() } else { theme::text_dim() });
-            if is_host {
-                ui.painter().text(pos2(rect.right() - 4.0, rect.center().y), Align2::RIGHT_CENTER, tr!("jam-host"), theme::regular(12.5), theme::text_dim());
-            } else if host && m.id != you {
-                let btn = egui::Rect::from_min_max(
-                    pos2(rect.right() - 60.0, rect.center().y - 13.0),
-                    pos2(rect.right() - 4.0, rect.center().y + 13.0),
+    ui.add_space(14.0);
+
+    // 2. Equal-height Lower Two-Column Grid: People & Playback Controls
+    let gap = 14.0;
+    let wide = avail >= 580.0;
+    let left_w = if wide { (avail - gap) * 0.56 } else { avail };
+    let right_w = if wide { (avail - gap) * 0.44 } else { avail };
+    let row_min_h = (48.0 * app.jam.party.members.len().max(2) as f32 + 46.0).max(176.0);
+
+    let people_card = |app: &mut App, ui: &mut Ui, w: f32| {
+        ui.vertical(|ui| {
+            ui.set_width(w);
+            liquid_card(ui, accent, 20.0, Margin::symmetric(18, 16), false, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height(row_min_h);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr!("jam-people")).font(theme::semibold(16.0)).color(theme::text()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        status_chip(ui, &format!("{people} of {max}"), theme::text_dim(), theme::glass(0.08), false);
+                    });
+                });
+                ui.add_space(10.0);
+                let (members, you, host_id) = (
+                    app.jam.party.members.clone(),
+                    app.jam.party.you.clone(),
+                    app.jam.party.host.clone(),
                 );
-                let r = ui.interact(btn, ui.scope_id().with(("jam-kick", &m.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                let bg = if r.hovered() { theme::glass(0.18) } else { theme::glass(0.08) };
-                ui.painter().rect_filled(btn, 13.0, bg);
-                ui.painter().text(btn.center(), Align2::CENTER_CENTER, "Kick", theme::semibold(12.0), if r.hovered() { theme::RED } else { theme::text_dim() });
-                if r.clicked() {
-                    if let Some(c) = &app.jam.conn {
-                        c.kick(&m.id);
+                for m in &members {
+                    let is_host = !host_id.is_empty() && m.id == host_id;
+                    let is_you = m.id == you;
+                    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+                    let rh = theme::anim_bool(ui.ctx(), ui.scope_id().with(("jm-hov", &m.id)), resp.hovered(), 0.14);
+                    if rh > 0.01 {
+                        ui.painter().rect_filled(row, 12.0, theme::glass(0.07 * rh));
+                    }
+
+                    // Circular monogram avatar with online presence dot
+                    let av_c = pos2(row.left() + 24.0, row.center().y);
+                    let av_fill = if is_host {
+                        theme::with_alpha(accent, if theme::light() { 0.18 } else { 0.28 })
+                    } else {
+                        theme::glass(0.11)
+                    };
+                    let av_rim = if is_host { theme::with_alpha(accent, 0.55) } else { Color32::from_white_alpha(if theme::light() { 110 } else { 28 }) };
+                    ui.painter().circle_filled(av_c, 16.0, av_fill);
+                    ui.painter().circle_stroke(av_c, 16.0, Stroke::new(1.0, av_rim));
+                    if is_host {
+                        icon_at(ui, av_c, icon::CROWN, 14.0, accent);
+                    } else {
+                        let initial = m.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".to_owned());
+                        ui.painter().text(av_c, Align2::CENTER_CENTER, initial, theme::semibold(13.0), theme::text());
+                    }
+                    let dot_c = av_c + vec2(11.5, 11.5);
+                    ui.painter().circle_filled(dot_c, 4.5, if m.connected { theme::GREEN } else { theme::text_faint() });
+
+                    // Member name + tags
+                    let label = format!("{}{}", m.name, if is_you { " (you)" } else { "" });
+                    let name_col = if m.connected { theme::text() } else { theme::text_dim() };
+                    let text_y = if m.connected { row.center().y } else { row.center().y - 7.0 };
+                    ui.painter().text(pos2(row.left() + 52.0, text_y), Align2::LEFT_CENTER, label, theme::semibold(14.0), name_col);
+                    if !m.connected {
+                        ui.painter().text(pos2(row.left() + 52.0, row.center().y + 8.5), Align2::LEFT_CENTER, "Away", theme::regular(11.5), theme::text_faint());
+                    }
+
+                    // Right badge or Kick button
+                    if is_host {
+                        let badge = Rect::from_center_size(pos2(row.right() - 28.0, row.center().y), vec2(48.0, 22.0));
+                        ui.painter().rect_filled(badge, 11.0, theme::with_alpha(accent, if theme::light() { 0.14 } else { 0.20 }));
+                        ui.painter().text(badge.center(), Align2::CENTER_CENTER, tr!("jam-host"), theme::semibold(11.0), accent);
+                    } else if host && !is_you {
+                        let btn = Rect::from_min_max(
+                            pos2(row.right() - 62.0, row.center().y - 13.0),
+                            pos2(row.right() - 6.0, row.center().y + 13.0),
+                        );
+                        let r = ui.interact(btn, ui.scope_id().with(("jam-kick", &m.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let kh = theme::anim_bool(ui.ctx(), r.id.with("h"), r.hovered(), 0.14);
+                        ui.painter().rect_filled(btn, 13.0, theme::lerp_color(theme::glass(0.08), theme::with_alpha(theme::RED, 0.24), kh));
+                        ui.painter().rect_stroke(btn, 13.0, Stroke::new(0.8, theme::lerp_color(Color32::TRANSPARENT, theme::with_alpha(theme::RED, 0.50), kh)), StrokeKind::Inside);
+                        ui.painter().text(btn.center(), Align2::CENTER_CENTER, "Kick", theme::semibold(12.0), theme::lerp_color(theme::text_dim(), theme::RED, kh));
+                        if r.clicked() {
+                            if let Some(c) = &app.jam.conn {
+                                c.kick(&m.id);
+                            }
+                        }
                     }
                 }
-            }
-        }
-        ui.add_space(6.0);
-    });
+            });
+        });
+    };
+
+    let controls_card = |app: &mut App, ui: &mut Ui, w: f32| {
+        ui.vertical(|ui| {
+            ui.set_width(w);
+            liquid_card(ui, accent, 20.0, Margin::symmetric(18, 16), false, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height(row_min_h);
+                let top_y = ui.cursor().top();
+                ui.label(RichText::new("Party playback").font(theme::semibold(16.0)).color(theme::text()));
+                ui.add_space(12.0);
+                if host {
+                    let mut on = app.jam.party.host_only;
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_max_width((ui.available_width() - 56.0).max(100.0));
+                            ui.label(RichText::new("Only I control").font(theme::semibold(14.0)).color(theme::text()));
+                            ui.label(RichText::new("Off: anyone can play, pause, skip, or add songs.").font(theme::regular(12.0)).color(theme::text_dim()));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if toggle(ui, &mut on, "Only I control the party").changed() {
+                                set_host_only(app, on);
+                            }
+                        });
+                    });
+                } else {
+                    let (chip, desc) = if app.jam.party.host_only {
+                        ("Host-controlled", "The host drives playback. Pausing here only pauses your device.")
+                    } else {
+                        ("Open control", "Everyone in this party can play, pause, skip, and queue songs.")
+                    };
+                    status_chip(ui, chip, accent, theme::with_alpha(accent, if theme::light() { 0.12 } else { 0.18 }), false);
+                    ui.add_space(6.0);
+                    dim(ui, desc);
+                }
+                let used = ui.cursor().top() - top_y;
+                let pad = (row_min_h - used - 56.0).max(14.0);
+                ui.add_space(pad);
+                divider(ui);
+                ui.add_space(10.0);
+                let btn_w = ui.available_width();
+                if glass_button(ui, tr!("jam-leave-button"), Some(icon::LOG_OUT), BtnKind::Danger, accent, Some(btn_w), 38.0).clicked() {
+                    leave(app);
+                }
+            });
+        });
+    };
+
+    if wide {
+        ui.horizontal_top(|ui| {
+            people_card(app, ui, left_w);
+            ui.add_space(gap);
+            controls_card(app, ui, right_w);
+        });
+    } else {
+        people_card(app, ui, left_w);
+        ui.add_space(gap);
+        controls_card(app, ui, right_w);
+    }
 }
 
 #[cfg(test)]

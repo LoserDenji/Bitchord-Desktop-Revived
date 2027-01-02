@@ -6,12 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::Receiver;
-use egui::{Align2, Color32, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Margin, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
+use super::glass;
 use super::recap_cards::{self as cards, Format, Look};
 use super::recap_share::{self as share, Job, Story};
 use super::pages::Rows;
-use super::widgets::{self, chip, icon_at, pill};
+use super::widgets::{self, icon_at, pill};
 use super::{Action, App, Page};
 use crate::i18n::grouped;
 use crate::model::{Card, Target, Thumb, Track};
@@ -196,7 +197,7 @@ pub fn page(app: &mut App, ui: &mut Ui) {
     let stats = app.recap.stats();
     let accent = tint(app.accent_color(), app.recap.ambient.accent);
 
-    header(app, ui, stats.as_deref());
+    header(app, ui, stats.as_deref(), accent);
     // The stats for something else than asked: shown faded until the new ones come.
     let current = app.recap.loader.shown.as_ref() == Some(&wanted(app));
     let Some(s) = stats else {
@@ -216,7 +217,35 @@ pub fn page(app: &mut App, ui: &mut Ui) {
         empty(app, ui, &s);
         return;
     }
+    // Paint subtle, wide ambient light pools behind the Recap content only (leaving the
+    // app's black background untouched) so the real GPU Liquid Glass blur has soft color
+    // to refract and frost right through each panel.
+    let glow_slot = ui.painter().add(egui::Shape::Noop);
+    let top_y = ui.cursor().top();
+    let left_x = ui.min_rect().left();
+    let page_w = ui.available_width();
     overview(app, ui, &s, accent);
+    let bot_y = ui.cursor().top();
+    if !theme::light() {
+        let mut shapes = Vec::new();
+        let draw_orb = |out: &mut Vec<egui::Shape>, center: egui::Pos2, max_r: f32, col: Color32, peak_a: f32| {
+            // Smooth multi-ring falloff: zero banding, zero hard edges, GPU-cheap.
+            const RINGS: usize = 8;
+            for i in 0..RINGS {
+                let t = 1.0 - i as f32 / RINGS as f32;
+                let r = max_r * (0.28 + 0.72 * t);
+                let a = peak_a * (1.0 - t) * (1.0 - t) * 1.4;
+                if a > 0.002 {
+                    out.push(egui::Shape::circle_filled(center, r, theme::with_alpha(col, a.min(0.18))));
+                }
+            }
+        };
+        let secondary = theme::lerp_color(accent, Color32::from_rgb(90, 120, 255), 0.45);
+        draw_orb(&mut shapes, pos2(left_x + page_w * 0.22, top_y + 150.0), 340.0, accent, 0.048);
+        draw_orb(&mut shapes, pos2(left_x + page_w * 0.78, (top_y + bot_y) * 0.48), 380.0, secondary, 0.040);
+        draw_orb(&mut shapes, pos2(left_x + page_w * 0.34, bot_y - 220.0), 340.0, accent, 0.042);
+        ui.painter().set(glow_slot, egui::Shape::Vec(shapes));
+    }
 }
 
 /// The page's accent, or while that has no color to speak of (white and gray themes and
@@ -229,24 +258,91 @@ fn tint(accent: Color32, lead: Option<Color32>) -> Color32 {
     }
 }
 
-fn header(app: &mut App, ui: &mut Ui, s: Option<&Stats>) {
-    ui.add_space(14.0);
-    // Beside the title while there's room, else on a line of their own.
-    let beside = ui.available_width() > 640.0;
-    let periods = |ui: &mut Ui, app: &mut App, order: &mut dyn Iterator<Item = Period>| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        for p in order {
-            if chip(ui, period_label(p), app.recap.period == p).clicked() {
-                app.recap.period = p;
-            }
+/// Uniform-border Liquid Glass panel (no brighter top line — matching v4.0.7 mini player
+/// and Listen together cards) with a subtle dark-mode lift so it pops off pure black.
+fn glass_panel<R>(
+    ui: &mut Ui,
+    accent: Color32,
+    radius: f32,
+    pad: Margin,
+    min_h: f32,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let glass_at = ui.painter().add(egui::Shape::Noop);
+    let resp = egui::Frame::new().inner_margin(pad).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if min_h > 0.0 {
+            ui.set_min_height(min_h);
         }
-    };
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(tr!("nav-recap")).font(theme::bold(34.0)).color(theme::text()));
-        if beside {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| periods(ui, app, &mut Period::ALL.into_iter().rev()));
-        }
+        content(ui)
     });
+    let r = resp.response.rect;
+    let max_r = radius.min(r.width().min(r.height()) / 2.0);
+    let cr = CornerRadius::same(max_r.round() as u8);
+    let bg = glass::shapes(ui, r, &glass::Material::clear(accent, max_r));
+    ui.painter().set(glass_at, egui::Shape::Vec(bg));
+    let rim = if theme::light() { Color32::from_white_alpha(155) } else { Color32::from_white_alpha(52) };
+    ui.painter().rect_stroke(r, cr, Stroke::new(1.0, rim), StrokeKind::Inside);
+    resp
+}
+
+fn period_bar(app: &mut App, ui: &mut Ui, accent: Color32) {
+    let pad = Margin::symmetric(4, 4);
+    let glass_at = ui.painter().add(egui::Shape::Noop);
+    let resp = egui::Frame::new().inner_margin(pad).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            for p in Period::ALL {
+                let selected = app.recap.period == p;
+                let label = period_label(p);
+                let g = widgets::galley(ui, label, theme::semibold(13.0), Color32::PLACEHOLDER, 200.0);
+                let size = vec2((g.size().x + 26.0).max(68.0), 30.0);
+                let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+                let r = widgets::named(r, label).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let h = theme::anim_bool(ui.ctx(), r.id.with("h"), r.hovered(), 0.14);
+                let sel = theme::anim_bool(ui.ctx(), r.id.with("sel"), selected, 0.18);
+                if sel > 0.01 || h > 0.01 {
+                    let fill = theme::lerp_color(
+                        theme::glass(0.08 * h),
+                        theme::with_alpha(accent, if theme::light() { 0.85 } else { 0.30 }),
+                        sel,
+                    );
+                    ui.painter().rect_filled(rect, 15.0, fill);
+                }
+                if sel > 0.01 {
+                    ui.painter().rect_stroke(
+                        rect,
+                        15.0,
+                        Stroke::new(1.0, theme::with_alpha(if theme::light() { accent } else { Color32::WHITE }, if theme::light() { 0.0 } else { 0.28 * sel })),
+                        StrokeKind::Inside,
+                    );
+                }
+                let fg = if selected {
+                    Color32::WHITE
+                } else {
+                    theme::lerp_color(theme::text_dim(), theme::text(), h)
+                };
+                ui.painter().galley(rect.center() - g.size() / 2.0, g, fg);
+                if r.clicked() {
+                    app.recap.period = p;
+                }
+            }
+        });
+    });
+    let r = resp.response.rect;
+    let max_r = (r.height() / 2.0).min(19.0);
+    let cr = CornerRadius::same(max_r.round() as u8);
+    let bg = glass::shapes(ui, r, &glass::Material::clear(accent, max_r));
+    ui.painter().set(glass_at, egui::Shape::Vec(bg));
+    let rim = if theme::light() { Color32::from_white_alpha(155) } else { Color32::from_white_alpha(52) };
+    ui.painter().rect_stroke(r, cr, Stroke::new(1.0, rim), StrokeKind::Inside);
+}
+
+fn header(app: &mut App, ui: &mut Ui, s: Option<&Stats>, accent: Color32) {
+    ui.add_space(14.0);
+    // Keep the top line strictly left-aligned so it can never collide with the
+    // floating top-right Incognito · Refresh · Account Liquid Glass pill.
+    ui.label(egui::RichText::new(tr!("nav-recap")).font(theme::bold(34.0)).color(theme::text()));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         if let Some(s) = s.filter(|s| !s.is_empty()) {
@@ -259,10 +355,8 @@ fn header(app: &mut App, ui: &mut Ui, s: Option<&Stats>) {
             ui.add(egui::Spinner::new().size(12.0).color(theme::text_faint()));
         }
     });
-    if !beside {
-        ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| periods(ui, app, &mut Period::ALL.into_iter()));
-    }
+    ui.add_space(14.0);
+    period_bar(app, ui, accent);
 }
 
 /// Whose plays are counted, as quiet text that opens the choice.
@@ -345,7 +439,7 @@ fn empty(app: &mut App, ui: &mut Ui, s: &Stats) {
 // ------------------------------------------------------------------ overview
 
 /// Between two sections of the page.
-const SECTION: f32 = 52.0;
+const SECTION: f32 = 34.0;
 
 fn overview(app: &mut App, ui: &mut Ui, s: &Stats, accent: Color32) {
     let mut acts = Vec::new();
@@ -356,24 +450,32 @@ fn overview(app: &mut App, ui: &mut Ui, s: &Stats, accent: Color32) {
         app.recap.since = Some((shown.0, shown.1, now));
     }
     let age = app.recap.since.map_or(f64::INFINITY, |x| now - x.2);
-    ui.add_space(34.0);
+    ui.add_space(22.0);
     let top = lead_cards(s);
     if w >= 900.0 {
-        let left = (w * 0.36).clamp(330.0, 480.0);
-        let gap = 48.0;
+        let left = (w * 0.38).clamp(340.0, 480.0);
+        let gap = 36.0;
         let m = Mosaic::fit(w - left - gap, top.len());
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            column(ui, left, |ui| statement(app, ui, s, m.big));
+            column(ui, left, |ui| {
+                glass_panel(ui, accent, 22.0, Margin::symmetric(24, 22), 0.0, |ui| {
+                    statement(app, ui, s, (m.big - 44.0).max(0.0));
+                });
+            });
             column(ui, w - left - gap, |ui| albums(ui, &top, &m, &app.liked, &mut acts));
         });
     } else {
-        statement(app, ui, s, 0.0);
-        ui.add_space(36.0);
+        glass_panel(ui, accent, 22.0, Margin::symmetric(22, 20), 0.0, |ui| {
+            statement(app, ui, s, 0.0);
+        });
+        ui.add_space(28.0);
         albums(ui, &top, &Mosaic::fit(w, top.len()), &app.liked, &mut acts);
     }
     ui.add_space(SECTION);
-    timeline(ui, s, age, &mut acts);
+    glass_panel(ui, accent, 22.0, Margin::symmetric(22, 20), 0.0, |ui| {
+        timeline(ui, s, age, &mut acts);
+    });
     ui.add_space(SECTION);
     artists(ui, s, &mut acts);
     ui.add_space(SECTION);
@@ -381,20 +483,44 @@ fn overview(app: &mut App, ui: &mut Ui, s: &Stats, accent: Color32) {
     let through = &mut app.recap.through;
     let liked = &app.liked;
     if w >= 900.0 {
-        // The rows end in room of their own, for their menu button.
-        let gap = 36.0;
-        let left = ((w - gap) * 0.58).floor();
+        // Equal-height Liquid Glass panels for Top songs & Listening habits.
+        let gap = 24.0;
+        let left = ((w - gap) * 0.56).floor();
+        let right = w - left - gap;
+        let min_h_id = ui.id().with(("recap-lower-min-h", shown.0 as u8, shown.1 as u8, *through));
+        let last_h = ui.ctx().data(|d| d.get_temp::<f32>(min_h_id)).unwrap_or(0.0);
+        let mut h1 = 0.0;
+        let mut h2 = 0.0;
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            let h = column(ui, left, |ui| songs(ui, s, through, &rows, liked, &mut acts));
-            column(ui, w - left - gap, |ui| habits(ui, s, accent, h));
+            column(ui, left, |ui| {
+                let r = glass_panel(ui, accent, 22.0, Margin::symmetric(20, 18), last_h, |ui| {
+                    songs(ui, s, through, &rows, liked, &mut acts);
+                });
+                h1 = r.response.rect.height() - 36.0;
+            });
+            column(ui, right, |ui| {
+                let r = glass_panel(ui, accent, 22.0, Margin::symmetric(20, 18), last_h, |ui| {
+                    habits(ui, s, accent, h1.max(0.0));
+                });
+                h2 = r.response.rect.height() - 36.0;
+            });
         });
+        let want = h1.max(h2);
+        if want > last_h + 1.0 {
+            ui.ctx().data_mut(|d| d.insert_temp(min_h_id, want));
+            ui.ctx().request_repaint();
+        }
     } else {
-        songs(ui, s, through, &rows, liked, &mut acts);
-        ui.add_space(SECTION);
-        habits(ui, s, accent, 0.0);
+        glass_panel(ui, accent, 22.0, Margin::symmetric(18, 16), 0.0, |ui| {
+            songs(ui, s, through, &rows, liked, &mut acts);
+        });
+        ui.add_space(24.0);
+        glass_panel(ui, accent, 22.0, Margin::symmetric(18, 16), 0.0, |ui| {
+            habits(ui, s, accent, 0.0);
+        });
     }
-    ui.add_space(24.0);
+    ui.add_space(28.0);
     app.actions.extend(acts);
 }
 
