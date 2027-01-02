@@ -60,7 +60,6 @@ player-audio-quality = Audio quality
 player-audio-output = Audio output
 player-audio-details = Audio details
 player-copy-logs = Copy logs
-player-logs-copied = Copied logs!
 player-logs-copied-song = Copied logs for this song
 player-logs-copied-recent = Copied recent logs
 player-logs-missing = No log file found (copied track info)

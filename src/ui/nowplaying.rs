@@ -3674,7 +3674,11 @@ fn output_only_menu(ui: &mut Ui, app: &App, stats: Option<&crate::stream::Stats>
             #[cfg(windows)]
             windows_endpoint_rows(ui, status, receiver_enabled);
         }
-        ui.add_space(6.0);
+        // The badges' own popovers and an Audio details without its stream
+        // information land here: the copy action is this menu's too, not only the
+        // ⋯ menu's fallback.
+        menu_divider(ui);
+        logs_copy_row(ui, app);
     });
 }
 
@@ -3941,17 +3945,28 @@ fn audio_info_contents(ui: &mut Ui, info: &crate::hires::Info, app: &App) {
     } else {
         ui.add_space(6.0);
     }
-    let copied_id = egui::Id::unique("audio-details-logs-copied");
+    logs_copy_row(ui, app);
+}
+
+/// The popover's Copy logs row: it keeps its popover open — the confirmation is
+/// this same row's new label on the next frame — and it shows the status the copy
+/// actually got, the metadata alone included when the log file couldn't be read.
+/// Its own deadline asks for the frame that expires it: a paused UI schedules
+/// none, and the label would stand past its two seconds.
+fn logs_copy_row(ui: &mut Ui, app: &App) {
+    let copied_id = egui::Id::unique("logs-copied");
     let now = ui.input(|i| i.time);
-    let copied_at = ui.ctx().data(|d| d.get_temp::<f64>(copied_id));
-    let recently_copied = copied_at.is_some_and(|t| now - t < 2.0);
-    // The row keeps the popover open: its confirmation is this same row's new
-    // label on the next frame, and a closing row would take that away with the
-    // popover.
-    let label = if recently_copied { tr!("player-logs-copied") } else { tr!("player-copy-logs") };
+    let recent = ui
+        .ctx()
+        .data(|d| d.get_temp::<(f64, String)>(copied_id))
+        .filter(|(t, _)| now - *t < 2.0);
+    if let Some((t, _)) = &recent {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(2.0 - (now - *t)));
+    }
+    let label = recent.as_ref().map_or(tr!("player-copy-logs"), |(_, msg)| msg.as_str());
     if widgets::menu_action_open(ui, Some(icon::COPY), label) {
-        let _ = copy_song_logs(ui.ctx(), app);
-        ui.ctx().data_mut(|d| d.insert_temp(copied_id, now));
+        let copied = copy_song_logs(ui.ctx(), app);
+        ui.ctx().data_mut(|d| d.insert_temp(copied_id, (now, copied)));
     }
     ui.add_space(6.0);
 }
