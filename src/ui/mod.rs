@@ -1261,6 +1261,9 @@ pub struct App {
     /// Settings › Appearance: the backdrop now playing uses, when it isn't the theme's
     /// own (`None`), without editing a theme.
     np_bg: Option<crate::preset::BgMode>,
+    /// Settings › Appearance: override the Now playing cover shape (`Rounded`, `Circle`,
+    /// or spinning `Vinyl` record), or follow the theme (`None`).
+    cover_shape: Option<crate::preset::Shape>,
     /// Settings › Appearance: how the spectrum is drawn at Now playing's foot (Sonora's
     /// visualizer, ported); Off leaves it out.
     np_visualizer: visualizer::Style,
@@ -2263,6 +2266,7 @@ impl App {
             np_open: false,
             np_tab: if get("np_art").is_some_and(|v| v == "1") { NpTab::Art } else { NpTab::Lyrics },
             np_bg: get("np_bg").and_then(|v| crate::preset::BgMode::from_name(&v)),
+            cover_shape: get("cover_shape").and_then(|v| crate::preset::Shape::from_name(&v)),
             np_visualizer: visualizer::Style::from_key(&get("np_visualizer").unwrap_or_default()),
             visualizer: Default::default(),
             animated_covers: get("animated_covers").is_none_or(|v| v == "1"),
@@ -3962,7 +3966,7 @@ impl eframe::App for App {
             // background's own drift and swell; a view that stands still wears only
             // the progress line's glide, which the browsing tier below already paces
             // at 10 (see `shell::np_moves`).
-            let spinning = !self.reduce_motion && self.look().cover.shape == crate::preset::Shape::Record;
+            let spinning = !self.reduce_motion && self.cover_shape.unwrap_or(self.look().cover.shape) == crate::preset::Shape::Record;
             let clip = self.animated_covers && self.clip_leads.as_deref() == self.current_id();
             let still = self.disable_blur || !shell::np_moves(self);
             let wait = if !self.lyrics_full_rate && !spinning && !clip && still {
@@ -4622,6 +4626,7 @@ impl App {
         }
         storage.set_string("np_art", b(self.np_tab == NpTab::Art));
         storage.set_string("np_bg", self.np_bg.map(|m| m.name().to_owned()).unwrap_or_default());
+        storage.set_string("cover_shape", self.cover_shape.map(|s| s.name().to_owned()).unwrap_or_default());
         storage.set_string("np_visualizer", self.np_visualizer.key().to_owned());
         // Dev hook: YTM_VISUAL tries a preset without saving it as the listener's.
         if dev_var("YTM_VISUAL").is_none() {

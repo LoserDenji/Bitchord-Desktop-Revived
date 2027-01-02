@@ -1159,8 +1159,7 @@ pub fn paint_disc(ui: &Ui, site: egui::Id, center: Pos2, r: f32, t: &Track, angl
 fn disc_at(ui: &Ui, center: Pos2, r: f32, texture: &egui::load::SizedTexture, uv: Rect, angle: f32, tint: Color32) {
     let (uc, uh) = (uv.center(), uv.width() / 2.0);
     let mut mesh = egui::Mesh::with_texture(texture.id);
-    mesh.colored_vertex(center, tint);
-    mesh.vertices[0].uv = uc;
+    mesh.vertices.push(egui::epaint::Vertex { pos: center, uv: uc, color: tint });
     let n = 96;
     for i in 0..=n {
         let a = i as f32 / n as f32 * std::f32::consts::TAU;
