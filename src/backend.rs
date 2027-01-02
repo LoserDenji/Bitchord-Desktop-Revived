@@ -3031,6 +3031,7 @@ impl Backend {
         let artist = song.as_ref().or(song_of.as_ref()).and_then(|t| t.artists.iter().find_map(|a| a.id.clone()));
         let api = &*self.api;
         let mut best: Vec<Track> = Vec::new();
+        let mut raw_pool: Vec<Track> = Vec::new();
         let mut failure = None;
         for source in 0..3 {
             let fetched: anyhow::Result<Vec<Track>> = match source {
@@ -3050,6 +3051,7 @@ impl Backend {
             };
             // the seed is playing already, or about to
             tracks.retain(|t| t.id != from && t.id != seed);
+            raw_pool.extend(tracks.iter().cloned());
             tracks = if source == 2 || !autoplay {
                 crate::recommend::user_radio(tracks, &taste)
             } else {
@@ -3062,11 +3064,23 @@ impl Backend {
                 break;
             }
         }
+        // If strict filtering (non-video / fresh recos) emptied every source, fall back
+        // gracefully so autoplay never strands the queue on a single remix/video track.
+        let mut fallback = "none";
+        if best.is_empty() && !raw_pool.is_empty() {
+            best = crate::recommend::radio_fallback(raw_pool.clone(), &taste, false);
+            fallback = "recent_reco";
+        }
+        if best.is_empty() && !raw_pool.is_empty() {
+            best = crate::recommend::radio_fallback(raw_pool, &taste, true);
+            fallback = "videos";
+        }
         if best.is_empty() {
             // every source failed, or nothing survived the taste's rulings
             let e = failure.take().unwrap_or_else(|| anyhow::anyhow!("nothing to line up after {seed}"));
             return Err(e);
         }
+        log::info!("radio: lined up {} track(s) for '{seed}' (autoplay={autoplay}, fallback={fallback})", best.len());
         Ok(Resp::Radio { seed, tracks: best, autoplay })
     }
 

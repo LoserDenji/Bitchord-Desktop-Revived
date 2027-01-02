@@ -367,6 +367,23 @@ pub fn queue_radio(tracks: Vec<Track>, taste: &TasteLite, per_artist: usize, rng
     pick(usable, &Taste::from_parts(taste), hide_explicit, limit, per_artist, rng)
 }
 
+/// Fallback radio filter used only when the strict non-video/fresh-reco pass leaves zero
+/// playable tracks (e.g. mixes for music videos or remixes). Always still enforces
+/// `hide_explicit`, `avoid_songs`, `avoid_artists`, and deduplication.
+pub fn radio_fallback(tracks: Vec<Track>, taste: &TasteLite, allow_videos: bool) -> Vec<Track> {
+    let hide_explicit = taste.hide_explicit;
+    let taste = Taste::from_parts(taste);
+    let mut seen = HashSet::new();
+    tracks
+        .into_iter()
+        .filter(|t| !(hide_explicit && t.explicit))
+        .filter(|t| allow_videos || !t.has_video())
+        .filter(|t| !taste.avoid_songs.contains(&t.id))
+        .filter(|t| !t.artists.iter().any(|a| taste.avoid_artists.contains(&a.name.to_lowercase())))
+        .filter(|t| seen.insert(t.id.clone()))
+        .collect()
+}
+
 /// The rows in the order Home shows them: a song row, an artist row and a genre
 /// row in turn, the new genres last (the new-releases card row slots in after the
 /// first round, where the page draws it). A song only shows up in the first row

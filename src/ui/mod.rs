@@ -3921,6 +3921,16 @@ impl eframe::App for App {
         // `logic`; `ui` below returns before drawing anything while hidden.
         self.sync_song_sound();
         self.sync_tempo();
+        // Automatically retry autoplay once a failed-radio cooldown expires instead of
+        // leaving the queue stuck at one song for the rest of playback.
+        if self.autoplay
+            && !self.radio_pending
+            && self.queue.at_end()
+            && self.radio_retry_at.is_some_and(|at| std::time::Instant::now() >= at)
+        {
+            self.radio_retry_at = None;
+            self.top_up();
+        }
         if self.window_hidden {
             self.visualizer.hide();
             // In the tray, minimized or covered: nothing to draw, only the player

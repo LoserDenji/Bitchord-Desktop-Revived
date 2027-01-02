@@ -549,6 +549,10 @@ impl App {
     pub(super) fn play_for_radio(&mut self, t: Track) {
         let played = self.queue.replace(vec![t], 0, None);
         if played {
+            // Clear any stale in-flight radio or cooldown from the previous song so the
+            // newly chosen track immediately asks for its own autoplay queue.
+            self.radio_pending = false;
+            self.radio_retry_at = None;
             self.drop_pending_play();
             self.picked = true;
             self.play_current();

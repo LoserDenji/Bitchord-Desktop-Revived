@@ -2920,8 +2920,17 @@ impl Output {
         let capped = wanted != default_channels;
         let stereo_sink = if capped {
             std::num::NonZero::new(wanted)
-                .and_then(|n| DeviceSinkBuilder::from_device(device.clone()).ok().map(|b| b.with_channels(n)))
-                .and_then(|b| b.with_error_callback(on_error.clone()).open_sink_or_fallback().ok())
+                .and_then(|n| {
+                    #[cfg(target_os = "linux")]
+                    if let Ok(s) = DeviceSinkBuilder::from_device(device.clone())
+                        .and_then(|b| b.with_channels(n).with_buffer_size(rodio::cpal::BufferSize::Fixed(4096)).with_error_callback(on_error.clone()).open_sink_or_fallback())
+                    {
+                        return Some(s);
+                    }
+                    DeviceSinkBuilder::from_device(device.clone())
+                        .and_then(|b| b.with_channels(n).with_error_callback(on_error.clone()).open_sink_or_fallback())
+                        .ok()
+                })
                 .filter(|s| s.config().channel_count().get() == wanted)
         } else {
             None
@@ -2931,7 +2940,18 @@ impl Output {
         }
         let opened = match stereo_sink {
             Some(s) => Ok(s),
-            None => DeviceSinkBuilder::from_device(device).and_then(|b| b.with_error_callback(on_error).open_sink_or_fallback()),
+            None => {
+                #[cfg(target_os = "linux")]
+                {
+                    DeviceSinkBuilder::from_device(device.clone())
+                        .and_then(|b| b.with_buffer_size(rodio::cpal::BufferSize::Fixed(4096)).with_error_callback(on_error.clone()).open_sink_or_fallback())
+                        .or_else(|_| DeviceSinkBuilder::from_device(device).and_then(|b| b.with_error_callback(on_error).open_sink_or_fallback()))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    DeviceSinkBuilder::from_device(device).and_then(|b| b.with_error_callback(on_error).open_sink_or_fallback())
+                }
+            }
         };
         let sink = match opened {
             Ok(s) => s,
