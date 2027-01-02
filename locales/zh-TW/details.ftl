@@ -8,6 +8,7 @@ login-menu-edit = 編輯
 backend-unexpected-reply = YouTube 沒有正常回應
 backend-tool-downloading = { $name } 還在下載，請稍後再試
 backend-tool-failed = 無法下載 { $name }
+backend-proxy-region = 你的代理伺服器所在地區無法使用 YouTube Music。請嘗試其他代理伺服器或伺服器（設定 › 網路）
 backend-region = 這個連線所在的國家／地區不能用 YouTube Music
 backend-bot-check = Google 要這個連線證明自己不是機器人，所以 YouTube Music 暫時不會回應用程式。晚點再試，或換個網路
 backend-signed-out = YouTube Music 已將此工作階段登出，請重新登入

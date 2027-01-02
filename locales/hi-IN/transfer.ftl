@@ -2,6 +2,7 @@
 
 transfer-title = Spotify से स्थानांतरण
 transfer-back-settings = सेटिंग्स पर वापस जाएं
+transfer-intro = अपने पसंदीदा गाने या किसी प्लेलिस्ट को YouTube Music में कॉपी करें। यह पृष्ठभूमि में चलता है, ताकि आप सुनते रह सकें।
 transfer-youtube-sign-in = सबसे पहले YouTube Music में साइन इन करें
 transfer-youtube-account = गाने आपके YouTube Music खाते में चले जाते हैं।
 transfer-go-settings = सेटिंग्स पर जाएं
@@ -69,6 +70,7 @@ transfer-pick-or-play = किसी गाने का उपयोग कर�
 transfer-pick-song = इस्तेमाल करने के लिए किसी गाने पर क्लिक करें।
 transfer-back = स्थानांतरण पर वापस जाएं
 transfer-another = दूसरे को स्थानांतरित करें
+transfer-open-liked = पसंद किया गया संगीत खोलें
 transfer-open-playlist-part = भाग { $part } खोलें
 transfer-already-liked = पहले ही पसंद किया जा चुका है
 transfer-skipped-review = समीक्षा में छोड़ दिया गया

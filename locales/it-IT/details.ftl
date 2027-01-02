@@ -8,6 +8,7 @@ login-menu-edit = Modifica
 backend-unexpected-reply = Risposta imprevista di YouTube
 backend-tool-downloading = { $name } è ancora in download; riprova tra un attimo
 backend-tool-failed = impossibile scaricare { $name }
+backend-proxy-region = YouTube Music non è disponibile dalla posizione del tuo proxy. Prova un altro proxy o server (Impostazioni › Rete)
 backend-region = YouTube Music non è disponibile nel paese da cui proviene questa connessione
 backend-bot-check = Google chiede a questa connessione di dimostrare che non è un bot, quindi YouTube Music non risponderà all’app per ora. Riprova più tardi o da un’altra rete
 backend-signed-out = YouTube Music ha disconnesso questa sessione; accedi di nuovo

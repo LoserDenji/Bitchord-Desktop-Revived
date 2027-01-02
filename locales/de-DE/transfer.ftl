@@ -2,6 +2,7 @@
 
 transfer-title = Von Spotify übertragen
 transfer-back-settings = Zurück zu Einstellungen
+transfer-intro = Kopiere gelikte Titel oder eine Playlist zu YouTube Music. Du kannst währenddessen weiterhören.
 transfer-youtube-sign-in = Melde dich zuerst bei YouTube Music an
 transfer-youtube-account = Die Titel werden deinem YouTube-Music-Konto hinzugefügt.
 transfer-go-settings = Einstellungen öffnen
@@ -69,6 +70,7 @@ transfer-pick-or-play = Klicke auf einen Titel, um ihn zu verwenden, oder auf da
 transfer-pick-song = Klicke auf einen Titel, um ihn zu verwenden.
 transfer-back = Zurück zur Übertragung
 transfer-another = Weitere Playlist übertragen
+transfer-open-liked = Gelikte Titel öffnen
 transfer-open-playlist-part = Teil { $part } öffnen
 transfer-already-liked = Schon gelikt
 transfer-skipped-review = Bei Prüfung übersprungen

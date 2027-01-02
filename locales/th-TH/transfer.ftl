@@ -2,6 +2,7 @@
 
 transfer-title = โอนจาก Spotify
 transfer-back-settings = กลับไปที่การตั้งค่า
+transfer-intro = คัดลอกเพลงที่คุณชอบหรือเพลย์ลิสต์ใดๆ ลงใน YouTube Music มันทำงานในพื้นหลัง คุณจึงสามารถฟังต่อไปได้
 transfer-youtube-sign-in = ลงชื่อเข้าใช้ YouTube Music ก่อน
 transfer-youtube-account = เพลงจะเข้าสู่บัญชี YouTube Music ของคุณ
 transfer-go-settings = ไปที่การตั้งค่า
@@ -68,6 +69,7 @@ transfer-pick-or-play = คลิกเพลงเพื่อใช้ คล�
 transfer-pick-song = คลิกเพลงเพื่อใช้เพลงนั้น
 transfer-back = กลับสู่การถ่ายโอน
 transfer-another = ถ่ายโอนอันอื่น
+transfer-open-liked = เปิดเพลงที่ชอบ
 transfer-open-playlist-part = เปิดส่วนที่ { $part }
 transfer-already-liked = ชอบแล้ว
 transfer-skipped-review = ข้ามไปในการทบทวน

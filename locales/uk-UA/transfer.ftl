@@ -2,6 +2,7 @@
 
 transfer-title = Перенесення зі Spotify
 transfer-back-settings = Назад до налаштувань
+transfer-intro = Перенесіть уподобані треки або будь-який список до YouTube Music. Перенесення відбувається у фоновому режимі.
 transfer-youtube-sign-in = Спочатку увійдіть у YouTube Music
 transfer-youtube-account = Треки буде додано до вашого облікового запису YouTube Music.
 transfer-go-settings = Відкрити налаштування
@@ -76,6 +77,7 @@ transfer-pick-or-play = Клацніть трек для вибору або о�
 transfer-pick-song = Клацніть трек, щоб використати його.
 transfer-back = Назад до перенесення
 transfer-another = Перенести ще
+transfer-open-liked = Відкрити вподобані
 transfer-open-playlist-part = Відкрити частину { $part }
 transfer-already-liked = Уже вподобані
 transfer-skipped-review = Пропущено під час перевірки

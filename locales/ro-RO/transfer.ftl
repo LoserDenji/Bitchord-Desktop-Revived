@@ -3,6 +3,7 @@
 
 transfer-title = Transfer din Spotify
 transfer-back-settings = Înapoi la Setări
+transfer-intro = Copiază piesele apreciate sau orice playlist în YouTube Music. Transferul are loc în fundal, așa că poți asculta în continuare.
 transfer-youtube-sign-in = Conectează-te mai întâi la YouTube Music
 transfer-youtube-account = Piesele vor fi adăugate în contul tău YouTube Music.
 transfer-go-settings = Accesează Setări
@@ -71,6 +72,7 @@ transfer-pick-or-play = Dă clic pe o piesă pentru a o alege sau pe copertă pe
 transfer-pick-song = Dă clic pe o piesă pentru a o alege.
 transfer-back = Înapoi la transfer
 transfer-another = Începe alt transfer
+transfer-open-liked = Deschide Muzică apreciată
 transfer-open-playlist-part = Deschide partea { $part }
 transfer-already-liked = Deja apreciate
 transfer-skipped-review = Omise la verificare

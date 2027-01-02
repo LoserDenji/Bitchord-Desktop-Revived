@@ -2,6 +2,7 @@
 
 transfer-title = Transferir do Spotify
 transfer-back-settings = Voltar às configurações
+transfer-intro = Copie suas faixas curtidas ou qualquer playlist para o YouTube Music. A transferência roda em segundo plano.
 transfer-youtube-sign-in = Entre primeiro no YouTube Music
 transfer-youtube-account = As faixas são adicionadas à sua conta do YouTube Music.
 transfer-go-settings = Abrir configurações
@@ -69,6 +70,7 @@ transfer-pick-or-play = Clique na faixa para usar ou na capa para tocar.
 transfer-pick-song = Clique numa música para usá-la.
 transfer-back = Voltar à transferência
 transfer-another = Transferir outra playlist
+transfer-open-liked = Abrir faixas curtidas
 transfer-open-playlist-part = Abrir parte { $part }
 transfer-already-liked = Já curtidas
 transfer-skipped-review = Puladas na revisão

@@ -8,6 +8,7 @@ login-menu-edit = Edit
 backend-unexpected-reply = YouTube tidak merespons dengan benar
 backend-tool-downloading = { $name } masih diunduh; coba lagi sebentar lagi
 backend-tool-failed = tidak dapat mengunduh { $name }
+backend-proxy-region = YouTube Music tidak tersedia di lokasi koneksi proxy Anda. Coba proxy atau server lain (Pengaturan › Jaringan)
 backend-region = YouTube Music tidak tersedia di negara asal koneksi ini
 backend-bot-check = Google meminta koneksi ini membuktikan bahwa ini bukan bot, jadi YouTube Music tidak akan menjawab aplikasi untuk saat ini. Coba lagi nanti atau dari jaringan lain
 backend-signed-out = Sesi YouTube Music ini telah dikeluarkan; masuk kembali

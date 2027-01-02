@@ -25,6 +25,7 @@ nav-search-podcasts = Caută piese, albume, artiști, podcasturi
 # A YouTube Music or YouTube link pasted into the search box.
 link-open = Deschide linkul
 link-not-found = Nu s-a găsit nimic la acest link
+link-artist-not-found = Nu s-a găsit un profil de artist pentru { $artist }
 link-play-song = Redă această piesă
 link-open-album = Deschide acest album
 link-open-playlist = Deschide acest playlist

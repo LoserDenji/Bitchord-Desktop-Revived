@@ -8,6 +8,7 @@ login-menu-edit = संपादित करें
 backend-unexpected-reply = YouTube ने ठीक से प्रतिक्रिया नहीं दी
 backend-tool-downloading = { $name } अभी भी डाउनलोड हो रहा है; थोड़ी देर बाद फिर कोशिश करें
 backend-tool-failed = { $name } डाउनलोड नहीं हो सका
+backend-proxy-region = जहाँ से आपका प्रॉक्सी जुड़ता है वहाँ YouTube Music उपलब्ध नहीं है। कोई अन्य प्रॉक्सी या सर्वर आज़माएँ (सेटिंग्स › नेटवर्क)
 backend-region = जिस देश से यह कनेक्शन आ रहा है, वहाँ YouTube Music उपलब्ध नहीं है
 backend-bot-check = Google इस कनेक्शन से साबित करने को कह रहा है कि यह बॉट नहीं है, इसलिए YouTube Music अभी ऐप को जवाब नहीं देगा। बाद में या किसी और नेटवर्क से फिर कोशिश करें
 backend-signed-out = YouTube Music ने इस सत्र को साइन आउट कर दिया है; फिर से साइन इन करें

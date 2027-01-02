@@ -74,6 +74,7 @@ ui-subscribe = 登録
 ui-subscribed = 登録済み
 ui-loading = 読み込み中…
 ui-downloaded = ダウンロード済み
+ui-stopping = 停止中…
 ui-cancel-download = ダウンロードをキャンセル
 ui-export-playlist = エクスポート
 ui-back-normal = 通常の再生設定に戻す

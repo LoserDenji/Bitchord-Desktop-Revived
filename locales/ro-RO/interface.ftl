@@ -74,6 +74,7 @@ ui-subscribe = Abonează-te
 ui-subscribed = Abonat
 ui-loading = Se încarcă…
 ui-downloaded = Descărcat
+ui-stopping = Se oprește…
 ui-cancel-download = Anulează descărcarea
 ui-export-playlist = Exportă
 ui-back-normal = Revino la modul normal

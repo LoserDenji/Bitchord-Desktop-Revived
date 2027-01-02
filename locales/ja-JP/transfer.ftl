@@ -2,6 +2,7 @@
 
 transfer-title = Spotify から移行
 transfer-back-settings = 設定に戻る
+transfer-intro = Spotify のお気に入りの曲や任意のプレイリストを YouTube Music にコピーします。バックグラウンドで実行されるので、移行中も音楽を聴き続けられます。
 transfer-youtube-sign-in = 先に YouTube Music にログイン
 transfer-youtube-account = 曲は YouTube Music アカウントに追加されます。
 transfer-go-settings = 設定を開く
@@ -14,6 +15,14 @@ transfer-looking-up = 検索中…
 transfer-start = 移行を開始
 transfer-sign-in-liked = お気に入りの曲をコピーするには Spotify にログインしてください。
 transfer-listen-while-running = 移行中も音楽を聴けます。
+transfer-pick-playlist = コピーするプレイリストを選択するか、Spotify のプレイリストのリンクを貼り付けてください。
+transfer-start-batch = { $count } 件の移行を開始
+transfer-batch-destination = 各プレイリストは個別の非公開プレイリストとして作成されます。Spotify の「お気に入りの曲」は YouTube Music の「高く評価した曲」に追加されます。
+transfer-batch-sequence = 移行は1件ずつ実行され、候補の確認が必要になると一時停止します。
+transfer-batch-pending = { $count ->
+    [one] 待機中の移行：1 件
+   *[other] 待機中の移行：{ $count } 件
+    }
 transfer-playlist = プレイリスト
 # Spotify's list of the songs you liked, as it shows among your playlists.
 transfer-liked-songs = お気に入りの曲
@@ -22,6 +31,10 @@ transfer-signed-in-plan = ログイン済み · Free と Premium に対応
 transfer-checking-sign-in = ログイン情報を確認中…
 transfer-private-sign-in = お気に入りの曲と非公開プレイリストにはログインが必要です。公開プレイリストはログイン不要です。
 transfer-sign-in-spotify = Spotify にログイン
+transfer-sp-dc-desc = ブラウザーで open.spotify.com の sp_dc Cookie をコピーし、貼り付けてください。
+transfer-paste-sp-dc = sp_dc Cookie を貼り付け
+transfer-sp-dc-instructions = ブラウザーで open.spotify.com を開き、開発者ツール（F12、Mac では ⌥⌘I）を開きます。「Application」（Firefox では「Storage」）›「Cookies」で sp_dc の値をコピーします。
+transfer-sp-dc-hint = sp_dc Cookie の値
 transfer-dest-liked = 高く評価した曲に追加
 transfer-dest-new = 新しいプレイリストを作成
 transfer-private-playlist = これらの曲を含む非公開プレイリストです。
@@ -54,8 +67,11 @@ transfer-skip-tip = スキップした曲は最後に表示されます
 transfer-keep-current = 現在の候補を使う
 transfer-leave-out = 除外
 transfer-pick-or-play = 曲をクリックして選択するか、カバーをクリックして再生します。
+transfer-pick-song = 使用する曲をクリックしてください。
 transfer-back = 移行画面に戻る
 transfer-another = 別のプレイリストを移行
+transfer-open-liked = 高く評価した曲を開く
+transfer-open-playlist-part = プレイリスト { $part } を開く
 transfer-already-liked = すでに高評価済み
 transfer-skipped-review = 確認時にスキップ
 transfer-not-on-youtube = YouTube Music にありません
@@ -80,6 +96,7 @@ transfer-checking-liked = 高く評価した音楽を確認中
 transfer-waiting-for-likes = アプリ内の高評価の変更が完了するのを待機中
 transfer-adding = 追加中
 transfer-views = 再生回数：{ $count }
+transfer-batch-complete = 一括移行完了
 transfer-reviewing-doubtful = 曖昧な候補を確認中
 transfer-error-account-changed = 停止しました: YouTube Music のアカウントまたはチャンネルが変更されました
 transfer-error-none-found = YouTube Music で曲が見つかりませんでした
@@ -95,3 +112,60 @@ transfer-error-playlist-not-found = Spotify でそのプレイリストが見つ
 transfer-error-no-songs = その Spotify プレイリストには曲がありません
 transfer-error-library-sign-in = Spotify からライブラリが返されませんでした。Spotify にもう一度サインインしてください
 transfer-error-liked-sign-in = Spotify からお気に入りの曲が返されませんでした。Spotify にもう一度サインインしてください
+sync-title = 同期対象のプレイリスト
+sync-keep = 同期を維持
+sync-keep-desc = 後から Spotify に追加した曲も、このプレイリストに自動で追加します。
+sync-check-now = 今すぐ確認
+sync-open-playlist = プレイリストを開く
+sync-stop = 同期を停止
+sync-review = 確認
+sync-use-sign-in = 現在のアカウントで同期
+sync-other-sign-in = 別の YouTube Music アカウントで作成
+sync-checking = Spotify を確認中…
+sync-up-to-date = 最新の状態です
+sync-never-checked = まだ確認していません
+sync-checked-now = たった今確認しました
+sync-checked-minutes = { $count } 分前に確認
+sync-checked-hours = { $count ->
+    [one] 1 時間前に確認
+   *[other] { $count } 時間前に確認
+}
+sync-checked-days = { $count ->
+    [one] 昨日確認
+   *[other] { $count } 日前に確認
+}
+sync-added = { $count ->
+    [one] 1 曲を追加しました
+   *[other] { $count } 曲を追加しました
+}
+sync-to-review = { $count ->
+    [one] 新たに1曲の確認が必要です
+   *[other] 新たに { $count } 曲の確認が必要です
+}
+sync-nothing-to-review = 確認が必要な曲はありません
+sync-error-other-account = このプレイリストは別の YouTube Music アカウントで同期されています
+sync-paused-sign-in = 一時停止中 · Spotify に再ログインしてください
+sync-unreadable = Spotify のプレイリストが削除されたか非公開になったため、読み込めません
+sync-playlist-gone = YouTube Music のプレイリストが削除されました
+sync-needs-you = 要確認
+sync-notice = { $count ->
+    [one] 「{ $name }」に1曲追加しました
+   *[other] 「{ $name }」に { $count } 曲追加しました
+}
+sync-auto = 同期対象のプレイリストを確認
+sync-auto-desc = アプリが開いている間、Spotify に新しく追加された曲がないか確認します。
+sync-auto-off = オフ
+sync-auto-start = アプリの起動時
+sync-auto-hours = 6時間ごと
+sync-remove = Spotify で削除された曲も削除
+sync-removed = { $count ->
+    [one] 1 曲を削除しました
+   *[other] { $count } 曲を削除しました
+}
+sync-notice-removed = { $count ->
+    [one] 「{ $name }」から1曲削除しました
+   *[other] 「{ $name }」から { $count } 曲削除しました
+}
+sync-error-empty = Spotify から空のプレイリストが返されたため、曲は削除しませんでした
+sync-error-remove = YouTube Music のプレイリストから曲を削除できませんでした
+sync-tag = Spotify から同期
