@@ -987,13 +987,20 @@ impl App {
         if self.current().is_none() {
             return;
         }
-        // Not on for a song without lyrics: now playing shows its artwork instead.
-        if self.np_open && self.np_tab == NpTab::Lyrics && !self.no_lyrics() {
-            self.np_tab = NpTab::Art;
+        if self.np_open {
+            // Not on for a song without lyrics: now playing shows its artwork instead.
+            if self.np_tab == NpTab::Lyrics && !self.no_lyrics() {
+                self.np_tab = NpTab::Art;
+            } else {
+                self.np_tab = NpTab::Lyrics;
+            }
+            self.queue_open = false;
         } else {
-            (self.np_open, self.np_tab) = (true, NpTab::Lyrics);
+            self.lyrics_drawer_open = !self.lyrics_drawer_open;
+            if self.lyrics_drawer_open {
+                self.queue_open = false;
+            }
         }
-        self.queue_open = false;
     }
 
     /// Full screen in now playing, or out of it (Shift+F): opening now playing first
@@ -1021,6 +1028,9 @@ impl App {
     /// side drawer.
     pub(super) fn toggle_queue(&mut self) {
         (self.np_tab, self.queue_open) = queue_toggled(self.np_open, self.np_tab, self.queue_open);
+        if self.queue_open && !self.np_open {
+            self.lyrics_drawer_open = false;
+        }
     }
 
     /// Into the mini player or back. Full screen ends first, a frame ahead.

@@ -200,6 +200,20 @@ impl Material {
         }
     }
 
+    /// Crystal-clear translucent Liquid Glass panel: deep backdrop blur, very light
+    /// surface tint so the underlying album-art colors glow cleanly through, and a
+    /// uniform flat rim (no directional top bevel highlight).
+    pub fn clear(ambient: Color32, radius: f32) -> Self {
+        Self {
+            blur: 38.0,
+            tint: tint(if crate::theme::light() { 0.40 } else { 0.26 }),
+            radius,
+            ambient,
+            sheen: 0.0,
+            over_page: false,
+        }
+    }
+
     /// The selection pill's own disc — a circle of glass riding the page it sits on
     /// (the now-playing corner toggles'): light enough that the page reads through it,
     /// where the card's weight would stand a dark disc on the artwork.
@@ -235,6 +249,13 @@ impl Material {
     /// fully transparent window).
     pub fn without_blur(mut self) -> Self {
         self.blur = 0.0;
+        self
+    }
+
+    /// Suppress the directional top bevel highlight so a caller can draw a uniform
+    /// hairline rim on all four sides.
+    pub fn flat_rim(mut self) -> Self {
+        self.sheen = 0.0;
         self
     }
 
@@ -702,7 +723,7 @@ pub fn sub_menu<R>(ui: &Ui, resp: &egui::Response, contents: impl FnOnce(&mut Ui
 
 /// The surface's shapes: real GPU blur where a provider is installed and blur is on,
 /// prismglass's frosted film otherwise. An empty or fully transparent rect paints nothing.
-fn shapes(ui: &Ui, rect: Rect, m: &Material) -> Vec<Shape> {
+pub(super) fn shapes(ui: &Ui, rect: Rect, m: &Material) -> Vec<Shape> {
     if !rect.is_positive() || ui.opacity() <= 0.001 {
         return Vec::new();
     }

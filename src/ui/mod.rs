@@ -1261,6 +1261,7 @@ pub struct App {
     /// Settings › Appearance: the backdrop now playing uses, when it isn't the theme's
     /// own (`None`), without editing a theme.
     np_bg: Option<crate::preset::BgMode>,
+    cover_shape: Option<crate::preset::Shape>,
     /// Settings › Appearance: how the spectrum is drawn at Now playing's foot (Sonora's
     /// visualizer, ported); Off leaves it out.
     np_visualizer: visualizer::Style,
@@ -1306,6 +1307,8 @@ pub struct App {
     /// The keyboard shortcuts, and one being picked in Settings (see `keybinds`).
     keybinds: keybinds::State,
     queue_open: bool,
+    /// Right-hand Liquid Glass lyrics sidebar drawer (shown outside Now playing).
+    lyrics_drawer_open: bool,
     /// The side Up next's width, as its left edge was last dragged to.
     queue_w: f32,
     fullscreen: bool,
@@ -2263,6 +2266,7 @@ impl App {
             np_open: false,
             np_tab: if get("np_art").is_some_and(|v| v == "1") { NpTab::Art } else { NpTab::Lyrics },
             np_bg: get("np_bg").and_then(|v| crate::preset::BgMode::from_name(&v)),
+            cover_shape: get("cover_shape").and_then(|v| crate::preset::Shape::from_name(&v)),
             np_visualizer: visualizer::Style::from_key(&get("np_visualizer").unwrap_or_default()),
             visualizer: Default::default(),
             animated_covers: get("animated_covers").is_none_or(|v| v == "1"),
@@ -2284,6 +2288,7 @@ impl App {
             row_drag: None,
             keybinds: keybinds::State::load(&get),
             queue_open: get("queue_open").is_some_and(|v| v == "1"),
+            lyrics_drawer_open: false,
             suggested: Default::default(),
             playlist_suggestions: get("playlist_suggestions").is_none_or(|v| v == "1"),
             queue_w: shell::load_queue_w(get("queue_width")),
@@ -3962,7 +3967,7 @@ impl eframe::App for App {
             // background's own drift and swell; a view that stands still wears only
             // the progress line's glide, which the browsing tier below already paces
             // at 10 (see `shell::np_moves`).
-            let spinning = !self.reduce_motion && self.look().cover.shape == crate::preset::Shape::Record;
+            let spinning = !self.reduce_motion && self.cover_shape.unwrap_or(self.look().cover.shape) == crate::preset::Shape::Record;
             let clip = self.animated_covers && self.clip_leads.as_deref() == self.current_id();
             let still = self.disable_blur || !shell::np_moves(self);
             let wait = if !self.lyrics_full_rate && !spinning && !clip && still {
@@ -3971,6 +3976,8 @@ impl eframe::App for App {
                 Duration::from_millis(33)
             };
             pace::repaint_after(ctx, every_frame.unwrap_or(wait));
+        } else if playing && !self.np_open && !self.mini.busy() && self.lyrics_drawer_open {
+            pace::repaint_after(ctx, Duration::from_millis(33));
         } else if playing && !self.np_open && !self.mini.busy() && !widgets::equalizer_shown(ctx) && !shell::browse_moves(self) {
             // Browsing with nothing moving but the progress line and the time: the line
             // moves a few pixels a second, about one a frame at 10 fps.
@@ -4211,7 +4218,8 @@ impl eframe::App for App {
                     }
                 });
             let section = ui.available_rect_before_wrap();
-            let q = theme::anim_bool(&ctx, "queue-drawer", self.queue_open && !self.np_open, 0.25);
+            let drawer_open = self.queue_open || self.lyrics_drawer_open;
+            let q = theme::anim_bool(&ctx, "queue-drawer", drawer_open && !self.np_open, 0.25);
             if q > 0.01 {
                 // As wide as it was dragged, leaving the page room beside it.
                 let room = screen.width() - side_w - shell::QUEUE_PAGE_MIN;
@@ -4224,8 +4232,19 @@ impl eframe::App for App {
                     .frame(egui::Frame::new().inner_margin(queue_margin))
                     .show_separator_line(false)
                     .show(ui, |ui| {
-                        glass::frame_glass(ui, queue_margin, &glass::Material::panel(accent, 0.42, 0.0));
-                        shell::queue_drawer(self, ui);
+                        let outer = egui::Rect::from_min_max(
+                            ui.max_rect().min - egui::vec2(queue_margin.left as f32, queue_margin.top as f32),
+                            ui.max_rect().max + egui::vec2(queue_margin.right as f32, queue_margin.bottom as f32),
+                        );
+                        glass::frame_glass(ui, queue_margin, &glass::Material::clear(accent, 0.0));
+                        let veil_a = if theme::light() { 24 } else { 58 };
+                        ui.painter().rect_filled(outer, 0.0, egui::Color32::from_black_alpha(veil_a));
+                        ui.painter().vline(outer.left() + 0.5, outer.y_range(), egui::Stroke::new(1.0, egui::Color32::from_white_alpha(38)));
+                        if self.lyrics_drawer_open {
+                            shell::lyrics_drawer(self, ui, now);
+                        } else {
+                            shell::queue_drawer(self, ui);
+                        }
                     });
                 // Once it's all the way out: the left edge drags.
                 if q >= 1.0 {
@@ -4622,6 +4641,7 @@ impl App {
         }
         storage.set_string("np_art", b(self.np_tab == NpTab::Art));
         storage.set_string("np_bg", self.np_bg.map(|m| m.name().to_owned()).unwrap_or_default());
+        storage.set_string("cover_shape", self.cover_shape.map(|s| s.name().to_owned()).unwrap_or_default());
         storage.set_string("np_visualizer", self.np_visualizer.key().to_owned());
         // Dev hook: YTM_VISUAL tries a preset without saving it as the listener's.
         if dev_var("YTM_VISUAL").is_none() {
