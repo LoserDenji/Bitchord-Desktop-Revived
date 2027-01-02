@@ -901,6 +901,8 @@ struct LineState {
     exit: Option<f64>,
     /// Song time at exit: which words had started.
     exit_t: f64,
+    /// Entered as a clipped preview: keeps its row-relative scale origin through the entry.
+    clipped_preview: bool,
 }
 
 /// The lyrics view's state between frames.
@@ -1721,10 +1723,18 @@ impl View {
             }
             // A clipped next-line preview: only its first row shows, and the block scales
             // about that row's own bottom, so contracting toward the block's centre can't
-            // sink the row past where the pill's window ends.
+            // sink the row past where the pill's window ends. The anchor holds through the
+            // line's entry too — the preview stops naming it the moment it starts — and
+            // only relaxes once the scale has arrived, where the origin stops mattering.
             let clip_preview = self.preview == Some(i) && preview_clipped;
-            let first_y = clip_preview.then(|| b.words.iter().filter(|w| !w.bg).map(|w| w.pos.y).fold(f32::INFINITY, f32::min)).unwrap_or(f32::INFINITY);
-            let row_limit = if first_y.is_finite() { Some(first_y + 0.5) } else { None };
+            if clip_preview {
+                self.states[i].clipped_preview = true;
+            } else if !(st.selected && t < b.start + SCALE_DURATION) {
+                self.states[i].clipped_preview = false;
+            }
+            let anchored = clip_preview || self.states[i].clipped_preview;
+            let first_y = anchored.then(|| b.words.iter().filter(|w| !w.bg).map(|w| w.pos.y).fold(f32::INFINITY, f32::min)).unwrap_or(f32::INFINITY);
+            let row_limit = if clip_preview && first_y.is_finite() { Some(first_y + 0.5) } else { None };
             let mut origin = transform_origin(block_rect, b.align, content.x);
             if first_y.is_finite() {
                 origin.y = content.y + first_y + line_h;
