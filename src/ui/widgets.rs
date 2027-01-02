@@ -1641,6 +1641,17 @@ fn widest_id(ui: &Ui) -> egui::Id {
 /// A menu row with its own drawing, for the marks that aren't in the Lucide char set
 /// (the player bar's own lyrics/queue glyphs).
 pub fn menu_row(ui: &mut Ui, label: &str, draw: impl FnOnce(&Ui, Pos2, Color32)) -> bool {
+    menu_row_inner(ui, label, draw, true)
+}
+
+/// A menu row that keeps its menu open when clicked: for the row whose next frame
+/// in the same menu says what the click did (the audio details' "Copy logs" and
+/// its inline confirmation).
+pub fn menu_row_open(ui: &mut Ui, label: &str, draw: impl FnOnce(&Ui, Pos2, Color32)) -> bool {
+    menu_row_inner(ui, label, draw, false)
+}
+
+fn menu_row_inner(ui: &mut Ui, label: &str, draw: impl FnOnce(&Ui, Pos2, Color32), close: bool) -> bool {
     let text = ui.painter().layout_no_wrap(label.to_owned(), theme::regular(14.0), theme::text());
     // The label from the row's left edge to its glyph at the right, with room for both:
     // what the menu must be wide enough for.
@@ -1658,17 +1669,27 @@ pub fn menu_row(ui: &mut Ui, label: &str, draw: impl FnOnce(&Ui, Pos2, Color32))
     let color = if response.hovered() { theme::text() } else { theme::text_dim() };
     draw(ui, pos2(rect.right() - 19.0, rect.center().y), color);
     ui.painter().galley(pos2(rect.left() + 12.0, rect.center().y - text.size().y / 2.0), text, theme::text());
-    if response.clicked() { ui.close(); }
+    if close && response.clicked() { ui.close(); }
     response.clicked()
 }
 
 pub fn menu_action(ui: &mut Ui, glyph: Option<char>, label: &str) -> bool {
-    menu_row(ui, label, |ui, at, color| match glyph {
+    menu_action_inner(ui, glyph, label, true)
+}
+
+/// [`menu_action`]'s row without the close: the click keeps the menu open, for the
+/// rows that answer in place (see [`menu_row_open`]).
+pub fn menu_action_open(ui: &mut Ui, glyph: Option<char>, label: &str) -> bool {
+    menu_action_inner(ui, glyph, label, false)
+}
+
+fn menu_action_inner(ui: &mut Ui, glyph: Option<char>, label: &str, close: bool) -> bool {
+    menu_row_inner(ui, label, |ui, at, color| match glyph {
         Some(glyph) => icon_at(ui, at, glyph, 16.0, color),
         None => {
             ui.painter().text(at, Align2::CENTER_CENTER, "↗", theme::semibold(17.0), color);
         }
-    })
+    }, close)
 }
 
 /// A menu that a right-click anywhere on `resp` opens at the pointer, even over the
