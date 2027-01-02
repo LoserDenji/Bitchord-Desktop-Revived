@@ -641,7 +641,7 @@ impl Client {
             }
             form.push(("alwaysFetchMetadata", "false".to_owned()));
             form.push(("token", jwt.clone()));
-            let resp = self.http.post(format!("{API}v2/lyrics")).form(&form).timeout(Duration::from_secs(20)).send().await?;
+            let resp = self.http.post(format!("{API}v2/lyrics")).form(&form).timeout(Duration::from_secs(6)).send().await?;
             if resp.status() == reqwest::StatusCode::FORBIDDEN && attempt == 0 {
                 jwt = self.token(true).await?;
                 continue;
@@ -658,7 +658,7 @@ impl Client {
         if let Some(a) = q.album {
             params.push(("album", a.to_owned()));
         }
-        let resp = self.http.get(UNISON_API).query(&params).timeout(Duration::from_secs(10)).send().await?;
+        let resp = self.http.get(UNISON_API).query(&params).timeout(Duration::from_secs(6)).send().await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(vec![]);
         }
@@ -689,7 +689,7 @@ impl Client {
             .query(&params)
             // LRCLib asks clients to say who they are.
             .header(reqwest::header::USER_AGENT, concat!("BitChord/", env!("CARGO_PKG_VERSION"), " (+https://github.com/LoserDenji/Bitchord-Desktop-Revived)"))
-            .timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(6))
             .send()
             .await?
             .error_for_status()?
@@ -770,7 +770,7 @@ impl Client {
                 .http
                 .post(format!("{API}verify-turnstile"))
                 .json(&serde_json::json!({ "token": turnstile }))
-                .timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(7))
                 .send()
                 .await?
                 .error_for_status()?
@@ -873,7 +873,7 @@ impl Client {
             .header("User-Agent", APPLE_UA)
             .bearer_auth(&token)
             .header("Origin", APPLE_WEB)
-            .timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(6))
             .send()
             .await?
             .error_for_status()?
@@ -925,13 +925,17 @@ impl Client {
             ("duration", q.duration.unwrap_or(0).to_string()),
             ("album", q.album.unwrap_or_default().to_owned()),
         ];
-        let asks = LYRICSPLUS_MIRRORS.iter().map(|host| {
-            let url = format!("{host}/v2/lyrics/get");
-            let params = params.clone();
-            async move { self.http.get(&url).query(&params).timeout(Duration::from_secs(12)).send().await?.error_for_status()?.text().await }
-        });
-        let answers = futures_util::future::join_all(asks).await;
-        for body in answers.into_iter().flatten() {
+        let mut asks: futures_util::stream::FuturesUnordered<_> = LYRICSPLUS_MIRRORS
+            .iter()
+            .map(|host| {
+                let url = format!("{host}/v2/lyrics/get");
+                let params = params.clone();
+                async move { self.http.get(&url).query(&params).timeout(Duration::from_secs(6)).send().await?.error_for_status()?.text().await }
+            })
+            .collect();
+        use futures_util::StreamExt;
+        while let Some(res) = asks.next().await {
+            let Ok(body) = res else { continue };
             let Ok(v) = serde_json::from_str::<Value>(&body) else { continue };
             let lines = from_lyricsplus(&v, q.duration.unwrap_or(0) as i32 * 1000);
             if let Some(l) = Lyrics::new(Provider::LyricsPlusRich, lines, None, vec![]) {
@@ -979,7 +983,7 @@ impl Client {
                 .get("https://genius.com/api/search/multi")
                 .query(&[("q", query)])
                 .header("User-Agent", APPLE_UA)
-                .timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(6))
                 .send()
                 .await
             {
