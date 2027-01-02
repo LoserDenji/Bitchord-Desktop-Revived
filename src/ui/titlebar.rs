@@ -735,7 +735,9 @@ enum Strip {
 /// Some of those chips (HD 4000 and 4600) then still put it a resize frame's width, 7
 /// pixels, too low and too far right, which leaves black lines along the top and left
 /// (#787, #1306). `YTM_CAPTION_FIX=frame` drops the resize frame too. Only when asked for:
-/// it most likely costs Windows' snapping, and most chips on that list have no such report.
+/// it most likely costs Windows' snapping, and the keyboard's Alt+Space › Size as well —
+/// the style comes back only for a mouse press on an edge or corner — and most chips on
+/// that list have no such report.
 ///
 /// Only the older chips have that offset: an Xe or Arc driver draws in place, and
 /// dropping the caption there costs the animations for nothing (#701, where an Iris Xe
