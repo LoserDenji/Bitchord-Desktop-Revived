@@ -1719,7 +1719,16 @@ impl View {
             if st.selected && t >= b.start && t < b.start + SCALE_DURATION {
                 // Kept: only while playing — paused, the scale-in doesn't move.
             }
-            let origin = transform_origin(block_rect, b.align, content.x);
+            // A clipped next-line preview: only its first row shows, and the block scales
+            // about that row's own bottom, so contracting toward the block's centre can't
+            // sink the row past where the pill's window ends.
+            let clip_preview = self.preview == Some(i) && preview_clipped;
+            let first_y = clip_preview.then(|| b.words.iter().filter(|w| !w.bg).map(|w| w.pos.y).fold(f32::INFINITY, f32::min)).unwrap_or(f32::INFINITY);
+            let row_limit = if first_y.is_finite() { Some(first_y + 0.5) } else { None };
+            let mut origin = transform_origin(block_rect, b.align, content.x);
+            if first_y.is_finite() {
+                origin.y = content.y + first_y + line_h;
+            }
             let xf = Xf { origin, scale, content };
 
             let text_lit = if let Some(e) = st.exit {
@@ -1809,11 +1818,6 @@ impl View {
                     let mut lit = LitState::new(&cfg, st, t, f.now, sung_now || st.selected);
                     // A line the pill shows whole keeps its sung rows lit, as any other view does.
                     lit.rows &= !fits(b.height);
-                    let clip_preview = self.preview == Some(i) && preview_clipped;
-                    let row_limit = clip_preview.then(|| {
-                        let first_y = b.words.iter().filter(|w| !w.bg).map(|w| w.pos.y).fold(f32::INFINITY, f32::min);
-                        if first_y.is_finite() { first_y + 0.5 } else { f32::INFINITY }
-                    });
                     paint_words(&painter, &cfg, &b.words, &b.groups, &xf, &lit, dim, opacity, atlas, &mut glow_work, &mut self.glyphs, (f.key, i, 0), row_limit);
                     for (k, d) in b.decos.iter().enumerate() {
                         if clip_preview {
