@@ -384,18 +384,20 @@ Deliberate divergences a port or a cleanup must not quietly take out
   page-on — or a thumbnail fading in; frames with no input event in them,
   landing on one that asks for no repaint) —
   and otherwise once every 100 ms, the drift's own pace; the blur and the
-  upload are spared again when the read comes back the same. No part of the
-  readback path may run on the frame thread: the read runs a frame ahead
-  through a pack buffer (issuing it never stalls the render pipeline — a
+  upload are spared again when the read comes back the same. The readback
+  path splits by what can leave the frame thread: the checksum, the blurs
+  and the frost run on a worker thread of their own, over channels of plain
+  bytes, while the GL operations stay on the frame thread's paint callbacks,
+  the only place the context is current — the read itself, issued a frame
+  ahead into a pack buffer (issuing it never stalls the render pipeline; a
   synchronous `read_pixels` waited for the whole queue on integrated GPUs,
-  which was the browse pages' scrolling lag with the glass on), the buffer
-  is mapped only once a GL fence proves the DMA landed (never blocking,
-  never half-written bytes), and the checksum, the blur and the frost run
-  on a worker thread of their own — the frame thread pays only the copy
-  off the mapped buffer and the upload of the finished frost. The read,
-  the blur and the upload ran on every frame, on the frame thread, before,
-  and were most of what the browse view cost; a port or a cleanup must not
-  put them back on every frame or back on the frame thread.
+  which was the browse pages' scrolling lag with the glass on), the map,
+  taken only once a GL fence proves the DMA landed (never blocking, never
+  half-written bytes), the copy off the mapped buffer, and the upload of the
+  finished frost. All of it ran on every frame, on the frame thread, before,
+  and was most of what the browse view cost; a port or a cleanup must not
+  put the worker's work back on the frame thread, or the GL calls anywhere
+  else.
 - **Now playing's spectrum drops out the instant its close flight
   begins** (`nowplaying::overlay`): its strip is pinned to the sheet's
   foot and floored at 160 pt, so easing out over the 100 ms sink would
@@ -438,7 +440,9 @@ signed out), which is what the files were named for — switching accounts
 switches both.
 
 `recently_played` answers from a cache (`listening.rs`), dropped by
-`note_left`, `ban` and `set_account` and expiring after a few seconds:
+`note_left`, `ban`, a real account switch (`set_account` — the same key
+said again, which `sync_history` does every frame, keeps it), a landed
+seed, a history clear (`history_cleared`) and expiring after a few seconds:
 the hero asks for it every frame it shows (the greeting card's rows, the
 deck's last track), and the query behind it walks the account's whole
 history on the UI thread — that walk per frame was the first slide's
