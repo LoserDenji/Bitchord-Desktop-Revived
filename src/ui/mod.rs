@@ -1010,6 +1010,9 @@ pub struct App {
     bit_perfect: bool,
     lock_volume: bool,
     radio_pending: bool,
+    /// The last radio asked for, kept after its answer: an answer to another ask is late,
+    /// and its songs were for a queue that has moved on.
+    radio_ask: u64,
     /// Radio seeds this session's autoplay has already grown from, so the queue
     /// drifts forward rather than orbiting one station (not kept: a fresh session
     /// may want the same station back).
@@ -2156,6 +2159,7 @@ impl App {
             restart_app: false,
             media_cover: Default::default(),
             radio_pending: false,
+            radio_ask: 0,
             used_radio_seeds: Default::default(),
             radio_retry_at: None,
             seek_drag: None,

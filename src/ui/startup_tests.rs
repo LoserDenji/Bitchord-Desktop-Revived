@@ -41,14 +41,13 @@ impl eframe::Storage for Strings {
 /// ever sends to it), and the channels between them. The proxy is pointed at a port
 /// nothing listens on, so the fixture never reaches the network — the app's requests
 /// fail the way they do offline, and `cargo test` stays hermetic.
-fn app(storage: Option<&dyn eframe::Storage>) -> (App, egui::Context) {
+pub(super) fn app(storage: Option<&dyn eframe::Storage>) -> (App, egui::Context) {
     let _store = crate::testlock::STORE.lock().unwrap_or_else(|e| e.into_inner());
     // App::new syncs the Start-menu/desktop shortcuts with this exe's icon; pointed at
     // the test binary, that would rewrite the user's real shortcuts (appicon.rs).
     crate::appicon::SKIP_SYNC.store(true, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("bitchord-startup-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    // One folder per app: tests run side by side.
+    let dir = tempfile::Builder::new().prefix("bitchord-startup-").tempdir().unwrap().keep();
     let (resp_tx, resp_rx) = unbounded();
     let (_audio_event_tx, audio_rx) = unbounded();
     let (_media_tx, media_rx) = unbounded();
@@ -155,4 +154,25 @@ fn the_first_frames_run_with_a_saved_session_and_close_to_tray() {
     // eframe asks the viewport for `Visible(true)` only via `post_rendering`; here the
     // pass having run at all is the point, plus the app must not have hidden itself.
     assert!(!app.hidden_to_tray, "a plain start must not hide the window");
+}
+
+/// Autoplay's radio fails quietly, but the app waits for it: it has to hear back.
+#[test]
+fn a_failed_autoplay_radio_still_answers() {
+    use crate::backend::{Req, Resp};
+    let (app, _ctx) = app(None);
+    app.backend.request(Req::AutoRadio { ask: 7, seed: "dQw4w9WgXcQ".into(), song_of: None, taste: Default::default() });
+    // the built-in retries take about ten seconds
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        match app.ch.resp_rx.recv_deadline(until).expect("no answer to the autoplay radio") {
+            Resp::Radio { ask, seed, autoplay, .. } => {
+                assert_eq!((ask, seed.as_str(), autoplay), (7, "dQw4w9WgXcQ", true));
+                return;
+            }
+            Resp::RadioFailed { error, .. } => panic!("shown to the listener: {error}"),
+            Resp::Error(e) => assert!(!e.starts_with("Loading radio"), "shown to the listener: {e}"),
+            _ => {}
+        }
+    }
 }

@@ -184,16 +184,18 @@ impl App {
             Action::Open(Target::Song(t)) | Action::Radio(t) => {
                 self.queue_source = None;
                 self.queue_list = None;
-                self.play_for_radio(t.clone());
                 // A radio seeds from a video id: an Addons search row's key isn't
                 // one, so the song plays and the queue is left to itself (the row
                 // menu keeps its radio out for the same reason).
-                if !self.radio_pending && !crate::hires::is_row_key(&t.id) {
-                    self.radio_pending = true;
+                let seeds = !crate::hires::is_row_key(&t.id);
+                // marked before it plays, or autoplay would ask first, as the queue's own
+                let ask = seeds.then(|| self.await_radio());
+                self.play_for_radio(t.clone());
+                if let Some(ask) = ask {
                     // the taste travels with the ask: the song itself plays whatever it
                     // is (the listener chose it), only what lines up around it is ruled on
                     let taste = crate::recommend::TasteLite::of(&self.listening, self.hide_explicit);
-                    self.backend.request(Req::Radio { song_of: self.song_of(&t), seed: t.id, taste });
+                    self.backend.request(Req::Radio { ask, song_of: self.song_of(&t), seed: t.id, taste });
                 }
             }
             Action::NotRecommended(t) => {

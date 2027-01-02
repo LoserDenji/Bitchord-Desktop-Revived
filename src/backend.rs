@@ -159,12 +159,13 @@ pub enum Req {
     /// Radio seeded from a track (`seed`, its id); appended to the queue. `song_of`: the
     /// track, when it's a music video to play as its song: the song's radio is asked for.
     /// The taste travels along — what the listening has ruled out never lines up around
-    /// a song the listener chose, though the choice itself plays whatever it is.
-    Radio { seed: String, song_of: Option<Track>, taste: crate::recommend::TasteLite },
+    /// a song the listener chose, though the choice itself plays whatever it is. `ask`
+    /// comes back with the answer.
+    Radio { ask: u64, seed: String, song_of: Option<Track>, taste: crate::recommend::TasteLite },
     /// The queue topping itself up at its end: the same fetch and cascade as `Radio`,
     /// but picked rather than kept in order — autoplay grows from the taste the way
     /// Home's rows do, and what it serves is noted back into it.
-    AutoRadio { seed: String, song_of: Option<Track>, taste: crate::recommend::TasteLite },
+    AutoRadio { ask: u64, seed: String, song_of: Option<Track>, taste: crate::recommend::TasteLite },
     /// A song's first page of comments (now playing's Comments panel).
     Comments { video_id: String },
     /// The next page of a comments list (more comments, a comment's replies, another
@@ -680,7 +681,9 @@ pub enum Resp {
     SpotifyCanvas { key: String, url: Option<String>, lyrics: bool, failed: bool },
     /// A signature for an artist, already whitened for the header.
     ArtistSignature { key: String, signature: Option<crate::artist_signature::Signature> },
-    Radio { seed: String, tracks: Vec<Track>, autoplay: bool },
+    Radio { ask: u64, seed: String, tracks: Vec<Track>, autoplay: bool },
+    /// The listener's radio (a `Req::Radio` as `ask`) failed, and why.
+    RadioFailed { ask: u64, error: String },
     /// A comments response (`Req::Comments`, `CommentsPage` or `CommentAction`) by its tag;
     /// `None`: it failed.
     CommentsPage { token: String, page: Option<serde_json::Value> },
@@ -2154,6 +2157,16 @@ impl Backend {
             Req::SearchMore { query, scope, section, token } => Some((query.clone(), *scope, *section, token.clone())),
             _ => None,
         };
+        // Autoplay's radio fails quietly, but always answers, empty, so the app stops waiting.
+        let auto_radio = match &req {
+            Req::AutoRadio { ask, seed, .. } => Some((*ask, seed.clone())),
+            _ => None,
+        };
+        // The listener's says which ask failed: a later one may still be on its way.
+        let radio = match &req {
+            Req::Radio { ask, .. } => Some(*ask),
+            _ => None,
+        };
         let this = self.clone();
         let t0 = std::time::Instant::now();
         let epoch = self.api.epoch();
@@ -2195,6 +2208,10 @@ impl Backend {
                 (Some(load), Some(failed @ Resp::Error(_))) => Some(Resp::LoadFailed { load, failed: Box::new(failed) }),
                 (_, resp) => resp,
             };
+            let resp = match (radio, resp) {
+                (Some(ask), Some(Resp::Error(error))) => Some(Resp::RadioFailed { ask, error }),
+                (_, resp) => resp,
+            };
             // A play or queue collection ask that failed (or was dropped) ends its
             // intent too, so only the ask whose answer came keeps one.
             if let Some(ask) = collection_ask
@@ -2217,6 +2234,12 @@ impl Backend {
                 && !matches!(resp, Some(Resp::SearchMore { .. }))
             {
                 let _ = this.tx.send(Resp::SearchMore { query, scope, section, token, tracks: Vec::new(), continuation: None });
+            }
+            if let Some((ask, seed)) = auto_radio
+                && !matches!(resp, Some(Resp::Radio { .. }))
+            {
+                let _ = this.tx.send(Resp::Radio { ask, seed, tracks: Vec::new(), autoplay: true });
+                this.wake();
             }
             if let Some(resp) = resp {
                 let resp = match scope {
@@ -2712,7 +2735,7 @@ impl Backend {
                     });
                     Resp::ArtistSignature { key, signature }
                 }
-                Req::Radio { seed, song_of, taste } => self.radio(seed, song_of, taste, false).await?,
+                Req::Radio { ask, seed, song_of, taste } => self.radio(ask, seed, song_of, taste, false).await?,
                 Req::Link { link, to } => {
                     let found = match self.follow(&link, to, me).await {
                         Ok(Some(to)) => Ok(to),
@@ -2728,7 +2751,7 @@ impl Backend {
                     };
                     Resp::Link { link, to, found }
                 }
-                Req::AutoRadio { seed, song_of, taste } => self.radio(seed, song_of, taste, true).await?,
+                Req::AutoRadio { ask, seed, song_of, taste } => self.radio(ask, seed, song_of, taste, true).await?,
                 Req::PlayCollection { target, ask } => {
                     let (title, tracks) = self.tracks_of(&target, me).await?;
                     Resp::PlayQueue { ask, target, title, tracks }
@@ -3023,7 +3046,7 @@ impl Backend {
     /// of them. The listener's keeps YouTube's order; the queue's is picked the way
     /// Home's rows are; the artist's own catalog plays as it lies (a spread of one
     /// song per act would gut it, and its order is its own curation).
-    async fn radio(&self, seed: String, song_of: Option<Track>, taste: crate::recommend::TasteLite, autoplay: bool) -> anyhow::Result<Resp> {
+    async fn radio(&self, ask: u64, seed: String, song_of: Option<Track>, taste: crate::recommend::TasteLite, autoplay: bool) -> anyhow::Result<Resp> {
         // A music video's radio is music videos; its song's is songs, as from the
         // song itself. The lookup is shared with its play's (one per video).
         let song = self.song_version(&seed, song_of.as_ref(), PREFETCH_SONG_WAIT).await;
@@ -3067,7 +3090,7 @@ impl Backend {
             let e = failure.take().unwrap_or_else(|| anyhow::anyhow!("nothing to line up after {seed}"));
             return Err(e);
         }
-        Ok(Resp::Radio { seed, tracks: best, autoplay })
+        Ok(Resp::Radio { ask, seed, tracks: best, autoplay })
     }
 
     /// Home's genre rows: up to three genres your top artists are filed under,

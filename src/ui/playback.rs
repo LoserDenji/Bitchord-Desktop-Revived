@@ -1317,6 +1317,13 @@ impl App {
         }
     }
 
+    /// A radio is about to be asked for: its answer is the one awaited from here on.
+    pub(super) fn await_radio(&mut self) -> u64 {
+        self.radio_pending = true;
+        self.radio_ask = self.alloc_ask();
+        self.radio_ask
+    }
+
     /// Keep the queue topped up so autoplay never stalls at the end; a playlist still
     /// coming in goes first. The seed drifts — the newest queue song this session
     /// hasn't grown a radio from yet, so the queue keeps moving forward instead of
@@ -1345,14 +1352,14 @@ impl App {
                 .or_else(|| self.current().filter(radio_seed))
                 .cloned();
             if let Some(t) = seed {
-                self.radio_pending = true;
+                let ask = self.await_radio();
                 self.used_radio_seeds.push_back(t.id.clone());
                 if self.used_radio_seeds.len() > 100 {
                     self.used_radio_seeds.pop_front();
                 }
                 // the queue's own radio: picked from the taste, the way Home's rows are
                 let taste = crate::recommend::TasteLite::of(&self.listening, self.hide_explicit);
-                self.backend.request(Req::AutoRadio { song_of: self.song_of(&t), seed: t.id, taste });
+                self.backend.request(Req::AutoRadio { ask, song_of: self.song_of(&t), seed: t.id, taste });
             }
         }
     }
