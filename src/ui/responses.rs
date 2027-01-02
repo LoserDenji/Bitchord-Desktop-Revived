@@ -859,9 +859,15 @@ impl App {
                     }
                 }
             }
-            Resp::Radio { seed, tracks, autoplay } => {
-                // Late, for a seed since replaced: the one now awaited is still on its way.
-                if self.radio_seed.as_ref().is_some_and(|s| *s != seed) {
+            // One that failed after another was asked for is nobody's wait anymore.
+            Resp::RadioFailed { ask, error } => {
+                if ask == self.radio_ask {
+                    self.on_error(error, None);
+                }
+            }
+            Resp::Radio { ask, seed, tracks, autoplay } => {
+                // Late, for an ask since replaced: the one now awaited is still on its way.
+                if ask != self.radio_ask {
                     return;
                 }
                 self.radio_pending = false;
@@ -2077,31 +2083,36 @@ mod clicked_radio_tests {
         app.queue.tracks.iter().map(|t| t.id.as_str()).collect()
     }
 
-    fn answer(app: &mut App, ctx: &egui::Context, seed: &str, ids: &[&str], autoplay: bool) {
+    fn answer(app: &mut App, ctx: &egui::Context, ask: u64, seed: &str, ids: &[&str], autoplay: bool) {
         let tracks = ids.iter().map(|id| song(id)).collect();
-        app.on_resp(ctx, Resp::Radio { seed: seed.into(), tracks, autoplay }, 0.0);
+        app.on_resp(ctx, Resp::Radio { ask, seed: seed.into(), tracks, autoplay }, 0.0);
     }
 
-    fn click(app: &mut App, id: &str) {
+    /// Clicks a song, and returns what its radio was asked for as.
+    fn click(app: &mut App, id: &str) -> u64 {
         app.apply(Action::Open(Target::Song(song(id))));
+        app.radio_ask
     }
 
     /// The click's radio is the listener's, not the queue topping itself up.
     #[test]
     fn a_clicked_song_asks_for_its_radio_as_the_listeners() {
         let (mut app, _ctx) = app(None);
-        click(&mut app, "clickedAAAA");
+        let asked = click(&mut app, "clickedAAAA");
         assert!(app.used_radio_seeds.is_empty(), "autoplay asked instead");
         assert!(app.radio_pending);
         // The listener's radio answers as theirs or, offline, says it failed. Autoplay's answers as autoplay's.
         let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             match app.ch.resp_rx.recv_deadline(until).expect("no radio was asked for") {
-                Resp::Radio { seed, autoplay, .. } => {
-                    assert_eq!((seed.as_str(), autoplay), ("clickedAAAA", false));
+                Resp::Radio { ask, seed, autoplay, .. } => {
+                    assert_eq!((ask, seed.as_str(), autoplay), (asked, "clickedAAAA", false));
                     return;
                 }
-                Resp::Error(e) if e.starts_with("Loading radio") => return,
+                Resp::RadioFailed { ask, .. } => {
+                    assert_eq!(ask, asked);
+                    return;
+                }
                 _ => {}
             }
         }
@@ -2110,16 +2121,16 @@ mod clicked_radio_tests {
     #[test]
     fn a_late_radio_for_the_song_before_stays_out_of_the_queue() {
         let (mut app, ctx) = app(None);
-        click(&mut app, "clickedAAAA");
-        click(&mut app, "clickedBBBB");
-        answer(&mut app, &ctx, "clickedAAAA", &["afterAAAAAA"], false);
+        let a = click(&mut app, "clickedAAAA");
+        let b = click(&mut app, "clickedBBBB");
+        answer(&mut app, &ctx, a, "clickedAAAA", &["afterAAAAAA"], false);
         assert_eq!(queued(&app), ["clickedBBBB"]);
         assert!(app.radio_pending, "the second song's radio is still on its way");
         // An unrelated failure ends the wait, not what's known about the last ask.
         app.on_resp(&ctx, Resp::Error("Loading library failed".into()), 0.0);
-        answer(&mut app, &ctx, "clickedAAAA", &["afterAAAAAA"], false);
+        answer(&mut app, &ctx, a, "clickedAAAA", &["afterAAAAAA"], false);
         assert_eq!(queued(&app), ["clickedBBBB"]);
-        answer(&mut app, &ctx, "clickedBBBB", &["afterBBBBBB"], false);
+        answer(&mut app, &ctx, b, "clickedBBBB", &["afterBBBBBB"], false);
         assert_eq!(queued(&app), ["clickedBBBB", "afterBBBBBB"]);
         assert!(!app.radio_pending);
     }
@@ -2127,18 +2138,46 @@ mod clicked_radio_tests {
     #[test]
     fn a_radio_answered_out_of_order_stays_out_of_the_queue() {
         let (mut app, ctx) = app(None);
-        click(&mut app, "clickedAAAA");
-        click(&mut app, "clickedBBBB");
-        answer(&mut app, &ctx, "clickedBBBB", &["afterBBBBBB"], false);
-        answer(&mut app, &ctx, "clickedAAAA", &["afterAAAAAA"], false);
+        let a = click(&mut app, "clickedAAAA");
+        let b = click(&mut app, "clickedBBBB");
+        answer(&mut app, &ctx, b, "clickedBBBB", &["afterBBBBBB"], false);
+        answer(&mut app, &ctx, a, "clickedAAAA", &["afterAAAAAA"], false);
         assert_eq!(queued(&app), ["clickedBBBB", "afterBBBBBB"]);
+    }
+
+    #[test]
+    fn a_song_clicked_twice_lines_up_its_last_radio_only() {
+        let (mut app, ctx) = app(None);
+        let first = click(&mut app, "clickedAAAA");
+        let second = click(&mut app, "clickedAAAA");
+        answer(&mut app, &ctx, first, "clickedAAAA", &["firstAAAAAA"], false);
+        assert_eq!(queued(&app), ["clickedAAAA"]);
+        assert!(app.radio_pending, "the second click's radio is still on its way");
+        answer(&mut app, &ctx, second, "clickedAAAA", &["secondAAAAA"], false);
+        assert_eq!(queued(&app), ["clickedAAAA", "secondAAAAA"]);
+        assert!(!app.radio_pending);
+    }
+
+    #[test]
+    fn a_failed_radio_for_the_song_before_does_not_end_the_wait() {
+        let (mut app, ctx) = app(None);
+        let a = click(&mut app, "clickedAAAA");
+        let b = click(&mut app, "clickedBBBB");
+        app.on_resp(&ctx, Resp::RadioFailed { ask: a, error: "Loading radio failed".into() }, 0.0);
+        assert!(app.radio_pending, "the second song's radio is still on its way");
+        assert!(app.radio_retry_at.is_none());
+        assert!(app.toast.is_none(), "the song left behind is no longer news");
+        app.on_resp(&ctx, Resp::RadioFailed { ask: b, error: "Loading radio failed".into() }, 0.0);
+        assert!(!app.radio_pending);
+        assert!(app.radio_retry_at.is_some(), "it would ask again at once");
+        assert!(app.toast.is_some());
     }
 
     #[test]
     fn an_empty_autoplay_radio_ends_the_wait() {
         let (mut app, ctx) = app(None);
-        click(&mut app, "clickedAAAA");
-        answer(&mut app, &ctx, "clickedAAAA", &[], true);
+        let a = click(&mut app, "clickedAAAA");
+        answer(&mut app, &ctx, a, "clickedAAAA", &[], true);
         assert!(!app.radio_pending);
         assert!(app.radio_retry_at.is_some(), "it would ask again at once");
     }
@@ -2147,11 +2186,12 @@ mod clicked_radio_tests {
     #[test]
     fn autoplay_goes_on_after_a_clicked_songs_radio() {
         let (mut app, ctx) = app(None);
-        click(&mut app, "clickedAAAA");
-        answer(&mut app, &ctx, "clickedAAAA", &["afterAAAAAA"], false);
+        let a = click(&mut app, "clickedAAAA");
+        answer(&mut app, &ctx, a, "clickedAAAA", &["afterAAAAAA"], false);
         app.next();
         assert!(app.radio_pending, "nothing was asked for at the queue's end");
-        answer(&mut app, &ctx, "afterAAAAAA", &["moreAAAAAAA"], true);
+        let next = app.radio_ask;
+        answer(&mut app, &ctx, next, "afterAAAAAA", &["moreAAAAAAA"], true);
         assert_eq!(queued(&app), ["clickedAAAA", "afterAAAAAA", "moreAAAAAAA"]);
         assert!(!app.radio_pending);
     }

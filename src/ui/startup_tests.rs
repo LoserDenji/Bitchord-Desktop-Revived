@@ -161,15 +161,16 @@ fn the_first_frames_run_with_a_saved_session_and_close_to_tray() {
 fn a_failed_autoplay_radio_still_answers() {
     use crate::backend::{Req, Resp};
     let (app, _ctx) = app(None);
-    app.backend.request(Req::AutoRadio { seed: "dQw4w9WgXcQ".into(), song_of: None, taste: Default::default() });
+    app.backend.request(Req::AutoRadio { ask: 7, seed: "dQw4w9WgXcQ".into(), song_of: None, taste: Default::default() });
     // the built-in retries take about ten seconds
     let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         match app.ch.resp_rx.recv_deadline(until).expect("no answer to the autoplay radio") {
-            Resp::Radio { seed, autoplay, .. } => {
-                assert_eq!((seed.as_str(), autoplay), ("dQw4w9WgXcQ", true));
+            Resp::Radio { ask, seed, autoplay, .. } => {
+                assert_eq!((ask, seed.as_str(), autoplay), (7, "dQw4w9WgXcQ", true));
                 return;
             }
+            Resp::RadioFailed { error, .. } => panic!("shown to the listener: {error}"),
             Resp::Error(e) => assert!(!e.starts_with("Loading radio"), "shown to the listener: {e}"),
             _ => {}
         }

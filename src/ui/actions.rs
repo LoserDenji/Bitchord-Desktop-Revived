@@ -189,16 +189,13 @@ impl App {
                 // menu keeps its radio out for the same reason).
                 let seeds = !crate::hires::is_row_key(&t.id);
                 // marked before it plays, or autoplay would ask first, as the queue's own
-                if seeds {
-                    self.radio_pending = true;
-                    self.radio_seed = Some(t.id.clone());
-                }
+                let ask = seeds.then(|| self.await_radio());
                 self.play_for_radio(t.clone());
-                if seeds {
+                if let Some(ask) = ask {
                     // the taste travels with the ask: the song itself plays whatever it
                     // is (the listener chose it), only what lines up around it is ruled on
                     let taste = crate::recommend::TasteLite::of(&self.listening, self.hide_explicit);
-                    self.backend.request(Req::Radio { song_of: self.song_of(&t), seed: t.id, taste });
+                    self.backend.request(Req::Radio { ask, song_of: self.song_of(&t), seed: t.id, taste });
                 }
             }
             Action::NotRecommended(t) => {
