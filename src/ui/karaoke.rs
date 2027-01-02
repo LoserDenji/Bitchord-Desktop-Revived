@@ -1291,6 +1291,29 @@ impl View {
         // so the row still being sung isn't scrolled out of it. A line that fits the
         // pill whole (two rows, say) stays whole instead, with no row half cut off.
         let follow_y = |i: usize| if fits(layout.blocks[i].height) { 0.0 } else { row_y(i, cfg.padding).unwrap_or(cfg.padding) };
+        // In the pill, a line taller than it pages through its rows: one row at a time normally,
+        // or a two-row sliding window (active row + next row) when next-line preview is on.
+        let follow_span = |i: usize| -> (f32, f32, f32) {
+            let b = &layout.blocks[i];
+            let y = follow_y(i);
+            let one_band = b.height.min(line_h + cfg.padding * 2.0);
+            if !f.own.next_line {
+                return (y, line_h, one_band);
+            }
+            let row = ((y - cfg.padding * 0.9999).max(0.0) / line_h).floor();
+            let y = if fits(b.height) { y } else { cfg.padding + row * line_h };
+            let max_two = (2.0 * line_h).min((view_h - 12.0 - cfg.padding * 2.0).max(line_h));
+            let rem = (b.height - cfg.padding - y).max(0.0);
+            let text_h = rem.min(max_two).max(line_h.min(rem));
+            (y, text_h, (text_h + cfg.padding * 2.0).min(b.height))
+        };
+        // The pill's active band: a line taller than it shows the row being sung, or a
+        // two-row window when the next line is previewed in it.
+        if let Some(i) = follow_line {
+            if !fits(layout.blocks[i].height) {
+                active_h = follow_span(i).2;
+            }
+        }
         let card_line = if f.soft && !credits_focused { compact_line } else { None };
         let pos = |i: usize| layout.pad_top + layout.blocks[i].top;
         let row_top = |i, y, offset| pos(i) + y + line_h * 0.5 - offset;
@@ -1319,6 +1342,7 @@ impl View {
         }
         // Measure the rendered lines, including wrapped rows, romanization and translation.
         // What is being sung gets priority over the next line whenever they would clip.
+        let one_row_h = line_h + cfg.padding * 2.0;
         let shown = if f.own.next_line && !user && !credits_focused {
             compact_line.and_then(|i| {
                 let current = &layout.blocks[i];
@@ -1332,16 +1356,31 @@ impl View {
                 let next = layout.blocks.get(i + 1).is_some_and(|n| n.line.is_some() && !current.instrumental && !n.instrumental && n.start > t);
                 let last = if next { i + 1 } else { i };
                 // Everything, else as many of the sung lines as fit, else the latest and the next.
+                // If the next line wraps onto multiple rows and doesn't fit whole, fall back to
+                // previewing its first row so the preview stays consistent.
                 let sung = (first..i).filter(sung_on).map(|a| (a, i));
-                std::iter::once((first, last)).chain(sung).chain([(i, last)]).filter(|(a, b)| a < b).find_map(|(a, b)| {
+                let full_fit = std::iter::once((first, last)).chain(sung).chain([(i, last)]).filter(|(a, b)| a < b).find_map(|(a, b)| {
                     let height = layout.blocks[a..=b].iter().map(|b| b.height).sum::<f32>();
-                    (height + 12.0 <= view_h).then_some((a, b, height, (b > i).then_some(b)))
+                    (height + 12.0 <= view_h).then_some((a, b, height, (b > i).then_some((b, false))))
+                });
+                full_fit.or_else(|| {
+                    if !next {
+                        return None;
+                    }
+                    let next_b = &layout.blocks[i + 1];
+                    let preview_h = one_row_h.min(next_b.height);
+                    if preview_h >= next_b.height - 0.5 {
+                        return None;
+                    }
+                    let height = current.height + preview_h;
+                    (height + 12.0 <= view_h).then_some((i, i + 1, height, Some((i + 1, true))))
                 })
             })
         } else {
             None
         };
-        self.preview = shown.and_then(|(.., next)| next);
+        let preview_clipped = shown.and_then(|(.., p)| p).is_some_and(|(_, clipped)| clipped);
+        self.preview = shown.and_then(|(.., p)| p.map(|(idx, _)| idx));
         // The card can gain or lose room as its controls slide away mid-line.
         let lines = shown.map(|(a, b, height, _)| (a, b, height));
         new_lyric |= self.shown != lines;
@@ -1399,8 +1438,13 @@ impl View {
                 pos(first) + (height - view_h) / 2.0
             } else if let Some(i) = follow_line {
                 // The pill: keep a line that fits in the middle whole, and a taller one's
-                // row being sung in the middle as the line rolls on.
-                if fits(h(i)) { pos(i) + h(i) / 2.0 - offset } else { row_top(i, follow_y(i), offset) }
+                // active span (one row, or two with next-line preview) in the middle.
+                if fits(h(i)) {
+                    pos(i) + h(i) / 2.0 - offset
+                } else {
+                    let (y, text_h, _) = follow_span(i);
+                    pos(i) + y + text_h * 0.5 - offset
+                }
             } else if f.soft && credits_focused && let Some(c) = credits {
                 // The mini player opens its band to the credits once the song is sung: centre them.
                 pos(c) + h(c) / 2.0 - offset
@@ -1765,8 +1809,16 @@ impl View {
                     let mut lit = LitState::new(&cfg, st, t, f.now, sung_now || st.selected);
                     // A line the pill shows whole keeps its sung rows lit, as any other view does.
                     lit.rows &= !fits(b.height);
-                    paint_words(&painter, &cfg, &b.words, &b.groups, &xf, &lit, dim, opacity, atlas, &mut glow_work, &mut self.glyphs, (f.key, i, 0));
+                    let clip_preview = self.preview == Some(i) && preview_clipped;
+                    let row_limit = clip_preview.then(|| {
+                        let first_y = b.words.iter().filter(|w| !w.bg).map(|w| w.pos.y).fold(f32::INFINITY, f32::min);
+                        if first_y.is_finite() { first_y + 0.5 } else { f32::INFINITY }
+                    });
+                    paint_words(&painter, &cfg, &b.words, &b.groups, &xf, &lit, dim, opacity, atlas, &mut glow_work, &mut self.glyphs, (f.key, i, 0), row_limit);
                     for (k, d) in b.decos.iter().enumerate() {
+                        if clip_preview {
+                            continue;
+                        }
                         let dxf = xf;
                         let a = opacity;
                         if d.pill && !cfg.shadow {
@@ -1776,7 +1828,7 @@ impl View {
                         }
                         match &d.body {
                             DecoBody::Timed { words, groups } => {
-                                paint_words(&painter, &cfg, words, groups, &dxf, &lit, dim, a, atlas, &mut glow_work, &mut self.glyphs, (f.key, i, k as u32 + 1));
+                                paint_words(&painter, &cfg, words, groups, &dxf, &lit, dim, a, atlas, &mut glow_work, &mut self.glyphs, (f.key, i, k as u32 + 1), None);
                             }
                             DecoBody::Text(text, font) => {
                                 let wrap = d.rect.width() + 1.0;
@@ -2801,6 +2853,8 @@ fn paint_words(
     // per-frame allocation.
     quads: &mut Vec<GlyphQuad>,
     key: (u64, usize, u32),
+    // Where the rows the pill still shows end: the rest of a clipped next-line preview.
+    row_limit: Option<f32>,
 ) {
     let no_cut: [f32; 0] = [];
     let shadow_slot = cfg.shadow.then(|| painter.add(Shape::Noop));
@@ -2809,6 +2863,10 @@ fn paint_words(
     let mut per_word: Vec<(std::ops::Range<usize>, Option<(f32, f32, f32)>, f32)> = Vec::with_capacity(words.len());
     quads.clear();
     for w in words {
+        if row_limit.is_some_and(|y| w.pos.y > y) {
+            per_word.push((quads.len()..quads.len(), None, 0.0));
+            continue;
+        }
         let gr = &groups[w.group];
         // Wobble: the group pops with its first word's timing (transform-origin: centre).
         let wob = if cfg.wobble && gr.wobbles && lit.live && lit.exit.is_none() {
@@ -2855,6 +2913,9 @@ fn paint_words(
             row_words(words).filter(|w| (w.pos.y - row).abs() <= 0.5).map(|w| w.start).min_by(f64::total_cmp)
         });
     for (wi, (w, (range, wob, dim_c))) in words.iter().zip(per_word).enumerate() {
+        if row_limit.is_some_and(|y| w.pos.y > y) {
+            continue;
+        }
         let look = word_look(w, lit, cfg);
         let look = if lit.rows && key.2 == 0 && lit.fill == Fill::Sweep && !w.line_synced {
             match active_row {
@@ -4151,7 +4212,8 @@ mod tests {
         assert!(seen[1].1 > seen[0].1);
         assert!((run(&pair, &[1.05])[0].0 - line_h).abs() < 0.5);
         pair.lines[1] = line(3000, 40);
-        assert!((run_with_preview(&pair, &[1.05], true)[0].0 - line_h).abs() < 0.5);
+        // A multi-row upcoming line still previews its first row beneath a single-row current line.
+        assert!((run_with_preview(&pair, &[1.05], true)[0].0 - 2.0 * line_h).abs() < 0.5);
         // The fewest words that wrap onto a second row with the fonts loaded: how many fit a
         // row depends on them, so it's found rather than assumed.
         let two_n = (2..40).find(|&n| run(&lyr(n), &[1.05])[0].0 > line_h * 1.5).expect("the pill never showed a two-row line whole");
@@ -4173,6 +4235,26 @@ mod tests {
         let seen = run(&long, &[1.05, 12.5]);
         assert!((seen[0].0 - line_h).abs() < 0.5, "a tall line should show a row at a time: {}", seen[0].0);
         assert!(seen[1].1 > seen[0].1 + line_h, "a tall line didn't roll on: {} → {}", seen[0].1, seen[1].1);
+
+        // Line-synced tall line with next-line preview on: the 2-row window must stay 2 rows
+        // tall across the whole second-to-last row rather than shrinking mid-row as `row_y`
+        // moves continuously, and only drop to 1 row once the last row is reached.
+        let mut line_sync = lyr(two_n * 2);
+        line_sync.sync = Sync::Line;
+        line_sync.lines[0].parts.clear();
+        let dur = line_sync.lines[0].dur as f64 / 1000.0;
+        let samples: Vec<f64> = (1..40).map(|k| 1.0 + dur * (k as f64 / 40.0)).collect();
+        let seen = run_with_preview(&line_sync, &samples, true);
+        let two_row_frames = seen.iter().filter(|&&(h, _)| (h - 2.0 * line_h).abs() < 0.5).count();
+        let one_row_frames = seen.iter().filter(|&&(h, _)| (h - line_h).abs() < 0.5).count();
+        assert!(two_row_frames > 0, "line-synced tall line never showed a 2-row window");
+        assert!(one_row_frames > 0, "line-synced tall line never reached its final 1-row window");
+        assert_eq!(
+            two_row_frames + one_row_frames,
+            seen.len(),
+            "line-synced tall line shrank to a fractional height mid-row: {:?}",
+            seen.iter().map(|&(h, _)| h).collect::<Vec<_>>()
+        );
     }
 
     /// The pill's line padding moves nothing it scrolls through: a line too tall for it turns
