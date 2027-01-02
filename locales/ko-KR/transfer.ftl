@@ -2,6 +2,7 @@
 
 transfer-title = Spotify에서 전송
 transfer-back-settings = 설정으로 돌아가기
+transfer-intro = 좋아하는 노래나 재생 목록을 YouTube Music에 복사하세요. 백그라운드에서 실행되므로 계속해서 들을 수 있습니다.
 transfer-youtube-sign-in = 먼저 YouTube Music에 로그인하세요.
 transfer-youtube-account = 노래는 YouTube Music 계정에 들어갑니다.
 transfer-go-settings = 설정으로 이동
@@ -69,6 +70,7 @@ transfer-pick-or-play = 사용하려면 노래를 클릭하세요. 표지를 클
 transfer-pick-song = 사용할 곡을 클릭하세요.
 transfer-back = 이전으로 돌아가기
 transfer-another = 다른 곳으로 이전
+transfer-open-liked = 좋아요 표시한 음악 열기
 transfer-open-playlist-part = { $part }부 열기
 transfer-already-liked = 이미 좋아요를 표시했습니다
 transfer-skipped-review = 리뷰에서 건너뛰었습니다.

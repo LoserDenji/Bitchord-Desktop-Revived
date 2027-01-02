@@ -2,6 +2,7 @@
 
 transfer-title = 从Spotify转来
 transfer-back-settings = 返回设置
+transfer-intro = 将您喜欢的歌曲或任何播放列表复制到 YouTube Music 中。它在后台运行，因此您可以继续收听。
 transfer-youtube-sign-in = 先登录YouTube Music
 transfer-youtube-account = 歌曲将进入您的 YouTube Music 帐户。
 transfer-go-settings = 转到设置
@@ -69,6 +70,7 @@ transfer-pick-or-play = 单击一首歌曲即可使用它。单击封面即可�
 transfer-pick-song = 点击一首歌即可使用。
 transfer-back = 返回转移
 transfer-another = 转移另一个
+transfer-open-liked = 打开喜欢的音乐
 transfer-open-playlist-part = 打开第 { $part } 部分
 transfer-already-liked = 已喜欢
 transfer-skipped-review = 审核中跳过

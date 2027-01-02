@@ -8,6 +8,7 @@ login-menu-edit = עריכה
 backend-unexpected-reply = YouTube לא הגיב כראוי
 backend-tool-downloading = { $name } עדיין בהורדה; אפשר לנסות שוב בעוד רגע
 backend-tool-failed = לא ניתן להוריד את { $name }
+backend-proxy-region = YouTube Music אינו זמין באזור שממנו הפרוקסי מתחבר. אפשר לנסות פרוקסי או שרת אחר (הגדרות › רשת)
 backend-region = YouTube Music אינו זמין במדינה שממנה מגיע החיבור הזה
 backend-bot-check = Google מבקש מהחיבור הזה להוכיח שאינו בוט, ולכן YouTube Music לא יענה לאפליקציה כרגע. אפשר לנסות שוב מאוחר יותר או מרשת אחרת
 backend-signed-out = YouTube Music ניתק את ההפעלה הזו. יש להתחבר שוב

@@ -2,6 +2,7 @@
 
 transfer-title = Chuyển từ Spotify
 transfer-back-settings = Quay lại Cài đặt
+transfer-intro = Sao chép Bài hát đã thích của bạn hoặc bất kỳ danh sách phát nào vào YouTube Music. Nó chạy ở chế độ nền nên bạn có thể tiếp tục nghe.
 transfer-youtube-sign-in = Trước tiên hãy đăng nhập vào YouTube Music
 transfer-youtube-account = Các bài hát sẽ được chuyển vào tài khoản YouTube Music của bạn.
 transfer-go-settings = Đi tới Cài đặt
@@ -68,6 +69,7 @@ transfer-pick-or-play = Nhấp vào bài hát để sử dụng. Bấm vào mộ
 transfer-pick-song = Nhấp vào một bài hát để dùng.
 transfer-back = Quay lại chuyển khoản
 transfer-another = Chuyển cái khác
+transfer-open-liked = Mở nhạc đã thích
 transfer-open-playlist-part = Mở phần { $part }
 transfer-already-liked = Đã thích rồi
 transfer-skipped-review = Bị bỏ qua trong phần đánh giá

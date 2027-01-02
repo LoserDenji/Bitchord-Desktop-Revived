@@ -2,6 +2,7 @@
 
 transfer-title = Overzetten vanaf Spotify
 transfer-back-settings = Terug naar instellingen
+transfer-intro = Kopieer gelikete nummers of een afspeellijst naar YouTube Music. De overdracht loopt op de achtergrond.
 transfer-youtube-sign-in = Log eerst in bij YouTube Music
 transfer-youtube-account = De nummers komen in je YouTube Music-account.
 transfer-go-settings = Instellingen openen
@@ -69,6 +70,7 @@ transfer-pick-or-play = Klik op een nummer om het te gebruiken of op de hoes om 
 transfer-pick-song = Klik op een nummer om het te gebruiken.
 transfer-back = Terug naar overdracht
 transfer-another = Nog een afspeellijst overzetten
+transfer-open-liked = Gelikete nummers openen
 transfer-open-playlist-part = Deel { $part } openen
 transfer-already-liked = Al geliket
 transfer-skipped-review = Overgeslagen bij controle

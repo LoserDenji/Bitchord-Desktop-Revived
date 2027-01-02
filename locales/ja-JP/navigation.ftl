@@ -24,6 +24,7 @@ nav-search-podcasts = 曲、アルバム、アーティスト、ポッドキャ�
 # A YouTube Music or YouTube link pasted into the search box.
 link-open = リンクを開く
 link-not-found = リンク先のコンテンツが見つかりませんでした
+link-artist-not-found = 「{ $artist }」のアーティストプロフィールが見つかりませんでした
 link-play-song = この曲を再生
 link-open-album = このアルバムを開く
 link-open-playlist = このプレイリストを開く

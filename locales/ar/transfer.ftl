@@ -2,6 +2,7 @@
 
 transfer-title = النقل من Spotify
 transfer-back-settings = العودة إلى الإعدادات
+transfer-intro = انسخ الأغاني التي أعجبتك أو أي قائمة تشغيل إلى YouTube Music. تعمل العملية في الخلفية، لذا يمكنك مواصلة الاستماع.
 transfer-youtube-sign-in = سجّل الدخول إلى YouTube Music أولاً
 transfer-youtube-account = تُضاف الأغاني إلى حسابك على YouTube Music.
 transfer-go-settings = الانتقال إلى الإعدادات
@@ -34,6 +35,10 @@ transfer-signed-in-plan = تم تسجيل الدخول · يعمل مع الحس
 transfer-checking-sign-in = جارٍ التحقق من تسجيل الدخول…
 transfer-private-sign-in = مطلوب للأغاني التي أعجبتك وقوائم التشغيل الخاصة. تعمل قوائم التشغيل العامة بدونه.
 transfer-sign-in-spotify = تسجيل الدخول إلى Spotify
+transfer-sp-dc-desc = الصق ملف تعريف الارتباط sp_dc من open.spotify.com في متصفحك.
+transfer-paste-sp-dc = الصق ملف تعريف الارتباط sp_dc
+transfer-sp-dc-instructions = افتح open.spotify.com في متصفحك وافتح أدوات المطوّر (F12، أو ⌥⌘I على جهاز Mac). ومن Application (أو Storage في Firefox) › Cookies، انسخ قيمة sp_dc.
+transfer-sp-dc-hint = قيمة ملف تعريف الارتباط sp_dc
 transfer-dest-liked = الإضافة إلى الموسيقى التي أعجبتك
 transfer-dest-new = إنشاء قائمة تشغيل جديدة
 transfer-private-playlist = قائمة تشغيل خاصة تضم هذه الأغاني.
@@ -69,6 +74,7 @@ transfer-pick-or-play = انقر على أغنية لاختيارها، أو ا�
 transfer-pick-song = انقر على أغنية لاستخدامها.
 transfer-back = العودة إلى النقل
 transfer-another = نقل قائمة أخرى
+transfer-open-liked = فتح الموسيقى التي أعجبتك
 transfer-open-playlist-part = فتح الجزء { $part }
 transfer-already-liked = معجب بها مسبقاً
 transfer-skipped-review = تم تخطيها أثناء المراجعة

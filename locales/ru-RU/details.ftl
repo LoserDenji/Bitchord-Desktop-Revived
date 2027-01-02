@@ -8,6 +8,7 @@ login-menu-edit = Изменить
 backend-unexpected-reply = Неожиданный ответ от YouTube
 backend-tool-downloading = { $name } ещё скачивается; повторите попытку чуть позже
 backend-tool-failed = не удалось скачать { $name }
+backend-proxy-region = YouTube Music недоступен в регионе вашего прокси. Попробуйте другой прокси или сервер (Настройки › Сеть)
 backend-region = YouTube Music недоступен в стране, из которой идёт это подключение
 backend-bot-check = Google просит это подключение доказать, что оно не бот, поэтому YouTube Music пока не отвечает приложению. Повторите попытку позже или из другой сети
 backend-signed-out = YouTube Music завершил эту сессию; войдите снова

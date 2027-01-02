@@ -2,6 +2,7 @@
 
 transfer-title = Spotify'den aktarım
 transfer-back-settings = Ayarlara Dön
+transfer-intro = Beğendiğiniz Şarkıları veya herhangi bir çalma listesini YouTube Music'ye kopyalayın. Arka planda çalışır, böylece dinlemeye devam edebilirsiniz.
 transfer-youtube-sign-in = Önce YouTube Music'de oturum açın
 transfer-youtube-account = Şarkılar YouTube Music hesabınıza giriyor.
 transfer-go-settings = Ayarlar'a gidin
@@ -69,6 +70,7 @@ transfer-pick-or-play = Kullanmak için bir şarkıya tıklayın. Oynatmak için
 transfer-pick-song = Kullanmak için bir şarkıya tıklayın.
 transfer-back = Transfere geri dön
 transfer-another = Başka birini aktar
+transfer-open-liked = Beğenilen Müziği Aç
 transfer-open-playlist-part = { $part }. bölümü aç
 transfer-already-liked = Zaten beğenildi
 transfer-skipped-review = İncelemede atlandı

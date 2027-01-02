@@ -2,6 +2,7 @@
 
 transfer-title = Transfer dari Spotify
 transfer-back-settings = Kembali ke Pengaturan
+transfer-intro = Salin Lagu yang Disukai atau playlist apa pun ke YouTube Music. Proses ini berjalan di latar belakang, sehingga Anda tetap dapat mendengarkan musik.
 transfer-youtube-sign-in = Masuk ke YouTube Music terlebih dahulu
 transfer-youtube-account = Lagu-lagu tersebut akan disalin ke akun YouTube Music Anda.
 transfer-go-settings = Ke Pengaturan
@@ -68,6 +69,7 @@ transfer-pick-or-play = Klik lagu untuk memilihnya. Klik sampul untuk memutarnya
 transfer-pick-song = Klik lagu untuk menggunakannya.
 transfer-back = Kembali ke transfer
 transfer-another = Transfer lagi
+transfer-open-liked = Buka Musik yang Disukai
 transfer-open-playlist-part = Buka bagian { $part }
 transfer-already-liked = Sudah disukai
 transfer-skipped-review = Dilewati saat pengecekan

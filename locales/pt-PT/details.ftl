@@ -8,6 +8,7 @@ login-menu-edit = Editar
 backend-unexpected-reply = Resposta inesperada do YouTube
 backend-tool-downloading = { $name } ainda está a ser transferido; tente novamente daqui a pouco
 backend-tool-failed = não foi possível transferir { $name }
+backend-proxy-region = O YouTube Music não está disponível na região de onde o seu proxy se liga. Experimente outro proxy ou servidor (Definições › Rede)
 backend-region = O YouTube Music não está disponível no país de onde vem esta ligação
 backend-bot-check = O Google está a pedir a esta ligação que prove que não é um robô, pelo que o YouTube Music não vai responder à aplicação por agora. Tente novamente mais tarde ou a partir de outra rede
 backend-signed-out = O YouTube Music terminou esta sessão; inicie sessão novamente

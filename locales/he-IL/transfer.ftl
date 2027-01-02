@@ -2,6 +2,7 @@
 
 transfer-title = העברה מ-Spotify
 transfer-back-settings = חזרה להגדרות
+transfer-intro = אפשר להעתיק את השירים שאהבתם או כל פלייליסט אל YouTube Music. התהליך רץ ברקע, כך שאפשר להמשיך להאזין.
 transfer-youtube-sign-in = קודם יש להתחבר ל-YouTube Music
 transfer-youtube-account = השירים יתווספו לחשבון YouTube Music שלך.
 transfer-go-settings = מעבר להגדרות
@@ -31,6 +32,10 @@ transfer-signed-in-plan = מחובר · עובד עם Free ועם Premium
 transfer-checking-sign-in = בודק את ההתחברות…
 transfer-private-sign-in = נדרש לשירים שאהבת ולפלייליסטים פרטיים. פלייליסטים ציבוריים עובדים גם בלי זה.
 transfer-sign-in-spotify = התחברות ל-Spotify
+transfer-sp-dc-desc = יש להדביק את עוגיית sp_dc מ-open.spotify.com בדפדפן.
+transfer-paste-sp-dc = הדבקת עוגיית sp_dc
+transfer-sp-dc-instructions = יש לפתוח את open.spotify.com בדפדפן ולפתוח את כלי הפיתוח (F12, או ⌥⌘I ב-Mac). תחת Application (או Storage ב-Firefox) › Cookies יש להעתיק את הערך של sp_dc.
+transfer-sp-dc-hint = ערך עוגיית sp_dc
 transfer-dest-liked = הוספה לשירים שאהבתי
 transfer-dest-new = יצירת פלייליסט חדש
 transfer-private-playlist = פלייליסט פרטי עם השירים האלה.
@@ -66,6 +71,7 @@ transfer-pick-or-play = לחיצה על שיר בוחרת אותו. לחיצה �
 transfer-pick-song = לחיצה על שיר בוחרת אותו.
 transfer-back = חזרה להעברה
 transfer-another = העברה נוספת
+transfer-open-liked = פתיחת שירים שאהבתי
 transfer-open-playlist-part = פתיחת חלק { $part }
 transfer-already-liked = כבר עם לייק
 transfer-skipped-review = דולגו בבדיקה
