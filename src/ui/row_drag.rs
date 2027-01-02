@@ -359,6 +359,7 @@ mod tests {
                         let o = RowOpts {
                             number: None,
                             rank: false,
+                            playlist_number: None,
                             show_album: false,
                             plays_col: false,
                             plays: None,
