@@ -2367,7 +2367,10 @@ pub fn track_row_with_artist_links(ui: &mut Ui, t: &Track, o: &RowOpts, video_id
     // grip counts as dragged from then, which would flash the row (and its cursor) off
     // before its click landed.
     let hovered = pointer_on(&base) && (ui.ctx().dragged_id().is_none() || !ui.input(|i| i.pointer.is_decidedly_dragging()));
-    let resp = named(ui.interact(hit_rect, base.id.with("play"), Sense::click()), &song_name(&t.title, t.explicit));
+    // The playlist position leads the label too, so a screen reader reads it with the song.
+    let name = song_name(&t.title, t.explicit);
+    let name = if let Some((n, _)) = o.playlist_number { format!("{n}. {name}") } else { name };
+    let resp = named(ui.interact(hit_rect, base.id.with("play"), Sense::click()), &name);
     // Keep the pointing-hand cursor during a press before a drag actually starts: the row's
     // drag grip (`Sense::DRAG`) steals `hovered()` on mouse-down, which otherwise flashes the
     // cursor back to the default arrow on click or right-click. Not on a song that can't play.
