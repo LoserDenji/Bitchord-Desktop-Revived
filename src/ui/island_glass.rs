@@ -342,9 +342,12 @@ impl Glass {
         }
         let has = {
             let s = self.state.lock().unwrap();
-            s.frost.is_some() || s.awaiting
+            !s.dead && (s.frost.is_some() || s.awaiting)
         };
         if !has {
+            // Nothing the callbacks can draw — no frost ever landed, or the draw's
+            // program could not be built: the pill takes its opaque fill rather than
+            // nothing at all.
             return None;
         }
         // The draw callback: applies the frosts the worker finished — the read
@@ -686,18 +689,17 @@ fn draw_frost(gl: &eframe::glow::Context, s: &mut State, pill: Rect, ppp: f32, s
 /// fragment mapping framebuffer pixels onto the frost texture's own top-down rows.
 fn build_draw(gl: &eframe::glow::Context, s: &mut State) -> bool {
     let version = eframe::egui_glow::ShaderVersion::get(gl);
-    let header = format!("{}\n", version.version_declaration());
-    let defines = if version.is_new_shader_interface() {
-        "#define FRAG frag_color\n#define TEX texture\n"
-    } else {
-        "#define FRAG gl_FragColor\n#define TEX texture2D\n"
-    };
+    let header = format!(
+        "{}\n#define NEW_SHADER_INTERFACE {}\n",
+        version.version_declaration(),
+        version.is_new_shader_interface() as i32,
+    );
     unsafe {
         let Ok(program) = gl.create_program() else { return false };
         let mut shaders = Vec::new();
         for (kind, src) in [
-            (eframe::glow::VERTEX_SHADER, format!("{header}{defines}{VERTEX}")),
-            (eframe::glow::FRAGMENT_SHADER, format!("{header}{defines}{FROST_FRAGMENT}")),
+            (eframe::glow::VERTEX_SHADER, format!("{header}{VERTEX}")),
+            (eframe::glow::FRAGMENT_SHADER, format!("{header}{FROST_FRAGMENT}")),
         ] {
             match gl.create_shader(kind) {
                 Ok(shader) => {
@@ -747,13 +749,25 @@ void main() {
 "#;
 
 /// The frosted texture sampled at the pill's rect, premultiplied out and scaled by
-/// the surface's own opacity, so the pill's fading flights keep their fade.
+/// the surface's own opacity, so the pill's fading flights keep their fade. The
+/// interface prologue is the background shader's own (shader.rs): `out vec4
+/// frag_color` has to be declared for the modern contexts, and `gl_FragColor` is the
+/// only spelling the old ones have — one `#if` carrying both, the way that shader
+/// has always done it.
 const FROST_FRAGMENT: &str = r#"
 precision mediump float;
 uniform sampler2D u_frost;
 uniform vec2 u_origin;
 uniform vec2 u_size;
 uniform float u_opacity;
+#if NEW_SHADER_INTERFACE
+out vec4 frag_color;
+#define FRAG frag_color
+#define TEX texture
+#else
+#define FRAG gl_FragColor
+#define TEX texture2D
+#endif
 void main() {
   vec2 uv = (gl_FragCoord.xy - u_origin) / u_size;
   // The frost's rows run top-down; the framebuffer's, bottom-up.
@@ -766,6 +780,11 @@ void main() {
 /// The frost into its texture, re-filled in place; a pill that changed its own pixel
 /// size (a zoom, a resize) reallocates it first.
 fn upload(gl: &eframe::glow::Context, s: &mut State, img: &egui::ColorImage) {
+    // The draw's program never built: the frost can never be painted, so its upload
+    // is dead weight.
+    if s.dead {
+        return;
+    }
     let (w, h) = (img.width(), img.height());
     let bytes = unsafe { std::slice::from_raw_parts(img.pixels.as_ptr().cast::<u8>(), w * h * 4) };
     unsafe {
