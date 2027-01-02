@@ -1191,6 +1191,8 @@ pub struct App {
     time_left: bool,
     /// On a wide song list, the artists in a column of their own instead of under the title.
     artist_column: bool,
+    /// Settings › Appearance › Track numbers in playlists: each song's position, left of its cover.
+    playlist_track_numbers: bool,
     /// Leave every cover as the neutral tile and fetch none (see `crate::covers`).
     hide_covers: bool,
     /// Skip the parts of music videos SponsorBlock marks as not music.
@@ -2236,6 +2238,7 @@ impl App {
             disable_blur: get("disable_blur").is_some_and(|v| v == "1"),
             time_left: get("time_left").is_some_and(|v| v == "1"),
             artist_column: artist_column(get("artist_column").as_deref()),
+            playlist_track_numbers: get("playlist_track_numbers").is_some_and(|v| v == "1"),
             hide_covers: get("hide_covers").is_some_and(|v| v == "1"),
             sponsorblock: get("sponsorblock").is_some_and(|v| v == "1"),
             transition: crate::transition::Settings::load(&get),
@@ -4606,6 +4609,7 @@ impl App {
         storage.set_string("sponsorblock", b(self.sponsorblock));
         storage.set_string("time_left", b(self.time_left));
         storage.set_string("artist_column", b(self.artist_column));
+        storage.set_string("playlist_track_numbers", b(self.playlist_track_numbers));
         storage.set_string("hide_covers", b(self.hide_covers));
         self.transition.save(storage);
         // Not a remembered song's, when one is playing.
