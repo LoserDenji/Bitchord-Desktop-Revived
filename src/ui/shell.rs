@@ -156,6 +156,43 @@ fn island_full_rate(app: &App) -> bool {
     swells || fades
 }
 
+/// Whether the page behind the fixed panels (the sidebar, the queue drawer, the
+/// dock's pills) can have moved this frame — the judgement that lets their frost
+/// stand on its last capture (glass.rs, blur_glow.rs). Input may have scrolled or
+/// hovered the page (the dock and the queue drawer overlap it); the page's own
+/// input-less motions, the background's swell with the music and its crossfade to
+/// new art all move what shows through them (`island_full_rate`, the same judgement
+/// the island's read runs under); and the background's drift, the panels' one slow
+/// mover, is bounded by its own 100 ms tick — a frost as wide as the panels' shows no
+/// step between samples that far apart (island_glass.rs's REFRESH, the same argument).
+fn panels_backdrop_moved(app: &App, ui: &Ui) -> bool {
+    // A frame egui drew for input alone may still have changed the page under the
+    // panels (a scroll, a hover's highlight); their frost never lags behind what the
+    // user is doing.
+    if ui.input(|i| !i.raw.events.is_empty()) {
+        return true;
+    }
+    if island_full_rate(app) {
+        return true;
+    }
+    static TICK: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut tick = TICK.lock().unwrap();
+    let window = std::time::Duration::from_millis(100);
+    let fire = tick.is_none_or(|t| t.elapsed() >= window);
+    if fire {
+        *tick = Some(std::time::Instant::now());
+    } else {
+        // The window's remainder is the drift's own deadline: without a frame
+        // asked for there, a page that goes quiet after a change keeps serving
+        // its outdated frost until unrelated input — the 100 ms bound the tick
+        // promises would not hold. The follow-up frame fires the tick and asks
+        // for nothing further.
+        let left = window - tick.expect("set when not firing").elapsed();
+        ui.ctx().request_repaint_after(left);
+    }
+    fire
+}
+
 pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Option<Rect>) {
     use crate::preset::BgMode;
     let dt = (now - app.last_frame).clamp(0.0, 0.1);
@@ -183,6 +220,9 @@ pub fn background(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, only: Opti
     // over it are told the same, so their frost has nothing to grab (glass.rs).
     let flat = art && !app.page_wears_art();
     glass::set_page_backdrop_flat(flat);
+    // The panels' frost renews only where the page behind it can have moved; a page
+    // that can't serves the captured frost back instead of re-frosting (glass.rs).
+    glass::set_page_backdrop_moved(panels_backdrop_moved(app, ui));
     let bg = app.bg.as_ref().filter(|_| art && !flat && !app.disable_blur);
     // The art is drawn opaque over all of it (alpha 1), and the flat branch fills the
     // whole screen itself: the base colour would never show under either.
@@ -1552,7 +1592,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
     // The island keeps its own glass (island_glass.rs), not the material system's: the
     // pill's backdrop is the page itself, and only a read of the framebuffer frosts it.
     // Read the bare page before the shadow; the glass covers the shadow's interior.
-    let glass = if frosted {
+    let frost = if frosted {
         // A moving page (a shelf let go, an arrow's page-on, a thumbnail fading in)
         // asks for its own frames while it runs, but not for the one after it lands
         // — the frame that frosts the landing read in (island_glass.rs).
@@ -1564,12 +1604,16 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64, frosted: bool, page: Rec
         None
     };
     widgets::soft_shadow(ui, cap, BAR_H / 2.0, 14.0, 0.3);
-    if let Some(tex) = glass {
-        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-        ui.painter().image(tex, cap, uv, egui::Color32::WHITE);
-    } else {
-        // Without a frame of glass (or with blur off), the pill stands opaque.
+    if frost.is_none() {
+        // Without a frame of glass (or with blur off), the pill stands opaque; the
+        // frost itself is drawn by its own callback over the shadow, in the layer
+        // the painted image used to hold (island_glass.rs).
         ui.painter().rect_filled(cap, BAR_H / 2.0, fill);
+    }
+    // The frost paints over the page's shadow — its filled interior would darken
+    // the glass it was meant to sit behind — and under the pill's own rim.
+    if let Some(frost) = frost {
+        frost.paint(ui);
     }
     // Sonora's island edge: one hairline border and the shadow, no lit top half — the
     // sheen rect stood half the pill tall, so egui clamped its corner arc to the rect's

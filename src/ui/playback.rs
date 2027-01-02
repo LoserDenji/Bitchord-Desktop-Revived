@@ -1124,7 +1124,11 @@ impl App {
         match note {
             Some(crate::history::Note::Cleared) => {
                 self.recap.forget();
-                // Home's rows grew from the history that's gone now.
+                // Home's rows grew from the history that's gone now — and the
+                // recent-plays cache still holds it (`set_account` no longer drops
+                // the cache on an unchanged key), so the drop comes first or the
+                // rows rebuild from what was cleared.
+                self.listening.history_cleared();
                 self.rebuild_home_rows();
                 self.toast(tr!("settings-history-cleared"));
             }
@@ -1133,6 +1137,7 @@ impl App {
                 // behind: the refresh a clear gets, with the leftover's error in
                 // the cleared toast's place.
                 self.recap.forget();
+                self.listening.history_cleared();
                 self.rebuild_home_rows();
                 self.toast(e);
             }

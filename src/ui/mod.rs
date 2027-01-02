@@ -4398,6 +4398,7 @@ impl eframe::App for App {
         // The glass blur's programs and framebuffers go while the GL context is current.
         if let Some(gl) = gl {
             self.glass.destroy(gl);
+            self.island_glass.destroy(gl);
         }
         // Presence doesn't come down with the app on its own — Discord keeps showing
         // it for a while after the app behind it goes — so the card goes here, before

@@ -69,6 +69,50 @@ the truth.
 
 ## Sandbox-specific gotchas (confirmed, not guesses)
 
+- **github.com itself can be unreachable while its API and content hosts
+  answer.** A session on the 2027-01 image saw `git clone` and `git push`
+  to `https://github.com/…` time out (~130 s, "Could not connect to
+  server") while `api.github.com` with the token, `codeload.github.com`
+  and `raw.githubusercontent.com` all answered — and intermittently:
+  roughly one call in five times out or answers `Bad credentials` with a
+  VALID token, so every API call goes through a retry loop (eight tries,
+  a few seconds apart) rather than being taken at face value. A timed-out
+  *write* can still have landed: the ref or PR creation GitHub accepted
+  fails on the blind retry with "reference already exists" / "A pull
+  request already exists for…", so after any timed-out write, look the
+  thing up first (GET the ref, list the branch's PRs) and retry only when
+  the lookup says it never arrived — the "already exists" answer is the
+  success it reports to be. Where github.com is unreachable:
+  - the repo arrives as a tarball — but pinned to one base: fetch the
+    exact SHA first (`GET /repos/…/git/ref/heads/main` answers HEAD's
+    commit) and download the tarball for that same SHA, `curl -L
+    https://codeload.github.com/LoserDenji/Bitchord-Desktop-Revived/tar.gz/<sha>`.
+    Downloading `refs/heads/main`'s tarball first and the HEAD SHA later
+    lets `main` advance between the two — the local edits then derive
+    from the older snapshot while `base_tree` and the commit's parent sit
+    on the newer HEAD, and uploading an edited file silently reverts the
+    newer upstream changes to it in the PR. One SHA everywhere: the
+    tarball, the `base_tree`, the parent. Extract it, `git init`,
+    `git add .`, one commit to give the work a history to diff against;
+  - a push goes through the REST API's git data instead of git: create a
+    blob per changed file (`POST /repos/…/git/blobs`), a tree on the
+    base's tree (`POST /repos/…/git/trees` with `base_tree`), a commit on
+    the base (`POST /repos/…/git/commits`), the branch ref (`POST
+    /repos/…/git/refs`), then the PR (`POST /repos/…/pulls`) — the same
+    PR-only flow as the top of AGENTS.md, never touching `main` directly.
+    A *deleted* file has no blob to upload: its tree entry is
+    `{"path": …, "mode": "100644", "type": "blob", "sha": null}`, and it
+    is that null-SHA entry which takes the path out of the `base_tree` —
+    a tree of blobs alone leaves the deletion out of the PR entirely.
+    A review round on a branch that already exists takes its commits on
+    the branch's own head, not `main`'s (the review workflow at the
+    "Fixing PR review comments" section of AGENTS.md): fetch the branch's
+    HEAD (`GET /repos/…/git/ref/heads/<branch>`), make each new commit
+    with that SHA as its parent and its tree as the `base_tree`, then
+    update the ref in place (`PATCH /repos/…/git/refs/heads/<branch>`
+    with the new SHA) — the branch and its PR are reused, no ref or PR is
+    created again, and the review threads keep their anchors.
+    The tarball and this route cost minutes, not the session.
 - **`cargo test` OOMs on the final crate — at rustc, not just the linker.**
   The last crate starts two big rustc's at once (the bin and its test
   harness; ~1.7 GB each at default debuginfo) and the 4 GB sandbox kills
