@@ -1258,8 +1258,13 @@ impl View {
             if scroll_time < b.start {
                 return None;
             }
-            let timed = row_words(&b.words);
-            Some(match timed.clone().next() {
+            // A line's own progress keeps it in view until a background vocal is actually
+            // being sung; ones still to come leave the line where its own time has it.
+            let row = row_words(&b.words)
+                .filter(|w| w.start <= scroll_time)
+                .max_by(|a, b| a.start.total_cmp(&b.start).then_with(|| a.bg.cmp(&b.bg).reverse()))
+                .map(|w| w.pos.y);
+            Some(match row {
                 None => {
                     // The block also includes padding and decorations. Stop at the last
                     // foreground row's origin, before row_top adds half a row.
@@ -1272,11 +1277,7 @@ impl View {
                     let last = if pad > 0.0 { (last_row - pad).max(0.0) } else { last_row };
                     pad + (text_h * progress).min(last)
                 }
-                Some(first) if compact => timed_row(&b.words, scroll_time).unwrap_or(first.pos.y),
-                Some(_) => timed
-                    .filter(|w| w.start <= scroll_time)
-                    .max_by(|a, b| a.start.total_cmp(&b.start).then_with(|| a.bg.cmp(&b.bg).reverse()))
-                    .map_or(0.0, |w| w.pos.y),
+                Some(y) => y,
             })
         };
         // A line taller than the view would run off the bottom while it's sung: the view
@@ -2836,10 +2837,10 @@ fn lit_gradient(q: &Rect, letter: usize, letters: usize, word: Rect, look: &Word
 }
 
 /// The words that say which row of its line is being sung: its own, and the background
-/// vocals from its last word on. Ones sung over the line would have the view jump back and
-/// forth.
+/// vocals from its last word's end on. Ones sung over the line — starting while its last
+/// word is still being sung — would have the view jump back and forth.
 fn row_words(words: &[Word]) -> impl Iterator<Item = &Word> + Clone {
-    let last = words.iter().filter(|w| !w.line_synced && !w.bg).map(|w| w.start).fold(f64::NEG_INFINITY, f64::max);
+    let last = words.iter().filter(|w| !w.line_synced && !w.bg).map(|w| w.start + w.dur).fold(f64::NEG_INFINITY, f64::max);
     words.iter().filter(move |w| !w.line_synced && (!w.bg || w.start >= last))
 }
 
