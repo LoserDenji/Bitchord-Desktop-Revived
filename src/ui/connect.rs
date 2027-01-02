@@ -411,7 +411,7 @@ fn tick_connect(app: &mut App, ctx: &egui::Context) {
                     .send(&peer, SessionMessage::Release { stop: true });
                 recover_handoff_failure(app, &peer, false);
                 app.connect.force_resync = true;
-                app.toast(format!("Didn't hear back from {name}."));
+                app.toast(tr!("toasts-connect-no-answer", name = name));
             }
         }
     }
@@ -663,7 +663,7 @@ fn apply_link_command(app: &mut App, cmd: LinkCommand) {
             app.queue_list = None;
             app.queue.adopt(songs, safe_index, None);
             app.play_current_at(start, true, QualitySwap::None);
-            app.toast(format!("Playing from {from}."));
+            app.toast(tr!("toasts-connect-playing-from", from = from));
         }
         LinkCommand::Next { songs, from } => {
             let _ = from;
@@ -791,7 +791,7 @@ fn handle_connect_event(app: &mut App, event: ConnectEvent) {
             }
         }
         ConnectEvent::Paired { name } => {
-            app.toast(format!("Paired with {name}."));
+            app.toast(tr!("toasts-connect-paired", name = name));
         }
         ConnectEvent::Disconnected { id } => {
             if app.connect.serving_for.as_deref() == Some(id.as_str()) {
@@ -891,7 +891,7 @@ fn handle_connect_event(app: &mut App, event: ConnectEvent) {
                             recover_handoff_failure(app, &from, false);
                             app.connect.force_resync = true;
                             let name = peer_name(app, &from);
-                            app.toast(format!("That track can't play on {name}."));
+                            app.toast(tr!("toasts-connect-cant-play-that", name = name));
                         }
                     }
                 }
@@ -1138,7 +1138,7 @@ fn restore_takeback_source(app: &mut App, tb: PendingTakeback) {
     app.connect.pending_play_intent = None;
     app.connect.force_resync = true;
     let name = peer_name(app, &tb.source);
-    app.toast(format!("Couldn't play on this computer. Kept playback on {name}."));
+    app.toast(tr!("toasts-connect-kept-on", name = name));
 }
 
 fn fail_incoming_handoff(app: &mut App, peer: &str) {
@@ -1154,7 +1154,7 @@ fn fail_incoming_handoff(app: &mut App, peer: &str) {
     }
     app.connect.force_resync = true;
     let name = peer_name(app, peer);
-    app.toast(format!("Couldn't play on this computer. {name} keeps the source."));
+    app.toast(tr!("toasts-connect-they-keep", name = name));
 }
 
 /// Runs each frame for playing local handoffs so a start releases the source only after
@@ -1388,7 +1388,7 @@ fn apply_load(app: &mut App, from: &str, load: ConnectLoad) {
         });
     }
     let name = peer_name(app, from);
-    app.toast(format!("Playing here, from {name}."));
+    app.toast(tr!("toasts-connect-playing-here", name = name));
 }
 
 fn apply_control(app: &mut App, from: &str, ctrl: ConnectControl) {
@@ -1856,12 +1856,12 @@ pub(super) fn send_remote_tracks(app: &mut App, phone_id: &str, tracks: &[Track]
     }
     let name = peer_name(app, phone_id);
     if !app.connect.manager.is_connected(phone_id) {
-        app.toast(format!("Couldn't reach {name}."));
+        app.toast(tr!("toasts-connect-unreachable", name = name));
         return;
     }
     let safe_idx = index.min(tracks.len() - 1);
     let Some((portable, at)) = load_portable_slice(tracks, safe_idx) else {
-        app.toast(format!("This track can't play on {name}."));
+        app.toast(tr!("toasts-connect-cant-play-this", name = name));
         return;
     };
     let expected_id = portable.get(at).map(|t| t.id.clone());
@@ -2008,7 +2008,7 @@ fn send_transfer_load(
 pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
     let name = peer_name(app, phone_id);
     if !app.connect.manager.is_connected(phone_id) {
-        app.toast(format!("Couldn't reach {name}."));
+        app.toast(tr!("toasts-connect-unreachable", name = name));
         return;
     }
     app.connect.release_on_mochy_accept = None;
@@ -2045,7 +2045,7 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
                     None,
                     true,
                     Some(&unconfirmed_peer),
-                    format!("Sent playback to {name}."),
+                    tr!("toasts-connect-sent", name = name),
                 );
                 return;
             }
@@ -2067,7 +2067,7 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
                 }
                 app.connect.remote_peer = Some(orig_phone);
                 app.connect.force_resync = true;
-                app.toast(format!("Kept playback on {name}."));
+                app.toast(tr!("toasts-connect-kept", name = name));
                 return;
             }
             let snap = app.connect.manager.snapshot();
@@ -2077,7 +2077,7 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
             {
                 let (tracks, mapped) = filter_portable(raw_tracks, raw_idx);
                 let Some(at) = mapped else {
-                    app.toast(format!("That track can't play on {name}."));
+                    app.toast(tr!("toasts-connect-cant-play-that", name = name));
                     return;
                 };
                 let playing = orig_dev.state.as_ref().map_or(true, |s| s.playing);
@@ -2101,7 +2101,7 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
                     Some(orig_phone),
                     false,
                     Some(&unconfirmed_peer),
-                    format!("Sent playback to {name}."),
+                    tr!("toasts-connect-sent", name = name),
                 );
                 return;
             }
@@ -2111,7 +2111,7 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
         let desktop_q = app.steer_saved_queue().unwrap_or(&app.queue);
         if desktop_q.index.is_some_and(|i| i < desktop_q.tracks.len()) {
             let Some((load, _)) = desktop_source_load(app, true) else {
-                app.toast(format!("This track can't play on {name}."));
+                app.toast(tr!("toasts-connect-cant-play-this", name = name));
                 return;
             };
             send_transfer_load(
@@ -2122,7 +2122,7 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
                 None,
                 false,
                 Some(&unconfirmed_peer),
-                format!("Sent playback to {name}."),
+                tr!("toasts-connect-sent", name = name),
             );
             return;
         }
@@ -2133,7 +2133,7 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
         app.connect.serving_for = None;
         app.connect.remote_peer = Some(phone_id.to_owned());
         app.connect.set_pending_handoff(None);
-        app.toast(format!("Controlling {name}."));
+        app.toast(tr!("toasts-connect-controlling", name = name));
         return;
     }
 
@@ -2145,7 +2145,7 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
         && app.connect.link.remote_view().is_some();
     if mochy_active {
         let Some(load) = mochy_connect_load(app) else {
-            app.toast(format!("This track can't play on {name}."));
+            app.toast(tr!("toasts-connect-cant-play-this", name = name));
             return;
         };
         send_transfer_load(
@@ -2156,7 +2156,7 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
             None,
             true,
             None,
-            format!("Sent playback to {name}."),
+            tr!("toasts-connect-sent", name = name),
         );
         return;
     }
@@ -2171,7 +2171,7 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
         {
             let (tracks, mapped) = filter_portable(raw_tracks, raw_idx);
             let Some(at) = mapped else {
-                app.toast(format!("That track can't play on {name}."));
+                app.toast(tr!("toasts-connect-cant-play-that", name = name));
                 return;
             };
             let playing = prev_dev.state.as_ref().map_or(true, |s| s.playing);
@@ -2195,7 +2195,7 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
                 Some(prev_id),
                 false,
                 None,
-                format!("Sent playback to {name}."),
+                tr!("toasts-connect-sent", name = name),
             );
             return;
         }
@@ -2204,7 +2204,7 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
         let desktop_q = app.steer_saved_queue().unwrap_or(&app.queue);
         if desktop_q.index.is_some_and(|i| i < desktop_q.tracks.len()) {
             let Some((load, was_playing)) = desktop_source_load(app, true) else {
-                app.toast(format!("This track can't play on {name}."));
+                app.toast(tr!("toasts-connect-cant-play-this", name = name));
                 return;
             };
             send_transfer_load(
@@ -2215,7 +2215,7 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
                 Some(prev_id),
                 false,
                 None,
-                format!("Sent playback to {name}."),
+                tr!("toasts-connect-sent", name = name),
             );
             return;
         }
@@ -2227,7 +2227,7 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
         app.connect.set_pending_handoff(None);
         app.connect.serving_for = None;
         app.connect.force_resync = true;
-        app.toast(format!("Controlling {name}."));
+        app.toast(tr!("toasts-connect-controlling", name = name));
         return;
     }
 
@@ -2236,12 +2236,12 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
         app.connect.serving_for = None;
         app.connect.remote_peer = Some(phone_id.to_owned());
         app.connect.set_pending_handoff(None);
-        app.toast(format!("Controlling {name}."));
+        app.toast(tr!("toasts-connect-controlling", name = name));
         return;
     };
     let _ = cur_idx;
     let Some((load, was_playing)) = desktop_source_load(app, true) else {
-        app.toast(format!("This track can't play on {name}."));
+        app.toast(tr!("toasts-connect-cant-play-this", name = name));
         return;
     };
     send_transfer_load(
@@ -2252,7 +2252,7 @@ pub(super) fn transfer_to_phone(app: &mut App, phone_id: &str) {
         None,
         false,
         None,
-        format!("Sent playback to {name}."),
+        tr!("toasts-connect-sent", name = name),
     );
     pause_local_playback(app);
 }
@@ -2303,7 +2303,7 @@ fn take_back_mochy_source(app: &mut App, cancel_peer: &str) -> bool {
         return false;
     };
     if app.jam.locked() {
-        app.toast("Cannot take playback while in a Jam.");
+        app.toast(tr!("toasts-connect-no-takeback-jam"));
         return false;
     }
     let mut tracks = Vec::new();
@@ -2313,7 +2313,7 @@ fn take_back_mochy_source(app: &mut App, cancel_peer: &str) -> bool {
     tracks.extend(view.up_next.iter().map(|(_, t)| t.clone()));
     let wire: Vec<ConnectTrack> = tracks.iter().map(ConnectTrack::from_track).collect();
     let Some((songs, safe_index)) = prepare_load_tracks(app, wire, 0) else {
-        app.toast("That track can't play on this computer.");
+        app.toast(tr!("toasts-connect-cant-play-computer"));
         return false;
     };
     let pos_ms = (app.steer_position().max(0.0) * 1000.0) as i64;
@@ -2335,7 +2335,7 @@ fn take_back_mochy_source(app: &mut App, cancel_peer: &str) -> bool {
     app.connect.remote_peer = None;
     app.connect.serving_for = None;
     adopt_prepared_load(app, songs, safe_index, pos_ms, play, repeat, shuffle, None);
-    app.toast(format!("Playing here, from {}.", view.name));
+    app.toast(tr!("toasts-connect-playing-here", name = view.name));
     true
 }
 
@@ -2376,12 +2376,12 @@ fn take_back_from_phone_with_cancel(
     };
 
     if app.jam.locked() {
-        app.toast("Cannot take playback while in a Jam.");
+        app.toast(tr!("toasts-connect-no-takeback-jam"));
         return false;
     }
 
     let Some((songs, safe_index)) = prepare_load_tracks(app, raw_tracks, raw_idx) else {
-        app.toast("That track can't play on this computer.");
+        app.toast(tr!("toasts-connect-cant-play-computer"));
         return false;
     };
 
@@ -2425,7 +2425,7 @@ fn take_back_from_phone_with_cancel(
             started_at: Instant::now(),
         });
     }
-    app.toast(format!("Playing here, from {}.", dev.name));
+    app.toast(tr!("toasts-connect-playing-here", name = dev.name));
     true
 }
 
@@ -2492,16 +2492,16 @@ fn has_desktop_addon(app: &App, url: &str) -> bool {
 
 fn install_phone_addon(app: &mut App, addon: &ConnectAddon) {
     if addon.kind == "module" {
-        app.toast(format!("{} only runs on the phone.", addon.name));
+        app.toast(tr!("toasts-connect-addon-phone-only", name = addon.name));
         return;
     }
     if !is_valid_addon_url(&addon.url) {
-        app.toast(format!("Rejected invalid addon URL for {}.", addon.name));
+        app.toast(tr!("toasts-connect-addon-url-rejected", name = addon.name));
         return;
     }
     let url = addon.url.trim();
     if has_desktop_addon(app, url) {
-        app.toast(format!("{} is already added.", addon.name));
+        app.toast(tr!("toasts-connect-addon-exists", name = addon.name));
         return;
     }
     app.hires_sources.push(url.to_owned());
@@ -2515,7 +2515,7 @@ fn install_phone_addon(app: &mut App, addon: &ConnectAddon) {
         .collect::<Vec<_>>()
         .join("\n");
     app.backend.set_hires_source(&live);
-    app.toast(format!("Added addon {}.", addon.name));
+    app.toast(tr!("toasts-connect-addon-added", name = addon.name));
 }
 
 fn resolve_v111_jump_target(
@@ -2631,7 +2631,7 @@ pub fn phone_settings(app: &mut App, ui: &mut Ui) {
         );
         if enabled != snap.enabled {
             if let Err(err) = app.connect.manager.set_enabled(enabled) {
-                app.toast(format!("Could not save Connect setting: {err}"));
+                app.toast(tr!("toasts-connect-save-failed", error = err.to_string()));
             }
         }
 
@@ -2668,12 +2668,12 @@ pub fn phone_settings(app: &mut App, ui: &mut Ui) {
                                 app.connect.device_name_owed = false;
                             } else {
                                 app.connect.device_name_owed = true;
-                                app.toast("Saved for BitChord Connect; Mochy Link will retry on next save.");
+                                app.toast(tr!("toasts-connect-saved-retry"));
                             }
                         }
                         Err(err) => {
                             app.connect.device_name_owed = true;
-                            app.toast(format!("Failed to save computer name: {err}"));
+                            app.toast(tr!("toasts-connect-name-failed", error = err.to_string()));
                         }
                     }
                 }
@@ -2702,7 +2702,7 @@ pub fn phone_settings(app: &mut App, ui: &mut Ui) {
                     && !is_desktop
                 {
                     if let Err(err) = app.connect.manager.set_form("desktop") {
-                        app.toast(format!("Could not save icon style: {err}"));
+                        app.toast(tr!("toasts-connect-icon-failed", error = err.to_string()));
                     }
                 }
                 ui.add_space(6.0);
@@ -2717,7 +2717,7 @@ pub fn phone_settings(app: &mut App, ui: &mut Ui) {
                     && is_desktop
                 {
                     if let Err(err) = app.connect.manager.set_form("laptop") {
-                        app.toast(format!("Could not save icon style: {err}"));
+                        app.toast(tr!("toasts-connect-icon-failed", error = err.to_string()));
                     }
                 }
             },
@@ -2805,9 +2805,9 @@ pub fn phone_settings(app: &mut App, ui: &mut Ui) {
                 );
                 if do_forget {
                     match app.connect.manager.forget(&phone.id) {
-                        Ok(true) => app.toast(format!("Forgot {}.", phone.name)),
+                        Ok(true) => app.toast(tr!("toasts-connect-forgot", name = phone.name)),
                         Ok(false) => {}
-                        Err(err) => app.toast(format!("Could not forget {}: {err}", phone.name)),
+                        Err(err) => app.toast(tr!("toasts-connect-forget-failed", name = phone.name, error = err.to_string())),
                     }
                 } else if do_handoff {
                     if is_remote {
@@ -3175,20 +3175,20 @@ fn render_main(app: &mut App, ui: &mut Ui) {
                     app.connect.device_name_draft = saved.clone();
                     app.connect.phone_name_draft = saved;
                     app.connect.device_name_owed = false;
-                    app.toast("Updated device name.");
+                    app.toast(tr!("toasts-connect-renamed"));
                 }
                 (true, Err(err)) => {
                     app.connect.device_name_owed = true;
-                    app.toast(format!("Saved for Mochy Link; Connect to Phone failed: {err}"));
+                    app.toast(tr!("toasts-connect-saved-link-failed", error = err.to_string()));
                 }
                 (false, Ok(saved)) => {
                     app.connect.phone_name_draft = saved;
                     app.connect.device_name_owed = true;
-                    app.toast("Saved for Connect to Phone; Mochy Link will retry on Save.");
+                    app.toast(tr!("toasts-connect-saved-phone-retry"));
                 }
                 (false, Err(err)) => {
                     app.connect.device_name_owed = true;
-                    app.toast(format!("Failed to save PC name: {err}"));
+                    app.toast(tr!("toasts-connect-pc-name-failed", error = err.to_string()));
                 }
             }
         }
@@ -3397,7 +3397,7 @@ fn render_detail(app: &mut App, ui: &mut Ui, dev_id: &str) {
         }
         if action_pill(ui, egui::Id::new("devd-sync"), "Sync library", false, false).clicked() {
             app.connect.link.sync_now(&dev.id);
-            app.toast(format!("Syncing library with {}...", dev.name));
+            app.toast(tr!("toasts-connect-syncing", name = dev.name));
         }
     });
 
@@ -3449,7 +3449,7 @@ fn render_detail(app: &mut App, ui: &mut Ui, dev_id: &str) {
                 if action_pill(ui, egui::Id::new("devd-unlink-yes"), "Unlink", true, false).clicked() {
                     app.connect.link.unlink(&dev.id);
                     app.connect.reset_sub();
-                    app.toast(format!("Unlinked {}.", dev.name));
+                    app.toast(tr!("toasts-connect-unlinked", name = dev.name));
                 }
             });
         } else if action_pill(ui, egui::Id::new("devd-unlink-ask"), "Unlink device", true, false).clicked() {
