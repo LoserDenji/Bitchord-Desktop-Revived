@@ -2895,15 +2895,16 @@ impl App {
     fn signature_texture(&mut self, ctx: &egui::Context, name: &str) -> Option<egui::TextureHandle> {
         let endpoint = crate::artist_signature::endpoint(&self.signature_api);
         // The service keys by the artist: `Billie Eilish - Topic` must ask (and cache)
-        // as `Billie Eilish`.
+        // as `Billie Eilish`. Blank link uses automatic public Wikimedia signatures.
         let name = crate::artist_signature::canonical(name);
         let canon = crate::artist_signature::key(&name);
-        if endpoint.is_empty() || canon.is_empty() {
+        if canon.is_empty() {
             return None;
         }
+        let source_key = if endpoint.is_empty() { "wikimedia" } else { endpoint.as_str() };
         // The link is part of the key: an answer from a service the field no longer
         // holds is not this artist's signature.
-        let key = format!("{endpoint}\u{1}{canon}");
+        let key = format!("{source_key}\u{1}{canon}");
         if let Some(tex) = self.signature_tex.get(&key) {
             return Some(tex.clone());
         }

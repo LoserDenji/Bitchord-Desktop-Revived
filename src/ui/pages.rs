@@ -1760,6 +1760,29 @@ fn length_line(c: &crate::backend::Collection, seconds: u64, complete: bool, sho
     }
 }
 
+/// Returns the single artist name to show a handwritten signature for on an album or
+/// single-artist playlist (`None` for mixed playlists or "Various Artists").
+fn collection_signature_artist(is_album: bool, artists: &[crate::model::Link], tracks: &[Track]) -> Option<String> {
+    let valid = |s: &str| {
+        let name = crate::artist_signature::canonical(s);
+        let k = crate::artist_signature::key(&name);
+        (!k.is_empty() && k != "variousartists" && k != "unknownartist").then_some(name)
+    };
+    if is_album && artists.len() == 1 {
+        return valid(&artists[0].name);
+    }
+    let min_tracks = if is_album { 1 } else { 3 };
+    if tracks.len() < min_tracks {
+        return None;
+    }
+    let first = valid(&tracks[0].artists.first()?.name)?;
+    let first_key = crate::artist_signature::key(&first);
+    let all_same = tracks.iter().all(|t| {
+        t.artists.first().is_some_and(|a| crate::artist_signature::key(&crate::artist_signature::canonical(&a.name)) == first_key)
+    });
+    all_same.then_some(first)
+}
+
 fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     if app.opened(id).is_none() {
         placeholder(app, ui, now, 1, 232.0);
@@ -1784,58 +1807,152 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let (c, more) = (&o.c, more);
     // Kept in sync with a Spotify playlist: said by its title.
     let synced = if c.owned && !c.is_album { app.transfer.row_for_playlist(id, &app.backend.api()) } else { None };
-    let acts = &mut app.actions;
     let tracks = &c.tracks;
     let play_order = super::sorts::list_id(&app.page).and_then(|l| app.sorts.sorted(&l, tracks));
     let is_album = c.is_album;
+    // Signatures belong on artist pages and single-artist albums — never on user/local playlists.
+    let sig_artist = is_album.then(|| collection_signature_artist(true, &c.artists, tracks)).flatten();
+    let accent = app.accent_color();
+    let collection_sig = sig_artist.as_deref().and_then(|name| app.signature_texture(ui.ctx(), name).map(|tex| (name.to_owned(), tex)));
+    let Some(o) = app.lists.get(id) else { return };
+    let c = &o.c;
+    let tracks = &c.tracks;
     let filter_on = app.coll_search.as_ref().is_some_and(|(fid, _)| fid == id);
     let selecting = app.selection.on(&app.page);
     let mut toggle_search = false;
     let mut start_select = false;
     let mut stop_select = false;
-    ui.add_space(18.0);
-    // Your own playlist's cover opens Edit playlist, where its picture changes too.
+    // Give the hero clean cinematic height matching the artist page — no small top-left cover box.
+    let w = ui.available_width();
+    let screen = ui.ctx().input(|i| i.raw.screen_rect.unwrap_or(ui.clip_rect()));
+    let screen_h = screen.height().max(1.0);
+    let hero_h = (w / 2.2).clamp(260.0, (screen_h * 0.56).max(340.0));
+    let (hero, _) = ui.allocate_exact_size(vec2(w, hero_h), Sense::hover());
+    let bleed = {
+        let clip = ui.clip_rect();
+        let docked = app.look().app.sidebar == crate::preset::SidebarStyle::Dock;
+        Rect::from_min_max(
+            pos2(if docked { screen.left() } else { clip.left() }, hero.top() - (clip.top() - screen.top())),
+            pos2(clip.right(), hero.bottom()),
+        )
+    };
+    let hero_outer = ui.clip_rect();
+    ui.set_clip_rect(Rect::from_min_max(pos2(bleed.left(), screen.top()), pos2(bleed.right(), hero_outer.bottom())));
+    let fy = ((bleed.bottom() - screen.top()) / screen_h).clamp(0.0, 1.0);
+    let foot = super::shell::page_line_color(app, fy);
+    let Some(o) = app.lists.get(id) else {
+        ui.set_clip_rect(hero_outer);
+        return;
+    };
+    let c = &o.c;
+    if let Some(t) = c.thumbs.iter().max_by_key(|t| t.width) {
+        let img_ratio = if t.height > 0 { t.width as f32 / t.height as f32 } else { 1.0 };
+        let uv = banner_cover_uv(img_ratio, bleed.width() / bleed.height().max(1.0));
+        ui.painter().rect_filled(bleed, 0.0, theme::glass(0.07));
+        widgets::paint_remote(ui, &t.url, bleed, 0.0, uv, Color32::WHITE);
+    } else if let Some(s) = &sprite {
+        widgets::paint_motion(ui, bleed, 0.0, s);
+    } else {
+        ui.painter().rect_filled(bleed, 0.0, theme::with_alpha(accent, 0.25));
+    }
+    if let Some(s) = &sprite {
+        widgets::paint_motion(ui, bleed, 0.0, s);
+    }
+    // Melt every edge seamlessly into the page background, just like the artist page hero.
+    widgets::melt_edges(ui, bleed, foot, 120.0, 64.0, bleed.height() * 0.62);
+    // Soft bottom readability scrim so the bold title and action pills stay crisp over bright covers.
+    if !theme::light() {
+        super::shell::vgradient(
+            ui.painter(),
+            Rect::from_min_max(pos2(bleed.left(), bleed.center().y - 40.0), bleed.max),
+            Color32::TRANSPARENT,
+            Color32::from_black_alpha(145),
+        );
+    } else {
+        super::shell::vgradient(
+            ui.painter(),
+            Rect::from_min_max(pos2(bleed.left(), bleed.center().y - 40.0), bleed.max),
+            Color32::TRANSPARENT,
+            Color32::from_white_alpha(175),
+        );
+    }
+    super::shell::vgradient(
+        ui.painter(),
+        Rect::from_min_max(pos2(bleed.left(), bleed.bottom() - 88.0), pos2(bleed.right(), bleed.bottom())),
+        theme::with_alpha(foot, 0.0),
+        foot,
+    );
+    super::shell::vgradient(
+        ui.painter(),
+        Rect::from_min_max(pos2(bleed.left(), bleed.bottom()), pos2(bleed.right(), bleed.bottom() + 110.0)),
+        foot,
+        theme::with_alpha(foot, 0.0),
+    );
+    let acts = &mut app.actions;
+    let tracks = &c.tracks;
+    // Your own playlist's cover opens Edit playlist; albums offer full-size preview.
     let editable = app.logged_in && !is_album && c.owned && !matches!(id, "LM" | "SE");
     let preview = is_album && !c.thumbs.is_empty() && !crate::covers::hidden();
-    ui.horizontal_top(|ui| {
-        let (img, img_resp) = ui.allocate_exact_size(Vec2::splat(232.0), if editable || preview { Sense::click() } else { Sense::hover() });
-        // A faint close shadow under a wide, light one: the cover sits on the page
-        // without a dark halo round it. Lighter still on a pale page.
-        let k = if theme::light() { 0.6 } else { 1.0 };
-        // An empty tile is see-through: a shadow would show inside it.
-        if !crate::covers::hidden() {
-            widgets::soft_shadow_placed(ui, img.translate(vec2(0.0, 4.0)), 10.0, 12.0, 0.16 * k);
-            widgets::soft_shadow_placed(ui, img.translate(vec2(0.0, 14.0)), 10.0, 44.0, 0.26 * k);
+    if editable || preview {
+        let label = if editable { tr!("dialog-edit-playlist") } else { tr!("ui-preview-album-cover") };
+        let btext = ui.painter().layout_no_wrap(label.to_owned(), theme::semibold(12.5), Color32::PLACEHOLDER);
+        let bw = btext.size().x + 42.0;
+        let brect = Rect::from_min_size(pos2(bleed.right() - PAGE_INSET as f32 - bw, bleed.bottom() - 24.0 - 34.0), vec2(bw, 34.0));
+        let bresp = widgets::named(ui.interact(brect, egui::Id::unique(("coll-hero-edit", id)), Sense::click()), label)
+            .on_hover_cursor(if editable { egui::CursorIcon::PointingHand } else { egui::CursorIcon::ZoomIn });
+        let bh = theme::anim_bool(ui.ctx(), bresp.id.with("h"), bresp.hovered(), 0.14);
+        super::glass::paint(ui, brect, &super::glass::Material::clear(accent, 17.0));
+        if bh > 0.01 {
+            ui.painter().rect_filled(brect, 17.0, Color32::from_white_alpha((18.0 * bh) as u8));
         }
-        paint_cover(ui, img, &c.thumbs, theme::card_radius() + 2.0, 1.0);
-        if let Some(s) = &sprite {
-            widgets::paint_motion(ui, img, theme::card_radius() + 2.0, s);
-        }
-        widgets::download_veil(ui, img, theme::card_radius() + 2.0, id);
-        // Over the download's veil, so the pencil isn't split by it.
+        let rim = Color32::from_white_alpha((44.0 + 36.0 * bh) as u8);
+        ui.painter().rect_stroke(brect, 17.0, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
         if editable {
-            let resp = widgets::named(img_resp, tr!("dialog-edit-playlist")).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let h = theme::anim_bool(ui.ctx(), resp.id.with("edit"), resp.hovered() || resp.has_focus(), 0.15);
-            if h > 0.0 {
-                ui.painter().rect_filled(img, theme::card_radius() + 2.0, theme::shade(0.45 * h));
-                super::vector::pencil(ui, img.center(), 36.0, theme::with_alpha(Color32::WHITE, h));
-            }
-            if resp.clicked() {
+            super::vector::pencil(ui, pos2(brect.left() + 18.0, brect.center().y), 14.0, Color32::from_white_alpha(230));
+        } else {
+            widgets::icon_at(ui, pos2(brect.left() + 18.0, brect.center().y), icon::SEARCH, 14.0, Color32::from_white_alpha(230));
+        }
+        ui.painter().galley(pos2(brect.left() + 30.0, brect.center().y - btext.size().y / 2.0), btext, Color32::from_white_alpha(235));
+        if bresp.clicked() {
+            if editable {
                 acts.push(Action::EditPlaylist);
-            }
-        } else if preview {
-            let label = tr!("ui-preview-album-cover");
-            let resp = widgets::named(img_resp, label).on_hover_cursor(egui::CursorIcon::ZoomIn);
-            widgets::focus_ring(ui, &resp, img, theme::card_radius() + 2.0);
-            if resp.on_hover_text(label).clicked() {
+            } else {
                 acts.push(Action::PreviewAlbumCover(c.thumbs.clone()));
             }
         }
-        ui.add_space(26.0);
+    }
+    ui.set_clip_rect(hero_outer);
+    // Anchor title, metadata, and action pills cleanly at the bottom-left of the full-bleed hero.
+    let top_inset = if !is_album && (c.owned || matches!(id, "LM" | "SE")) { 176.0 } else { 216.0 };
+    let content_y = (hero.bottom() - top_inset).max(hero.top() + 62.0);
+    let content_rect = Rect::from_min_max(pos2(hero.left(), content_y), pos2(hero.right(), hero.bottom() - 12.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+        ui.set_max_width(hero.width().min(860.0));
         ui.vertical(|ui| {
-            ui.set_max_width(ui.available_width().min(760.0));
-            ui.add_space(24.0);
-            ui.label(RichText::new(if is_album { "ALBUM" } else if c.is_show() { "PODCAST" } else { "PLAYLIST" }).font(theme::semibold(12.0)).color(theme::text_dim()));
+            ui.set_max_width(hero.width().min(860.0));
+            ui.label(RichText::new(if is_album { "ALBUM" } else if c.is_show() { "PODCAST" } else { "PLAYLIST" }).font(theme::semibold(12.0)).color(Color32::from_white_alpha(205)));
+            if let Some((sig_name, tex)) = &collection_sig {
+                let sig_fade = theme::anim_bool(ui.ctx(), egui::Id::unique(("coll-sig-fade", id)), true, 0.28);
+                let ts = tex.size_vec2();
+                let aspect = ts.x / ts.y.max(1.0);
+                let mut sz = vec2(44.0 * aspect, 44.0);
+                if sz.x > 210.0 {
+                    sz = vec2(210.0, 210.0 / aspect);
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (sr, _) = ui.allocate_exact_size(sz, Sense::hover());
+                    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                    let handle = egui::load::SizedTexture::from_handle(tex);
+                    let shadow = Color32::from_black_alpha((125.0 * sig_fade) as u8);
+                    for off in [vec2(0.0, 1.5), vec2(1.0, 1.0)] {
+                        egui::Image::from_texture(handle).uv(uv).tint(shadow).paint_at(ui, sr.translate(off));
+                    }
+                    egui::Image::from_texture(handle).uv(uv).tint(Color32::from_white_alpha((255.0 * sig_fade) as u8)).paint_at(ui, sr);
+                    ui.label(RichText::new(format!("Signed by {sig_name}")).font(theme::semibold(12.0)).color(Color32::from_white_alpha((210.0 * sig_fade) as u8)));
+                });
+            }
             match &synced {
                 Some(link) => {
                     ui.add_space(4.0);
@@ -1843,23 +1960,33 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 }
                 None => {}
             }
-            ui.label(RichText::new(&c.title).font(theme::bold(40.0)).color(theme::text()));
+            ui.label(RichText::new(&c.title).font(theme::bold(48.0)).color(if theme::light() { theme::text() } else { Color32::WHITE }));
             ui.add_space(2.0);
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
-            widgets::linked_text(ui, r.min, &c.byline(), &c.artists, theme::regular(15.0), theme::text_dim(), r.width(), acts);
+            widgets::linked_text(ui, r.min, &c.byline(), &c.artists, theme::regular(15.0), if theme::light() { theme::text_dim() } else { Color32::from_white_alpha(215) }, r.width(), acts);
             let total_seconds: u64 = tracks.iter().filter_map(|t| t.duration).map(u64::from).sum();
             if total_seconds > 0 {
-                ui.label(RichText::new(length_line(c, total_seconds, o.complete, tracks.len() as u64)).font(theme::regular(13.5)).color(theme::text_faint()));
+                ui.label(RichText::new(length_line(c, total_seconds, o.complete, tracks.len() as u64)).font(theme::regular(13.5)).color(if theme::light() { theme::text_faint() } else { Color32::from_white_alpha(180) }));
             }
-            if let Some(d) = c.description.as_deref().filter(|d| !d.trim().is_empty()) {
-                ui.add_space(6.0);
+            let user_playlist = !is_album && (c.owned || matches!(id, "LM" | "SE"));
+            if !user_playlist
+                && let Some(d) = c.description.as_deref().filter(|d| !d.trim().is_empty())
+            {
+                ui.add_space(8.0);
                 // Without Wikipedia's credit line, which shows under it with its links.
                 let (body, credit) = widgets::split_credit(d.trim());
                 let trimmed = d.trim();
-                let g = widgets::galley_wrapped(ui, body, theme::regular(13.5), theme::text_dim(), ui.available_width(), 2);
-                let resp = ui.label(g.clone());
+                let inner_w = (ui.available_width() - 28.0).max(160.0);
+                let g = widgets::galley_wrapped(ui, body, theme::regular(13.0), theme::with_alpha(theme::text(), 0.88), inner_w, 2);
+                let pad = vec2(14.0, 8.0);
+                let card_sz = vec2((g.size().x + pad.x * 2.0).min(ui.available_width()), g.size().y + pad.y * 2.0);
+                let (crect, cresp) = ui.allocate_exact_size(card_sz, Sense::hover());
+                super::glass::paint(ui, crect, &super::glass::Material::clear(accent, 14.0));
+                let rim = if theme::light() { Color32::from_black_alpha(28) } else { Color32::from_white_alpha(44) };
+                ui.painter().rect_stroke(crect, 14.0, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
+                ui.painter().galley(crect.min + pad, g.clone(), Color32::PLACEHOLDER);
                 if widgets::is_elided(&g, body) {
-                    resp.on_hover_text(trimmed);
+                    cresp.on_hover_text(trimmed);
                 }
                 widgets::credit_line(ui, &credit);
             }
@@ -2268,9 +2395,8 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let sresp = widgets::named(sresp, tr!("ui-shuffle")).on_hover_cursor(egui::CursorIcon::PointingHand);
     let sh = theme::anim_bool(ui.ctx(), sresp.id.with("h"), sresp.hovered(), 0.15);
     let sr = srect.shrink(if sresp.is_pointer_button_down_on() { 1.0 } else { 0.0 });
-    if sh > 0.0 {
-        ui.painter().circle_filled(sr.center(), sr.width() / 2.0 + 1.5 * sh, theme::glass(0.1 * sh));
-    }
+    ui.painter().circle_filled(sr.center(), sr.width() / 2.0 + 1.0 * sh, theme::glass(0.08 + 0.10 * sh));
+    ui.painter().circle_stroke(sr.center(), sr.width() / 2.0 + 1.0 * sh, egui::Stroke::new(1.0, Color32::from_white_alpha((32.0 + 36.0 * sh) as u8)));
     widgets::icon_at(ui, sr.center(), icon::SHUFFLE, 17.0, ink);
     if sresp.clicked() && first.is_some() {
         let mut t = queue();
@@ -2287,9 +2413,8 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
             let pop = theme::anim_bool(ui.ctx(), egui::Id::unique(("artist-subbed", id)), a.subscribed, 0.3);
             let r = rect.shrink(if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 });
-            if h > 0.0 {
-                ui.painter().circle_filled(r.center(), r.width() / 2.0 + 1.5 * h, theme::glass(0.1 * h));
-            }
+            ui.painter().circle_filled(r.center(), r.width() / 2.0 + 1.0 * h, theme::glass(0.08 + 0.10 * h));
+            ui.painter().circle_stroke(r.center(), r.width() / 2.0 + 1.0 * h, egui::Stroke::new(1.0, Color32::from_white_alpha((32.0 + 36.0 * h) as u8)));
             let size = 16.0 * (1.0 + 0.25 * (pop * std::f32::consts::PI).sin());
             super::glyphs::draw(ui, r.center(), size, super::glyphs::STAR, ink);
             if pop > 0.0 {
@@ -2303,22 +2428,37 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     // With the buttons out of the art, the name and its subscriber count settle toward
     // the foot's own inset, clear of the circles riding the edge.
     let base = pos2(x, bleed.bottom() - 26.0);
+    let mut header_w = 0.0_f32;
+    let sig_fade = theme::anim_bool(ui.ctx(), egui::Id::unique(("artist-sig-fade", id)), signature.is_some(), 0.28);
     match &signature {
-        // The artist's own hand, credited above it the way a page signs itself off.
+        // The artist's own hand, credited above it with a soft dark halo so white ink
+        // reads sharply even over bright camo jackets or flash-lit photography.
         Some(tex) => {
             let tex_size = tex.size_vec2();
             let aspect = tex_size.x / tex_size.y.max(1.0);
             let mut size = vec2(96.0 * aspect, 96.0);
-            let max_w = (w * 0.42).min(340.0);
+            let max_w = (w * 0.42).min(360.0);
             if size.x > max_w {
                 size = vec2(max_w, max_w / aspect);
             }
-            let rect = Rect::from_min_size(pos2(base.x, base.y - 40.0 - size.y), size);
-            ui.painter().text(pos2(base.x, rect.top() - 8.0), Align2::LEFT_BOTTOM, format!("Signed by {name}"), theme::regular(12.0), Color32::from_white_alpha(199));
+            header_w = size.x;
+            let rect = Rect::from_min_size(pos2(base.x, base.y - 42.0 - size.y), size);
+            let eyebrow = format!("Signed by {name}");
+            let ep = pos2(base.x, rect.top() - 8.0);
+            ui.painter().text(ep + vec2(0.0, 1.5), Align2::LEFT_BOTTOM, &eyebrow, theme::semibold(12.0), Color32::from_black_alpha((150.0 * sig_fade) as u8));
+            ui.painter().text(ep, Align2::LEFT_BOTTOM, &eyebrow, theme::semibold(12.0), Color32::from_white_alpha((218.0 * sig_fade) as u8));
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             let tex = egui::load::SizedTexture::from_handle(tex);
-            egui::Image::from_texture(tex).uv(Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))).paint_at(ui, rect);
+            // Soft shadow halo behind the handwritten ink for effortless contrast on busy banners.
+            let shadow_col = Color32::from_black_alpha((135.0 * sig_fade) as u8);
+            for off in [vec2(0.0, 2.5), vec2(1.5, 1.5), vec2(-1.5, 1.5)] {
+                egui::Image::from_texture(tex).uv(uv).tint(shadow_col).paint_at(ui, rect.translate(off));
+            }
+            egui::Image::from_texture(tex).uv(uv).tint(Color32::from_white_alpha((255.0 * sig_fade) as u8)).paint_at(ui, rect);
         }
         None => {
+            header_w = ui.painter().layout_no_wrap(name.clone(), theme::bold(58.0), Color32::PLACEHOLDER).size().x;
+            ui.painter().text(base - vec2(0.0, 42.0), Align2::LEFT_BOTTOM, &name, theme::bold(58.0), Color32::from_black_alpha(120));
             ui.painter().text(base - vec2(0.0, 44.0), Align2::LEFT_BOTTOM, &name, theme::bold(58.0), Color32::WHITE);
         }
     }
@@ -2330,7 +2470,9 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     .flatten()
     .collect();
     if !numbers.is_empty() {
-        ui.painter().text(base - vec2(0.0, 18.0), Align2::LEFT_BOTTOM, numbers.join(" • "), theme::regular(14.0), theme::text_dim());
+        let stats = numbers.join(" • ");
+        ui.painter().text(base - vec2(0.0, 16.5), Align2::LEFT_BOTTOM, &stats, theme::regular(14.0), Color32::from_black_alpha(140));
+        ui.painter().text(base - vec2(0.0, 18.0), Align2::LEFT_BOTTOM, &stats, theme::regular(14.0), theme::with_alpha(Color32::WHITE, 0.86));
     }
     // The radio, pinned to the image's bottom-right edge where the website keeps its
     // corner button. The About card stacks above it, ending short of it.
@@ -2351,38 +2493,40 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     if let Some(d) = a.description.as_deref().filter(|d| !d.trim().is_empty())
         && bleed.width() >= 640.0
     {
-        let aw = (bleed.width() * 0.26).clamp(220.0, 340.0);
+        let pad = 14.0_f32;
+        let card_w = (bleed.width() * 0.27).clamp(240.0, 356.0);
+        let aw = (card_w - pad * 2.0).max(160.0);
         // Without Wikipedia's credit line, whose addresses opening the card would cut
         // mid-way; the dialog the card opens shows it with its links.
         let (about, _) = widgets::split_credit(d.trim());
-        let full = widgets::galley_wrapped(ui, about, theme::regular(14.0), theme::with_alpha(Color32::WHITE, 0.88), aw, usize::MAX);
-        let g = widgets::galley_wrapped(ui, about, theme::regular(14.0), theme::with_alpha(Color32::WHITE, 0.88), aw, 4);
+        let full = widgets::galley_wrapped(ui, about, theme::regular(13.5), theme::with_alpha(Color32::WHITE, 0.90), aw, usize::MAX);
+        let g = widgets::galley_wrapped(ui, about, theme::regular(13.5), theme::with_alpha(Color32::WHITE, 0.90), aw, 4);
         let g_size = g.size().y;
         // "More" only says something when rows were actually cut.
         let cut = full.size().y > g_size + 1.0;
-        let block_h = 24.0 + g_size + if cut { 30.0 } else { 0.0 };
-        // The card sits on the radio's head (the foot ramp's own inset where the radio
-        // isn't), right-flush with it, and stays clear of the name running the left
-        // flank at the same height.
+        let inner_h = 20.0 + g_size + if cut { 24.0 } else { 0.0 };
+        let block_h = inner_h + pad * 2.0;
         let abottom = radio_top.map_or(bleed.bottom() - 24.0, |t| t - 12.0);
         let aright = bleed.right() - PAGE_INSET as f32;
-        let aleft = aright - aw;
-        let name_w = ui.painter().layout_no_wrap(name.clone(), theme::bold(58.0), Color32::PLACEHOLDER).size().x;
-        if aleft > x + name_w + 30.0 {
+        let aleft = aright - card_w;
+        if aleft > x + header_w + 28.0 {
             let arect = Rect::from_min_max(pos2(aleft, (abottom - block_h).max(bleed.top() + 56.0)), pos2(aright, abottom));
             let resp = widgets::named(ui.interact(arect, egui::Id::unique(("artist-about", id)), Sense::click()), "About this artist")
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-            if h > 0.0 {
-                ui.painter().rect_filled(arect, 14.0, theme::glass(0.12 * h));
+            // Frosted Liquid Glass card with uniform 1 px rim so the bio stays crisp over any photo.
+            super::glass::paint(ui, arect, &super::glass::Material::clear(accent, 16.0));
+            if h > 0.01 {
+                ui.painter().rect_filled(arect, 16.0, Color32::from_white_alpha((16.0 * h) as u8));
             }
-            // The card is its text: the ABOUT header at the top, the rows under it, the
-            // More that opens it all at the foot.
-            let ty = (arect.bottom() - block_h).max(arect.top());
-            ui.painter().text(pos2(arect.left(), ty), Align2::LEFT_TOP, "ABOUT", theme::semibold(11.5), theme::with_alpha(Color32::WHITE, 0.72));
-            ui.painter().galley(pos2(arect.left(), ty + 24.0), g, Color32::PLACEHOLDER);
+            let rim = Color32::from_white_alpha((46.0 + 36.0 * h) as u8);
+            ui.painter().rect_stroke(arect, 16.0, egui::Stroke::new(1.0, rim), egui::StrokeKind::Inside);
+            let tx = arect.left() + pad;
+            let ty = arect.top() + pad;
+            ui.painter().text(pos2(tx, ty), Align2::LEFT_TOP, "ABOUT", theme::semibold(11.0), theme::with_alpha(Color32::WHITE, 0.72));
+            ui.painter().galley(pos2(tx, ty + 20.0), g, Color32::PLACEHOLDER);
             if cut {
-                ui.painter().text(pos2(arect.left(), ty + 24.0 + g_size + 12.0), Align2::LEFT_TOP, tr!("player-more"), theme::semibold(13.5), theme::with_alpha(Color32::WHITE, 0.85));
+                ui.painter().text(pos2(tx, ty + 20.0 + g_size + 10.0), Align2::LEFT_TOP, tr!("player-more"), theme::semibold(13.0), Color32::from_white_alpha((220.0 + 35.0 * h) as u8));
             }
             if resp.clicked() {
                 // The picture rides along when the channel has one (the microformat's);
@@ -5152,7 +5296,7 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
 fn settings_artists(app: &mut App, ui: &mut Ui) {
     settings_section(ui, "Artist pages", None, None, |ui| {
         // The row and its link field are one unit in a search.
-        let desc = "A link to your own signature API. Artists get their handwritten signature, with “Signed by …” above it, standing in for their name in the page header; without a signature, their name is set in type.";
+        let desc = "Leave blank to fetch public handwritten signatures automatically from Wikimedia (Wikidata & Commons), or paste a link to your own signature API to override them.";
         if filter_show(ui, &format!("Signature service {desc} link")) {
             setting_row_shown(ui, "Signature service", Some(desc), 210.0, |_| {});
             divider(ui);
