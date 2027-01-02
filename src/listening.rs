@@ -94,7 +94,9 @@ pub struct Listening {
     /// asks every frame it shows (the greeting card's rows, the deck's last track),
     /// and the query behind it walks the account's whole history — that walk, on the
     /// UI thread, was the first slide's frame drops. A play or skip ending
-    /// (`note_left`) or the account switching (`set_account`) drops it.
+    /// (`note_left`), a ban, a real account switch (`set_account` — not the same
+    /// key said again, which `sync_history` does every frame), a landed seed, or a
+    /// history clear (`history_cleared`) drops it.
     recent: Mutex<Option<(Vec<Track>, Instant)>>,
 }
 
@@ -175,10 +177,22 @@ impl Listening {
     /// None signed out. `pending`: signed in and the key not said yet — nothing reads
     /// until it is.
     pub fn set_account(&mut self, account: Option<String>, pending: bool) {
+        // The recent-plays cache drops only on a real switch — a different key, or
+        // the key arriving after its pending wait. `sync_history` says the same
+        // account every frame, and a clear there would leave the hero's per-frame
+        // ask walking the whole history again: the exact walk the cache stands
+        // against.
+        if self.account != account || self.account_pending != pending {
+            *self.recent.lock().unwrap() = None;
+        }
         self.account = account;
         self.account_pending = pending;
-        // A different account's history is a different everything: the recent-plays
-        // cache of the one before never answers for it.
+    }
+
+    /// The history the cache answered from is gone — cleared from Settings: the
+    /// rows that rebuild right after must read an empty history, never the cache
+    /// that still holds the one that was cleared.
+    pub fn history_cleared(&mut self) {
         *self.recent.lock().unwrap() = None;
     }
 
@@ -493,7 +507,14 @@ impl Listening {
             match crate::history::import(&dir, &format!("seed:{scope}"), &rows) {
                 // Landed — or there was nothing to land; either way this account's
                 // seeding is over.
-                Ok(_) => done(self, liked),
+                Ok(_) => {
+                    // The seeded plays are the history's newest now, and the caller
+                    // rebuilds Home's rows straight after: the cache — still
+                    // answering from the plays before the seed — must not feed
+                    // that rebuild.
+                    *self.recent.lock().unwrap() = None;
+                    done(self, liked);
+                }
                 // Untried until the ask comes round again (a launch or a Home load).
                 Err(e) => log::warn!("listening: couldn't seed the history: {e:#}"),
             }
@@ -1180,6 +1201,58 @@ mod tests {
         read.ban("a");
         let ids: Vec<String> = read.recently_played(5).into_iter().map(|t| t.id).collect();
         assert_eq!(ids, vec!["b".to_owned()], "the banned song sits out");
+    }
+
+    /// `sync_history` says the same account every frame; the cache must survive the
+    /// repetition — a clear per call would leave the hero's per-frame ask walking
+    /// the whole history again, the exact cost the cache stands against.
+    #[test]
+    fn a_repeated_set_account_keeps_the_recent_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = vec![(song("a", "X", Some(200)), at(2.0), 90, "done"), (song("b", "X", Some(200)), at(1.0), 90, "done")];
+        let mut read = Listening::with_plays(dir.path(), &rows);
+        let ids: Vec<String> = read.recently_played(5).into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec!["b".to_owned(), "a".to_owned()]);
+        // the same key said again, as every frame says it: the file moving under
+        // the cache proves the next ask was not a fresh walk — a dropped cache
+        // would come back empty, the walk reading the plays that are gone now
+        read.set_account(Some("acct".into()), false);
+        read.db.as_ref().unwrap().execute("DELETE FROM plays", []).unwrap();
+        let still: Vec<String> = read.recently_played(5).into_iter().map(|t| t.id).collect();
+        assert_eq!(still, ids, "an unchanged account keeps the cache standing");
+        // a real switch still drops it: the other account's history is another one
+        read.set_account(Some("other".into()), false);
+        let other: Vec<String> = read.recently_played(5).into_iter().map(|t| t.id).collect();
+        assert!(other.is_empty(), "one account's cache never answers for another");
+    }
+
+    /// A history clear rebuilds Home's rows in the same breath: the cache must drop
+    /// with it (`history_cleared`), or the rows rebuild from the plays that were
+    /// just cleared away.
+    #[test]
+    fn a_history_clear_drops_the_recent_cache_before_the_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = vec![(song("a", "X", Some(200)), at(2.0), 90, "done"), (song("b", "X", Some(200)), at(1.0), 90, "done")];
+        let mut read = Listening::with_plays(dir.path(), &rows);
+        assert_eq!(read.recently_played(5).len(), 2, "the cache filled");
+        read.db.as_ref().unwrap().execute("DELETE FROM plays", []).unwrap();
+        // the clear's note, as sync_history handles it, before the rebuild
+        read.history_cleared();
+        assert!(read.recently_played(5).is_empty(), "the rebuild read the cleared history, not the cache");
+    }
+
+    /// A landed seed makes its plays the history's newest: the caller rebuilds
+    /// Home's rows straight after, and the cache — answering from the plays before
+    /// the seed — must not feed that rebuild.
+    #[test]
+    fn a_landed_seed_drops_the_recent_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = vec![(song("local", "X", Some(200)), at(1.0), 90, "done")];
+        let mut l = Listening::with_plays(dir.path(), &rows);
+        assert_eq!(l.recently_played(5).len(), 1, "the cache filled from the local plays");
+        l.seed_from(true, vec![song("seeded", "X", None)], vec![]);
+        let ids: Vec<String> = l.recently_played(5).into_iter().map(|t| t.id).collect();
+        assert_eq!(ids.first().map(String::as_str), Some("seeded"), "the seed's plays are the newest the cache answers");
     }
 
     #[test]
